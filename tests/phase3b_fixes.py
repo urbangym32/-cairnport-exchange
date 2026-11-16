@@ -46,15 +46,23 @@ def case_crash_safe_import():
     t.dock("start", t.container("wallet-seller"))
     vey.forget("seller")
     t.wait_rpc("seller")
+    vey.use("seller", wallet)       # reopen from disk: the guard now requires a fresh sync (R5)
+    kept = not vey.w("seller", "get_balance").get("multisig_import_needed")
     try:
-        signed = escrow.sign(wallet, "seller", ("buyer", "seller"), txset, escrow.terms(ESCROW, dests, [0]))
-        h = t.submit(wallet, "seller", signed["tx_data_hex"])
+        escrow.sign(wallet, "seller", ("buyer", "seller"), txset, escrow.terms(ESCROW, dests, [0]))
+        refused = "SIGNED"
+    except escrow.PayoutRefused as e:
+        refused = str(e)[:80]
+    try:
+        escrow.sync(wallet, ("buyer", "seller"))
+        h, _ = pay(wallet, "buyer", "seller", ("buyer", "seller"), t.MAIN["seller"], ESCROW)
         vey.settle(miner())
-        record(f"{name}: signer killed after escrow.sync(), restarted, signs",
-               "signs and pays out (imports were stored by sync)", f"sync_rounds={rounds} tx={h}", True, tx=h)
+        record(f"{name}: signer killed after escrow.sync(), restarted",
+               "imports survived the kill; pre-crash tx set refused (R5/R7); re-sync + re-propose pays out",
+               f"imports_kept={kept}; old txset: {refused}; tx={h}", kept and refused != "SIGNED", tx=h)
     except vey.RpcError as e:
-        record(f"{name}: signer killed after escrow.sync(), restarted, signs",
-               "signs and pays out (imports were stored by sync)", f"refused: {str(e)[:160]}", False)
+        record(f"{name}: signer killed after escrow.sync(), restarted", "pays out after re-sync",
+               f"imports_kept={kept}; refused: {str(e)[:160]}", False)
 
 
 # ---------- fix 2: restored stale backup recovers in one call ----------

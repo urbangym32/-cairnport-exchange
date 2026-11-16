@@ -66,6 +66,7 @@ def w(name, method, params=None, timeout=600):
 
 
 _open = {}
+ON_OPEN = []          # callbacks(name, wallet) run after a wallet is opened from disk
 
 
 def use(name, wallet):
@@ -78,6 +79,8 @@ def use(name, wallet):
         pass
     w(name, "open_wallet", {"filename": wallet, "password": _password()})
     _open[name] = wallet
+    for cb in ON_OPEN:
+        cb(name, wallet)
 
 
 def create(name, wallet):
