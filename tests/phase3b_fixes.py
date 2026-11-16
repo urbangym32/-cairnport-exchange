@@ -23,6 +23,15 @@ def miner():
     return t.MAIN_MINER
 
 
+def pay(wallet, proposer, signer, who, to, amount, submitter=None):
+    """Propose a full payout of `amount` to `to` (fee from the output), have
+    `signer` verify against its own terms and sign, then submit."""
+    dests = [{"address": to, "amount": amount}]
+    txset, extra = escrow.propose(wallet, proposer, who, dests, [0])
+    signed = escrow.sign(wallet, signer, who, txset, escrow.terms(amount, dests, [0]))
+    return t.submit(wallet, submitter or signer, signed["tx_data_hex"]), extra
+
+
 # ---------- fix 1: crash after import is now safe ----------
 
 def case_crash_safe_import():
@@ -30,14 +39,15 @@ def case_crash_safe_import():
     wallet, ms = t.setup_group(name)
     t.fund(name, wallet, ms)
     rounds = escrow.sync(wallet, ("buyer", "seller"))
-    txset, _ = escrow.propose(wallet, "buyer", ("buyer", "seller"), [{"address": t.MAIN["seller"], "amount": ESCROW}], [0])
+    dests = [{"address": t.MAIN["seller"], "amount": ESCROW}]
+    txset, _ = escrow.propose(wallet, "buyer", ("buyer", "seller"), dests, [0])
     # same crash as the run-1 failure: kill the signer with no explicit save by the test
     t.dock("kill", t.container("wallet-seller"))
     t.dock("start", t.container("wallet-seller"))
     vey.forget("seller")
     t.wait_rpc("seller")
     try:
-        signed = escrow.sign(wallet, "seller", ("buyer", "seller"), txset)
+        signed = escrow.sign(wallet, "seller", ("buyer", "seller"), txset, escrow.terms(ESCROW, dests, [0]))
         h = t.submit(wallet, "seller", signed["tx_data_hex"])
         vey.settle(miner())
         record(f"{name}: signer killed after escrow.sync(), restarted, signs",
@@ -52,7 +62,13 @@ def case_crash_safe_import():
 def case_restore_fixed():
     name = "fix-restore"
     wallet, ms = t.setup_group(name)
-    t.fund(name, wallet, ms, amount=2 * ESCROW)
+    # two separate deposits, so each payout spends one whole output (escrow
+    # rule R4 refuses payouts that leave change in the escrow)
+    t.fund(name, wallet, ms)
+    vey.use("seller", "main")
+    vey.w("seller", "refresh")
+    vey.w("seller", "transfer", {"destinations": [{"address": ms, "amount": ESCROW}], "priority": 0})
+    vey.settle(miner())
     vey.use("buyer", wallet)
     vey.w("buyer", "store")
     vey.w("buyer", "close_wallet")
@@ -61,22 +77,21 @@ def case_restore_fixed():
     t.dock("exec", c, "sh", "-c", f"cp /home/vey/wallets/{wallet} /home/vey/wallets/{wallet}.bak && "
                                    f"cp /home/vey/wallets/{wallet}.keys /home/vey/wallets/{wallet}.keys.bak")
     escrow.sync(wallet, ("buyer", "seller"))
-    txset, _ = escrow.propose(wallet, "buyer", ("buyer", "seller"), [{"address": t.MAIN["seller"], "amount": ESCROW}], [0])
-    h = t.submit(wallet, "seller", escrow.sign(wallet, "seller", ("buyer", "seller"), txset)["tx_data_hex"])
+    h, _ = pay(wallet, "buyer", "seller", ("buyer", "seller"), t.MAIN["seller"], ESCROW)
     vey.settle(miner())
     vey.use("buyer", wallet)
     vey.w("buyer", "close_wallet")
     vey.forget("buyer")
     t.dock("exec", c, "sh", "-c", f"cp /home/vey/wallets/{wallet}.bak /home/vey/wallets/{wallet} && "
                                    f"cp /home/vey/wallets/{wallet}.keys.bak /home/vey/wallets/{wallet}.keys")
+    escrow.mark_stale("buyer", wallet)
     vey.use("buyer", wallet)
     vey.w("buyer", "refresh")
     stale = vey.w("buyer", "get_balance")
     rounds = escrow.sync(wallet, ("buyer", "seller"))
     vey.use("buyer", wallet)
     bal = vey.w("buyer", "get_balance")["balance"]
-    txset, extra = escrow.propose(wallet, "buyer", ("buyer", "seller"), [{"address": t.MAIN["buyer"], "amount": ESCROW}], [0])
-    h2 = t.submit(wallet, "seller", escrow.sign(wallet, "seller", ("buyer", "seller"), txset)["tx_data_hex"])
+    h2, extra = pay(wallet, "buyer", "seller", ("buyer", "seller"), t.MAIN["buyer"], ESCROW)
     vey.settle(miner())
     record(f"{name}: restore stale backup, escrow.sync(), propose, pay out",
            "balance correct and payout succeeds with no manual extra rounds",
@@ -142,8 +157,8 @@ def case_multisig_daemon_double_spend():
     try:
         ta, _ = escrow.propose(wallet, "buyer", P, [{"address": t.MAIN["buyer"], "amount": ESCROW}], [0])
         tb, _ = escrow.propose(wallet, "arbitrator", P, [{"address": t.MAIN["seller"], "amount": ESCROW}], [0])
-        sa = escrow.sign(wallet, "seller", P, ta)
-        sb = escrow.sign(wallet, "seller", P, tb)
+        sa = t.sign(wallet, "seller", ta)          # raw wallet call: observe the wallet's own guard
+        sb = t.sign(wallet, "seller", tb)
         record(f"{name}: one signer co-signs two conflicting payouts", "observed", "both signed", True)
     except vey.RpcError as e:
         record(f"{name}: one signer co-signs two conflicting payouts", "observed",
@@ -177,7 +192,7 @@ def case_seed_restore():
     vey.w("buyer", "close_wallet")
     vey.forget("buyer")
     try:
-        vey.w("buyer", "restore_deterministic_wallet", {"filename": restored, "seed": seed, "password": vey.PASSWORD,
+        vey.w("buyer", "restore_deterministic_wallet", {"filename": restored, "seed": seed, "password": vey._password(),
                                                         "restore_height": 0, "enable_multisig_experimental": True,
                                                         "autosave_current": False})
     finally:
@@ -255,6 +270,7 @@ def partition(on):
 
 
 def mine_on(url, n, address):
+    vey.other(url, "stop_mining")   # a run killed mid-mine can leave the miner on
     start = vey.daemon("get_info", url=url)["height"]
     r = vey.other(url, "start_mining", {"miner_address": address, "threads_count": 2,
                                         "do_background_mining": False, "ignore_battery": True})
@@ -267,8 +283,8 @@ def mine_on(url, n, address):
     return vey.daemon("get_info", url=url)["height"]
 
 
-def tx_height(h):
-    r = vey.other(vey.NODE, "get_transactions", {"txs_hashes": [h]}).get("txs", [])
+def tx_height(h, url=vey.NODE):
+    r = vey.other(url, "get_transactions", {"txs_hashes": [h]}).get("txs", [])
     if not r:
         return "unknown"
     return "pool" if r[0].get("in_pool") else r[0].get("block_height")
@@ -320,8 +336,9 @@ def case_reorg():
            all(v["unlocked_balance"] == ESCROW for v in final.values()), tx=dep)
     # --- payout reorg ---
     escrow.sync(wallet, ("buyer", "seller"))
-    txset, _ = escrow.propose(wallet, "buyer", ("buyer", "seller"), [{"address": t.MAIN["seller"], "amount": ESCROW}], [0])
-    signed = escrow.sign(wallet, "seller", ("buyer", "seller"), txset)
+    dests = [{"address": t.MAIN["seller"], "amount": ESCROW}]
+    txset, _ = escrow.propose(wallet, "buyer", ("buyer", "seller"), dests, [0])
+    signed = escrow.sign(wallet, "seller", ("buyer", "seller"), txset, escrow.terms(ESCROW, dests, [0]))
     pre = vey.height()
     partition(True)
     try:

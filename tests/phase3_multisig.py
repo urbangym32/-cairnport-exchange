@@ -11,6 +11,7 @@ Run from the HOST (restore/interrupt cases control containers with docker):
 import json
 import os
 import sys
+import re
 import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vey
@@ -20,10 +21,12 @@ RESULTS = []
 ESCROW = 10 * vey.ATOMIC
 FEE_TOLERANCE = 0.25   # Haveno's verifyMinerFee allows +/-25% of the daemon estimate
 RUN = os.environ.get("RUN_ID", time.strftime("%H%M%S"))
+if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", RUN):     # used in wallet file names and `sh -c` commands
+    raise SystemExit("RUN_ID must match [A-Za-z0-9_]{1,32}")
 
 
 def record(case, expected, actual, passed, **extra):
-    row = {"case": case, "expected": expected, "actual": actual, "result": "PASS" if passed else "FAIL", **extra}
+    row = {"run": RUN, "case": case, "expected": expected, "actual": actual, "result": "PASS" if passed else "FAIL", **extra}
     RESULTS.append(row)
     print(json.dumps(row), flush=True)
     return passed
@@ -54,7 +57,7 @@ def setup_group(name):
     msgs = {}
     for p in P:
         r = vey.w(p, "make_multisig", {"multisig_info": [info[o] for o in P if o != p],
-                                      "threshold": 2, "password": vey.PASSWORD})
+                                      "threshold": 2, "password": vey._password()})
         msgs[p] = r["multisig_info"]
     rounds = 1
     addresses = {}
@@ -68,7 +71,7 @@ def setup_group(name):
         nxt = {}
         for p in P:
             r = vey.w(p, "exchange_multisig_keys", {"multisig_info": [msgs[o] for o in P if o != p],
-                                                   "password": vey.PASSWORD})
+                                                   "password": vey._password()})
             nxt[p] = r.get("multisig_info", "")
             addresses[p] = r.get("address", "")
         msgs = nxt

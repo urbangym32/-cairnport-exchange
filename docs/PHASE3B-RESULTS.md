@@ -59,6 +59,9 @@ does not restore a pending trade**. Data directory backups remain essential.
 
 ## Still untested
 
+> Update: re-run under the stricter escrow rules (run b5, 27/27), and the items
+> below were then tested. See `docs/PHASE3C-RESULTS.md`.
+
 - **Daemon rejection of a conflicting *multisig* payout.** The signer's wallet
   refused to co-sign a second conflicting payout before any daemon saw it.
   The plain-transaction test above shows the daemon rule itself works.

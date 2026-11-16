@@ -21,6 +21,8 @@ isolation() {
   {
     echo "# Isolation evidence $(date -u +%FT%TZ)"
     echo "## Host view of the network"
+    GATEWAY=$(docker network inspect ${PROJECT}_vey-isolated --format '{{(index .IPAM.Config 0).Gateway}}')
+    GATEWAY=${GATEWAY:-172.31.250.1}
     docker network inspect ${PROJECT}_vey-isolated --format 'name={{.Name}} internal={{.Internal}} subnet={{(index .IPAM.Config 0).Subnet}} gateway_cfg={{(index .IPAM.Config 0).Gateway}}'
     for c in vey-node-a vey-node-b wallet-buyer wallet-seller wallet-arbitrator wallet-miner tester; do
       local id; id=$("${COMPOSE[@]}" ps -q "$c")
@@ -29,9 +31,25 @@ isolation() {
       echo "published ports: $(docker inspect "$id" --format '{{json .HostConfig.PortBindings}}')"
       echo "routes:"; docker exec "$id" ip route | sed 's/^/  /'
       docker exec "$id" sh -c 'ip route | grep -q "^default" && echo "  DEFAULT ROUTE PRESENT: FAIL" || echo "  no default route: PASS"'
-      for target in 1.1.1.1:443 8.8.8.8:53 85.190.118.134:58080 85.190.118.82:58080; do
-        if docker exec "$id" nc -z -w 3 "${target%:*}" "${target#*:}" 2>/dev/null; then
+      docker exec "$id" sh -c 'ip -6 route | grep -q "^default" && echo "  IPv6 DEFAULT ROUTE PRESENT: FAIL" || echo "  no IPv6 default route: PASS"'
+      # the probe tool must work, or an "unreachable" result means nothing
+      if ! docker exec "$id" sh -c 'command -v nc >/dev/null && command -v getent >/dev/null'; then
+        echo "  probe tools missing: FAIL"; continue
+      fi
+      # positive control: the other node must be reachable, proving nc itself works
+      if docker exec "$id" nc -z -w 3 172.31.250.11 48081; then
+        echo "  control connect 172.31.250.11:48081: reachable: PASS"
+      else
+        echo "  control connect 172.31.250.11:48081: unreachable (probe broken?): FAIL"
+      fi
+      # external and live-seed targets, plus the host's own bridge address (gateway)
+      for target in 1.1.1.1:443 8.8.8.8:53 85.190.118.134:58080 85.190.118.82:58080 \
+                    ${GATEWAY}:22 ${GATEWAY}:53 ${GATEWAY}:80 ${GATEWAY}:443 ${GATEWAY}:3128 ${GATEWAY}:8080 ${GATEWAY}:2375; do
+        rc=0; docker exec "$id" nc -z -w 3 "${target%:*}" "${target#*:}" 2>/dev/null || rc=$?
+        if [[ $rc -eq 0 ]]; then
           echo "  connect $target: REACHABLE: FAIL"
+        elif [[ $rc -ge 125 ]]; then
+          echo "  connect $target: docker exec error $rc: FAIL"
         else
           echo "  connect $target: unreachable: PASS"
         fi

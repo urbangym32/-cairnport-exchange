@@ -23,6 +23,12 @@ ATOMIC = 10 ** 12
 PASSWORD = os.environ.get("WALLET_PASSWORD", "")
 
 
+def _password():
+    if not PASSWORD:
+        raise SystemExit("WALLET_PASSWORD is not set; refusing to create or open wallets without a password")
+    return PASSWORD
+
+
 class RpcError(Exception):
     def __init__(self, method, error):
         self.method = method
@@ -70,7 +76,7 @@ def use(name, wallet):
         w(name, "close_wallet")
     except RpcError:
         pass
-    w(name, "open_wallet", {"filename": wallet, "password": PASSWORD})
+    w(name, "open_wallet", {"filename": wallet, "password": _password()})
     _open[name] = wallet
 
 
@@ -79,7 +85,7 @@ def create(name, wallet):
         w(name, "close_wallet")
     except RpcError:
         pass
-    w(name, "create_wallet", {"filename": wallet, "password": PASSWORD, "language": "English"})
+    w(name, "create_wallet", {"filename": wallet, "password": _password(), "language": "English"})
     _open[name] = wallet
 
 
@@ -102,6 +108,7 @@ def wait_height(target, timeout=1800):
 def mine_blocks(n, address, threads=2):
     """Mine n blocks on node A to `address`, then stop mining."""
     target = height() + n
+    other(NODE, "stop_mining")      # a run killed mid-mine can leave the miner on ("Already mining")
     r = other(NODE, "start_mining", {"miner_address": address, "threads_count": threads,
                                      "do_background_mining": False, "ignore_battery": True})
     if r.get("status") != "OK":
