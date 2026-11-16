@@ -87,7 +87,7 @@ def fund(name, wallet, ms_address, amount=ESCROW, confirm=True):
     r = vey.w("seller", "transfer", {"destinations": [{"address": ms_address, "amount": amount}], "priority": 0})
     tx = r["tx_hash"]
     if confirm:
-        vey.mine_blocks(11, MAIN_MINER)
+        vey.settle(MAIN_MINER)
     seen = {}
     for p in P:
         vey.use(p, wallet)
@@ -195,7 +195,7 @@ def case_pair(signer_a, signer_b):
            fee=d.get("fee") if isinstance(d, dict) else None)
     signed = sign(wallet, signer_b, txset)
     hashes = submit(wallet, signer_b, signed["tx_data_hex"])
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     after = main_balances()
     delta = {p: after[p] - before[p] for p in P}
     got = {r["address"]: r["amount"] for r in d["recipients"]}
@@ -262,7 +262,7 @@ def case_bad_payouts():
     # demonstrate the chain itself accepts a wrongly-directed payout once 2 parties sign
     signed = sign(wallet, "seller", txset)
     hashes = submit(wallet, "seller", signed["tx_data_hex"])
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     info = vey.other(vey.NODE, "get_transactions", {"txs_hashes": hashes})
     in_chain = all(not t.get("in_pool") and t.get("block_height", 0) > 0 for t in info.get("txs", []))
     record(f"{name}: wrong-destination tx signed by 2 and submitted",
@@ -285,9 +285,18 @@ def case_tamper_dup_double():
         record(f"{name}: sign tampered tx set", "rejected", "ACCEPTED", False)
     except vey.RpcError as e:
         record(f"{name}: sign tampered tx set", "rejected", str(e)[:160], True)
-    # second, conflicting proposal from the other signer spending the same escrow
-    txset_b = propose(wallet, "seller", [{"address": MAIN["seller"], "amount": ESCROW}], [0])
     signed = sign(wallet, "seller", txset)
+    # second, conflicting payout of the same escrow, fully signed BEFORE the first is submitted
+    # (run 1 built this proposal before signing the first one; that made the
+    # first signer's multisig data stale, which the wallet correctly refused)
+    sync(name, wallet, ("buyer", "seller"))
+    try:
+        txset_b = propose(wallet, "seller", [{"address": MAIN["seller"], "amount": ESCROW}], [0])
+        record(f"{name}: build conflicting proposal", "observed behaviour", "built", True)
+    except vey.RpcError as e:
+        txset_b = None
+        record(f"{name}: build conflicting proposal", "observed behaviour",
+               f"wallet refused to build a second spend of the same inputs: {str(e)[:120]}", True)
     # tampered fully-signed set
     h = signed["tx_data_hex"]
     mid = len(h) // 2
@@ -307,12 +316,14 @@ def case_tamper_dup_double():
     except vey.RpcError as e:
         record(f"{name}: duplicate submit of same tx", "no second spend (rejected or same hash)", str(e)[:160], True)
     try:
+        if txset_b is None:
+            raise vey.RpcError("double-spend", {"code": 0, "message": "no conflicting tx could be built (see previous row)"})
         signed_b = sign(wallet, "buyer", txset_b)
         h2 = submit(wallet, "buyer", signed_b["tx_data_hex"])
         record(f"{name}: double-spend (conflicting payout)", "rejected", f"ACCEPTED tx={h2}", False)
     except vey.RpcError as e:
         record(f"{name}: double-spend (conflicting payout)", "rejected", str(e)[:160], True)
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     tx = vey.other(vey.NODE, "get_transactions", {"txs_hashes": first})["txs"][0]
     record(f"{name}: original confirmed", "first payout in a block", f"height={tx.get('block_height')}",
            tx.get("block_height", 0) > 0)
@@ -331,7 +342,7 @@ def case_missing_and_stale():
     txset = propose(wallet, "buyer", dests, [0, 1])
     signed = sign(wallet, "seller", txset)
     hashes = submit(wallet, "seller", signed["tx_data_hex"])
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     record(f"{name}: buyer+seller spend with arbitrator absent", "accepted", f"tx={hashes}", True, tx=hashes)
     # now try a second payout WITHOUT re-syncing multisig info
     for p in ("buyer", "seller"):
@@ -355,7 +366,7 @@ def case_missing_and_stale():
     txset3 = propose(wallet, "buyer", [{"address": MAIN["buyer"], "amount": 5 * vey.ATOMIC}], [0])
     s3 = sign(wallet, "seller", txset3)
     h3 = submit(wallet, "seller", s3["tx_data_hex"])
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     record(f"{name}: spend after re-sync", "accepted", f"tx={h3}", True, tx=h3)
 
 
@@ -369,7 +380,7 @@ def case_insufficient():
         record(f"{name}: spend unconfirmed deposit", "refused (not unlocked)", "ACCEPTED", False)
     except vey.RpcError as e:
         record(f"{name}: spend unconfirmed deposit", "refused (not unlocked)", str(e)[:160], True)
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     for p in ("buyer", "seller"):
         vey.use(p, wallet)
         vey.w(p, "refresh")
@@ -404,7 +415,7 @@ def case_reopen():
     txset = propose(wallet, "arbitrator", [{"address": MAIN["seller"], "amount": ESCROW}], [0])
     s = sign(wallet, "seller", txset)
     h = submit(wallet, "seller", s["tx_data_hex"])
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     record(f"{name}: payout after reopen", "accepted", f"tx={h}", True, tx=h)
 
 
@@ -448,7 +459,7 @@ def case_restore():
     sync(name, wallet, ("buyer", "seller"))
     txset = propose(wallet, "buyer", [{"address": MAIN["seller"], "amount": ESCROW}], [0])
     h = submit(wallet, "seller", sign(wallet, "seller", txset)["tx_data_hex"])
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     # restore the pre-spend backup over the live wallet
     vey.use("buyer", wallet)
     vey.w("buyer", "close_wallet")
@@ -472,9 +483,20 @@ def case_restore():
     vey.w("buyer", "refresh")
     b2 = vey.w("buyer", "get_balance")["balance"]
     record(f"{name}: restored wallet after re-sync", f"balance {vey.vey(ESCROW)}", vey.vey(b2), b2 == ESCROW)
-    txset = propose(wallet, "buyer", [{"address": MAIN["buyer"], "amount": ESCROW}], [0])
+    # Run 1 found that one sync round is not enough after restoring a stale
+    # backup: the first export is made from the stale view. Record it, then
+    # do the second round the application must perform.
+    try:
+        txset = propose(wallet, "buyer", [{"address": MAIN["buyer"], "amount": ESCROW}], [0])
+        record(f"{name}: propose after ONE re-sync round", "observed behaviour (run 1: refused)", "accepted", True)
+    except vey.RpcError as e:
+        record(f"{name}: propose after ONE re-sync round", "observed behaviour (run 1: refused)",
+               f"refused: {str(e)[:120]}", True)
+        sync(name, wallet, ("buyer", "seller"))
+        txset = propose(wallet, "buyer", [{"address": MAIN["buyer"], "amount": ESCROW}], [0])
+        record(f"{name}: propose after SECOND re-sync round", "accepted", "accepted", True)
     h2 = submit(wallet, "seller", sign(wallet, "seller", txset)["tx_data_hex"])
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     record(f"{name}: payout from restored wallet", "accepted", f"tx={h2}", True, tx=h2)
 
 
@@ -484,6 +506,20 @@ def case_interrupt():
     wallet, ms = setup_group(name)
     fund(name, wallet, ms)
     sync(name, wallet, ("buyer", "seller"))
+    # saved variant: store after import, kill, restart, then sign
+    txset = propose(wallet, "buyer", [{"address": MAIN["seller"], "amount": ESCROW}], [0])
+    vey.use("seller", wallet)
+    vey.w("seller", "store")
+    dock("kill", container("wallet-seller"))
+    dock("start", container("wallet-seller"))
+    vey.forget("seller")
+    wait_rpc("seller")
+    try:
+        sign(wallet, "seller", txset)
+        record(f"{name}: signer saved, killed, restarted", "can sign the same proposal", "signed", True)
+    except vey.RpcError as e:
+        record(f"{name}: signer saved, killed, restarted", "can sign the same proposal", f"refused: {str(e)[:160]}", False)
+    sync(name, wallet, ("buyer", "seller"))
     txset = propose(wallet, "buyer", [{"address": MAIN["seller"], "amount": ESCROW}], [0])
     # kill the signer (no save) after it received the proposal, before signing
     dock("kill", container("wallet-seller"))
@@ -492,11 +528,13 @@ def case_interrupt():
     wait_rpc("seller")
     try:
         signed = sign(wallet, "seller", txset)
-        record(f"{name}: signer killed before signing, restarted", "can still sign the same proposal",
-               "signed after restart", True)
+        record(f"{name}: signer killed before signing, restarted (imports NOT saved)",
+               "refuses: unsaved imported multisig info is lost; app must save after import or re-sync",
+               "signed after restart", False)
     except vey.RpcError as e:
-        record(f"{name}: signer killed before signing, restarted", "can still sign the same proposal",
-               f"refused: {str(e)[:160]}", False)
+        record(f"{name}: signer killed before signing, restarted (imports NOT saved)",
+               "refuses: unsaved imported multisig info is lost; app must save after import or re-sync",
+               f"refused: {str(e)[:160]}", True)
         sync(name, wallet, ("buyer", "seller"))
         txset = propose(wallet, "buyer", [{"address": MAIN["seller"], "amount": ESCROW}], [0])
         signed = sign(wallet, "seller", txset)
@@ -508,7 +546,7 @@ def case_interrupt():
     h = submit(wallet, "buyer", signed["tx_data_hex"])
     record(f"{name}: proposer killed before submit, restarted", "fully signed tx still submits", f"tx={h}", True, tx=h)
     dock("restart", container("vey-node-b"))
-    vey.mine_blocks(11, MAIN_MINER)
+    vey.settle(MAIN_MINER)
     time.sleep(10)
     hb = vey.daemon("get_info", url=vey.NODE_B)["height"]
     record(f"{name}: node-b restarted mid-run", "re-syncs to node-a height", f"node-b={hb} node-a={vey.height()}",

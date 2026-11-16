@@ -120,3 +120,21 @@ def fingerprint(blob):
 
 def vey(atomic):
     return f"{atomic / ATOMIC:.12f}"
+
+
+def pool_size(url):
+    return len(other(url, "get_transaction_pool").get("transactions", []) or [])
+
+
+def settle(miner_address, confirmations=11, timeout=900):
+    """Mine until both nodes' pools (including Dandelion++ stem txs, visible on
+    unrestricted RPC) are empty, then mine `confirmations` more blocks.
+    Run 2 showed that a fixed 11-block mine can finish before a stem-phase
+    transaction is fluffed and mined."""
+    start = time.time()
+    while pool_size(NODE) or pool_size(NODE_B):
+        if time.time() - start > timeout:
+            raise TimeoutError("transactions never left the pool")
+        mine_blocks(1, miner_address)
+        time.sleep(1)
+    return mine_blocks(confirmations, miner_address)
