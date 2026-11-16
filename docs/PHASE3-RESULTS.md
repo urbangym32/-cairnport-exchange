@@ -79,6 +79,9 @@ and were not re-run.
 
 ## Still untested
 
+> Update: the fixes and most of these items were tested afterwards. See
+> `docs/PHASE3B-RESULTS.md`.
+
 - **Daemon-level double-spend rejection.** The conflicting payout was
   refused by the signer's wallet before it reached a daemon. A daemon test
   needs a signer that hasn't seen the first spend.

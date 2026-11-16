@@ -84,6 +84,7 @@ def setup_group(name):
 
 def fund(name, wallet, ms_address, amount=ESCROW, confirm=True):
     vey.use("seller", "main")
+    vey.w("seller", "refresh")   # reopened wallet may not have scanned the latest blocks yet
     r = vey.w("seller", "transfer", {"destinations": [{"address": ms_address, "amount": amount}], "priority": 0})
     tx = r["tx_hash"]
     if confirm:
