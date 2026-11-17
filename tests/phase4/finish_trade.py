@@ -24,4 +24,8 @@ def main(tid, case="leftover"):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    try:
+        main(*sys.argv[1:])
+    except TimeoutError as e:   # logged, so an aborted finish is a FAIL row, not only a traceback
+        hv.log(sys.argv[2] if len(sys.argv) > 2 else "leftover", f"leftover trade {sys.argv[1][:12]} completed", False, str(e)[:300])
+        sys.exit(1)

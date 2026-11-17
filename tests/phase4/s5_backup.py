@@ -52,7 +52,7 @@ def part_a():
     case = "s5a-restore-old-datadir"
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
-    tid = flow.take_offer(alice, flow.post_offer(bob, 6.2).id).trade_id
+    tid = flow.take_offer(alice, flow.post_offer(bob, 6.23).id).trade_id
     hv.log(case, "trade started", True, {"trade": tid})
     flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked", timeout=1800)
     stop("bob")
@@ -69,6 +69,13 @@ def part_a():
     hv.log(case, "seller data directory restored from older backup", True)
     start("bob")
     bob = hv.Node("bob")
+    # the guard loads when the trade wallet is next used; run 4 read it 17 s too early (kept as FAIL;
+    # Haveno's log shows the detection at 03:49:06, after the check at 03:48:49)
+    try:
+        hv.wait(lambda: any("restored backup detected" in e for e in guard("bob", tid)["events"]),
+                "guard loaded and detected the restore", timeout=600, every=10)
+    except TimeoutError:
+        pass
     g = guard("bob", tid)
     hv.log(case, "guard detects restored backup and treats wallet as stale",
            any("restored backup detected" in e for e in g["events"]) and not g["nonceFresh"], g)
@@ -94,7 +101,7 @@ def part_b():
     case = "s5b-anchor-lost"
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
-    tid = flow.take_offer(alice, flow.post_offer(bob, 6.3).id).trade_id
+    tid = flow.take_offer(alice, flow.post_offer(bob, 6.33).id).trade_id
     hv.log(case, "trade started", True, {"trade": tid})
     flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked", timeout=1800)
     stop("bob")
@@ -128,17 +135,27 @@ def part_b():
     stop("bob")
     start("bob")
     bob = hv.Node("bob")
-    try:
-        hv.wait(lambda: not (hv.safety_state("bob", tid) or {}).get("recoveryRequired"), "recovery applied", timeout=900, every=8)
-        hv.log(case, "recovery applied after escrow proven unspent", True, guard("bob", tid))
-    except TimeoutError as e:
-        hv.log(case, "recovery applied after escrow proven unspent", False, guard("bob", tid), note=str(e)[:200])
+    # From patch 0008 a pending recovery request is applied when the seller next confirms (run 5 waited for it
+    # before confirming and timed out; kept as FAIL). The confirm is retried while Haveno re-opens the wallet.
+    err = None
+    for _ in range(10):
+        try:
+            bob.call("trades", "ConfirmPaymentReceived", pb.ConfirmPaymentReceivedRequest(trade_id=tid), timeout=600)
+            err = None
+            break
+        except hv.grpc.RpcError as e:
+            err = e.details()
+            hv.time.sleep(30)
+    g = guard("bob", tid)
+    applied = not g["recoveryRequired"] and any("operator recovery recorded" in e for e in g["events"])
+    hv.log(case, "recovery applied after escrow proven unspent", applied, g | {"confirm_error": (err or "")[:300]})
+    if not applied:
         return tid
     try:
-        bob.call("trades", "ConfirmPaymentReceived", pb.ConfirmPaymentReceivedRequest(trade_id=tid), timeout=600)
-    except hv.grpc.RpcError as e:
-        hv.log(case, "seller confirm after recovery", None, e.details()[:300])
-    t = flow.until(alice, tid, "is_payout_published", "payout after recovery", timeout=1500)
+        t = flow.until(alice, tid, "is_payout_published", "payout after recovery", timeout=1500)
+    except TimeoutError as e:   # runs 4 and 6 aborted here without a row (rows added afterwards)
+        hv.log(case, "payout after recovery", False, str(e)[:300])
+        return tid
     flow.payout_check(case, t)
     hashes = payouts_on_chain(tid, flow.nodes())
     hv.log(case, "exactly one payout tx after recovery", len(hashes) == 1, sorted(hashes))
