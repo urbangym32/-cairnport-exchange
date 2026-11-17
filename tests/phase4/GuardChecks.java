@@ -8,7 +8,7 @@ import java.util.List;
  *  review fix 4 (a JVM halted like kill -9 at each save stage via -Dcairnport.test.haltAt, then reloaded),
  *  fix 3 (corrupted/missing guard files), fix 2 (reopen between checks and signature), and the submit-failure
  *  classification (permanent vs temporary vs uncertain).
- *  Modes: init|touch|show|reopen|classify <dir>.  Driven by tests/phase4/guard_checks.sh. */
+ *  Modes: init|touch|show|reopen|classify|recover <dir>.  Driven by tests/phase4/guard_checks.sh. */
 public class GuardChecks {
     static String tryFresh(CairnportTradeSafety s) {
         try {
@@ -79,6 +79,29 @@ public class GuardChecks {
                     String got = s.onSubmitFailure(new RuntimeException((String) c[0]), (CairnportTradeSafety.EscrowChainState) c[1], null).name();
                     String chain = c[1] == spent ? "escrow spent on-chain" : c[1] == inPool ? "escrow spend in pool" : "escrow unspent";
                     System.out.println((got.equals(c[2]) ? "PASS" : "FAIL") + " classify '" + c[0] + "' (" + chain + ") -> " + got + " (expected " + c[2] + ")");
+                }
+                break;
+            }
+            case "recover": { // operator recovery after a deleted anchor: applied only with the escrow proven unspent
+                Files.delete(CairnportTradeSafety.getAnchorDir().toPath().resolve("t1.json"));
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                Path req = dir.resolve("node").resolve("cairnport").resolve("recover");
+                Files.createDirectories(req);
+                Files.writeString(req.resolve("t1"), "guard_checks: anchor deleted, operator checked");
+                CairnportTradeSafety.EscrowChainState unknown = new CairnportTradeSafety.EscrowChainState();
+                CairnportTradeSafety.EscrowChainState inPool = new CairnportTradeSafety.EscrowChainState();
+                inPool.known = true; inPool.anyInPool = true;
+                CairnportTradeSafety.EscrowChainState spent = new CairnportTradeSafety.EscrowChainState();
+                spent.known = true; spent.anySpentOnChain = true;
+                CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
+                unspent.known = true;
+                Object[][] cases = {{"chain state unknown", unknown, false}, {"escrow spend in pool", inPool, false},
+                                    {"escrow spent on-chain", spent, false}, {"escrow proven unspent", unspent, true}};
+                System.out.println((s.isRecoveryRequired() ? "PASS" : "FAIL") + " recover: anchor deleted -> recoveryRequired=" + s.isRecoveryRequired());
+                for (Object[] c : cases) {
+                    boolean applied = s.applyRecoveryIfEscrowUnspent((CairnportTradeSafety.EscrowChainState) c[1]);
+                    System.out.println((applied == (Boolean) c[2] ? "PASS" : "FAIL") + " recover: " + c[0] + " -> applied=" + applied
+                            + " (expected " + c[2] + ") nonceFresh=" + s.isNonceFresh());
                 }
                 break;
             }

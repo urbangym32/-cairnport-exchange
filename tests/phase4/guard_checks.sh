@@ -44,4 +44,7 @@ echo "$ok wallet reopened after a fresh export, before signing -> $out"
 # submit-failure classification: only a permanent rejection may end a payout
 d="$W/classify"; mkdir -p "$d"; run GuardChecks init "$d" >/dev/null
 while read -r line; do echo "$line"; [[ $line == FAIL* ]] && status=1; done < <(java -cp "$JAR:$W/cls" GuardChecks classify "$d" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(PASS|FAIL) classify")
+# operator recovery: applied only when the escrow is proven unspent (chain state read and not spent or spending)
+d="$W/recover"; mkdir -p "$d"; run GuardChecks init "$d" >/dev/null
+while read -r line; do echo "$line"; [[ $line == FAIL* ]] && status=1; done < <(java -cp "$JAR:$W/cls" GuardChecks recover "$d" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(PASS|FAIL) recover")
 exit $status
