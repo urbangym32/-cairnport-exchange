@@ -7,7 +7,7 @@ import sys
 
 import hv
 
-PATCHED_WALLET_RPC = "ab669d921e538fe58e927ac95a6f3d66a7111196707b26342274083232f6c6ce"
+PATCHED_WALLET_RPC = "6a5c5eeeb2cb09db81d1d36f660068dc82dd19c9ef98b7af2728bdf22727563a"  # haveno-monero 0003 (non-dumpable); was ab669d92...c6ce
 UNPATCHED_WALLET_RPC = "be970ddc8f4a8d9125428cd1edbee29d0f0241a6fecef76857ec8ab167eeae6f"
 STATE = os.path.join(hv.HERE, ".setup.json")
 

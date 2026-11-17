@@ -63,11 +63,22 @@ def main():
                        f"http://{hv.HOST}:{r['port']}/json_rpc; echo \\\" rc=\\$?\\\"\"", check=False).strip()
         hv.log(CASE, f"{tag}: not reachable from another host on the network", remote.startswith("000") and "rc=7" in remote,
                remote, "connection refused (000 rc=7)")
+        # haveno-monero 0003: wallet-rpc is non-dumpable, so even the same uid cannot read it; and the container
+        # runs with no capabilities, so root inside it cannot either (no CAP_SYS_PTRACE / CAP_DAC_OVERRIDE)
+        rd = ("python3 -c \"import sys\nm=open('/proc/%s/maps').readline().split('-')[0]\nf=open('/proc/%s/mem','rb');f.seek(int(m,16));f.read(16)\" "
+              ">/dev/null 2>&1 && echo read || echo denied") % (r["pid"], r["pid"])
+        same = hv.hexec(rd).strip()
+        root = hv.hexec(rd, user="root").strip()
+        hv.log(CASE, f"{tag}: same uid (another process) cannot read its memory", same == "denied", same)
+        hv.log(CASE, f"{tag}: root in the container cannot read its memory", root == "denied", root)
+    caps = hv.hexec("grep -E '^(CapEff|CapBnd|NoNewPrivs)' /proc/self/status", user="root")
+    hv.log(CASE, "Haveno container: root has no effective or bounding capabilities, no privilege gain",
+           "CapEff:\t0000000000000000" in caps and "CapBnd:\t0000000000000000" in caps and "NoNewPrivs:\t1" in caps, caps.strip())
     ports = hv.hexec("ss -ltnH 2>/dev/null | awk '{print $4}' || netstat -ltn | awk 'NR>2{print $4}'")
     exposed = [p for p in ports.split() if not p.startswith(("127.0.0.1:", "[::1]:", "::1:"))]
     hv.log(CASE, "listening sockets in the Haveno container not bound to loopback (Haveno P2P/API only)", None, exposed)
-    hv.log(CASE, "residual risk: root, or code running as the Haveno user, can read the login from process memory",
-           None, None, note="same trust boundary as the Haveno daemon itself; not testable as a refusal")
+    hv.log(CASE, "residual risk: the Haveno daemon holds each login in its own JVM memory, and its uid can read the wallet files; host root is unrestricted",
+           None, None, note="the uid is the trust boundary: nothing else may run as the Haveno user; host root is out of scope")
 
 
 if __name__ == "__main__":
