@@ -127,15 +127,16 @@ renting enough hash power to do this on mainnet may be cheap.
 - **Missing or unreadable guard for an existing escrow** requires operator
   recovery; it never becomes an empty history. Haveno keeps two copies (an
   anchor outside the data directory and a mirror inside it).
-- **Not protected locally:** a participant who restores the wallet **and every
-  guard copy** to a backup taken before signing payout A can sign a
-  conflicting payout B while A is not yet broadcast. Only one can confirm, but
-  the participant chooses which. Copies of a wallet on another host with their
-  own guard are likewise invisible. Closing this needs state held by another
-  party (for example the arbitrator refusing a second allocation). Tested and
-  recorded as OBSERVED, not fixed.
-- **Direct wallet-rpc access** on the host bypasses every rule (Haveno's
-  wallet-rpc listens on 127.0.0.1 without a login on the testnet).
+- **Full rollback needs the external witness:** a participant who restores the
+  wallet **and every guard copy** to an old backup, or runs a copy on another
+  host, is caught only by the witness (patch 0014: compare-and-set counter per
+  node and trade, payout records written before release, signing refused on
+  mismatch or when unreachable). Without the witness this stays undetectable
+  locally. The witness must be held by someone other than the participant.
+- **Direct wallet-rpc access** by root or by code running as the Haveno user
+  bypasses every rule. Other access is refused: Haveno's wallet-rpc listens on
+  127.0.0.1 with a random per-instance login (s11). Earlier text said it had
+  no login; that was wrong.
 - The wallet2 file write is not instrumented for crash tests; the guard's own
   writes are.
 - Confirmation numbers (for example 58) are configured thresholds, not

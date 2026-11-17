@@ -85,10 +85,14 @@ more blocks it passed at height 248 (1,145 outputs). See
 
 ## Phase 4: Haveno on the isolated testnet
 
-Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0013`;
+Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0015`;
 VEY core `veylorah-wallet@732625c` with Haveno's wallet patches `haveno-dex/monero` `fb75bdf` and
 `6d241ad` (`f12edee` is a consensus change and is not applied); monero-java `0.8.65-vey1`
 (`patches/` and `scripts/build-jitpack-deps.sh`). Expected hashes: `build/*SHA256SUMS`.
+
+apt inputs for every image come from `snapshot.ubuntu.com` at `APT_SNAPSHOT=20261117T000000Z`
+(Dockerfile `ARG`; the archive's signed Release files are still verified). Each image records its
+installed packages (`/src-build-packages.txt`, `/runtime-packages.txt`, `/opt/haveno/packages.txt`).
 
 Build, in order:
 
@@ -125,10 +129,19 @@ Run (isolated network only; mainnet and stagenet are refused by the daemon, see 
     RUN_ID=<id> python3 s1_success.py            # likewise s2_dispute.py BUYER|SELLER, s3_cancel.py,
                                                  # s4_crash.py, s5_backup.py a|b, s6_reorg.py,
                                                  # s7_delayed.py a|b|c|ct, s8_fees.py a|b,
-                                                 # s9_mainnet_refused.py, s10_confirmations.py a|b
-    JAR=build/haveno/daemon.jar tests/phase4/guard_checks.sh
+                                                 # s8_fees.py c, s9_mainnet_refused.py,
+                                                 # s10_confirmations.py a|b|c, s11_walletrpc_access.py,
+                                                 # s12_witness_rollback.py
+    JAR=build/haveno/daemon.jar tests/phase4/guard_checks.sh   # 41 checks, 8 of them with the witness
     WALLET_PASSWORD=$(cat .secrets/wallet-password) RUN_ID=<id> python3 -I tests/review_fixes.py [case ...]
     python3 -I tests/summarise_results.py evidence/phase4/results.jsonl evidence/review-fixes/results.jsonl
+
+The `haveno` profile also starts the external rollback witness (`tools/witness/witness.py`,
+container `witness`, 172.31.250.50:48100) and passes it to every Haveno node through
+`CAIRNPORT_JAVA_OPTS` (`-Dcairnport.witnessUrl`, `-Dcairnport.witnessTokenFile`). Create the token
+first: `head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > .secrets/witness-token`. To run
+without the witness, set `CAIRNPORT_WITNESS_OPTS=` (empty). In production the witness must run on a
+host the trading node's operator cannot roll back, ideally held by another party.
 
 Run scenarios one at a time. Anything that mines blocks or partitions the nodes
 (other scenarios, `review_fixes.py`) changes what a running scenario sees.

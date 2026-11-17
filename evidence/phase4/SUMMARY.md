@@ -110,6 +110,21 @@
 | p4-s10_confirmations-c-run12b | s10c-threshold-above-finalization-30 | 3 | 0 | 0 |
 | p4-s1_success-run12b | s1-success | 8 | 1 | 4 |
 | p4-settle-stuck-final0013 | s5a-run12-stuck-after-restore | 4 | 0 | 1 |
+| p4-setup12-gapfix | setup | 5 | 0 | 0 |
+| p4-setup12-gapfix | binaries | 1 | 0 | 0 |
+| p4-s8_fees-c-run1 | s8c-fee-rise-mid-trade | 5 | 0 | 1 |
+| p4-s11-run1 | s11-walletrpc-access | 176 | 0 | 2 |
+| p4-setup13-witness | setup | 5 | 0 | 0 |
+| p4-setup13-witness | binaries | 1 | 0 | 0 |
+| p4-s12-witness-run1 | s12-witness-full-rollback | 5 | 1 | 0 |
+| p4-setup14-witness | setup | 5 | 0 | 0 |
+| p4-setup14-witness | binaries | 1 | 0 | 0 |
+| p4-s1_success-witness-run1 | s1-success | 9 | 0 | 3 |
+| p4-s12-witness-run2 | s12-witness-full-rollback | 0 | 1 | 0 |
+| p4-s2_dispute-witness-run1 | s2-dispute-seller | 8 | 0 | 0 |
+| p4-settle-stuck-witness | s12-run1-stuck-after-restore | 4 | 0 | 1 |
+| p4-s12-witness-run3 | s12-witness-full-rollback | 8 | 1 | 0 |
+| p4-settle-stuck-witness-s12run3 | s12-run3-stuck-after-restore | 4 | 0 | 1 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -225,6 +240,17 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 560 | p4-s1_success-run12b | FAIL | buyer and seller balances moved by the trade | {"alice": 561.941405, "bob": 61.9739702} |
 | 562 | p4-s1_success-run12b | OBSERVED | note on the balance check above (recorded post hoc) | {"alice_delta": 561.941405, "bob_delta": 61.9739702, "s10c_payouts_unlocking": {"buyer": 551.9961072, "seller": 71.9928648}, "net": {"alice": 9.9453, "bob": -10.0189}} |
 | 563 | p4-settle-stuck-final0013 | OBSERVED | stuck trade 1406291-4b1f before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.23, "buyer_payout": 7.1606096, "seller_payout": 0.9297984} |
+| 751 | p4-s11-run1 | OBSERVED | listening sockets in the Haveno container not bound to loopback (Haveno P2P/API only) | ["0.0.0.0:6666", "0.0.0.0:5555", "0.0.0.0:4444", "0.0.0.0:2002", "0.0.0.0:9999", "0.0.0.0:9998", "0.0.0.0:10000", "127.0.0.11:35513"] |
+| 752 | p4-s11-run1 | OBSERVED | residual risk: root, or code running as the Haveno user, can read the login from process memory | null |
+| 753 | p4-s8_fees-c-run1 | OBSERVED | traffic running after the trade was agreed | {"sent": 558, "blocks": [{"h": 19455, "weight": 246, "txs": 0, "pool_bytes": 0, "fee_est": [1200000, 4600000, 19000000, 230000000]}, {"h": 19458, "weight": 487723, "txs": 71, "pool_bytes": 0, "fee_est": [1200000, 4600000, 19000000, 230000000]}]} |
+| 769 | p4-s12-witness-run1 | FAIL | run aborted: witness container could not write its data directory (volume owned by root, server ran as uid 10001), so every witness write failed with no response | "witness log: 77 PermissionError in makedirs; guard saw the witness as unreachable and as empty" |
+| 777 | p4-s12-witness-run2 | FAIL | run did not start: syntax error introduced when the trade amount was edited | "SyntaxError: '(' was never closed (line 18)" |
+| 784 | p4-s1_success-witness-run1 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=Mai2vtzUPvKQ62SLUR5UuqBXSr18tdMgoU3LsHPchqPAUnTD2ubsoC543zHmGwd3owaQKReKokkfUJL91tbQadb3ARazW9U:11496646000000;seller=MhTBiB6Qbw8hZ8qDUYXo9wRBhF38q9UwMURhFcPfZyRL4jB7Skad5LMDBWv34w15a7aSJDz3qB5ULUJC1apL2sp6JMJ6Zmv:1496652000000", "kind": "NORMAL", "role": "CREATED" |
+| 785 | p4-s1_success-witness-run1 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=Mai2vtzUPvKQ62SLUR5UuqBXSr18tdMgoU3LsHPchqPAUnTD2ubsoC543zHmGwd3owaQKReKokkfUJL91tbQadb3ARazW9U:11496646000000;seller=MhTBiB6Qbw8hZ8qDUYXo9wRBhF38q9UwMURhFcPfZyRL4jB7Skad5LMDBWv34w15a7aSJDz3qB5ULUJC1apL2sp6JMJ6Zmv:1496652000000", "kind": "NORMAL", "role": "SIGNED", |
+| 786 | p4-s1_success-witness-run1 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 797 | p4-settle-stuck-witness | OBSERVED | stuck trade w9znjrr7-b22 before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.53, "buyer_payout": 0.0, "seller_payout": 0.0} |
+| 810 | p4-s12-witness-run3 | FAIL | payout after recovery | "timed out waiting for payout after recovery; last=False" |
+| 811 | p4-settle-stuck-witness-s12run3 | OBSERVED | stuck trade S3kTukoq-24b before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.57, "buyer_payout": 7.5507936, "seller_payout": 0.9807984} |
 
 ### evidence/review-fixes/results.jsonl
 

@@ -22,6 +22,8 @@ The Haveno patches were added one by one as the scenarios (and, for 0013,
 an automated review of PR #2) found defects. After the last patch, **every
 scenario was rerun on the final build (0001-0013)** as run 12. Earlier runs,
 including their failures, are kept in the results file and summarised below.
+Patches 0014-0015 (external rollback witness) came after run 12; the witness
+cases, s1, s2 SELLER and s12 ran on that build (see "Remaining gaps closed").
 
 | Scenario | What it does | Final run (0001-0013) | Earlier failures kept |
 | --- | --- | --- | --- |
@@ -36,7 +38,8 @@ including their failures, are kept in the results file and summarised below.
 | s7a daemon unresponsive at submit | node A paused during the payout submit | run12: 4 PASS, 3 OBSERVED | none |
 | s7b payout unmined | payout left in the pool for 10 minutes | run12: 4 PASS | run3: concurrent tests mined it |
 | s7c submit timeout / temporary rejection | injected twice each | run12: 3 PASS + 1 OBSERVED each | none |
-| s8a sustained fee pressure | loaded blocks before and during a trade | run12: 4 PASS, **1 FAIL** (7 of 13 blocks loaded), 1 OBSERVED | runs 7, 8: same check; fee estimate never rose in any run |
+| s8a sustained fee pressure | loaded blocks before and during a trade | run12: 4 PASS, **1 FAIL** (7 of 13 blocks loaded), 1 OBSERVED | runs 7, 8: same check. Earlier text said the fee never rose; that was wrong (see S8a) |
+| s8c fee rise mid-trade | trade agreed with an empty pool, then sustained load until the payout | run1 (0013): 5 PASS, 1 OBSERVED; payout fee 3.84x the no-load fee | none |
 | s8b fee cap refusal | payout fee above the cap refused, then trade completes | run12: 4 PASS | run7 (patch 0010) |
 | s9 mainnet refused | daemon refuses XMR_MAINNET, XMR_STAGENET, XMR_LOCAL | run12: 3 PASS | none |
 | s10a threshold above 10 | trade needing more than 10 confirmations waits for them | run12: 3 PASS | none |
@@ -62,7 +65,7 @@ that showed it are still in the results file.
 | s5b run4 (205) | no payout after recovery | seller sent a PaymentReceivedMessage without a payout after the guard refused | patch 0007 |
 | s5b run5 (158) | recovery never applied | recovery was applied only inside the signer, which was no longer reached | patch 0008 |
 | s5b run6 (204), run5 leftover (206) | no payout after recovery | stale-export loop on duplicate messages | patch 0009 |
-| s8a run7 (285), run8 | blocks stayed loaded through the trade | run7: load not mined (most likely Dandelion++ stem embargo); run8: 12 of 16 loaded | retuned to 150 s blocks; still below the 80% the test asks for; fee estimate never rose (see S8a) |
+| s8a run7 (285), run8 | blocks stayed loaded through the trade | run7: load not mined (most likely Dandelion++ stem embargo); run8: 12 of 16 loaded | retuned to 150 s blocks; still below the 80% the test asks for. (This row first said the fee estimate never rose; corrected in S8a) |
 | s6 run7 (289) | scenario aborted | my manual diagnostic reopened the miner wallet mid-run (harness interference) | not a Haveno defect |
 | s8b run7 | trade stalled after the fee-cap refusal (seen in the log; stuck trade settled afterwards) | same payout-less message after any guard refusal | patch 0010 |
 
@@ -110,14 +113,76 @@ for three quarters of the trade.
 **What this does and does not show.** Under load, deposits unlocked, the
 payout fee stayed under the cap, each recipient got exactly the agreed amount
 minus their own share of the fee, and the guard's recorded allocation equals
-the contract terms. But **the daemon's fee estimate did not rise** in either
-run: blocks were full by count but stayed under the size at which VEY's
-dynamic fee increases, so the test did not produce a sustained fee
-*increase*. The effect of a higher fee on recipient amounts is covered by
-the fee cap scenario (s8b: a fee above the cap is refused rather than taken
-from the agreed amounts, and the trade completes after the cap is restored)
-and by the exact fee-split check that every completed trade runs. A fee
-increase driven by the chain itself remains untested.
+the contract terms.
+
+**Correction.** Earlier versions of this file said the fee estimate "never
+rose" and that a chain-driven fee increase was not produced. That was wrong.
+The per-tier fee rates (1.2M, 4.6M, 19M, 230M atomic units per byte) did stay
+the same, but Haveno pays at the wallet's default priority, and wallet2 moves
+that from tier 1 to tier 2 when the pool has a backlog or the last 10 blocks
+are over 80% of the full-reward zone (`adjust_priority`). Under load the
+payout fee was 0.0103-0.0104 VEY against 0.0027 VEY with no load (s1 run12 on
+the same code path): a rise of about 3.8x, which is exactly 4.6M / 1.2M.
+
+## S8c: a fee rise between agreement and payout
+
+s8c (`tests/phase4/s8_fees.py c`, run `p4-s8_fees-c-run1`, build 0001-0013)
+agrees and funds a trade with an empty pool, then runs sustained traffic
+(150 s blocks, 558 transactions) until after the payout.
+
+| Check | Result |
+| --- | --- |
+| trade agreed and funded with an empty pool | PASS (0 pool transactions) |
+| payout fee rose with the load | PASS: 10,391,400,000 against 2,703,600,000 no-load (3.84x) |
+| recipient amounts = agreed terms minus own fee share | PASS (buyer 7.5929551, seller 0.9837687 VEY; fee split 5,195,700,000 each) |
+| payout fee within the cap | PASS (cap 0.05 VEY) |
+| guard allocation equals the contract terms | PASS |
+
+So a fee increase driven by the chain itself, after the amounts were agreed,
+was absorbed by the fee split and did not change the agreed amounts. Limits:
+this is the wallet's tier step (3.8x), not a rise of the base fee rate
+(that needs blocks above the 100-block median, which the generator did not
+sustain), and the fee cap (s8b) is what stops a larger rise.
+
+## Remaining gaps closed after review (patches 0014-0015)
+
+**Rollback witness.** Patch 0014 adds an optional external witness to the guard
+(`-Dcairnport.witnessUrl`, token from `-Dcairnport.witnessTokenFile`, patch 0015).
+The witness (`tools/witness/witness.py`) is a monotonic counter per node and
+trade: every guard save is written to it as a compare-and-set on the last
+sequence number this copy saw acknowledged, and it fsyncs before replying. A
+payout record must reach it before the signature or proposal is kept or sent.
+Signing is refused while local state does not match it, or while it cannot be
+reached. Operator recovery (escrow proven unspent) merges its payout records,
+so an allocation recorded only at the witness still blocks a conflicting one.
+
+| Test | Result |
+| --- | --- |
+| Guard checks, witness cases (`guard_checks.sh`) | run1 (0014): 3 FAIL kept, match patterns missed the `Cairnport:` message prefix, behaviour correct; run2 (0014) and run3 (0015, deployed jar): 41/41 PASS |
+| ...old backup of the wallet dir and every guard copy restored | detected on load, signing refused; the same restore without the witness is not detected (control) |
+| ...copy of the same backup on another host | refused |
+| ...recovery | merges the witness record; the conflicting allocation is still refused |
+| ...witness unreachable | signing refused |
+| s12 live trade: seller's data directory and anchor restored together mid-trade | run1 aborted (witness container could not write its volume: harness defect, FAIL kept); run2 did not start (syntax error, FAIL kept); run3: 7 PASS, 1 FAIL. Detected (`local seq 5, last acknowledged 4, witness seq 7`), confirm refused, no payout; recovery applied with the witness records merged. The FAIL: no payout after recovery, because the restored data directory put Haveno's trade back before payment-sent and it did not relearn it (the s5a stall, not a guard refusal); settled by dispute (`p4-settle-stuck-witness-s12run3`) |
+| s1 success and s2 dispute (SELLER) with the witness on | 11 PASS, 3 OBSERVED; 8 PASS |
+
+What this does not cover: the witness only helps if its operator is not the
+party restoring the backup. On testnet it is a container on the same host;
+in production it must be held by another party (the arbitrator or a separate
+service), authenticated per node (the shared bearer token here is testnet
+only). A crash after signing but before the witness write leaves the witness
+behind; the nonce rule (fresh multisig export after every wallet open) still
+applies then. The trade still stalls after a whole data-directory restore and
+needs a dispute.
+
+**Direct wallet-rpc access.** Earlier docs said Haveno's wallet-rpc had no
+login; that was wrong. s11 (`p4-s11-run1`) checked all 25 running Haveno
+wallet-rpc processes: bound to 127.0.0.1, random per-instance login not in the
+arguments and its config file deleted, 401 without or with wrong credentials,
+unreachable from another host, environment and memory unreadable by another
+uid (176 PASS). Residual: root or the Haveno uid can read the login from memory.
+
+**Fee rise** and **apt pinning**: see S8c above and `evidence/remaining/pinning/RESULT.md`.
 
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
@@ -144,21 +209,24 @@ because a row says PASS.
 
 | # | Requirement | Status |
 | --- | --- | --- |
-| 1 | Restored wallet and guard must not allow a conflicting payout; stop signing when state is unknown | Restored data directory: detected, wallet stale, no conflicting payout (s5a). Lost or corrupt guard: signing stops until operator recovery with the escrow proven unspent (s5b, guard checks). **Not protected:** restoring the wallet and every guard copy to a backup taken before a signed payout is broadcast, and wallet copies on another host (OBSERVED, REVIEW-FIXES section 3). |
+| 1 | Restored wallet and guard must not allow a conflicting payout; stop signing when state is unknown | Restored data directory: detected, wallet stale, no conflicting payout (s5a). Lost or corrupt guard: signing stops until operator recovery with the escrow proven unspent (s5b, guard checks). Restoring the wallet and every guard copy to an old backup, and copies on another host: detected through the external witness (patch 0014; guard checks and s12 run3), signing refused until recovery. Earlier status "not protected" applied before 0014. **Depends on** the witness being held by someone other than the party restoring. |
 | 2 | Permanent rejection vs uncertain or temporary; a timeout never releases funds or authorises another payout | Classification in the guard (12 guard checks), submit timeout and temporary rejection injected in a live trade (s7c), daemon paused at submit (s7a), payout left unmined (s7b); all rerun on the final build. |
 | 3 | Confirmation formula documented; 58 is a configured threshold; reorgs detected and settlements suspended | Formula and assumptions in `docs/CONFIRMATIONS.md`. Threshold above 10 (s10a), above Haveno's 30-block finalization (s10c; the control run on the 0012 build unlocked at 31 of 37, fixed by patch 0013), cap (s10b). Reorg detection in Haveno failed in s6 runs 4, 8 and 9 and was fixed by patches 0011-0012; runs 10 and 12 passed: both parties suspended within seconds of a 29- and a 38-block reorg and resumed only after re-confirmation. Reorgs deeper than 100 blocks stop the wallets entirely (see below). |
 | 4 | Buyer, seller, arbitrator workflows: success, disputes, cancellation, crashes, backup recovery, delayed transactions | All present (s1-s7, s10), all rerun on the final build (run 12). Crash test kills the process mid-trade; it does not show a kill during a specific disk write (the guard's own writes are instrumented in the guard checks). |
-| 5 | Sustained fee increases; fee changes cannot change agreed recipient amounts | Fee cap refusal and recovery (s8b). Recipient amounts equal agreed terms minus each party's share of the fee in every completed trade (`payout_check`). Under load (s8a) amounts stayed exact, but the daemon's fee estimate never rose, so **a chain-driven sustained fee increase was not produced or tested**. |
+| 5 | Sustained fee increases; fee changes cannot change agreed recipient amounts | Fee cap refusal and recovery (s8b). Recipient amounts equal agreed terms minus each party's share of the fee in every completed trade (`payout_check`). Chain-driven rise mid-trade (s8c): payout fee 3.84x the no-load fee, agreed amounts unchanged. The earlier statement that the fee never rose under load was wrong (s8a also paid about 3.8x; corrected in S8a). **Not produced:** a rise of the base fee rate itself (blocks above the 100-block median); a rise beyond the cap is refused (s8b). |
 | 6 | Earlier failures preserved; diff, commits, build instructions, scripts, raw results and limitations exported | This file, `docs/REVIEW-FIXES.md`, the raw JSONL files, and the review bundle. |
 
 ## Limitations
 
 - **Mainnet suitability is not established.** The confirmation multiple, minimum and
   cap have not been checked against VEY's mainnet hash rate or rental prices.
-- **Full local rollback** (wallet plus every guard copy) before a signed payout is
-  broadcast, and wallet copies on another host, are not detectable locally.
-- **Direct wallet-rpc access** on the host bypasses the guard; production needs
-  RPC login and host restriction.
+- **Full rollback** (wallet plus every guard copy) and copies on another host are
+  detected only with the external witness, and only if the witness is not under
+  the restoring party's control. Its token is shared on testnet; production
+  needs per-node authentication. A crash between signing and the witness write
+  leaves it behind (the nonce rule still applies).
+- **Direct wallet-rpc access** is refused except to root or the Haveno uid, which
+  can read the per-instance login from memory (s11).
 - **wallet2's own file write** is not instrumented for crash tests.
 - **Reorgs** deeper than tested, and a reorg racing a payout broadcast, were not
   tested. Haveno's trade phase does not move backwards after a reorg; the guard
@@ -166,7 +234,7 @@ because a row says PASS.
 - **Restoring a whole data directory mid-trade** is safe but stalls the trade;
   it needs a dispute to finish (s5a, settled by `settle_stuck.py`).
 - **Seller confirm** does not retry by itself after a lost daemon connection (s7a).
-- **apt package inputs** for the images are recorded but not pinned.
+- **apt package inputs** are pinned to an Ubuntu snapshot (20261117T000000Z); the pinned rebuild matched the tested images package for package and byte for byte (VEY binaries). Not repeated on another host.
 - The scenarios ran one at a time on one host. Concurrency between trades was not tested.
 
 ## How to rerun

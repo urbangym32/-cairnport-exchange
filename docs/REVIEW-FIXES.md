@@ -222,7 +222,10 @@ while recovery is required. The operator clears it by creating
 `evidence/phase4/results.jsonl` runs `p4-s5_backup-*` (run2 has a **FAIL
 kept**: the test read the guard before Haveno had loaded it).
 
-**What local rollback protection cannot guarantee** (documented, OBSERVED):
+**What local rollback protection cannot guarantee** (documented, OBSERVED).
+
+*Update after review: the first two items below are now detected with the external rollback witness (patches 0014-0015, see PHASE4-RESULTS "Remaining gaps closed"); without the witness they still apply. The rows below are kept as recorded.*
+
 
 - **Wallet and guard both rolled back while a signed payout is not yet
   broadcast.** If a participant restores both the wallet and every guard copy
@@ -387,9 +390,12 @@ as FAIL rows with their cause.
 
 **Paths that bypass the guard.**
 - **Direct wallet-rpc access.** Haveno runs one wallet-rpc process per trade
-  wallet on `127.0.0.1`. Anything on the same host that talks to that port can
-  sign without the guard. Production must use RPC login and restrict the
-  host. (Also SECURITY-REVIEW L3.)
+  wallet on `127.0.0.1`, each with its own random login (earlier text here
+  said the testnet ran it without a login; that was wrong). s11 shows the
+  port refuses calls without or with wrong credentials, is not reachable from
+  another host, and that another uid cannot read the login. Root, or code
+  running as the Haveno user, can still read it from memory and sign without
+  the guard. (SECURITY-REVIEW L3.)
 - **The C++ wallet itself** carries none of these checks; any other client of
   the wallet files bypasses them.
 - **Dispute fee-estimate fallback** (`Trade.java`, only when the signed
