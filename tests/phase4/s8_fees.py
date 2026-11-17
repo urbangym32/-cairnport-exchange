@@ -21,12 +21,15 @@ def part_a():
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
     est0 = vey.daemon("get_fee_estimate")
-    traffic = chain.Traffic(block_secs=40)
+    # Run 7 mined every 40 s and 8 of 9 blocks were empty (kept as FAIL), most likely because with Dandelion++ a new tx stays in
+    # the stem phase, where it is not eligible for a block template, until its embargo ends. Mining every 150 s
+    # lets the backlog fluff first.
+    traffic = chain.Traffic(block_secs=150)
     traffic.start()
-    time.sleep(120)  # build a backlog before the trade starts
+    time.sleep(330)  # build a backlog before the trade starts
     hv.log(case, "traffic running before trade", None, {"sent": traffic.sent, "blocks": traffic.blocks[-3:]})
     try:
-        tid = flow.take_offer(alice, flow.post_offer(bob, 6.8).id).trade_id
+        tid = flow.take_offer(alice, flow.post_offer(bob, 6.81).id).trade_id
         t = flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked under load", timeout=3600, mine_each=0)
         hv.log(case, "deposits unlocked under load", True, {"buyer_deposit_fee": int(t.buyer_deposit_tx_fee), "seller_deposit_fee": int(t.seller_deposit_tx_fee)})
         alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid))
@@ -56,7 +59,7 @@ def part_b(low_cap=1_000_000_000):
     case = "s8b-fee-cap-refusal"
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
-    tid = flow.take_offer(alice, flow.post_offer(bob, 6.7).id).trade_id
+    tid = flow.take_offer(alice, flow.post_offer(bob, 6.71).id).trade_id
     flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked", timeout=1800)
     hv.node_cmd("stop", "bob")
     time.sleep(20)
