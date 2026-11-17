@@ -85,18 +85,22 @@ for p in root.rglob('pom.xml'):
     p.write_text(s)
 PY
 (cd "$WORK/netlayer" && "${MVN[@]}" install)
-NV=$(python3 -c "import re;print(re.search(r'<version>([^<]+)</version>', open('$WORK/netlayer/pom.xml').read().split('</parent>')[-1] if '</parent>' in open('$WORK/netlayer/pom.xml').read() else open('$WORK/netlayer/pom.xml').read()).group(1))")
 for m in tor tor.native tor.external; do
   jar=$(ls "$WORK/netlayer/$m/target/"*.jar | grep -v -e sources -e javadoc | head -1)
-  python3 - "$WORK/netlayer/$m/pom.xml" "$V" > "$WORK/$m.pom" <<'PY'
+  # effective pom (parent dependencies and properties resolved), re-coordinated as jitpack names it
+  (cd "$WORK/netlayer/$m" && mvn -B -q help:effective-pom -Doutput="$WORK/$m.eff.pom" -Dmaven.repo.local="$M2")
+  python3 - "$WORK/$m.eff.pom" "$V" > "$WORK/$m.pom" <<'PY'
 import sys, re
 s = open(sys.argv[1]).read(); v = sys.argv[2]
 s = re.sub(r'<parent>.*?</parent>', '', s, count=1, flags=re.S)
-s = s.replace('<modelVersion>4.0.0</modelVersion>', f'<modelVersion>4.0.0</modelVersion><groupId>com.github.haveno-dex.netlayer</groupId><version>{v}</version>', 1)
-s = s.replace('${project.version}', v).replace('<groupId>com.github.haveno-dex.netlayer</groupId>\n            <artifactId>tor</artifactId>', '<groupId>com.github.haveno-dex.netlayer</groupId>\n            <artifactId>tor</artifactId>')
+s = re.sub(r'<build>.*?</build>', '', s, count=1, flags=re.S)
+s = re.sub(r'<(repositories|pluginRepositories|reporting)>.*?</\1>', '', s, flags=re.S)
+s = re.sub(r'(<artifactId>(tor|tor\.native|tor\.external)</artifactId>\s*)<version>[^<]*</version>', lambda m: m.group(1) + f'<version>{v}</version>', s)
+s = re.sub(r'(<modelVersion>4.0.0</modelVersion>\s*)<groupId>[^<]*</groupId>', r'\1<groupId>com.github.haveno-dex.netlayer</groupId>', s, count=1)
+s = re.sub(r'<groupId>com.github.haveno-dex</groupId>(\s*<artifactId>tor)', r'<groupId>com.github.haveno-dex.netlayer</groupId>\1', s)
 print(s)
 PY
-  install com.github.haveno-dex.netlayer $m $V "$jar"
+  install com.github.haveno-dex.netlayer $m $V "$jar" "$WORK/$m.pom"
 done
 
 # jsonrpc4j (bisq-network) tag 1.6.0.bisq.1. Its Gradle 6 wrapper cannot run on Java 21, so it is

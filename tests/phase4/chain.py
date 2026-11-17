@@ -1,0 +1,78 @@
+"""Testnet chain helpers for Phase 4: partition node A from node B (P2P bans), mine on either node,
+locate a transaction, and a background traffic generator that keeps the pool full of higher-fee txs."""
+import threading
+import time
+
+import hv
+import vey
+
+
+def partition(on):
+    for url, peer in ((vey.NODE, "172.31.250.11"), (vey.NODE_B, "172.31.250.10")):
+        r = vey.daemon("set_bans", {"bans": [{"host": peer, "ban": on, "seconds": 7200}]}, url=url)
+        assert r.get("status") == "OK", r
+    for _ in range(120):
+        connected = bool(vey.daemon("get_connections").get("connections"))
+        if connected == (not on):   # run 3 had this inverted and timed out (kept as a failed run)
+            return
+        time.sleep(1)
+    raise RuntimeError(f"partition({on}) did not take effect")
+
+
+def mine_on(url, n):
+    addr = hv.miner_address()
+    vey.other(url, "stop_mining")
+    start = vey.daemon("get_info", url=url)["height"]
+    r = vey.other(url, "start_mining", {"miner_address": addr, "threads_count": 2, "do_background_mining": False, "ignore_battery": True})
+    assert r.get("status") == "OK", r
+    try:
+        while vey.daemon("get_info", url=url)["height"] < start + n:
+            time.sleep(1)
+    finally:
+        vey.other(url, "stop_mining")
+    return vey.daemon("get_info", url=url)["height"]
+
+
+def tx_where(h, url=vey.NODE):
+    r = vey.other(url, "get_transactions", {"txs_hashes": [h]}).get("txs", [])
+    if not r:
+        return "unknown"
+    return "pool" if r[0].get("in_pool") else r[0].get("block_height")
+
+
+def tops_equal():
+    return vey.daemon("get_info")["top_block_hash"] == vey.daemon("get_info", url=vey.NODE_B)["top_block_hash"]
+
+
+class Traffic(threading.Thread):
+    """Sends priority-4 (highest tier) self-transfers from the miner wallet continuously, and mines one
+    block every `block_secs`, so blocks stay full and the pool keeps a higher-fee backlog."""
+
+    def __init__(self, block_secs=45, mine=True):
+        super().__init__(daemon=True)
+        self.stop_ev = threading.Event()
+        self.block_secs, self.mine = block_secs, mine
+        self.sent, self.errors, self.blocks = 0, 0, []
+
+    def run(self):
+        vey.use("miner", "main")
+        me = hv.miner_address()
+        last = time.time()
+        while not self.stop_ev.is_set():
+            try:
+                vey.w("miner", "transfer", {"destinations": [{"address": me, "amount": hv.ATOMIC // 1000}] * 15, "priority": 4})
+                self.sent += 1
+            except Exception:
+                self.errors += 1
+                time.sleep(2)
+            if self.mine and time.time() - last >= self.block_secs:
+                vey.mine_blocks(1, me)
+                top = vey.daemon("get_last_block_header")["block_header"]
+                pool = vey.other(vey.NODE, "get_transaction_pool_stats")["pool_stats"]
+                self.blocks.append({"h": top["height"], "weight": top["block_weight"], "txs": top["num_txes"],
+                                    "pool_bytes": pool["bytes_total"], "fee_est": vey.daemon("get_fee_estimate").get("fees")})
+                last = time.time()
+
+    def stop(self):
+        self.stop_ev.set()
+        self.join(timeout=120)
