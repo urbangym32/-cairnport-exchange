@@ -1,0 +1,88 @@
+import haveno.common.config.Config;
+import haveno.core.trade.cairnport.CairnportTradeSafety;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+/** Regression checks for the Haveno guard (CairnportTradeSafety), run against the built daemon jar:
+ *  review fix 4 (a JVM halted like kill -9 at each save stage via -Dcairnport.test.haltAt, then reloaded),
+ *  fix 3 (corrupted/missing guard files), fix 2 (reopen between checks and signature), and the submit-failure
+ *  classification (permanent vs temporary vs uncertain).
+ *  Modes: init|touch|show|reopen|classify <dir>.  Driven by tests/phase4/guard_checks.sh. */
+public class GuardChecks {
+    static String tryFresh(CairnportTradeSafety s) {
+        try {
+            s.requireFreshNow("sign a payout");
+            return "allowed";
+        } catch (IllegalStateException e) {
+            return "refused(" + e.getMessage().replaceAll("\\s+", "_").substring(0, Math.min(60, e.getMessage().length())) + ")";
+        }
+    }
+
+    public static void main(String[] a) throws Exception {
+        String mode = a[0];
+        Path dir = Path.of(a[1]);
+        new Config("--appDataDir=" + dir.resolve("node"), "--baseCurrencyNetwork=VEY_TESTNET");
+        switch (mode) {
+            case "init": {
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", false);
+                s.onMultisigExportedAndSaved();
+                s.recordPayout("buyer=A:1;seller=B:2", CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, List.of());
+                System.out.println("init done");
+                break;
+            }
+            case "touch": { // existing trade with a wallet: load (saves) then export (saves)
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                s.onMultisigExportedAndSaved();
+                System.out.println("touch done (no halt)");
+                break;
+            }
+            case "show": {
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                String anchor = Files.readString(CairnportTradeSafety.getAnchorDir().toPath().resolve("t1.json"));
+                System.out.println("recoveryRequired=" + s.isRecoveryRequired() + " nonceFresh=" + s.isNonceFresh()
+                        + " payouts=" + (anchor.split("\"allocation\"").length - 1)
+                        + " restoreDetected=" + anchor.contains("restored backup detected"));
+                break;
+            }
+            case "reopen": { // review fix 2: fresh export, then the wallet is reopened before the signature
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                s.onMultisigExportedAndSaved();
+                String before = tryFresh(s);
+                s.onWalletOpened();
+                System.out.println("freshBeforeReopen=" + before + " afterReopen=" + tryFresh(s));
+                break;
+            }
+            case "classify": {
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
+                unspent.known = true;
+                CairnportTradeSafety.EscrowChainState inPool = new CairnportTradeSafety.EscrowChainState();
+                inPool.known = true; inPool.anyInPool = true;
+                CairnportTradeSafety.EscrowChainState spent = new CairnportTradeSafety.EscrowChainState();
+                spent.known = true; spent.anySpentOnChain = true;
+                Object[][] cases = {
+                    {"Request timed out", unspent, "UNCERTAIN"},
+                    {"Connection refused", unspent, "UNCERTAIN"},
+                    {"java.net.SocketTimeoutException: Read timed out", unspent, "UNCERTAIN"},
+                    {"Something unexpected", unspent, "UNCERTAIN"},
+                    {"tx was not relayed, fee too low", unspent, "TEMPORARILY_REJECTED"},
+                    {"double spend", inPool, "TEMPORARILY_REJECTED"},
+                    {"Transaction rejected: too big", unspent, "TEMPORARILY_REJECTED"},
+                    {"rejected, timed out waiting", unspent, "UNCERTAIN"},
+                    {"invalid input", unspent, "PERMANENTLY_REJECTED"},
+                    {"Failed to parse tx", unspent, "PERMANENTLY_REJECTED"},
+                    {"double spend", spent, "PERMANENTLY_REJECTED"},
+                    {"Request timed out", spent, "PERMANENTLY_REJECTED"},
+                };
+                for (Object[] c : cases) {
+                    String got = s.onSubmitFailure(new RuntimeException((String) c[0]), (CairnportTradeSafety.EscrowChainState) c[1], null).name();
+                    String chain = c[1] == spent ? "escrow spent on-chain" : c[1] == inPool ? "escrow spend in pool" : "escrow unspent";
+                    System.out.println((got.equals(c[2]) ? "PASS" : "FAIL") + " classify '" + c[0] + "' (" + chain + ") -> " + got + " (expected " + c[2] + ")");
+                }
+                break;
+            }
+            default: throw new IllegalArgumentException(mode);
+        }
+    }
+}
