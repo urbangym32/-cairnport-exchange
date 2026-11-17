@@ -23,7 +23,7 @@ def main(extra=6):
     recorded and the detached blocks counted (as review fix 1 asks of the wallet-level test)."""
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
-    offer = flow.post_offer(bob, 6.44)
+    offer = flow.post_offer(bob, 6.45)
     chain.partition(True)
     try:
         anc_h = vey.height() - 1
