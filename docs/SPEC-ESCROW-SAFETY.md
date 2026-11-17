@@ -3,7 +3,7 @@
 Status (Phase 4, after the review of PR 1 at `b880922`): implemented at the
 wallet layer in `tests/escrow.py` and **ported into Haveno**
 (`haveno.core.trade.cairnport.CairnportTradeSafety`, patch series
-`patches/haveno/0001..0012`). Haveno applies the rules at every place a trade
+`patches/haveno/0001..0013`). Haveno applies the rules at every place a trade
 wallet creates or signs a payout (see `docs/REVIEW-FIXES.md` section 6 for the
 list and for the paths that bypass it). The C++ wallet binaries do not carry
 these rules. What was tested, and what was not, is in

@@ -10,16 +10,19 @@ CASE = "s3-cancel"
 def main():
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
+    # Run 11 failed because offers left open by earlier aborted runs kept funds reserved (FAIL kept); the check
+    # now compares with the reserved balance before this offer.
+    base = int(bob.balances().reserved_offer_balance)
     offer = flow.post_offer(bob, 5)
-    hv.wait(lambda: int(bob.balances().reserved_offer_balance) > 0, "funds reserved for offer", timeout=300, every=5)
+    hv.wait(lambda: int(bob.balances().reserved_offer_balance) > base, "funds reserved for offer", timeout=300, every=5)
     reserved = int(bob.balances().reserved_offer_balance)
-    hv.log(CASE, "offer reserves seller funds", reserved > 0, reserved / hv.ATOMIC)
+    hv.log(CASE, "offer reserves seller funds", reserved > base, {"before": base / hv.ATOMIC, "after": reserved / hv.ATOMIC})
     hv.wait(lambda: any(o.id == offer.id for o in alice.call("offers", "GetOffers", pb.GetOffersRequest(direction="SELL", currency_code="BTC")).offers),
             "offer visible", timeout=300, every=5)
     bob.call("offers", "CancelOffer", pb.CancelOfferRequest(id=offer.id))
     hv.log(CASE, "seller cancelled offer", True, offer.id)
-    hv.wait(lambda: int(bob.balances().reserved_offer_balance) == 0, "reserved funds released", timeout=600, every=6, mine_each=1)
-    hv.log(CASE, "reserved funds released after cancel", True, int(bob.balances().reserved_offer_balance))
+    hv.wait(lambda: int(bob.balances().reserved_offer_balance) <= base, "reserved funds released", timeout=600, every=6, mine_each=1)
+    hv.log(CASE, "reserved funds released after cancel", True, {"before_offer": base / hv.ATOMIC, "now": int(bob.balances().reserved_offer_balance) / hv.ATOMIC})
     hv.wait(lambda: not any(o.id == offer.id for o in alice.call("offers", "GetOffers", pb.GetOffersRequest(direction="SELL", currency_code="BTC")).offers),
             "offer removed for buyer", timeout=300, every=5)
     hv.log(CASE, "cancelled offer no longer listed to buyer", True)

@@ -76,12 +76,40 @@
 | p4-setup8-final0011 | setup | 5 | 0 | 0 |
 | p4-setup8-final0011 | binaries | 1 | 0 | 0 |
 | p4-s6_reorg-run9 | s6-reorg | 8 | 2 | 1 |
-| p4-setup9-final0012 | setup | 5 | 0 | 0 |
-| p4-setup9-final0012 | binaries | 1 | 0 | 0 |
+| p4-setup9-final0012 | setup | 10 | 0 | 1 |
+| p4-setup9-final0012 | binaries | 2 | 0 | 0 |
 | p4-s6_reorg-run10 | s6-reorg | 10 | 0 | 1 |
 | p4-deepreorg-aftermath-r6 | deepreorg-aftermath | 0 | 0 | 2 |
 | p4-setup10-after-r6 | setup | 5 | 0 | 0 |
 | p4-setup10-after-r6 | binaries | 1 | 0 | 0 |
+| p4-leftovers-final0012 | s6-run8-leftover | 2 | 0 | 0 |
+| p4-s9_mainnet_refused-run11 | s9-mainnet-refused | 3 | 0 | 0 |
+| p4-s1_success-run11 | s1-success | 8 | 1 | 4 |
+| p4-s3_cancel-run11 | s3-cancel | 2 | 1 | 0 |
+| p4-s10_confirmations-c-control0012 | s10c-threshold-above-finalization-30 | 2 | 1 | 0 |
+| p4-setup11-final0013 | setup | 10 | 0 | 1 |
+| p4-setup11-final0013 | binaries | 2 | 0 | 0 |
+| p4-s10_confirmations-c-run12 | s10c-threshold-above-finalization-30 | 0 | 1 | 0 |
+| p4-s10_confirmations-a-run12 | s10a-threshold-above-10 | 3 | 0 | 0 |
+| p4-s10_confirmations-b-run12 | s10b-offer-refused-above-cap | 3 | 0 | 0 |
+| p4-s9_mainnet_refused-run12 | s9-mainnet-refused | 3 | 0 | 0 |
+| p4-s1_success-run12 | s1-success | 9 | 0 | 3 |
+| p4-s3_cancel-run12 | s3-cancel | 5 | 0 | 0 |
+| p4-s2_dispute-BUYER-run12 | s2-dispute-buyer | 8 | 0 | 0 |
+| p4-s2_dispute-SELLER-run12 | s2-dispute-seller | 8 | 0 | 0 |
+| p4-s4_crash-run12 | s4-crash | 10 | 0 | 0 |
+| p4-s5_backup-b-run12 | s5b-anchor-lost | 8 | 0 | 0 |
+| p4-s5_backup-a-run12 | s5a-restore-old-datadir | 6 | 0 | 3 |
+| p4-s6_reorg-run12 | s6-reorg | 10 | 0 | 1 |
+| p4-s7_delayed-a-run12 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 |
+| p4-s7_delayed-b-run12 | s7b-payout-unmined | 4 | 0 | 0 |
+| p4-s7_delayed-c-run12 | s7c-submit-timeout-x2 | 3 | 0 | 1 |
+| p4-s7_delayed-ct-run12 | s7c-submit-temporary-x2 | 3 | 0 | 1 |
+| p4-s8_fees-b-run12 | s8b-fee-cap-refusal | 4 | 0 | 0 |
+| p4-s8_fees-a-run12 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
+| p4-s10_confirmations-c-run12b | s10c-threshold-above-finalization-30 | 3 | 0 | 0 |
+| p4-s1_success-run12b | s1-success | 8 | 1 | 4 |
+| p4-settle-stuck-final0013 | s5a-run12-stuck-after-restore | 4 | 0 | 1 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -167,6 +195,36 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 380 | p4-s6_reorg-run10 | OBSERVED | trade phase after the reorg (Haveno phases are monotonic; guard blocks settlement) | {"state": "DEPOSIT_TXS_UNLOCKED_IN_BLOCKCHAIN", "phase": "DEPOSITS_UNLOCKED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.44, "buyer_payout": 0.0, "seller_payout": 0.0} |
 | 385 | p4-deepreorg-aftermath-r6 | OBSERVED | Haveno wallet-rpc logs: refusals of reorgs deeper than 100 blocks (cumulative count since the r6 restart) | {"alice": "52", "bob": "50", "arbitrator": "82"} |
 | 386 | p4-deepreorg-aftermath-r6 | OBSERVED | operator recovery after r6: main wallet caches moved aside, nodes restarted | null |
+| 395 | p4-setup9-final0012 | OBSERVED | top-up funding for the full rerun on the final build (bob +400, alice +100) | null |
+| 412 | p4-s1_success-run11 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MhK4KmmmR1n9vaxsbEYH7yFbwT73Z6mM895qT4mduUjtcG6N6VTXjxjNProFUorgsvZ7KCqiyiLmSNbn1bD86CnVFboWnyv:11497464400000;seller=Mj9Sqefxx8YXekz34eKhdqRaVRXqRoRmE5pTSraGVTqo9oNgEshe7njNnR1rtGzVYTLkeQFVLKwVNMo9HqpsSTDGSYkBvCE:1496652000000", "kind": "NORMAL", "role": "CREATED" |
+| 413 | p4-s1_success-run11 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MhK4KmmmR1n9vaxsbEYH7yFbwT73Z6mM895qT4mduUjtcG6N6VTXjxjNProFUorgsvZ7KCqiyiLmSNbn1bD86CnVFboWnyv:11497464400000;seller=Mj9Sqefxx8YXekz34eKhdqRaVRXqRoRmE5pTSraGVTqo9oNgEshe7njNnR1rtGzVYTLkeQFVLKwVNMo9HqpsSTDGSYkBvCE:1496652000000", "kind": "NORMAL", "role": "SIGNED", |
+| 414 | p4-s1_success-run11 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 415 | p4-s1_success-run11 | FAIL | buyer and seller balances moved by the trade | {"alice": 109.946112599996, "bob": 389.9803002} |
+| 419 | p4-s1_success-run11 | OBSERVED | note on the balance check above (recorded post hoc) | {"alice_delta": 109.946112599996, "bob_delta": 389.9803002, "topup": {"alice": 100, "bob": 400}, "net_of_topup": {"alice": 9.946112599996, "bob": -10.0196998}} |
+| 420 | p4-s3_cancel-run11 | FAIL | scenario aborted: reserved balance never reached 0 (recorded post hoc) | {"reserved_after_cancel_vey": 111.85, "open_offers_left_by_earlier_runs": ["6.0", "6.7", "6.2"]} |
+| 422 | p4-s10_confirmations-c-control0012 | FAIL | deposits not treated as unlocked before the threshold | {"(confirmations, unlocked) samples": [[0, false], [9, false], [18, false], [31, true]], "required": 37} |
+| 430 | p4-setup11-final0013 | OBSERVED | top-up funding before the full rerun on the final build (bob +700, alice +150) | null |
+| 437 | p4-s10_confirmations-c-run12 | FAIL | scenario aborted at offer posting: seller lacked unlocked funds (recorded post hoc) | "Not enough funds to create offer" |
+| 454 | p4-s1_success-run12 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MaivmJcaAL46KKQJTHCmMhBPNC3wK4s2oTwxJaLKuTGbieZLdHhSZKpDq8RakDL5euU975DC2U2PVXTeHPD1qMzoLYcsHW7:11497464400000;seller=Mfy2FVGybM1X4f9aG6ttZQ7PyCxM9nCQC6RsBcFwsVuihyd1WZTeoKxaAXfotwEV3MBd7hnpt6JFrZguN5G1PDT9CGAw69q:1496656800000", "kind": "NORMAL", "role": "CREATED" |
+| 455 | p4-s1_success-run12 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MaivmJcaAL46KKQJTHCmMhBPNC3wK4s2oTwxJaLKuTGbieZLdHhSZKpDq8RakDL5euU975DC2U2PVXTeHPD1qMzoLYcsHW7:11497464400000;seller=Mfy2FVGybM1X4f9aG6ttZQ7PyCxM9nCQC6RsBcFwsVuihyd1WZTeoKxaAXfotwEV3MBd7hnpt6JFrZguN5G1PDT9CGAw69q:1496656800000", "kind": "NORMAL", "role": "SIGNED", |
+| 456 | p4-s1_success-run12 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 503 | p4-s5_backup-a-run12 | OBSERVED | seller confirmed payment received after restore | "timed out waiting for restored seller re-learns payment sent; last=False" |
+| 504 | p4-s5_backup-a-run12 | OBSERVED | trade settles after restore | "timed out waiting for payout published; last=False" |
+| 506 | p4-s5_backup-a-run12 | OBSERVED | seller guard after restore | {"seq": 9, "nonceFresh": false, "nonceReason": "wallet opened", "recoveryRequired": false, "recoveryReason": null, "events": ["2026-11-17T11:25:05.633864262Z initialised", "2026-11-17T11:25:18.060028428Z required deposit confirmations 10 = max(10, ceil(2 x 8093117600000 / 34045060956781))", "2026-11 |
+| 513 | p4-s6_reorg-run12 | OBSERVED | trade phase after the reorg (Haveno phases are monotonic; guard blocks settlement) | {"state": "DEPOSIT_TXS_FINALIZED_IN_BLOCKCHAIN", "phase": "DEPOSITS_FINALIZED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.45, "buyer_payout": 0.0, "seller_payout": 0.0} |
+| 519 | p4-s7_delayed-a-run12 | OBSERVED | guard state while the daemon was unresponsive | {"bob": {"lastSubmit": null, "lastSubmitDetail": null, "payouts": [], "events": ["2026-11-17T12:10:03.687962366Z initialised", "2026-11-17T12:10:16.332224486Z required deposit confirmations 10 = max(10, ceil(2 x 8444115200000 / 33949674179705))"]}} |
+| 520 | p4-s7_delayed-a-run12 | OBSERVED | seller confirm call result | {"rpc": "ok"} |
+| 524 | p4-s7_delayed-a-run12 | OBSERVED | seller guard after settlement | {"lastSubmit": null, "lastSubmitDetail": null, "payouts": [{"kind": "NORMAL", "role": "CREATED", "status": "LIVE", "txHash": null}, {"kind": "NORMAL", "role": "CREATED", "status": "LIVE", "txHash": null}], "events": ["2026-11-17T12:10:03.687962366Z initialised", "2026-11-17T12:10:16.332224486Z requi |
+| 529 | p4-s7_delayed-c-run12 | OBSERVED | seller confirm call result | "ok" |
+| 533 | p4-s7_delayed-ct-run12 | OBSERVED | seller confirm call result | "ok" |
+| 541 | p4-s8_fees-a-run12 | OBSERVED | traffic running before trade | {"sent": 564, "blocks": [{"h": 19226, "weight": 597353, "txs": 87, "pool_bytes": 1340622, "fee_est": [1200000, 4600000, 19000000, 230000000]}, {"h": 19229, "weight": 597402, "txs": 87, "pool_bytes": 1313199, "fee_est": [1200000, 4600000, 19000000, 230000000]}]} |
+| 545 | p4-s8_fees-a-run12 | FAIL | blocks stayed loaded through the trade | {"blocks": 13, "loaded_blocks": 7, "sent": 3224, "errors": 0, "first": [{"h": 19226, "weight": 597353, "txs": 87, "pool_bytes": 1340622, "fee_est": [1200000, 4600000, 19000000, 230000000]}, {"h": 19229, "weight": 597402, "txs": 87, "pool_bytes": 1313199, "fee_est": [1200000, 4600000, 19000000, 23000 |
+| 557 | p4-s1_success-run12b | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MfdxaY3TAt6UNTZpgQW8JfhHbxXR8S4YTYoSAV87sfv9R1yYmX4SrmVA2bGS8wj1MwjLFC5Njafiw9uUNUpP53okRKrHbxC:11496653200000;seller=MfPFgkY3btgTAniF9C3hCxF2DJiMz17YzDuNbTN6VX3fE8LZqk3VpbeXKEreRyrCTVKfKxQQ2Wmm9Lee3Zh62mtPFSEsL4i:1497460800000", "kind": "NORMAL", "role": "CREATED" |
+| 558 | p4-s1_success-run12b | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MfdxaY3TAt6UNTZpgQW8JfhHbxXR8S4YTYoSAV87sfv9R1yYmX4SrmVA2bGS8wj1MwjLFC5Njafiw9uUNUpP53okRKrHbxC:11496653200000;seller=MfPFgkY3btgTAniF9C3hCxF2DJiMz17YzDuNbTN6VX3fE8LZqk3VpbeXKEreRyrCTVKfKxQQ2Wmm9Lee3Zh62mtPFSEsL4i:1497460800000", "kind": "NORMAL", "role": "SIGNED", |
+| 559 | p4-s1_success-run12b | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 560 | p4-s1_success-run12b | FAIL | buyer and seller balances moved by the trade | {"alice": 561.941405, "bob": 61.9739702} |
+| 562 | p4-s1_success-run12b | OBSERVED | note on the balance check above (recorded post hoc) | {"alice_delta": 561.941405, "bob_delta": 61.9739702, "s10c_payouts_unlocking": {"buyer": 551.9961072, "seller": 71.9928648}, "net": {"alice": 9.9453, "bob": -10.0189}} |
+| 563 | p4-settle-stuck-final0013 | OBSERVED | stuck trade 1406291-4b1f before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.23, "buyer_payout": 7.1606096, "seller_payout": 0.9297984} |
 
 ### evidence/review-fixes/results.jsonl
 

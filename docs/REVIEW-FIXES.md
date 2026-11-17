@@ -12,7 +12,7 @@ Two code bases carry the fixes:
   from Phases 3c/3d). Its tests are in `tests/review_fixes.py`, results in
   `evidence/review-fixes/results.jsonl` (runs `r1`..`r4`).
 - **Haveno itself** (`haveno-dex/haveno` v1.13.0 `6af6f0bd` plus the series in
-  `patches/haveno/0001..0012`). The guard is
+  `patches/haveno/0001..0013`). The guard is
   `haveno.core.trade.cairnport.CairnportTradeSafety`. Its unit-level checks are
   `tests/phase4/guard_checks.sh` (results
   `evidence/review-fixes/haveno-guard-checks.txt`), and its full-workflow
@@ -300,7 +300,7 @@ recorded package list lets a later build be compared input by input. Pinning
 **Finding.** The reviewed protections were Python helpers, not part of what
 Haveno runs.
 
-**Change.** Ported into Haveno (`CairnportTradeSafety`, patches 0001, 0003–0012)
+**Change.** Ported into Haveno (`CairnportTradeSafety`, patches 0001, 0003–0013)
 and wired at every place a trade's multisig wallet creates or signs a payout:
 
 | Path | Where | Guard applied |
@@ -371,6 +371,19 @@ other scenarios' last runs (run 7) used the 0009 build; 0010 changes only
 the seller's path after a guard refusal, which those scenarios do not reach
 (checked in the seller's Haveno log: during run 7 only the `s8_fees b` trade
 logged a guard refusal in that path).
+
+**Fifth gap, found by the automated review of PR #2 (patch 0013).** Haveno
+treats deposits as finalized at a fixed 30 confirmations, and a finalized
+trade counts as unlocked. For a trade whose requirement is above 30, that
+skipped the requirement. Control run on the 0012 build (`s10c`, required 37):
+the deposits counted as unlocked at 31. 0013 finalizes at max(30,
+requirement) and not while a reorg suspends settlement; `s10c` on the 0013
+build did not unlock before 37.
+
+**Final rerun.** After 0013, every scenario was rerun on the final build
+(run 12, plus `s10c` as run 12b). All passed except the `s8a` load check
+(see PHASE4-RESULTS); a few harness problems in runs 11 and 12 are recorded
+as FAIL rows with their cause.
 
 **Paths that bypass the guard.**
 - **Direct wallet-rpc access.** Haveno runs one wallet-rpc process per trade

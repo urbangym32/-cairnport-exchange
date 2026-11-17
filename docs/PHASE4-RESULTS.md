@@ -12,48 +12,39 @@ and the "Limitations" section lists what was not.
 ## What was tested, and on which build
 
 The stack is one container running Haveno v1.13.0 (`6af6f0bd` plus
-`patches/haveno/0001..0012`): a seed node, an arbitrator, alice (buyer) and
+`patches/haveno/0001..0013`): a seed node, an arbitrator, alice (buyer) and
 bob (seller), against two isolated VEY nodes (A and B) running the patched
 wallet binaries. `build/haveno/HAVENO-BUILDS.txt` maps each Haveno build
 (commit, patch range, jar SHA-256) to the run ids that used it. The run id
 is the `run` field of each row in `evidence/phase4/results.jsonl`.
 
-The Haveno patches were added one by one as the scenarios found defects, so
-not every scenario ran on the final build. The table gives each scenario's
-latest run and its build.
+The Haveno patches were added one by one as the scenarios (and, for 0013,
+an automated review of PR #2) found defects. After the last patch, **every
+scenario was rerun on the final build (0001-0013)** as run 12. Earlier runs,
+including their failures, are kept in the results file and summarised below.
 
-| Scenario | What it does | Latest run | Build (patches) | Latest result |
-| --- | --- | --- | --- | --- |
-| s1 success | buyer, seller, arbitrator; normal trade to payout | run8 | 0001-0010 | 9 PASS, 3 OBSERVED |
-| s2 dispute BUYER | buyer wins a dispute after a normal payout was proposed | run7 | 0001-0009 | 8 PASS |
-| s2 dispute SELLER | seller wins a dispute | run1 | 0001 | 8 PASS |
-| s3 cancel | offer cancelled; funds released; take refused | run1 | 0001 | 5 PASS |
-| s4 crash | seller then buyer killed with SIGKILL mid-trade | run3 | 0001 | 10 PASS |
-| s5a restore old data directory | seller's data directory restored from an older backup mid-trade | run7 | 0001-0009 | 6 PASS, 3 OBSERVED |
-| s5b guard anchor lost | anchor deleted; signing stops; operator recovery | run8 | 0001-0010 | 8 PASS |
-| s6 reorg | deposits unlocked, then a longer chain detaches them | run10 | 0001-0012 | 10 PASS, 1 OBSERVED |
-| s7a daemon unresponsive at submit | node A paused during the payout submit | run3 | 0001 | 4 PASS, 6 OBSERVED |
-| s7b payout unmined | payout left in the pool for 10 minutes | run7 | 0001-0009 | 4 PASS |
-| s7c submit timeout / temporary rejection | injected twice each | run7 | 0001-0009 | 3 PASS + 1 OBSERVED each |
-| s8a sustained fee pressure | loaded blocks before and during a trade | run8 | 0001-0010 | 4 PASS, 1 FAIL (load below 80%), 1 OBSERVED |
-| s8b fee cap refusal | payout fee above the cap refused, then trade completes | run8 | 0001-0010 | 4 PASS |
-| s9 mainnet refused | daemon refuses XMR_MAINNET, XMR_STAGENET, XMR_LOCAL | run1 | 0001 | 3 PASS |
-| s10a threshold above 10 | trade needing more than 10 confirmations waits for them | run8 | 0001-0010 | 3 PASS |
-| s10b offer above the cap | offer needing more than the cap is refused | run7 | 0001-0009 | 3 PASS |
-
-**Scenarios whose latest run is on an older build.** Only s6 ran on the
-final build (0001-0012). s2 SELLER, s3, s4, s7a and s9 last ran on the first
-build (patch 0001 only); the others on the 0009 or 0010 build. Patches 0011
-and 0012 add a read-only daemon check that runs on each poll, each new block
-and before each confirm; it changes behaviour only when a deposit's block has
-left the main chain, which no other scenario causes, but the other scenarios
-were not rerun on it. s3 and s9 do not reach the guard's sign path; s2
-SELLER, s4 and s7a do, so their PASS rows describe the 0001 build. All
-scenarios should be rerun on the final build before deployment (listed under
-limitations).
+| Scenario | What it does | Final run (0001-0013) | Earlier failures kept |
+| --- | --- | --- | --- |
+| s1 success | buyer, seller, arbitrator; normal trade to payout | run12: 9 PASS, 3 OBSERVED | run11 (0012): balance check counted a top-up that unlocked mid-run (harness) |
+| s2 dispute BUYER | buyer wins a dispute after a normal payout was proposed | run12: 8 PASS | run1: test counted records, not allocations |
+| s2 dispute SELLER | seller wins a dispute | run12: 8 PASS | none |
+| s3 cancel | offer cancelled; funds released; take refused | run12: 5 PASS | run11 (0012): aborted, leftover offers kept funds reserved (test bug, fixed) |
+| s4 crash | seller then buyer killed with SIGKILL mid-trade | run12: 10 PASS | none |
+| s5a restore old data directory | seller's data directory restored from an older backup mid-trade | run12: 6 PASS, 3 OBSERVED (trade stalls safely; settled by dispute) | run4: detection read too early |
+| s5b guard anchor lost | anchor deleted; signing stops; operator recovery | run12: 8 PASS | runs 2, 4, 5, 6 (patches 0007-0009) |
+| s6 reorg | deposits unlocked, then a longer chain detaches them | run12: 10 PASS, 1 OBSERVED | runs 4, 7, 8, 9 (patches 0011-0012) |
+| s7a daemon unresponsive at submit | node A paused during the payout submit | run12: 4 PASS, 3 OBSERVED | none |
+| s7b payout unmined | payout left in the pool for 10 minutes | run12: 4 PASS | run3: concurrent tests mined it |
+| s7c submit timeout / temporary rejection | injected twice each | run12: 3 PASS + 1 OBSERVED each | none |
+| s8a sustained fee pressure | loaded blocks before and during a trade | run12: 4 PASS, **1 FAIL** (7 of 13 blocks loaded), 1 OBSERVED | runs 7, 8: same check; fee estimate never rose in any run |
+| s8b fee cap refusal | payout fee above the cap refused, then trade completes | run12: 4 PASS | run7 (patch 0010) |
+| s9 mainnet refused | daemon refuses XMR_MAINNET, XMR_STAGENET, XMR_LOCAL | run12: 3 PASS | none |
+| s10a threshold above 10 | trade needing more than 10 confirmations waits for them | run12: 3 PASS | none |
+| s10b offer above the cap | offer needing more than the cap is refused | run12: 3 PASS | none |
+| s10c threshold above 30 | trade needing 37 confirmations is not unlocked by Haveno's 30-block finalization | run12b: 3 PASS | control on 0012: **unlocked at 31 of 37** (the defect patch 0013 fixes); run12: aborted, seller funds not yet unlocked (harness) |
 
 Guard unit checks (`tests/phase4/guard_checks.sh`, run against the jar):
-33/33 on the final build (`evidence/review-fixes/haveno-guard-checks-run6-final0012.txt`).
+33/33 on the final build (`evidence/review-fixes/haveno-guard-checks-run7-final0013.txt`).
 Earlier runs are kept beside it.
 
 ## Defects found by the scenarios, and the failed rows kept
@@ -75,6 +66,9 @@ that showed it are still in the results file.
 | s6 run7 (289) | scenario aborted | my manual diagnostic reopened the miner wallet mid-run (harness interference) | not a Haveno defect |
 | s8b run7 | trade stalled after the fee-cap refusal (seen in the log; stuck trade settled afterwards) | same payout-less message after any guard refusal | patch 0010 |
 
+| s10c control on 0012 | deposits treated as unlocked before the requirement | Haveno's 30-block finalization ran before the per-trade requirement when it is above 30 (found by the automated review of PR #2) | patch 0013; s10c run12b passes |
+| s3 run11, s1 run11, s10c run12 | aborted or balance check off | leftover offers, a top-up unlocking mid-run, unfunded seller (harness) | test fixed or rerun; rows kept |
+
 Rows marked "row added afterwards" were written after a script aborted on a
 timeout; each says so and names the log it was taken from.
 
@@ -92,6 +86,7 @@ counts the detached blocks.
 | run8 | 0001-0010 | 25 (ancestor 14866, old tip 14891, new tip 14898) | neither party within 15 min | accepted (the seller's confirm then failed in the wallet: "not enough unlocked money") | passed without a suspension (test bug) | 3 FAIL kept |
 | run9 | 0001-0011 | 21 | buyer in 2 s; seller never (idling, polled every 28 min) | refused | FAIL (seller never suspended) | 2 FAIL kept |
 | run10 | 0001-0012 | 29 (ancestor 15747, old tip 15776, new tip 15783) | both within 5 s | refused | after re-confirming to 10 in the new chain | all PASS |
+| run12 | 0001-0013 | 38 (ancestor 18708, old tip 18746, new tip 18754) | both | refused | after re-confirmation | all PASS |
 
 Haveno's trade phase stays "deposits unlocked" through a reorg (phases never
 move backwards). Settlement is blocked by the guard instead. Details and
@@ -150,9 +145,9 @@ because a row says PASS.
 | # | Requirement | Status |
 | --- | --- | --- |
 | 1 | Restored wallet and guard must not allow a conflicting payout; stop signing when state is unknown | Restored data directory: detected, wallet stale, no conflicting payout (s5a). Lost or corrupt guard: signing stops until operator recovery with the escrow proven unspent (s5b, guard checks). **Not protected:** restoring the wallet and every guard copy to a backup taken before a signed payout is broadcast, and wallet copies on another host (OBSERVED, REVIEW-FIXES section 3). |
-| 2 | Permanent rejection vs uncertain or temporary; a timeout never releases funds or authorises another payout | Classification in the guard (12 guard checks), submit timeout and temporary rejection injected in a live trade (s7c), daemon paused at submit (s7a, 0001 build only), payout left unmined (s7b). |
-| 3 | Confirmation formula documented; 58 is a configured threshold; reorgs detected and settlements suspended | Formula and assumptions in `docs/CONFIRMATIONS.md`. Threshold above 10 (s10a), cap (s10b). Reorg detection in Haveno failed twice (s6 runs 4 and 8) and was fixed by patch 0011; the run10 rerun on the 0012 build passed: both parties suspended within 5 seconds of a 29-block reorg and resumed only after re-confirmation. Reorgs deeper than 100 blocks stop the wallets entirely (see below). |
-| 4 | Buyer, seller, arbitrator workflows: success, disputes, cancellation, crashes, backup recovery, delayed transactions | All present (s1-s7, s10). Some last ran on older builds (see above). Crash test kills the process mid-trade; it does not show a kill during a specific disk write (the guard's own writes are instrumented in the guard checks). |
+| 2 | Permanent rejection vs uncertain or temporary; a timeout never releases funds or authorises another payout | Classification in the guard (12 guard checks), submit timeout and temporary rejection injected in a live trade (s7c), daemon paused at submit (s7a), payout left unmined (s7b); all rerun on the final build. |
+| 3 | Confirmation formula documented; 58 is a configured threshold; reorgs detected and settlements suspended | Formula and assumptions in `docs/CONFIRMATIONS.md`. Threshold above 10 (s10a), above Haveno's 30-block finalization (s10c; the control run on the 0012 build unlocked at 31 of 37, fixed by patch 0013), cap (s10b). Reorg detection in Haveno failed in s6 runs 4, 8 and 9 and was fixed by patches 0011-0012; runs 10 and 12 passed: both parties suspended within seconds of a 29- and a 38-block reorg and resumed only after re-confirmation. Reorgs deeper than 100 blocks stop the wallets entirely (see below). |
+| 4 | Buyer, seller, arbitrator workflows: success, disputes, cancellation, crashes, backup recovery, delayed transactions | All present (s1-s7, s10), all rerun on the final build (run 12). Crash test kills the process mid-trade; it does not show a kill during a specific disk write (the guard's own writes are instrumented in the guard checks). |
 | 5 | Sustained fee increases; fee changes cannot change agreed recipient amounts | Fee cap refusal and recovery (s8b). Recipient amounts equal agreed terms minus each party's share of the fee in every completed trade (`payout_check`). Under load (s8a) amounts stayed exact, but the daemon's fee estimate never rose, so **a chain-driven sustained fee increase was not produced or tested**. |
 | 6 | Earlier failures preserved; diff, commits, build instructions, scripts, raw results and limitations exported | This file, `docs/REVIEW-FIXES.md`, the raw JSONL files, and the review bundle. |
 
@@ -160,7 +155,6 @@ because a row says PASS.
 
 - **Mainnet suitability is not established.** The confirmation multiple, minimum and
   cap have not been checked against VEY's mainnet hash rate or rental prices.
-- **Older builds.** Only s6 ran on the final 0012 build; s2 SELLER, s3, s4, s7a and s9 last ran before patches 0003-0012. A full rerun on the final build is needed before deployment.
 - **Full local rollback** (wallet plus every guard copy) before a signed payout is
   broadcast, and wallet copies on another host, are not detectable locally.
 - **Direct wallet-rpc access** on the host bypasses the guard; production needs
