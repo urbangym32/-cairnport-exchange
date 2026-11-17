@@ -61,8 +61,10 @@ evidence (`evidence/phase3d-*.{log,jsonl}`) are unchanged.
 to follow a reorganisation deeper than its `max-reorg-depth` (default 100,
 `ORPHANED_BLOCKS_MAX_COUNT`): refresh throws "reorg exceeds maximum allowed
 depth" and the wallet stops syncing. This is fail-closed (a stuck wallet
-cannot see new funds or build a payout from the new chain), but it needs an
-operator. Runs:
+cannot see new funds or build a payout from the new chain), but it needed an
+operator. Haveno patches 0018-0021 now rescan and reopen a refusing wallet
+automatically (s14 on 0021: 302 blocks detached, all three nodes recovered
+by themselves, trade paid out with no dispute; see PHASE4-RESULTS). Runs:
 
 - `r4`: 302 blocks detached (PASS); the next refresh threw and the case
   aborted (FAIL kept). Every wallet open during the reorg was stuck, including

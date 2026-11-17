@@ -93,8 +93,10 @@ class Traffic(threading.Thread):
                 self.last_error = str(e)[:160]
                 time.sleep(2)
             due = time.time() - last >= self.block_secs
-            if self.min_backlog:  # run final0019b: mine only once the pool holds several full blocks of demand
-                due = due and vey.pool_size(vey.NODE) >= self.min_backlog
+            if self.min_backlog:  # mine only once several full blocks of demand were sent since the last block
+                # (final0019b used the pool size and never mined: get_transaction_pool did not list the stem-phase
+                # transactions, so the count stayed low; FAIL kept). Counting our own sends does not depend on that.
+                due = due and self.sent_since >= self.min_backlog
             if self.mine and due:
                 vey.mine_blocks(1, me)
                 top = vey.daemon("get_last_block_header")["block_header"]

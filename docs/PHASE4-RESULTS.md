@@ -184,18 +184,19 @@ uid (176 PASS). Residual: root or the Haveno uid can read the login from memory.
 
 **Fee rise** and **apt pinning**: see S8c above and `evidence/remaining/pinning/RESULT.md`.
 
-## Final gaps closed (Haveno 0016-0019, haveno-monero 0003)
+## Final gaps closed (Haveno 0016-0021, haveno-monero 0003)
 
-Build: Haveno 0001-0019 (daemon jar `1ac44446...`), wallet-rpc `6a5c5eee...`
-(haveno-monero 0003; veylorahd and wallet-cli unchanged). Run ids end in `-final0019`.
+Builds: Haveno 0001-0019 (daemon jar `1ac44446...`), then 0001-0021 (`682c2c1f...`) for the deep-reorg
+fix; wallet-rpc `6a5c5eee...` (haveno-monero 0003; veylorahd and wallet-cli unchanged). Run ids end
+in `-final0019*` or `-final0021`.
 
 | Gap | Change | Result |
 | --- | --- | --- |
 | Trade stalled after a whole data-directory restore (s5a run12, s12 run3) | 0016: the buyer re-sends its signed PaymentSentMessage every few minutes (default 10, testnet 2) until the payout is published; a seller that has it ACKs again | s12 (data directory and anchor restored, witness on): 10 PASS, recovery then **payout without a dispute**, exactly one payout. s5a (data directory restored): 9 PASS, 1 OBSERVED, **payout without a dispute** |
 | Witness credential shared by all nodes | Witness `--node-tokens` (stores only SHA-256 hashes); 0017: each node reads `witness-%n`; witness container described as run by a party other than the traders | s13: 8 PASS. No or wrong credential 401; bob's and the arbitrator's credentials get 403 on alice's records; stale write 409 |
 | wallet-rpc login readable from memory by root or the Haveno uid | haveno-monero 0003: wallet-rpc calls `prctl(PR_SET_DUMPABLE, 0)`; Haveno container runs with `cap_drop: ALL` and `no-new-privileges` | s11: for every wallet-rpc, another process of the same uid and root in the container are refused (`/proc/<pid>/mem`); container root has empty effective and bounding capability sets. setup's binary check first FAILED because `/proc/<pid>/exe` is unreadable for a non-dumpable process (row kept); the check now uses the hash plus the file's change time before process start (`p4-binaries-final0019`, PASS) |
-| Reorgs deeper than 100 blocks needed an operator rescan | 0018: a wallet that refuses the reorg is rescanned from the daemon, reopened and (trade wallets) re-imports multisig info, at most once per 10 minutes; settlement stays suspended by the daemon-only deposit check | S14_RESULT |
-| s8a: 80% of blocks loaded | The generator first splits the miner's funds into ~900 spendable outputs and logs sends and errors per block | S8A_RESULT |
+| Reorgs deeper than 100 blocks needed an operator rescan | 0018: a wallet that refuses the reorg is rescanned from the daemon, reopened and (trade wallets) re-imports multisig info, at most once per 10 minutes; settlement stays suspended by the daemon-only deposit check. 0020-0021: Haveno syncs RPC wallets in the background, so the refusal only reached it as "Sync timeout called"; after a sync timeout Haveno now runs one direct refresh to read the wallet's own error, before any force close | s14 final0019 (run id rejected), final0019b (seller funds reserved by leftover offers), final0019c and final0019d: FAIL kept. The 300-block reorg ran and the trade completed, but Haveno never saw the refusal (wallet-rpc logged it; 0018 did not fire), so its main wallets stayed stuck. On 0021 the stuck wallets of all three nodes detected the refusal and rescanned and reopened themselves with no operator step (22:01-22:11Z, `p4-deepreorg-autorescan-final0021`, PASS). Full trade on 0021 (`p4-s14-final0021`): deposits unlocked, 302 blocks detached, all three nodes rescanned and reopened their main wallets again by themselves (23:36Z), and the trade paid out the agreed amounts minus each fee share with **no dispute** (PASS). Failures kept from that run: the in-run refusal check read the wrong log (FAIL; re-read from monero-wallet-rpc.log: PASS, and s14 now reads that log), and the seller's first ConfirmPaymentReceived hit the 600 s gRPC deadline right after the rescans (FAIL); one retry by hand published the payout (`p4-s14-final0021-retry`, PASS). This run did not check separately whether the trade wallets refused and were rescanned, so the trade-wallet rescan path is not shown live |
+| s8a: 80% of blocks loaded | The generator first splits the miner's funds into ~900 spendable outputs and logs sends and errors per block | Load check now **PASS**, completion still **FAIL** (p4-s8_fees-a-final0021): mining only after 450 own sends kept 50/50 blocks (24008-24057) full at 87 txs each. The trade's deposits were not unlocked after 3600 s; every block was full of priority-4 traffic and Haveno publishes deposits at its default priority, so they were most likely outbid for the whole hour. No funds at risk (the trade waits). Earlier final0019/0019b/0019c FAILs are kept. Next step: let Haveno raise deposit priority under backlog, then rerun |
 
 What still cannot be fixed here: the Haveno daemon holds every login (and
 the wallet passwords) in its own memory, and its uid can read the wallet
@@ -220,8 +221,9 @@ fix in `docs/REVIEW-FIXES.md`.
 
 The deep reorgs on node A also stopped the Haveno nodes' main wallets (rows
 `p4-deepreorg-aftermath`); they were recovered by moving the wallet caches
-aside and restarting. Reorgs deeper than 100 blocks are therefore
-fail-closed but need an operator; see REVIEW-FIXES section 1.
+aside and restarting. Reorgs deeper than 100 blocks were therefore
+fail-closed but needed an operator (REVIEW-FIXES section 1). Since 0018-0021
+Haveno rescans and reopens the wallets itself (s14 on 0021, above).
 
 ## Requirements: status
 

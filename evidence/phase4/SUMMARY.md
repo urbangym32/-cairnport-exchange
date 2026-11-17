@@ -125,6 +125,24 @@
 | p4-settle-stuck-witness | s12-run1-stuck-after-restore | 4 | 0 | 1 |
 | p4-s12-witness-run3 | s12-witness-full-rollback | 8 | 1 | 0 |
 | p4-settle-stuck-witness-s12run3 | s12-run3-stuck-after-restore | 4 | 0 | 1 |
+| p4-setup15-final0019 | setup | 5 | 0 | 0 |
+| p4-setup15-final0019 | binaries | 0 | 1 | 0 |
+| p4-s11-final0019 | s11-walletrpc-access | 56 | 0 | 2 |
+| p4-s13-final0019 | s13-witness-per-node-auth | 8 | 0 | 0 |
+| p4-s12-witness-final0019 | s12-witness-full-rollback | 10 | 0 | 0 |
+| p4-binaries-final0019 | binaries | 1 | 0 | 0 |
+| p4-s5_backup-a-final0019 | s5a-restore-old-datadir | 9 | 0 | 1 |
+| p4-s8_fees-a-final0019 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
+| p4-s14-final0019 | s14-deep-reorg-auto-rescan | 1 | 2 | 0 |
+| p4-s8_fees-a-final0019b | s8a-sustained-fee-pressure | 0 | 1 | 1 |
+| p4-s14-final0019b | infra | 0 | 0 | 5 |
+| p4-s14-final0019c | s14-deep-reorg-auto-rescan | 5 | 2 | 2 |
+| p4-s8_fees-a-final0019c | s8a-sustained-fee-pressure | 0 | 1 | 2 |
+| p4-s14-final0019d | s14-deep-reorg-auto-rescan | 5 | 2 | 2 |
+| p4-deepreorg-autorescan-final0021 | s14-deep-reorg-auto-rescan | 2 | 0 | 0 |
+| p4-s8_fees-a-final0021 | s8a-sustained-fee-pressure | 1 | 1 | 1 |
+| p4-s14-final0021 | s14-deep-reorg-auto-rescan | 5 | 2 | 2 |
+| p4-s14-final0021-retry | s14-deep-reorg-auto-rescan | 2 | 0 | 0 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -251,6 +269,38 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 797 | p4-settle-stuck-witness | OBSERVED | stuck trade w9znjrr7-b22 before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.53, "buyer_payout": 0.0, "seller_payout": 0.0} |
 | 810 | p4-s12-witness-run3 | FAIL | payout after recovery | "timed out waiting for payout after recovery; last=False" |
 | 811 | p4-settle-stuck-witness-s12run3 | OBSERVED | stuck trade S3kTukoq-24b before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.57, "buyer_payout": 7.5507936, "seller_payout": 0.9807984} |
+| 818 | p4-setup15-final0019 | FAIL | every running monero-wallet-rpc is the patched build | [{"pid": "264", "exe": "/home/vey/haveno/alice/monero-wallet-rpc", "sha256": "6a5c5eeeb2cb09db81d1d36f660068dc82dd19c9ef98b7af2728bdf22727563a", "inode_matches_running": false}, {"pid": "307", "exe": "/home/vey/haveno/bob/monero-wallet-rpc", "sha256": "6a5c5eeeb2cb09db81d1d36f660068dc82dd19c9ef98b7a |
+| 878 | p4-s11-final0019 | OBSERVED | listening sockets in the Haveno container not bound to loopback (Haveno P2P/API only) | ["0.0.0.0:6666", "127.0.0.11:33545", "0.0.0.0:4444", "0.0.0.0:5555", "0.0.0.0:10000", "0.0.0.0:9998", "0.0.0.0:9999", "0.0.0.0:2002"] |
+| 879 | p4-s11-final0019 | OBSERVED | residual risk: the Haveno daemon holds each login in its own JVM memory, and its uid can read the wallet files; host root is unrestricted | null |
+| 908 | p4-s5_backup-a-final0019 | OBSERVED | seller guard after restore | {"seq": 16, "nonceFresh": false, "nonceReason": "used to create a payout", "recoveryRequired": false, "recoveryReason": null, "events": ["2026-11-17T17:00:15.554652582Z initialised", "2026-11-17T17:00:26.523610585Z required deposit confirmations 10 = max(10, ceil(2 x 8093931200000 / 33797561159436)) |
+| 909 | p4-s8_fees-a-final0019 | OBSERVED | traffic running before trade | {"sent": 587, "blocks": [{"h": 21253, "weight": 597461, "txs": 87, "pool_bytes": 130412, "fee_est": [1200000, 4600000, 19000000, 230000000], "sent": 280, "errors": 0, "last_error": null}, {"h": 21255, "weight": 597487, "txs": 87, "pool_bytes": 796252, "fee_est": [1200000, 4600000, 19000000, 23000000 |
+| 913 | p4-s8_fees-a-final0019 | FAIL | blocks stayed loaded through the trade | {"blocks": 15, "loaded_blocks": 10, "sent": 4025, "errors": 0, "per_block": [[21253, 87, 280, 0, null], [21255, 87, 271, 0, null], [21258, 87, 266, 0, null], [21262, 87, 264, 0, null], [21264, 87, 265, 0, null], [21268, 87, 264, 0, null], [21271, 87, 264, 0, null], [21274, 87, 261, 0, null], [21278, |
+| 916 | p4-s14-final0019 | FAIL | 300-block reorganisation run (review_fixes deepreorg) | ["RUN_ID must match [A-Za-z0-9_]{1,32}"] |
+| 917 | p4-s14-final0019 | FAIL | run aborted after the reorg step failed to start | "review_fixes.py refused the derived RUN_ID (hyphens); no reorg happened" |
+| 918 | p4-s8_fees-a-final0019b | OBSERVED | traffic running before trade | {"sent": 392, "blocks": []} |
+| 919 | p4-s14-final0019b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 920 | p4-s8_fees-a-final0019b | FAIL | run aborted: deposits never unlocked because the generator never mined | "traffic sent 392 txs in 330 s, but the pool-size trigger (>= 450 listed pool txs) never fired; get_transaction_pool listed far fewer than were sent" |
+| 921 | p4-s14-final0019b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 922 | p4-s14-final0019b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 923 | p4-s14-final0019b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 924 | p4-s14-final0019b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 927 | p4-s14-final0019c | FAIL | every Haveno node rescanned and reopened its wallets without an operator | {"alice": "0", "bob": "0", "arbitrator": "0"} |
+| 928 | p4-s14-final0019c | FAIL | wallets had refused the reorg (so the rescan was needed) | {"alice": "0", "bob": "0", "arbitrator": "0"} |
+| 932 | p4-s14-final0019c | OBSERVED | alice guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 933 | p4-s14-final0019c | OBSERVED | bob guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 934 | p4-s8_fees-a-final0019c | OBSERVED | traffic running before trade | {"sent": 0, "blocks": []} |
+| 935 | p4-s8_fees-a-final0019c | FAIL | run aborted: the generator sent nothing, so no blocks were mined and deposits never unlocked | {"sent": 0} |
+| 938 | p4-s14-final0019d | FAIL | every Haveno node rescanned and reopened its wallets without an operator | {"alice": "0", "bob": "0", "arbitrator": "0"} |
+| 939 | p4-s14-final0019d | FAIL | wallets had refused the reorg (so the rescan was needed) | {"alice": "0", "bob": "0", "arbitrator": "0"} |
+| 943 | p4-s14-final0019d | OBSERVED | alice guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 944 | p4-s14-final0019d | OBSERVED | bob guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 945 | p4-s8_fees-a-final0019c | OBSERVED | cause of the abort | "every generator transfer failed: 'Daemon response did not include the requested real output' (the miner wallet still held outputs from the chain detached by the preceding s14 300-block reorg)" |
+| 948 | p4-s8_fees-a-final0021 | OBSERVED | traffic running before trade | {"sent": 594, "blocks": [{"h": 24011, "weight": 597673, "txs": 87, "pool_bytes": 700422, "fee_est": [1200000, 4500000, 18000000, 230000000], "sent": 450, "errors": 0, "last_error": null}]} |
+| 950 | p4-s8_fees-a-final0021 | FAIL | trade completes under sustained load | "deposits not unlocked after 3600 s (TimeoutError 23:18:39Z)" |
+| 954 | p4-s14-final0021 | FAIL | wallets had refused the reorg (so the rescan was needed) | {"alice": "0", "bob": "0", "arbitrator": "0"} |
+| 956 | p4-s14-final0021 | FAIL | trade completes after the deep reorg | "<_InactiveRpcError of RPC that terminated with:\n\tstatus = StatusCode.DEADLINE_EXCEEDED\n\tdetails = \"Deadline Exceeded\"\n\tdebug_error_string = \"DEADLINE_EXCEEDED:Deadline Exceeded\"\n>" |
+| 957 | p4-s14-final0021 | OBSERVED | alice guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 958 | p4-s14-final0021 | OBSERVED | bob guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
 
 ### evidence/review-fixes/results.jsonl
 
@@ -274,6 +324,9 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | r5 | fix1-deep-reorg-300-detached | 4 | 1 | 0 |
 | r5 | deepreorg | 0 | 1 | 0 |
 | r6 | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
+| s14p4s14final0019c | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
+| s14p4s14final0019d | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
+| s14p4s14final0021 | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 

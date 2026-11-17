@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vey  # noqa: E402
@@ -302,6 +303,11 @@ def case_deepreorg(depth=300, lead=10):
         old_tip = hash_at(old_tip_h)
         a_chain = {h: hash_at(h) for h in range(anc_h + 1, old_tip_h + 1)}
         state_before = watch.poll()[0]
+        # s14 (Haveno): give clients of node A time to sync the old chain first, so that they too must undo
+        # more than 100 blocks (s14 final0019c: Haveno's wallets lagged and never hit the limit)
+        hold = int(os.environ.get("DEEPREORG_HOLD_SECS", "0"))
+        if hold:
+            time.sleep(hold)
         hb = mine_on(vey.NODE_B, (old_tip_h - anc_h) + lead, miner())
     finally:
         partition(False)
