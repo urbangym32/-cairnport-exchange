@@ -79,6 +79,8 @@ def setup_group(name):
     status = {p: vey.w(p, "is_multisig") for p in P}
     same = len(set(addresses.values())) == 1
     ok = same and all(s["threshold"] == 2 and s["total"] == 3 and s["ready"] for s in status.values())
+    import escrow  # review fix 3: register the escrow with each participant's guard at creation
+    escrow.register(wallet, P)
     record(f"{name}: setup", "all rounds complete; same address for all 3; threshold 2 of 3",
            f"rounds={rounds} same_address={same} prefix={next(iter(addresses.values()))[:4]} "
            f"status={[(s['threshold'], s['total'], s['ready']) for s in status.values()]}", ok)
