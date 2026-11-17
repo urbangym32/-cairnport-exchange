@@ -11,6 +11,9 @@ helpers). Real veylorah-wallet-rpc / veylorahd on the isolated testnet; no mocks
               shows what the chain check still catches (payout already broadcast) and what it cannot
               (signed, never broadcast)
   copy        fix 3: a second copy of the escrow wallet under another name -> refused
+  deepreorg   fix 1: deep reorganisation that DETACHES at least 300 previously accepted blocks. Records
+              the common ancestor, old tip and new tip, counts detached blocks block by block, then
+              verifies deposit and trade-state recovery (watch paused, re-mined, final, payout)
   savecrash   fix 4: kill the process at each guard save stage; the file must load as the old or the
               new state, never empty or corrupt
 
@@ -267,6 +270,115 @@ def hash_at(h, url=vey.NODE):
     return vey.daemon("get_block_header_by_height", {"height": h}, url=url)["block_header"]["hash"]
 
 
+def case_deepreorg(depth=300, lead=10):
+    """Fix 1. PR 1's test made node B's chain 300 blocks LONGER, but node A had mined only a few blocks
+    after the fork, so only those few were detached. Here node A mines at least `depth` blocks after the
+    fork (the deposit among them) before node B overtakes it."""
+    from phase3b_fixes import partition, mine_on, tx_height
+    from phase3c_remaining import wait_converged
+    name = f"fix1-deep-reorg-{depth}-detached"
+    wallet, ms = t.setup_group(name)
+    reward = escrow.block_reward()
+    vey.use("seller", "main")
+    vey.w("seller", "refresh")
+    partition(True)
+    try:
+        anc_h = vey.height() - 1                      # top block both nodes share
+        anc = hash_at(anc_h)
+        anc_b = hash_at(anc_h, vey.NODE_B)
+        dep = vey.w("seller", "transfer", {"destinations": [{"address": ms, "amount": SMALL}], "priority": 0})["tx_hash"]
+        watch = escrow.DepositWatch(dep, SMALL, reward=reward)
+        for _ in range(60):
+            mine_on(vey.NODE, 1, miner())
+            if isinstance(tx_height(dep), int):
+                break
+        dep_h = tx_height(dep)
+        while watch.poll()[0] != "FINAL":
+            mine_on(vey.NODE, 1, miner())
+        need = anc_h + depth - vey.height() + 1
+        if need > 0:
+            mine_on(vey.NODE, need, miner())
+        old_tip_h = vey.height() - 1
+        old_tip = hash_at(old_tip_h)
+        a_chain = {h: hash_at(h) for h in range(anc_h + 1, old_tip_h + 1)}
+        state_before = watch.poll()[0]
+        hb = mine_on(vey.NODE_B, (old_tip_h - anc_h) + lead, miner())
+    finally:
+        partition(False)
+    conv = wait_converged(900)
+    new_tip_h = vey.height() - 1
+    new_tip = hash_at(new_tip_h)
+    detached = sum(1 for h, hh in a_chain.items() if h > new_tip_h or hash_at(h) != hh)
+    old_tip_hdr = vey.daemon("get_block_header_by_hash", {"hash": old_tip}).get("block_header", {})
+    anc_still = hash_at(anc_h) == anc
+    record(f"{name}: chain switch", f">= {depth} previously accepted blocks detached; ancestor kept; old tip orphaned",
+           {"common_ancestor": {"height": anc_h, "hash": anc, "same_on_b": anc == anc_b}, "old_tip": {"height": old_tip_h, "hash": old_tip},
+            "new_tip": {"height": new_tip_h, "hash": new_tip}, "deposit_height_on_a": dep_h, "blocks_a_mined_after_fork": len(a_chain),
+            "detached": detached, "old_tip_orphan_status": old_tip_hdr.get("orphan_status"), "ancestor_still_main": anc_still,
+            "converged": conv, "watch_before": state_before},
+           conv and anc_still and detached >= depth and old_tip_hdr.get("orphan_status") is True and state_before == "FINAL")
+    state_after, _ = watch.poll()
+    # wallet2 refuses to follow a reorg deeper than max-reorg-depth (default 100 blocks): refresh throws and the
+    # wallet stops syncing. Run r4 hit this and aborted (FAIL kept). Record the refusal, then do what an operator
+    # would: rescan the wallet from scratch (rescan_blockchain), which also makes the guard treat it as stale.
+    refusals = {}
+    for p, wname in [(p, wallet) for p in P] + [("seller", "main")]:
+        vey.use(p, wname)
+        try:
+            vey.w(p, "refresh")
+            refusals[f"{p}/{wname}"] = "followed"
+        except vey.RpcError as e:
+            if "reorg exceeds maximum allowed depth" not in str(e):
+                raise
+            refusals[f"{p}/{wname}"] = "refused"
+            vey.w(p, "rescan_blockchain", {"hard": True}, timeout=1800)
+            # r5: after a hard rescan a multisig wallet reports "multisig, but not yet finalized" until it is
+            # reopened (FAIL kept); reopen it from disk
+            vey.w(p, "store")
+            vey.w(p, "close_wallet")
+            vey._open.pop(p, None)
+            vey.use(p, wname)
+            if wname == wallet:
+                escrow.GUARD.set(p, wallet, False, "rescanned after a reorg deeper than max-reorg-depth")
+    # A wallet refuses only if it had synced more than 100 blocks past the fork; one that was closed during the
+    # partition (r5: the seller's escrow wallet) follows normally. r5 expected every wallet to refuse (test bug, kept).
+    heights = {k: vey.w(k.split("/")[0], "get_height")["height"] for k in refusals if k.endswith(wallet)}
+    record(f"{name}: wallets refuse a reorg deeper than 100 blocks until rescanned", "at least one wallet refuses; after rescan and reopen every escrow wallet is on the new chain",
+           {"refresh": refusals, "heights_after": heights, "chain_height": vey.height()},
+           "refused" in refusals.values() and all(h >= vey.height() - 1 for h in heights.values()))
+    views = {}
+    for p in P:
+        vey.use(p, wallet)
+        vey.w(p, "refresh")
+        b = vey.w(p, "get_balance")
+        views[p] = (b["balance"], b["unlocked_balance"])
+    record(f"{name}: deposit after the reorg", "watch PAUSED_REORG; no wallet shows the deposit unlocked",
+           {"watch": state_after, "reorgs": watch.reorgs, "deposit_now": tx_height(dep), "views": {k: [vey.vey(x) for x in v] for k, v in views.items()}},
+           state_after == "PAUSED_REORG" and all(v[1] == 0 for v in views.values()))
+    vey.settle(miner())
+    for _ in range(watch.required + 5):
+        st, conf = watch.poll()
+        if st == "FINAL":
+            break
+        mine_on(vey.NODE, 1, miner())
+    record(f"{name}: deposit re-mined on the new chain", "FINAL again; reorgs=1", {"state": st, "conf": conf, "reorgs": watch.reorgs, "height": tx_height(dep)},
+           st == "FINAL" and watch.reorgs == 1, tx=dep)
+    escrow.sync(wallet, BS)
+    h, _ = pay(wallet)
+    vey.settle(miner())
+    record(f"{name}: trade state recovers: payout after the reorg", "CONFIRMED", f"tx={h} state={escrow.payout_state(h[0])[0]}",
+           escrow.payout_state(h[0])[0] == escrow.CONFIRMED, tx=h)
+
+
+SAVE_SNIPPET = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+os.environ['ESCROW_GUARD_FILE'] = sys.argv[2]
+import escrow
+escrow.GUARD.set('seller', 'w', True, 'new state')
+"""
+
+
 def case_savecrash():
     """Fix 4: crash at each guard save stage (process killed with os._exit, like kill -9)."""
     name = "fix4-guard-save-crash"
@@ -292,7 +404,8 @@ def case_savecrash():
 
 
 CASES = {"switch": case_switch, "propose": case_propose, "guardgone": case_guardgone, "corrupt": case_corrupt,
-         "rollback": case_rollback, "copy": case_copy, "savecrash": case_savecrash}
+         "rollback": case_rollback, "copy": case_copy, "savecrash": case_savecrash,
+         "deepreorg": case_deepreorg}
 
 if __name__ == "__main__":
     t.main_addresses()

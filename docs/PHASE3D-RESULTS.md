@@ -10,6 +10,25 @@ Sources:
 - Logs: `evidence/phase3d-run{1,2}.log`.
 - Regression runs: `phase3b-run{6,7}.log` and `phase3c-run{5,6}.log`.
 
+> **Corrections after the independent review of PR 1 at `b880922` (17 Nov 2026).**
+> The rows below are kept exactly as first reported; two of them claimed more
+> than the evidence shows. See `docs/REVIEW-FIXES.md` for the corrected tests.
+>
+> 1. **"300-block reorg" (review item 1).** Node B's chain was 300 blocks
+>    *longer*, but node A had mined only about 20 blocks after the fork (the fork height was not recorded)
+>    (deposit at 10319, node A's top 10337, node B's top 10637). So only about
+>    20 previously accepted blocks were detached, not 300. The test proved
+>    recovery from a ~20-block reorg. The corrected test (`review_fixes.py
+>    deepreorg`) records the common ancestor, old tip and new tip and asserts at
+>    least 300 detached blocks.
+> 2. **"Kill during `store`" (review item 4).** A `docker kill` that interrupted
+>    an in-flight `store` RPC call does not show that the wallet file was being
+>    written at that instant. The evidence supports this narrower claim:
+>    *the wallet recovered after 8 kills that interrupted `store` RPC calls.*
+>    Whether any kill landed inside the file write is unknown. The guard file's
+>    own save stages are now instrumented and crash-tested (`review_fixes.py
+>    savecrash`, `tests/phase4/guard_checks.sh`); wallet2's own write is not.
+
 ## Results (final run of each case)
 
 | Area | Case | Expected | Actual | Result |
@@ -22,10 +41,10 @@ Sources:
 | | A after node-b's longer chain wins | `FAILED_CONFLICT` while still in the pool | `FAILED_CONFLICT`, in_pool=true; B `CONFIRMED` | PASS |
 | | A after it leaves the pool | still `FAILED_CONFLICT` | as expected (key images saved at broadcast) | PASS |
 | Confirmation policy (R9) | required confirmations at reward 34.5 VEY | scales with size, capped | 1–100 VEY: 10; 1,000 VEY: 58; 10,000 VEY: 580 | PASS |
-| 300-block reorg | deposit FINAL under the policy, then a 300-block-longer chain | nodes converge; watch `PAUSED_REORG`; nothing unlocked | as expected (node-b mined 300 blocks in 82 s) | PASS |
+| 300-block reorg *(corrected: ~20 blocks detached, see above)* | deposit FINAL under the policy, then a 300-block-longer chain | nodes converge; watch `PAUSED_REORG`; nothing unlocked | as expected (node-b mined 300 blocks in 82 s) | PASS |
 | | deposit re-mined | `FINAL` again, reorgs=1 | as expected | PASS |
 | | payout afterwards | confirmed | confirmed | PASS |
-| Kill during `store` | 8 kills while `store` runs in a tight loop (~9 ms each) | wallet opens, multisig state intact | 8/8 kills hit an in-flight `store`; 8/8 wallets intact; no leftover `.new` files | PASS |
+| Kill during `store` *(corrected: recovery after interrupted `store` RPC calls, see above)* | 8 kills while `store` runs in a tight loop (~9 ms each) | wallet opens, multisig state intact | 8/8 kills hit an in-flight `store`; 8/8 wallets intact; no leftover `.new` files | PASS |
 | | payout after 8 kills | confirmed | confirmed | PASS |
 | Congestion | 103 priority-4 txs fill the pool | ≥ 700 kB in pool | 706,287 bytes | PASS |
 | | strict payout check | accepted | accepted: the wallet raised its own fee 3.8× (tier 2) | PASS |
