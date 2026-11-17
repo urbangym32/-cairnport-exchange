@@ -82,3 +82,48 @@ only as length and hash.
 The first run failed the decoy-pool floor at height 95 (380 outputs). After 150
 more blocks it passed at height 248 (1,145 outputs). See
 `evidence/phase2-fund-run1.log` and `evidence/phase2-fund-run2.log`.
+
+## Phase 4: Haveno on the isolated testnet
+
+Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0012`;
+VEY core `veylorah-wallet@732625c` with Haveno's wallet patches `haveno-dex/monero` `fb75bdf` and
+`6d241ad` (`f12edee` is a consensus change and is not applied); monero-java `0.8.65-vey1`
+(`patches/` and `scripts/build-jitpack-deps.sh`). Expected hashes: `build/*SHA256SUMS`.
+
+Build, in order:
+
+    DOCKERFILE=docker/Dockerfile.veylorah-haveno IMAGE_TAG=cairnport/veylorah-core:haveno-patched-732625c \
+      BUILD_LOG=evidence/phase4/docker-build-patched.log scripts/build-image.sh
+    scripts/build-wallet-bins.sh                 # monerod + monero-wallet-rpc archive for Haveno
+    git clone https://github.com/haveno-dex/haveno && cd haveno && git checkout 6af6f0bd
+    git am <repo>/patches/haveno/*.patch
+    <repo>/scripts/build-jitpack-deps.sh         # jitpack deps from source (Tor artifacts are placeholders)
+    ./gradlew --no-daemon :daemon:shadowJar :seednode:shadowJar   # copy the jars to <repo>/build/haveno/
+    docker build -f docker/Dockerfile.haveno -t cairnport/haveno-phase4:v1.13.0-6af6f0bd .
+    scripts/compare-clean-builds.sh              # optional: two --no-cache core builds compared
+    tests/build/check-build-failure.sh           # optional: a failing build script must fail the image
+
+Run (isolated network only; mainnet and stagenet are refused by the daemon, see s9):
+
+    VEY_IMAGE=cairnport/veylorah-core:haveno-patched-732625c \
+      docker compose -f docker/compose.testnet.yml --profile haveno up -d
+    HAVENO=<patched haveno checkout> tests/phase4/gen-stubs.sh
+    cd tests/phase4 && RUN_ID=<id> python3 setup.py
+    RUN_ID=<id> python3 s1_success.py            # likewise s2_dispute.py BUYER|SELLER, s3_cancel.py,
+                                                 # s4_crash.py, s5_backup.py a|b, s6_reorg.py,
+                                                 # s7_delayed.py a|b|c|ct, s8_fees.py a|b,
+                                                 # s9_mainnet_refused.py, s10_confirmations.py a|b
+    JAR=build/haveno/daemon.jar tests/phase4/guard_checks.sh
+    WALLET_PASSWORD=$(cat .secrets/wallet-password) RUN_ID=<id> python3 -I tests/review_fixes.py [case ...]
+    python3 -I tests/summarise_results.py evidence/phase4/results.jsonl evidence/review-fixes/results.jsonl
+
+Run scenarios one at a time. Anything that mines blocks or partitions the nodes
+(other scenarios, `review_fixes.py`) changes what a running scenario sees.
+
+After a reorganisation deeper than 100 blocks (for example `review_fixes.py
+deepreorg`), every wallet that had synced past the fork stops with "reorg
+exceeds maximum allowed depth". Rescan the harness wallets
+(`rescan_blockchain`, then close and reopen), and for Haveno stop the nodes,
+move each `vey_testnet/wallet/haveno_XMR` cache file aside (keep the `.keys`
+file) and start them again. `run-scripts/chain12.sh` in the review bundle
+shows the exact sequence used.

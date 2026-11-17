@@ -28,3 +28,19 @@ Areas the reviewer found clean: secrets in committed files and evidence (no
 keys, seeds or passwords), exception text, build secret handling, base image
 pinning, non-root runtime, network isolation apart from M5/L2, and volume
 cleanup.
+
+## Independent review of PR 1 (commit b880922), Phase 4
+
+Six findings from Dave's independent review. Each was fixed in its own commit
+with a regression test. Details, raw-result pointers and what each test does
+not show are in `docs/REVIEW-FIXES.md`. "Status" reflects what was tested, not
+only whether a test row says PASS.
+
+| # | Finding | Fix | Verified by | Status |
+| --- | --- | --- | --- | --- |
+| R1 | Reorg test did not prove 300 accepted blocks were detached | Records common ancestor, old tip, new tip; asserts ≥ 300 detached; checks deposit and guard recovery. Phase 3d report corrected, evidence kept. In Haveno: the scenario found that the reorg watch did not run while the trade wallet was idle; patches 0011 and 0012 add a daemon-only check on every poll, every block and before each confirm | `review_fixes.py deepreorg` (r4-r6); Haveno `s6_reorg` (runs 4, 8, 9 FAIL kept; run 10 PASS); `guard_checks.sh reorg` | Fixed for the tested depths (300 blocks in the wallet layer, 29 in Haveno). **Wallets stop syncing at reorgs deeper than 100 blocks (wallet2 max-reorg-depth) and need an operator rescan.** A reorg after payment-sent, or racing a payout broadcast, not tested |
+| R2 | Freshness checked before `verify_payout`, which can reopen the wallet | Open, validate, then freshness immediately before signing, under one lock (Python and Haveno) | `review_fixes.py switch` (r3, PR 1 control reproduces the defect); `guard_checks.sh reopen` | Fixed. Haveno path tested on the guard class, not in a live switch |
+| R3 | Missing guard became an empty history | Escrow index / anchor + mirror; missing or unreadable → recovery required | `guardgone`, `corrupt`, `copy`, `rollback`; `guard_checks.sh` 4 cases; Haveno `s5_backup` | Fixed for missing, corrupt and partial rollback. **Full rollback of wallet and all guard copies before broadcast, and copies on another host, are not detectable locally (OBSERVED)** |
+| R4 | Crash claim based on RPC exceptions | Halt injected at each guard save stage (3 Python, 6 Haveno) | `savecrash`; `guard_checks.sh` 6 stages | Fixed for the guard writes. wallet2's own file write not instrumented. Earlier claim reworded, evidence kept |
+| R5 | `tee` hid build failures; packages unpinned; reproducibility unproven | `pipefail`; failing-build check; package list recorded; two clean builds compared | `check-build-failure.sh`; `compare-clean-builds.sh` | Failure propagation fixed. Two same-day builds identical. **apt inputs still unpinned** |
+| R6 | Safeguards were Python helpers only | Ported into Haveno (patches 0001, 0003-0012) and applied at every payout create, sign and submit path; scenarios found and fixed five integration defects (0007-0012) | Haveno scenarios s1–s10, guard checks 33/33 | Applied in all paths found. **Direct wallet-rpc access on the host bypasses it**; production needs RPC login and host restriction. Only s6 ran on the final build; the other scenarios need a rerun on it |

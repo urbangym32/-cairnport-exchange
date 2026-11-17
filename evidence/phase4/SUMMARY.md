@@ -1,0 +1,205 @@
+### evidence/phase4/results.jsonl
+
+| Run | Case | PASS | FAIL | OBSERVED |
+| --- | --- | --- | --- | --- |
+| p4-setup1 | setup | 3 | 0 | 0 |
+| p4-setup1 | binaries | 1 | 0 | 0 |
+| p4-setup2 | setup | 5 | 0 | 0 |
+| p4-setup2 | binaries | 1 | 0 | 0 |
+| p4-s1-run2 | infra | 0 | 0 | 3 |
+| p4-s1-run3 | s1-success | 8 | 0 | 3 |
+| p4-s2_dispute-BUYER-run1 | s2-dispute-buyer | 7 | 1 | 0 |
+| p4-s2_dispute-SELLER-run1 | s2-dispute-seller | 8 | 0 | 0 |
+| p4-s3_cancel-run1 | s3-cancel | 5 | 0 | 0 |
+| p4-s4_crash-run1 | s4-crash | 1 | 0 | 0 |
+| 20261117T021931Z | s4-crash | 0 | 0 | 1 |
+| p4-s2_dispute-BUYER-run2 | s2-dispute-buyer | 8 | 0 | 0 |
+| 20261117T022056Z | setup | 0 | 0 | 1 |
+| p4-s5_backup-a-run2 | infra | 0 | 0 | 5 |
+| p4-s9-run1 | s9-mainnet-refused | 3 | 0 | 0 |
+| p4-s5_backup-b-run2 | infra | 0 | 0 | 1 |
+| 20261117T022434Z | s4-crash-run1-resume | 2 | 0 | 0 |
+| p4-s5_backup-b-run2 | s5b-anchor-lost | 5 | 1 | 0 |
+| p4-s4_crash-run3 | s4-crash | 10 | 0 | 0 |
+| p4-s6_reorg-run3 | s6-reorg | 1 | 0 | 0 |
+| p4-s7_delayed-a-run3 | infra | 0 | 0 | 3 |
+| p4-s7_delayed-a-run3 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 |
+| p4-s7_delayed-b-run3 | s7b-payout-unmined | 3 | 1 | 0 |
+| p4-setup3-newjar | setup | 5 | 0 | 0 |
+| p4-setup3-newjar | binaries | 1 | 0 | 0 |
+| p4-s6-run3-leftover | s6-reorg-run3-leftover | 2 | 0 | 0 |
+| p4-s1_success-run4 | s1-success | 9 | 0 | 3 |
+| p4-s5_backup-a-run4 | s5a-restore-old-datadir | 5 | 1 | 3 |
+| p4-s5_backup-b-run4 | s5b-anchor-lost | 6 | 1 | 0 |
+| p4-s6_reorg-run4 | s6-reorg | 8 | 3 | 0 |
+| p4-setup4-fix6jar | setup | 5 | 0 | 0 |
+| p4-setup4-fix6jar | binaries | 1 | 0 | 0 |
+| p4-s5_backup-b-run5 | infra | 0 | 0 | 2 |
+| p4-s5_backup-b-run5 | s5b-anchor-lost | 5 | 1 | 0 |
+| p4-s5_backup-a-run5 | infra | 0 | 0 | 5 |
+| p4-s1_success-run5 | s1-success | 9 | 0 | 3 |
+| p4-setup5-final | setup | 5 | 0 | 0 |
+| p4-setup5-final | binaries | 1 | 0 | 0 |
+| p4-settle-stuck | s5a-run4-stuck-after-restore | 4 | 0 | 1 |
+| p4-settle-stuck | s5b-run4-stuck-after-payoutless-message | 4 | 0 | 2 |
+| p4-s5_backup-b-run6 | s5b-anchor-lost | 6 | 1 | 0 |
+| p4-s5_backup-a-run6 | s5a-restore-old-datadir | 5 | 0 | 0 |
+| p4-s5b-run5-leftover | s5b-run5-leftover-recovery-at-confirm | 0 | 1 | 0 |
+| p4-setup6-final | setup | 5 | 0 | 0 |
+| p4-setup6-final | binaries | 1 | 0 | 0 |
+| p4-leftovers-final | s5b-run5-leftover-after-0009 | 2 | 0 | 0 |
+| p4-leftovers-final | s5b-run6-leftover-after-0009 | 2 | 0 | 0 |
+| p4-settle-stuck | s5a-run6-stuck-after-restore | 4 | 0 | 1 |
+| p4-s5_backup-b-run7 | s5b-anchor-lost | 8 | 0 | 0 |
+| p4-s5_backup-a-run7 | s5a-restore-old-datadir | 6 | 0 | 3 |
+| p4-s1_success-run7 | s1-success | 9 | 0 | 3 |
+| p4-s7_delayed-b-run7 | s7b-payout-unmined | 4 | 0 | 0 |
+| p4-s7_delayed-c-run7 | s7c-submit-timeout-x2 | 3 | 0 | 1 |
+| p4-s7_delayed-ct-run7 | s7c-submit-temporary-x2 | 3 | 0 | 1 |
+| p4-settle-stuck | s5a-run7-stuck-after-restore | 4 | 0 | 1 |
+| p4-s8_fees-b-run7 | s8b-fee-cap-refusal | 2 | 0 | 0 |
+| p4-s10_confirmations-b-run7 | s10b-offer-refused-above-cap | 3 | 0 | 0 |
+| p4-s2_dispute-BUYER-run7 | s2-dispute-buyer | 8 | 0 | 0 |
+| p4-s8_fees-a-run7 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
+| p4-s6_reorg-run7 | s6-reorg | 2 | 1 | 0 |
+| p4-setup7-final0010 | setup | 10 | 0 | 1 |
+| p4-setup7-final0010 | binaries | 2 | 0 | 0 |
+| p4-leftovers-final | s6-run7-leftover | 2 | 0 | 0 |
+| p4-settle-stuck | s8b-run7-stuck-after-payoutless-message | 1 | 0 | 1 |
+| p4-s8_fees-b-run8 | s8b-fee-cap-refusal | 4 | 0 | 0 |
+| p4-s10_confirmations-a-run8 | s10a-threshold-above-10 | 3 | 0 | 0 |
+| p4-s5_backup-b-run8 | s5b-anchor-lost | 8 | 0 | 0 |
+| p4-s1_success-run8 | s1-success | 9 | 0 | 3 |
+| p4-s6_reorg-run8 | s6-reorg | 6 | 3 | 0 |
+| p4-s8_fees-a-run8 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
+| p4-deepreorg-aftermath | deepreorg-aftermath | 1 | 0 | 1 |
+| p4-setup8-final0011 | setup | 5 | 0 | 0 |
+| p4-setup8-final0011 | binaries | 1 | 0 | 0 |
+| p4-s6_reorg-run9 | s6-reorg | 8 | 2 | 1 |
+| p4-setup9-final0012 | setup | 5 | 0 | 0 |
+| p4-setup9-final0012 | binaries | 1 | 0 | 0 |
+| p4-s6_reorg-run10 | s6-reorg | 10 | 0 | 1 |
+| p4-deepreorg-aftermath-r6 | deepreorg-aftermath | 0 | 0 | 2 |
+| p4-setup10-after-r6 | setup | 5 | 0 | 0 |
+| p4-setup10-after-r6 | binaries | 1 | 0 | 0 |
+
+FAIL and OBSERVED rows (line number in the file, actual value truncated):
+
+| Line | Run | Result | Check | Actual |
+| --- | --- | --- | --- | --- |
+| 11 | p4-s1-run2 | OBSERVED | offer post retried: Haveno briefly lost its monerod connection | "Error processing offer, offerId=HXQGUO-b36a0338-b121-4599-9094-1b5377620202-1130, attempt=1: No connection to Monero node (task MakerReserveOfferFunds)" |
+| 12 | p4-s1-run2 | OBSERVED | offer post retried: Haveno briefly lost its monerod connection | "Error processing offer, offerId=13ZGICIC-d0b026b0-ea16-4cc2-97be-ad761f86198e-1130, attempt=1: No connection to Monero node (task MakerReserveOfferFunds)" |
+| 13 | p4-s1-run2 | OBSERVED | offer post retried: Haveno briefly lost its monerod connection | "Error processing offer, offerId=jzfmlhvm-79ff2fb6-1170-4a95-9e6f-3d2ab3177c2f-1130, attempt=1: No connection to Monero node (task MakerReserveOfferFunds)" |
+| 21 | p4-s1-run3 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MaeDLXxS4z1E7RJUnx7CyRBVHLbLBVqjURgRxqfXrxpELtgN79ipwGrGSpxzsh9mNDTneG3bkwaXeWqLN3dThqgxUMNqfH1:11497482400000;seller=Md5yebpHxwpFsZ49wL1ttifYafKeVn8AwUJqQuwsHdEfeigMH3LMVYCFaaMZ5TPeZ3fj13Q2txEiofVrvMSguCYsE2X5WMb:1497478800000", "kind": "NORMAL", "role": "CREATED" |
+| 22 | p4-s1-run3 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MaeDLXxS4z1E7RJUnx7CyRBVHLbLBVqjURgRxqfXrxpELtgN79ipwGrGSpxzsh9mNDTneG3bkwaXeWqLN3dThqgxUMNqfH1:11497482400000;seller=Md5yebpHxwpFsZ49wL1ttifYafKeVn8AwUJqQuwsHdEfeigMH3LMVYCFaaMZ5TPeZ3fj13Q2txEiofVrvMSguCYsE2X5WMb:1497478800000", "kind": "NORMAL", "role": "SIGNED", |
+| 23 | p4-s1-run3 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 29 | p4-s2_dispute-BUYER-run1 | FAIL | alice: at most one live/settled payout per escrow | [{"kind": "NORMAL", "role": "CREATED", "status": "LIVE"}, {"kind": "DISPUTE", "role": "SIGNED", "status": "LIVE"}] |
+| 47 | 20261117T021931Z | OBSERVED | run1 aborted by a test-harness bug (pkill matched its own shell); bob restarted for run2 | "trade sxhdkqcr-5815ba22-08d6-4c4f-a429-9a45d604f1ff-1130 left mid-flight is checked by s4 resume" |
+| 50 | 20261117T022056Z | OBSERVED | top-up funding for later scenarios (bob +300, alice +100) | null |
+| 57 | p4-s5_backup-a-run2 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 61 | p4-s5_backup-a-run2 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 62 | p4-s5_backup-a-run2 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 63 | p4-s5_backup-a-run2 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 64 | p4-s5_backup-a-run2 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 65 | p4-s5_backup-b-run2 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 70 | p4-s5_backup-b-run2 | FAIL | guard requires recovery when current state cannot be established | {"seq": null, "nonceFresh": null, "nonceReason": null, "recoveryRequired": null, "recoveryReason": null, "events": []} |
+| 85 | p4-s7_delayed-a-run3 | OBSERVED | offer post retried: Haveno briefly lost its monerod connection | "Error processing offer, offerId=61984535-d2210009-e469-45da-90f0-9136b867dd68-1130, attempt=1: No connection to Monero node (task MakerReserveOfferFunds)" |
+| 86 | p4-s7_delayed-a-run3 | OBSERVED | offer post retried: Haveno briefly lost its monerod connection | "Error processing offer, offerId=0654091-1d88ed53-e0ba-49f9-a954-8c34808b8a27-1130, attempt=1: No connection to Monero node (task MakerReserveOfferFunds)" |
+| 87 | p4-s7_delayed-a-run3 | OBSERVED | offer post retried: Haveno briefly lost its monerod connection | "Error processing offer, offerId=50997-0ff22b53-f356-4da4-96cb-ef69efee123f-1130, attempt=1: No connection to Monero node (task MakerReserveOfferFunds)" |
+| 89 | p4-s7_delayed-a-run3 | OBSERVED | guard state while the daemon was unresponsive | {"bob": {"lastSubmit": null, "lastSubmitDetail": null, "payouts": [], "events": ["2026-11-17T03:02:36.989484571Z initialised", "2026-11-17T03:02:52.071063836Z required deposit confirmations 10 = max(10, ceil(2 x 8444937200000 / 35032364133171))"]}} |
+| 90 | p4-s7_delayed-a-run3 | OBSERVED | seller confirm call result | {"rpc": "An error occurred at task: SellerPreparePaymentReceivedMessage\nException message: Connection service is not connected to a Monero node"} |
+| 94 | p4-s7_delayed-a-run3 | OBSERVED | seller guard after settlement | {"lastSubmit": null, "lastSubmitDetail": null, "payouts": [{"kind": "NORMAL", "role": "CREATED", "status": "LIVE", "txHash": null}, {"kind": "NORMAL", "role": "CREATED", "status": "LIVE", "txHash": null}], "events": ["2026-11-17T03:02:36.989484571Z initialised", "2026-11-17T03:02:52.071063836Z requi |
+| 96 | p4-s7_delayed-b-run3 | FAIL | after 600s unmined: same payout, trade not failed | {"where": 3736, "summary": {"state": "BUYER_RECEIVED_PAYMENT_RECEIVED_MSG", "phase": "PAYMENT_RECEIVED", "payout_state": "PAYOUT_UNLOCKED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": true, "amount": 6.6, "buyer_payout": 7.5861246, "seller_payout": 0.9853146}, |
+| 114 | p4-s1_success-run4 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MhzDhbX2G7w2LMcyqQ17QPQXoC1zPq1mKX3G8VYe3N3CXxjX34jPaASN1QC6V3JZGiFJtDPeoRF7WBNAK6YvYHfDLNvJiH4:11496667600000;seller=Mfm5ua9caRsW2QamzW7rL8EBgRRZYodPth1REwFqoVYa5dVJAhHyeZdBoTXsuDxAuiLMHu21s9yG3Tfo9ePkz8Mg6XtaJgZ:1496665200000", "kind": "NORMAL", "role": "CREATED" |
+| 115 | p4-s1_success-run4 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MhzDhbX2G7w2LMcyqQ17QPQXoC1zPq1mKX3G8VYe3N3CXxjX34jPaASN1QC6V3JZGiFJtDPeoRF7WBNAK6YvYHfDLNvJiH4:11496667600000;seller=Mfm5ua9caRsW2QamzW7rL8EBgRRZYodPth1REwFqoVYa5dVJAhHyeZdBoTXsuDxAuiLMHu21s9yG3Tfo9ePkz8Mg6XtaJgZ:1496665200000", "kind": "NORMAL", "role": "SIGNED", |
+| 116 | p4-s1_success-run4 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 123 | p4-s5_backup-a-run4 | FAIL | guard detects restored backup and treats wallet as stale | {"seq": 7, "nonceFresh": false, "nonceReason": "wallet opened", "recoveryRequired": false, "recoveryReason": null, "events": ["2026-11-17T03:47:14.490079807Z initialised", "2026-11-17T03:47:27.455512159Z required deposit confirmations 10 = max(10, ceil(2 x 8054138000000 / 34906103850346))"]} |
+| 124 | p4-s5_backup-a-run4 | OBSERVED | seller confirmed payment received after restore | "timed out waiting for restored seller re-learns payment sent; last=False" |
+| 125 | p4-s5_backup-a-run4 | OBSERVED | trade settles after restore | "timed out waiting for payout published; last=False" |
+| 127 | p4-s5_backup-a-run4 | OBSERVED | seller guard after restore | {"seq": 9, "nonceFresh": false, "nonceReason": "wallet opened", "recoveryRequired": false, "recoveryReason": null, "events": ["2026-11-17T03:47:14.490079807Z initialised", "2026-11-17T03:47:27.455512159Z required deposit confirmations 10 = max(10, ceil(2 x 8054138000000 / 34906103850346))", "2026-11 |
+| 139 | p4-s6_reorg-run4 | FAIL | both parties suspend settlement after the reorg | {"alice": {"settlementSuspended": false, "suspendReason": null}, "bob": {"settlementSuspended": false, "suspendReason": null}} |
+| 140 | p4-s6_reorg-run4 | FAIL | deposits no longer treated as unlocked | {"state": "DEPOSIT_TXS_FINALIZED_IN_BLOCKCHAIN", "phase": "DEPOSITS_FINALIZED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.41, "buyer_payout": 0.0, "seller_payout": 0.0} |
+| 141 | p4-s6_reorg-run4 | FAIL | buyer cannot confirm payment while suspended | "accepted" |
+| 151 | p4-s5_backup-b-run5 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 152 | p4-s5_backup-b-run5 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 158 | p4-s5_backup-b-run5 | FAIL | recovery applied after escrow proven unspent | {"seq": 9, "nonceFresh": false, "nonceReason": "wallet opened", "recoveryRequired": true, "recoveryReason": "guard anchor missing while the data directory holds guard state: current state cannot be established", "events": ["2026-11-17T05:10:06.876770656Z initialised", "2026-11-17T05:10:21.942404486Z |
+| 159 | p4-s5_backup-a-run5 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 160 | p4-s5_backup-a-run5 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 161 | p4-s5_backup-a-run5 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 162 | p4-s5_backup-a-run5 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 163 | p4-s5_backup-a-run5 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 177 | p4-s1_success-run5 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MeenMVR5eVU1GKoB6F4EN7YZmxrwp7ucbMkniReVhQfLH23gm18CkuT59kzhsXEKs3bZ1afac4jmqYsF3mNxxQUq7S1fEC6:11496660400000;seller=MjDHepf5CNtN5uT75xzMAVKtBiiHBFn9u5ucpXLK6wyCBkfdxsjJNpJP67Dagp97QaimpQ22E8mSK8AQzvnyUVBK7Ah8TTW:1497468000000", "kind": "NORMAL", "role": "CREATED" |
+| 178 | p4-s1_success-run5 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MeenMVR5eVU1GKoB6F4EN7YZmxrwp7ucbMkniReVhQfLH23gm18CkuT59kzhsXEKs3bZ1afac4jmqYsF3mNxxQUq7S1fEC6:11496660400000;seller=MjDHepf5CNtN5uT75xzMAVKtBiiHBFn9u5ucpXLK6wyCBkfdxsjJNpJP67Dagp97QaimpQ22E8mSK8AQzvnyUVBK7Ah8TTW:1497468000000", "kind": "NORMAL", "role": "CREATED" |
+| 179 | p4-s1_success-run5 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 182 | p4-settle-stuck | OBSERVED | stuck trade 58902552-bd4 before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.2, "buyer_payout": 7.1261252, "seller_payout": 0.9253152} |
+| 187 | p4-settle-stuck | OBSERVED | stuck trade GGVOWCM-b865 before the dispute | {"state": "SELLER_SENT_PAYMENT_RECEIVED_MSG", "phase": "PAYMENT_RECEIVED", "payout_state": "PAYOUT_FINALIZED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": true, "amount": 6.3, "buyer_payout": 7.2403122, "seller_payout": 0.9403158} |
+| 189 | p4-settle-stuck | OBSERVED | trade completed on its own after the Haveno redeploy (dispute refused: payout already confirmed) | {"state": "SELLER_SENT_PAYMENT_RECEIVED_MSG", "phase": "PAYMENT_RECEIVED", "payout_state": "PAYOUT_FINALIZED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": true, "amount": 6.3, "buyer_payout": 7.2403122, "seller_payout": 0.9403158} |
+| 204 | p4-s5_backup-b-run6 | FAIL | payout after recovery | "TimeoutError after 1500 s (script aborted; row added afterwards from chain8a.log). Haveno logs show the stale-export loop fixed by patch 0009" |
+| 205 | p4-s5_backup-b-run4 | FAIL | payout after recovery | "TimeoutError after 1500 s (script aborted; row added afterwards from chain5.log). Cause: payout-less PaymentReceivedMessage marked processed at the buyer (fixed by patch 0007)" |
+| 206 | p4-s5b-run5-leftover | FAIL | leftover trade ptt2KR completes after recovery at confirm | "TimeoutError after 1500 s (script aborted; row added afterwards from chain8a.log). Recovery was applied at confirm (patch 0008 works), then the stale-export loop (fixed by patch 0009)" |
+| 217 | p4-settle-stuck | OBSERVED | stuck trade 22750-7b5adb before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.22, "buyer_payout": 7.1491174, "seller_payout": 0.9291186} |
+| 235 | p4-s5_backup-a-run7 | OBSERVED | seller confirmed payment received after restore | "timed out waiting for restored seller re-learns payment sent; last=False" |
+| 236 | p4-s5_backup-a-run7 | OBSERVED | trade settles after restore | "timed out waiting for payout published; last=False" |
+| 238 | p4-s5_backup-a-run7 | OBSERVED | seller guard after restore | {"seq": 9, "nonceFresh": false, "nonceReason": "wallet opened", "recoveryRequired": false, "recoveryReason": null, "events": ["2026-11-17T06:45:44.211152968Z initialised", "2026-11-17T06:45:59.920756252Z required deposit confirmations 10 = max(10, ceil(2 x 8093129600000 / 34464314383773))", "2026-11 |
+| 246 | p4-s1_success-run7 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MeSzaRmEzob2bGQVyLqaUeUCQx5JqkGcgSYrbLoMEY6x9uQq1y9mesyXdXUxpNZgk2E8H2Bj9N3mySmvJJzPG8k67iG74r1:11497468000000;seller=Mb3QEVTKvih9GWhy59jaucacM55p43CxNgfAMz81hrV9BTSJBiLdXH9haiSdk4F7tQ3FtR6zpmU7rfSXZ2ncqsbW7dyWQaK:1497469200000", "kind": "NORMAL", "role": "CREATED" |
+| 247 | p4-s1_success-run7 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MeSzaRmEzob2bGQVyLqaUeUCQx5JqkGcgSYrbLoMEY6x9uQq1y9mesyXdXUxpNZgk2E8H2Bj9N3mySmvJJzPG8k67iG74r1:11497468000000;seller=Mb3QEVTKvih9GWhy59jaucacM55p43CxNgfAMz81hrV9BTSJBiLdXH9haiSdk4F7tQ3FtR6zpmU7rfSXZ2ncqsbW7dyWQaK:1497469200000", "kind": "NORMAL", "role": "SIGNED", |
+| 248 | p4-s1_success-run7 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 255 | p4-s7_delayed-c-run7 | OBSERVED | seller confirm call result | "ok" |
+| 259 | p4-s7_delayed-ct-run7 | OBSERVED | seller confirm call result | "ok" |
+| 263 | p4-settle-stuck | OBSERVED | stuck trade 10319-83f216 before the dispute | {"state": "SELLER_RECEIVED_PAYMENT_SENT_MSG", "phase": "PAYMENT_SENT", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.23, "buyer_payout": 7.1598086, "seller_payout": 0.9306198} |
+| 281 | p4-s8_fees-a-run7 | OBSERVED | traffic running before trade | {"sent": 248, "blocks": [{"h": 14242, "weight": 244, "txs": 0, "pool_bytes": 0, "fee_est": [1200000, 4600000, 19000000, 230000000]}, {"h": 14248, "weight": 244, "txs": 0, "pool_bytes": 0, "fee_est": [1200000, 4600000, 19000000, 230000000]}]} |
+| 285 | p4-s8_fees-a-run7 | FAIL | blocks stayed loaded through the trade | {"blocks": 9, "loaded_blocks": 1, "sent": 844, "errors": 0, "first": [{"h": 14242, "weight": 244, "txs": 0, "pool_bytes": 0, "fee_est": [1200000, 4600000, 19000000, 230000000]}, {"h": 14248, "weight": 244, "txs": 0, "pool_bytes": 0, "fee_est": [1200000, 4600000, 19000000, 230000000]}], "last": [{"h" |
+| 289 | p4-s6_reorg-run7 | FAIL | scenario aborted: miner wallet closed under it | "vey.RpcError get_address: -13 No wallet file. Cause: a manual diagnostic I ran at the same time re-opened the miner wallet (harness interference, not Haveno). Trade 8478658 left mid-flight; partition removed afterwards" |
+| 296 | p4-setup7-final0010 | OBSERVED | top-up funding for the final scenarios (bob +400, alice +100) | null |
+| 305 | p4-settle-stuck | OBSERVED | stuck trade xs8h6jwy-c55 before the dispute | {"state": "SELLER_SENT_PAYMENT_RECEIVED_MSG", "phase": "PAYMENT_RECEIVED", "payout_state": "PAYOUT_UNLOCKED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": true, "amount": 6.7, "buyer_payout": 7.701115, "seller_payout": 1.001115} |
+| 329 | p4-s1_success-run8 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=MiDCLr6ePHh757rsQcRXV33p1gk936949Uj1mRyegNdP5zXnvLwa5vyK1uwSRNZp5a3GQZMDnLEzMbhdqtGEVee19HDsdqB:11496658000000;seller=MfsQKoMHnPjiP6XvPVeTdmLPe6WadDLRnDUhtfABDGdYXZu8jBMK2mgG1s7RgShXfG7J6myC5kk7kFnMAjgPGTqqQQvcy25:1496656800000", "kind": "NORMAL", "role": "CREATED" |
+| 330 | p4-s1_success-run8 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=MiDCLr6ePHh757rsQcRXV33p1gk936949Uj1mRyegNdP5zXnvLwa5vyK1uwSRNZp5a3GQZMDnLEzMbhdqtGEVee19HDsdqB:11496658000000;seller=MfsQKoMHnPjiP6XvPVeTdmLPe6WadDLRnDUhtfABDGdYXZu8jBMK2mgG1s7RgShXfG7J6myC5kk7kFnMAjgPGTqqQQvcy25:1496656800000", "kind": "NORMAL", "role": "SIGNED", |
+| 331 | p4-s1_success-run8 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 339 | p4-s6_reorg-run8 | FAIL | both parties suspend settlement after the reorg | {"alice": {"settlementSuspended": false, "suspendReason": null}, "bob": {"settlementSuspended": false, "suspendReason": null}} |
+| 340 | p4-s6_reorg-run8 | FAIL | deposits no longer treated as unlocked | {"state": "DEPOSIT_TXS_UNLOCKED_IN_BLOCKCHAIN", "phase": "DEPOSITS_UNLOCKED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.42, "buyer_payout": 0.0, "seller_payout": 0.0} |
+| 341 | p4-s6_reorg-run8 | FAIL | buyer cannot confirm payment while suspended | "accepted" |
+| 343 | p4-s8_fees-a-run8 | OBSERVED | traffic running before trade | {"sent": 663, "blocks": [{"h": 14909, "weight": 596973, "txs": 87, "pool_bytes": 493845, "fee_est": [1200000, 4600000, 19000000, 230000000]}, {"h": 14912, "weight": 596981, "txs": 87, "pool_bytes": 733928, "fee_est": [1200000, 4600000, 19000000, 230000000]}]} |
+| 347 | p4-s8_fees-a-run8 | FAIL | blocks stayed loaded through the trade | {"blocks": 16, "loaded_blocks": 12, "sent": 4445, "errors": 0, "first": [{"h": 14909, "weight": 596973, "txs": 87, "pool_bytes": 493845, "fee_est": [1200000, 4600000, 19000000, 230000000]}, {"h": 14912, "weight": 596981, "txs": 87, "pool_bytes": 733928, "fee_est": [1200000, 4600000, 19000000, 230000 |
+| 350 | p4-deepreorg-aftermath | OBSERVED | operator recovery: Haveno stopped, main wallet caches moved aside (keys kept) so each wallet resyncs from its restore height | null |
+| 362 | p4-s6_reorg-run9 | FAIL | both parties suspend settlement after the reorg | {"alice": {"settlementSuspended": true, "suspendReason": "reorganisation moved deposit 31872456c9c76b83c12c0a4ad456470683d24e17e2a2343c1fb3ff3f4d1b468c; waiting for 10 confirmations in the new chain"}, "bob": {"settlementSuspended": false, "suspendReason": null}} |
+| 363 | p4-s6_reorg-run9 | OBSERVED | trade phase after the reorg (Haveno phases are monotonic; guard blocks settlement) | {"state": "DEPOSIT_TXS_UNLOCKED_IN_BLOCKCHAIN", "phase": "DEPOSITS_UNLOCKED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.43, "buyer_payout": 0.0, "seller_payout": 0.0} |
+| 365 | p4-s6_reorg-run9 | FAIL | settlement resumes after re-confirmation | {"deposit_heights": [15693, 15693], "events": ["2026-11-17T10:14:01.275120810Z initialised", "2026-11-17T10:14:13.791472172Z required deposit confirmations 10 = max(10, ceil(2 x 8353931200000 / 34152439045578))", "2026-11-17T10:14:54.911282560Z REORG: deposit 5589978513a4d35d3c78bfc66d16a14af2b6be02 |
+| 380 | p4-s6_reorg-run10 | OBSERVED | trade phase after the reorg (Haveno phases are monotonic; guard blocks settlement) | {"state": "DEPOSIT_TXS_UNLOCKED_IN_BLOCKCHAIN", "phase": "DEPOSITS_UNLOCKED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.44, "buyer_payout": 0.0, "seller_payout": 0.0} |
+| 385 | p4-deepreorg-aftermath-r6 | OBSERVED | Haveno wallet-rpc logs: refusals of reorgs deeper than 100 blocks (cumulative count since the r6 restart) | {"alice": "52", "bob": "50", "arbitrator": "82"} |
+| 386 | p4-deepreorg-aftermath-r6 | OBSERVED | operator recovery after r6: main wallet caches moved aside, nodes restarted | null |
+
+### evidence/review-fixes/results.jsonl
+
+| Run | Case | PASS | FAIL | OBSERVED |
+| --- | --- | --- | --- | --- |
+| r1 | fix4-guard-save-crash | 3 | 0 | 0 |
+| r1 | fix2-switch-away-and-back | 5 | 0 | 0 |
+| r1 | fix6-proposal-needs-fresh | 3 | 0 | 0 |
+| r1 | propose | 0 | 1 | 0 |
+| r1 | fix3-guard-missing | 8 | 0 | 0 |
+| r1 | fix3-guard-corrupt | 5 | 0 | 0 |
+| r1 | fix3-concurrent-copy | 5 | 0 | 1 |
+| r1 | fix3-rollback-wallet-and-guard | 3 | 0 | 1 |
+| r2 | fix2-switch-away-and-back | 4 | 1 | 0 |
+| r2 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 |
+| r2 | fix6-proposal-needs-fresh | 5 | 0 | 0 |
+| r3 | fix2-switch-away-and-back | 5 | 0 | 0 |
+| r3 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 |
+| r4 | fix1-deep-reorg-300-detached | 2 | 0 | 0 |
+| r4 | deepreorg | 0 | 1 | 0 |
+| r5 | fix1-deep-reorg-300-detached | 4 | 1 | 0 |
+| r5 | deepreorg | 0 | 1 | 0 |
+| r6 | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
+
+FAIL and OBSERVED rows (line number in the file, actual value truncated):
+
+| Line | Run | Result | Check | Actual |
+| --- | --- | --- | --- | --- |
+| 12 | r1 | FAIL | propose: harness error | "PayoutRefused: stale data: proposer has no fresh multisig sync since it was last opened, proposed or signed (R5)" |
+| 31 | r1 | OBSERVED | fix3-concurrent-copy: copies on another host with their own guard file | "not detectable by a local guard" |
+| 34 | r1 | OBSERVED | fix3-rollback-wallet-and-guard: payout A signed, not broadcast; wallet+guard rolled back; sign conflicting B | "SIGNED (conflicting payout B now exists alongside A)" |
+| 41 | r2 | FAIL | fix2-switch-away-and-back: control, PR 1 sign() on the same sequence | "PayoutRefused: no multisig sync since this wallet was last opened, proposed or signed (R5)" |
+| 57 | r4 | FAIL | deepreorg: harness error | "RpcError: refresh: -1 reorg exceeds maximum allowed depth, use 'set max-reorg-depth N' to allow it, reorg depth: 302" |
+| 60 | r5 | FAIL | fix1-deep-reorg-300-detached: wallets refuse a reorg deeper than 100 blocks until rescanned | {"buyer/ms_fix1-deep-reorg-300-detached_r5": "refused", "seller/ms_fix1-deep-reorg-300-detached_r5": "followed", "arbitrator/ms_fix1-deep-reorg-300-detached_r5": "refused", "seller/main": "refused"} |
+| 63 | r5 | FAIL | deepreorg: harness error | "RpcError: export_multisig_info: -31 This wallet is multisig, but not yet finalized" |
+
