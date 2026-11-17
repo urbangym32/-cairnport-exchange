@@ -1,8 +1,15 @@
 # Escrow safety spec: the three Phase 3c findings
 
-Status: implemented and tested at the wallet layer, in `tests/escrow.py` (rules
-R5, R5b, R8 and R9). Each rule below says which part needs Haveno itself. That
-part is Phase 4 work and **has not been started**.
+Status (Phase 4, after the review of PR 1 at `b880922`): implemented at the
+wallet layer in `tests/escrow.py` and **ported into Haveno**
+(`haveno.core.trade.cairnport.CairnportTradeSafety`, patch series
+`patches/haveno/0001..0012`). Haveno applies the rules at every place a trade
+wallet creates or signs a payout (see `docs/REVIEW-FIXES.md` section 6 for the
+list and for the paths that bypass it). The C++ wallet binaries do not carry
+these rules. What was tested, and what was not, is in
+`docs/REVIEW-FIXES.md` and `docs/PHASE4-RESULTS.md`. The original Phase 3c
+text below is kept; where Phase 4 changed a design point it says so in the
+residual-risk section.
 
 ## 1. Restored-backup guard (R5, R5b)
 
@@ -95,7 +102,13 @@ renting enough hash power to do this on mainnet may be cheap.
   (`isDepositsUnlocked`, the state-derivation block near line 4324) with a
   per-trade requirement, stored in the trade when it is created.
 - Both deposit txs (maker and taker) are watched.
-- Payment-sent is blocked while any deposit is `PAUSED_REORG`.
+- Payment-sent, payment-received and every payout create or sign are blocked
+  while settlement is suspended by a reorg. Haveno's trade phase does not move
+  backwards, so deposits that had already unlocked stay "unlocked" in the UI;
+  the guard is what blocks settlement.
+- The watch must not depend on the trade wallet being polled: the deposit's
+  recorded block is checked against the daemon at every poll and before each
+  confirm (patch 0011, added after s6 showed a 15-minute gap without it).
 - An offer is refused at creation if its size exceeds the cap.
 
 ## What remains a residual risk
@@ -105,3 +118,25 @@ renting enough hash power to do this on mainnet may be cheap.
   file. Haveno must keep one guard per trade in its own data directory, and
   users must be told not to run two instances.
 - Rule 3 makes attacks more expensive. It does not make them impossible.
+
+### Added in Phase 4 (review of PR 1)
+
+- **Order of checks.** Freshness is checked last, immediately before the
+  signature, after the wallet is open and the payout validated, under one
+  per-wallet lock. Every wallet open clears freshness.
+- **Missing or unreadable guard for an existing escrow** requires operator
+  recovery; it never becomes an empty history. Haveno keeps two copies (an
+  anchor outside the data directory and a mirror inside it).
+- **Not protected locally:** a participant who restores the wallet **and every
+  guard copy** to a backup taken before signing payout A can sign a
+  conflicting payout B while A is not yet broadcast. Only one can confirm, but
+  the participant chooses which. Copies of a wallet on another host with their
+  own guard are likewise invisible. Closing this needs state held by another
+  party (for example the arbitrator refusing a second allocation). Tested and
+  recorded as OBSERVED, not fixed.
+- **Direct wallet-rpc access** on the host bypasses every rule (Haveno's
+  wallet-rpc listens on 127.0.0.1 without a login on the testnet).
+- The wallet2 file write is not instrumented for crash tests; the guard's own
+  writes are.
+- Confirmation numbers (for example 58) are configured thresholds, not
+  finality. See `docs/CONFIRMATIONS.md`.

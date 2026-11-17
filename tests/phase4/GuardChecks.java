@@ -8,7 +8,7 @@ import java.util.List;
  *  review fix 4 (a JVM halted like kill -9 at each save stage via -Dcairnport.test.haltAt, then reloaded),
  *  fix 3 (corrupted/missing guard files), fix 2 (reopen between checks and signature), and the submit-failure
  *  classification (permanent vs temporary vs uncertain).
- *  Modes: init|touch|show|reopen|classify|recover <dir>.  Driven by tests/phase4/guard_checks.sh. */
+ *  Modes: init|touch|show|reopen|classify|recover|reorg <dir>.  Driven by tests/phase4/guard_checks.sh. */
 public class GuardChecks {
     static String tryFresh(CairnportTradeSafety s) {
         try {
@@ -103,6 +103,25 @@ public class GuardChecks {
                     System.out.println((applied == (Boolean) c[2] ? "PASS" : "FAIL") + " recover: " + c[0] + " -> applied=" + applied
                             + " (expected " + c[2] + ") nonceFresh=" + s.isNonceFresh());
                 }
+                break;
+            }
+            case "reorg": { // patch 0011: the recorded deposit block is what the daemon-only check compares against
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                int required = s.getOrSetRequiredConfirmations(java.math.BigInteger.valueOf(10_000_000_000_000L), java.math.BigInteger.valueOf(1_000_000_000_000L));
+                s.watchDeposit("dep1", 100L, "hashA", 20);
+                Object[] w = s.getDepositWatches().get("dep1");
+                boolean recorded = w != null && Long.valueOf(100L).equals(w[0]) && "hashA".equals(w[1]);
+                System.out.println((recorded && !s.isSettlementSuspended() ? "PASS" : "FAIL") + " reorg: confirmed deposit recorded for the daemon check, not suspended");
+                s.watchDeposit("dep1", null, null, 0); // daemon reports the deposit back in the pool
+                System.out.println((s.isSettlementSuspended() && s.getDepositWatches().get("dep1")[1] == null ? "PASS" : "FAIL")
+                        + " reorg: deposit back in the pool -> settlement suspended, no recorded block");
+                s.watchDeposit("dep1", 105L, "hashB", 3);
+                s.maybeResume(3);
+                System.out.println((required > 3 && s.isSettlementSuspended() ? "PASS" : "FAIL") + " reorg: re-mined with 3 of " + required + " confirmations -> still suspended");
+                CairnportTradeSafety reloaded = CairnportTradeSafety.get("t1", true);
+                System.out.println((reloaded.isSettlementSuspended() ? "PASS" : "FAIL") + " reorg: suspension survives a reload");
+                reloaded.maybeResume(required);
+                System.out.println((!reloaded.isSettlementSuspended() ? "PASS" : "FAIL") + " reorg: " + required + " confirmations in the new chain -> settlement resumes");
                 break;
             }
             default: throw new IllegalArgumentException(mode);

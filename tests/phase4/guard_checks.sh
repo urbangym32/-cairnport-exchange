@@ -47,4 +47,7 @@ while read -r line; do echo "$line"; [[ $line == FAIL* ]] && status=1; done < <(
 # operator recovery: applied only when the escrow is proven unspent (chain state read and not spent or spending)
 d="$W/recover"; mkdir -p "$d"; run GuardChecks init "$d" >/dev/null
 while read -r line; do echo "$line"; [[ $line == FAIL* ]] && status=1; done < <(java -cp "$JAR:$W/cls" GuardChecks recover "$d" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(PASS|FAIL) recover")
+# patch 0011: reorg suspension from a deposit that the daemon reports elsewhere; survives a reload
+d="$W/reorg"; mkdir -p "$d"; run GuardChecks init "$d" >/dev/null
+while read -r line; do echo "$line"; [[ $line == FAIL* ]] && status=1; done < <(java -cp "$JAR:$W/cls" GuardChecks reorg "$d" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(PASS|FAIL) reorg")
 exit $status

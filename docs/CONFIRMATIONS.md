@@ -60,14 +60,27 @@ record shows as a configured threshold.
 ## Reorganisation handling
 
 - Each deposit's block hash and height are recorded when it first confirms.
-- On every poll, if that block is no longer on the main chain (different hash
-  at that height, or the deposit is unconfirmed again), the trade's
+- Two checks compare it with the main chain. The wallet-based check runs when
+  Haveno reads the trade wallet's transactions. The daemon-only check (patch
+  0011) runs at the start of every trade poll and before the buyer's
+  payment-sent and the seller's payment-received confirms, and needs no open
+  wallet. If the block is no longer on the main chain (different hash at that
+  height, or the deposit is unconfirmed again or missing), the trade's
   `settlementSuspended` flag is set with the reason, and the reorg is counted.
-- While suspended, deposits are not treated as unlocked and the buyer cannot
-  confirm payment sent (`BuyerProtocol.onPaymentSent` refuses).
+  Before 0011 only the wallet-based check existed, and in the Haveno scenario
+  it did not fire within 15 minutes of a reorg (s6 runs 4 and 8, FAIL rows kept).
+- While suspended: if the deposits have not yet unlocked, they do not unlock.
+  If they had already unlocked, Haveno's trade phase stays "unlocked" (Haveno
+  phases never move backwards), but the buyer cannot confirm payment sent, the
+  seller cannot confirm payment received, and no payout is created or signed.
 - Settlement resumes automatically only after every deposit is back on the
   main chain and has again reached the stored requirement, counted from its
   new block.
 - Tested on the testnet with a competing chain from node B (see
-  `docs/PHASE4-RESULTS.md`). Reorgs deeper than about 300 blocks were not
+  `docs/PHASE4-RESULTS.md`). The Haveno scenario detaches tens of blocks; the
+  wallet-layer test `review_fixes.py deepreorg` detaches at least 300. Deeper
+  reorgs were not tested, and a reorg that races a payout broadcast was not
   tested.
+- Wallets stop syncing at a reorg deeper than 100 blocks (wallet2
+  `max-reorg-depth`). Recovery is an operator action: rescan, reopen, fresh
+  multisig export. See REVIEW-FIXES section 1.
