@@ -95,13 +95,26 @@ Build, in order:
     DOCKERFILE=docker/Dockerfile.veylorah-haveno IMAGE_TAG=cairnport/veylorah-core:haveno-patched-732625c \
       BUILD_LOG=evidence/phase4/docker-build-patched.log scripts/build-image.sh
     scripts/build-wallet-bins.sh                 # monerod + monero-wallet-rpc archive for Haveno
-    git clone https://github.com/haveno-dex/haveno && cd haveno && git checkout 6af6f0bd
-    git am <repo>/patches/haveno/*.patch
-    <repo>/scripts/build-jitpack-deps.sh         # jitpack deps from source (Tor artifacts are placeholders)
-    ./gradlew --no-daemon :daemon:shadowJar :seednode:shadowJar   # copy the jars to <repo>/build/haveno/
+    git clone https://github.com/haveno-dex/haveno <haveno> && git -C <haveno> checkout 6af6f0bd
+    git -C <haveno> am <repo>/patches/haveno/*.patch
+    scripts/build-jitpack-deps.sh <haveno>       # jitpack deps from source into <haveno>/.localnet/m2
+                                                 # (Tor artifacts are placeholders; testnet uses localhost P2P)
+    scripts/build-monero-java.sh <haveno>        # monero-java 0.8.65-vey1 into <haveno>/.localnet/m2;
+                                                 # prints its sha256, which must be 56f1b73b...c1fc20
+    cp build/cairnport-vey-bins-linux-x86_64.tar.gz <haveno>/.localnet/   # Gradle extracts the wallet binaries from here
+    (cd <haveno> && ./gradlew --no-daemon :daemon:shadowJar :seednode:shadowJar)
+    cp <haveno>/daemon/build/libs/daemon-all.jar build/haveno/daemon.jar
+    cp <haveno>/seednode/build/libs/seednode-all.jar build/haveno/seednode.jar
+    (cd build/haveno && sha256sum -c HAVENO-SHA256SUMS)   # optional; see the note below
     docker build -f docker/Dockerfile.haveno -t cairnport/haveno-phase4:v1.13.0-6af6f0bd .
     scripts/compare-clean-builds.sh              # optional: two --no-cache core builds compared
     tests/build/check-build-failure.sh           # optional: a failing build script must fail the image
+
+Run all commands from the repository root (`<repo>`). The jar hashes in
+`HAVENO-SHA256SUMS` are those of the jars the tests ran; a rebuild on
+another host has not been compared with them, so a mismatch is not by itself
+evidence of tampering (only the monero-java jar was checked to rebuild
+byte-identically).
 
 Run (isolated network only; mainnet and stagenet are refused by the daemon, see s9):
 
