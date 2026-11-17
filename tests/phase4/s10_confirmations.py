@@ -1,6 +1,8 @@
 """Scenario 10: confirmation threshold in a live trade.
  A. A 150 VEY trade needs more than Haveno's usual 10 confirmations: the stored requirement follows the
     formula, and the deposits are not treated as unlocked before every deposit has that many.
+ C. As A with a trade large enough to need more than Haveno's 30-block finalization depth (Codex review of
+    PR 2: finalization used the fixed 30, and a finalized trade counts as unlocked).
  B. With a test cap below that requirement, the seller's offer is refused at posting (no funds are
     reserved), instead of creating a trade that could never unlock."""
 import math
@@ -19,8 +21,7 @@ def confs(tx):
     return vey.height() - h if isinstance(h, int) else 0
 
 
-def part_a(amount=150):
-    case = "s10a-threshold-above-10"
+def part_a(amount=150, case="s10a-threshold-above-10", above=10):
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
     tid = flow.take_offer(alice, flow.post_offer(bob, amount).id).trade_id
@@ -40,7 +41,7 @@ def part_a(amount=150):
     req = st.get("requiredConfirmations")
     escrow, reward = int(st.get("escrowAmount") or 0), int(st.get("blockRewardAtCalc") or 1)
     expect = max(10, math.ceil(2 * escrow / reward))
-    hv.log(case, "stored requirement matches max(10, ceil(2 x escrow / reward)) and exceeds 10", req == expect and req > 10,
+    hv.log(case, f"stored requirement matches max(10, ceil(2 x escrow / reward)) and exceeds {above}", req == expect and req > above,
            {"required": req, "escrow_vey": escrow / hv.ATOMIC, "reward_vey": reward / hv.ATOMIC}, expect)
     early = [c for c, u in seen if u and c < (req or 0)]
     hv.log(case, "deposits not treated as unlocked before the threshold", not early and seen[-1][1],
@@ -51,6 +52,10 @@ def part_a(amount=150):
     t = flow.until(alice, tid, "is_payout_published", "payout", timeout=1200)
     flow.payout_check(case, t)
     return tid
+
+
+def part_c():
+    return part_a(amount=480, case="s10c-threshold-above-finalization-30", above=30)
 
 
 def part_b(amount=150, cap=11):
@@ -79,4 +84,4 @@ def part_b(amount=150, cap=11):
 if __name__ == "__main__":
     import sys
     for p in sys.argv[1:] or ["b", "a"]:
-        print({"a": part_a, "b": part_b}[p]())
+        print({"a": part_a, "b": part_b, "c": part_c}[p]())
