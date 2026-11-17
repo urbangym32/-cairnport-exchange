@@ -26,5 +26,5 @@ if [[ "$listed" != "$present" ]]; then
   exit 1
 fi
 echo "source checks passed: $(echo "$listed" | wc -l) files"
-DOCKER_BUILDKIT=1 docker build --progress=plain "${args[@]}" -f docker/Dockerfile.veylorah \
-  -t cairnport/veylorah-core:candidate2-732625c . 2>&1 | tee evidence/docker-build.log
+DOCKER_BUILDKIT=1 docker build --progress=plain "${args[@]}" -f "${DOCKERFILE:-docker/Dockerfile.veylorah}" \
+  -t "${IMAGE_TAG:-cairnport/veylorah-core:candidate2-732625c}" . 2>&1 | tee "${BUILD_LOG:-evidence/docker-build.log}"

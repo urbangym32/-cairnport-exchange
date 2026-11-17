@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Build Haveno v1.13.0's jitpack.io dependencies from source at the exact commits Haveno pins,
+# because jitpack.io (and archive.torproject.org) are blocked in the Cairnport build environment.
+# Output: a Maven repository at $OUT (default: <haveno>/.localnet/m2) with the same coordinates
+# Haveno resolves. Haveno's gradle/verification-metadata.xml is then updated with these builds' hashes
+# (they are rebuilt from the same source, not jitpack's byte-identical files).
+#
+# The tor-binary-* artifacts are PLACEHOLDERS with no Tor binary: the Phase 4 test network uses
+# localhost P2P (--useLocalhostForP2P=true) and never starts Tor. A build for any real network must
+# use the genuine tor-binary artifacts.
+set -euo pipefail
+HAVENO=${1:?usage: build-jitpack-deps.sh <haveno checkout> [workdir]}
+WORK=${2:-$(mktemp -d)}
+OUT=${OUT:-$HAVENO/.localnet/m2}
+M2=$WORK/m2   # scratch maven repo for the source builds
+mkdir -p "$WORK" "$OUT" "$M2"
+MVN=(mvn -B -q -Dmaven.test.skip=true -Dmaven.javadoc.skip=true -Dgpg.skip -Dmaven.repo.local="$M2" -Dproject.build.outputTimestamp=2026-11-17T00:00:00Z)
+
+fetch() { # repo commit dir
+  local d=$WORK/$3
+  if [[ ! -d $d/.git ]]; then git init -q "$d"; git -C "$d" remote add origin "https://github.com/$1"; fi
+  git -C "$d" fetch -q --depth 1 origin "$2" 2>/dev/null || git -C "$d" fetch -q origin
+  git -C "$d" checkout -q --detach "$2" 2>/dev/null || git -C "$d" checkout -q --detach FETCH_HEAD
+  echo "$1 $(git -C "$d" rev-parse HEAD)" >> "$WORK/SOURCES.txt"
+}
+
+install() { # group artifact version jar [pom]
+  local args=(-Dfile="$4" -DgroupId="$1" -DartifactId="$2" -Dversion="$3" -Dpackaging=jar -DlocalRepositoryPath="$OUT")
+  if [[ -n "${5:-}" ]]; then args+=(-DpomFile="$5"); else args+=(-DgeneratePom=true); fi
+  mvn -B -q install:install-file "${args[@]}" -Dmaven.repo.local="$M2"
+  # also into the scratch repo, so later source builds resolve it
+  args=("${args[@]/-DlocalRepositoryPath=$OUT/-DlocalRepositoryPath=$M2}")
+  mvn -B -q install:install-file "${args[@]}" -Dmaven.repo.local="$M2"
+}
+
+repom() { # pom group artifact version -> rewritten pom on stdout (project coordinates only)
+  python3 - "$@" <<'PY'
+import sys, re
+p, g, a, v = sys.argv[1:]
+s = open(p).read()
+head, sep, rest = s.partition('<dependencies>')
+head = re.sub(r'<parent>.*?</parent>', '', head, flags=re.S)
+def first(tag, val, txt):
+    return re.sub(rf'(<project[^>]*>.*?)<{tag}>[^<]*</{tag}>', lambda m: m.group(1) + f'<{tag}>{val}</{tag}>', txt, count=1, flags=re.S)
+for tag, val in (('groupId', g), ('artifactId', a), ('version', v)):
+    head = first(tag, val, head) if f'<{tag}>' in head.split('<build>')[0] else head.replace('<modelVersion>4.0.0</modelVersion>', f'<modelVersion>4.0.0</modelVersion><{tag}>{val}</{tag}>', 1)
+print(head + sep + rest)
+PY
+}
+
+: > "$WORK/SOURCES.txt"
+
+# jsocks (bisq-network) 8bfc68c
+fetch bisq-network/jsocks 8bfc68c58d443b0ea03a8e8ec352e120fd020127 jsocks
+(cd "$WORK/jsocks" && "${MVN[@]}" package)
+V=8bfc68c58d443b0ea03a8e8ec352e120fd020127
+repom "$WORK/jsocks/pom.xml" com.github.bisq-network jsocks $V > "$WORK/jsocks.pom"
+install com.github.bisq-network jsocks $V "$(ls "$WORK"/jsocks/target/*.jar | grep -v sources | head -1)" "$WORK/jsocks.pom"
+
+# jtorctl (haveno-dex) d38f9e8
+V=d38f9e8b9598dec3eeda8c6139bdfd66e27b8bd1
+fetch haveno-dex/jtorctl $V jtorctl
+(cd "$WORK/jtorctl" && "${MVN[@]}" package)
+repom "$WORK/jtorctl/pom.xml" com.github.haveno-dex jtorctl $V > "$WORK/jtorctl.pom"
+install com.github.haveno-dex jtorctl $V "$(ls "$WORK"/jtorctl/target/*.jar | grep -v sources | head -1)" "$WORK/jtorctl.pom"
+
+# tor-binary placeholders (no Tor inside; see header)
+V=749914fae0b268fc25b348940b3ae571c30f1894
+mkdir -p "$WORK/torbin/META-INF"
+printf 'Cairnport Phase 4 placeholder for com.github.haveno-dex.tor-binary %s.\nNo Tor binary is included. Tests use localhost P2P only.\n' $V > "$WORK/torbin/META-INF/CAIRNPORT-PLACEHOLDER.txt"
+(cd "$WORK/torbin" && find . -exec touch -d '2026-11-17 00:00:00Z' {} + && zip -X -q -r "$WORK/torbin.jar" META-INF)
+for a in tor-binary-geoip tor-binary-linux-aarch64 tor-binary-linux32 tor-binary-linux64 tor-binary-macos tor-binary-macos-aarch64 tor-binary-windows; do
+  install com.github.haveno-dex.tor-binary $a $V "$WORK/torbin.jar"
+done
+
+# netlayer (haveno-dex) 34265d119d: tor, tor.native, tor.external
+V=34265d119d
+fetch haveno-dex/netlayer 34265d119dfe701234e2264ea46024016fb36941 netlayer
+python3 - "$WORK/netlayer" <<'PY'
+import sys, re, pathlib
+root = pathlib.Path(sys.argv[1])
+for p in root.rglob('pom.xml'):
+    s = p.read_text()
+    s = re.sub(r'<repository>\s*<id>jitpack[^<]*</id>.*?</repository>', '', s, flags=re.S)
+    p.write_text(s)
+PY
+(cd "$WORK/netlayer" && "${MVN[@]}" install)
+NV=$(python3 -c "import re;print(re.search(r'<version>([^<]+)</version>', open('$WORK/netlayer/pom.xml').read().split('</parent>')[-1] if '</parent>' in open('$WORK/netlayer/pom.xml').read() else open('$WORK/netlayer/pom.xml').read()).group(1))")
+for m in tor tor.native tor.external; do
+  jar=$(ls "$WORK/netlayer/$m/target/"*.jar | grep -v -e sources -e javadoc | head -1)
+  python3 - "$WORK/netlayer/$m/pom.xml" "$V" > "$WORK/$m.pom" <<'PY'
+import sys, re
+s = open(sys.argv[1]).read(); v = sys.argv[2]
+s = re.sub(r'<parent>.*?</parent>', '', s, count=1, flags=re.S)
+s = s.replace('<modelVersion>4.0.0</modelVersion>', f'<modelVersion>4.0.0</modelVersion><groupId>com.github.haveno-dex.netlayer</groupId><version>{v}</version>', 1)
+s = s.replace('${project.version}', v).replace('<groupId>com.github.haveno-dex.netlayer</groupId>\n            <artifactId>tor</artifactId>', '<groupId>com.github.haveno-dex.netlayer</groupId>\n            <artifactId>tor</artifactId>')
+print(s)
+PY
+  install com.github.haveno-dex.netlayer $m $V "$jar"
+done
+
+# jsonrpc4j (bisq-network) tag 1.6.0.bisq.1. Its Gradle 6 wrapper cannot run on Java 21, so it is
+# compiled with Maven from a pom that mirrors build.gradle's dependencies (servlet/spring support optional).
+fetch bisq-network/jsonrpc4j 1.6.0.bisq.1 jsonrpc4j
+cat > "$WORK/jsonrpc4j/cairnport-pom.xml" <<'POM'
+<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+  <groupId>com.github.bisq-network</groupId><artifactId>jsonrpc4j</artifactId><version>1.6.0.bisq.1</version>
+  <properties><maven.compiler.release>8</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding><jackson.version>2.10.2</jackson.version><spring.version>4.3.26.RELEASE</spring.version></properties>
+  <dependencies>
+    <dependency><groupId>net.iharder</groupId><artifactId>base64</artifactId><version>2.3.9</version></dependency>
+    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>1.7.30</version></dependency>
+    <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-core</artifactId><version>${jackson.version}</version></dependency>
+    <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId><version>${jackson.version}</version></dependency>
+    <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-annotations</artifactId><version>${jackson.version}</version></dependency>
+    <dependency><groupId>commons-codec</groupId><artifactId>commons-codec</artifactId><version>1.10</version></dependency>
+    <dependency><groupId>org.apache.httpcomponents</groupId><artifactId>httpcore-nio</artifactId><version>4.4.5</version></dependency>
+    <dependency><groupId>javax.portlet</groupId><artifactId>portlet-api</artifactId><version>3.0.1</version><optional>true</optional></dependency>
+    <dependency><groupId>javax.servlet</groupId><artifactId>javax.servlet-api</artifactId><version>4.0.1</version><optional>true</optional></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-core</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-context</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-web</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-webmvc</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
+  </dependencies>
+</project>
+POM
+(cd "$WORK/jsonrpc4j" && "${MVN[@]}" -f cairnport-pom.xml package)
+install com.github.bisq-network jsonrpc4j 1.6.0.bisq.1 "$WORK/jsonrpc4j/target/jsonrpc4j-1.6.0.bisq.1.jar" "$WORK/jsonrpc4j/cairnport-pom.xml"
+
+# bitcoinj (bisq-network) 23ce3ee, core module published as com.github.bisq-network:bitcoinj
+V=23ce3ee46df2fa3297dcceea98d93ed5ca028ade
+fetch bisq-network/bitcoinj $V bitcoinj
+(cd "$WORK/bitcoinj" && JITPACK=true ./gradlew -q --no-daemon -Pgroup=com.github.bisq-network -Pversion=$V -x test :bitcoinj-core:jar :bitcoinj-core:generatePomFileForMavenJavaPublication 2>/dev/null \
+  || JITPACK=true ./gradlew -q --no-daemon -Pgroup=com.github.bisq-network -Pversion=$V -x test :core:jar :core:generatePomFileForMavenJavaPublication)
+jar=$(ls "$WORK"/bitcoinj/core/build/libs/bitcoinj-core-*.jar | grep -v -e sources -e javadoc | head -1)
+pom=$(ls "$WORK"/bitcoinj/core/build/publications/*/pom-default.xml | head -1)
+repom "$pom" com.github.bisq-network bitcoinj $V > "$WORK/bitcoinj.pom"
+install com.github.bisq-network bitcoinj $V "$jar" "$WORK/bitcoinj.pom"
+
+find "$OUT/com/github" -name '*.jar' | sort | xargs sha256sum | sed "s#$OUT/##" | tee "$WORK/JITPACK-REBUILD-SHA256SUMS"
+cat "$WORK/SOURCES.txt"
