@@ -133,8 +133,9 @@ renting enough hash power to do this on mainnet may be cheap.
   node and trade, payout records written before release, signing refused on
   mismatch or when unreachable). Without the witness this stays undetectable
   locally. The witness must be held by someone other than the participant.
-- **Direct wallet-rpc access** by root or by code running as the Haveno user
-  bypasses every rule. Other access is refused: Haveno's wallet-rpc listens on
+- **Direct wallet-rpc access** by the Haveno daemon's own process or by host
+  root bypasses every rule; other processes of the Haveno uid and container root
+  are refused (non-dumpable wallet-rpc, no capabilities; s11). Other access is refused: Haveno's wallet-rpc listens on
   127.0.0.1 with a random per-instance login (s11). Earlier text said it had
   no login; that was wrong.
 - The wallet2 file write is not instrumented for crash tests; the guard's own

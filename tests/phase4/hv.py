@@ -158,8 +158,11 @@ def node_cmd(action, node):
 def wallet_rpc_binaries():
     """For every running monero-wallet-rpc process in the container: pid, the executable path from its
     command line, that file's sha256, and the data dir it serves. (/proc/<pid>/exe is not readable
-    without CAP_SYS_PTRACE, so the path comes from argv[0] and the inode is checked to match.)"""
+    without CAP_SYS_PTRACE, so the path comes from argv[0] and the inode is checked to match. From haveno-monero
+    0003 the process is non-dumpable and /proc/<pid>/exe cannot be read at all (inode "na"); then the file's
+    change time must be before the process started, i.e. the file was not replaced after launch.)"""
     out = hexec("for p in $(pgrep -f '^[^ ]*monero-wallet-rpc '); do exe=$(tr '\\0' '\\n' < /proc/$p/cmdline | head -1); "
                 "wd=$(tr '\\0' '\\n' < /proc/$p/cmdline | grep -A1 -- --wallet-dir | tail -1); "
-                "echo $p $exe $(sha256sum $exe | cut -d' ' -f1) $(stat -c %i $exe) $(stat -L -c %i /proc/$p/exe 2>/dev/null || echo na) $wd; done")
+                "echo $p $exe $(sha256sum $exe | cut -d' ' -f1) $(stat -c %i $exe) $(stat -L -c %i /proc/$p/exe 2>/dev/null || echo na) $wd "
+                "$(stat -c %Z $exe) $(stat -c %Y /proc/$p); done")
     return [line.split() for line in out.strip().splitlines() if line.strip()]

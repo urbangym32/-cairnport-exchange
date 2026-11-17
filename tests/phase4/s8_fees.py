@@ -29,7 +29,10 @@ def part_a():
     # the stem phase, where it is not eligible for a block template, until its embargo ends. Mining every 150 s
     # lets the backlog fluff first.
     chain.Traffic.prime()  # run13: spendable inputs first (runs 8 and 12 ran dry late in the run)
-    traffic = chain.Traffic(block_secs=150)
+    # final0019 (FAIL kept): sends never failed, but start_mining overshoots 2-7 blocks per call, so once the backlog
+    # was below that many blocks the extra blocks were empty, and only one block per interval was sampled.
+    # From final0019b: mine only when the pool holds >= 5 full blocks (87 txs each) and count every block.
+    traffic = chain.Traffic(block_secs=60, min_backlog=450)
     traffic.start()
     time.sleep(330)  # build a backlog before the trade starts
     hv.log(case, "traffic running before trade", None, {"sent": traffic.sent, "blocks": traffic.blocks[-3:]})
@@ -47,9 +50,11 @@ def part_a():
         t = flow.until(alice, tid, "is_payout_unlocked", "payout unlocked under load", timeout=3600, mine_each=0)
     finally:
         traffic.stop()
-    full = [b for b in traffic.blocks if b["txs"] > 5]
-    hv.log(case, "blocks stayed loaded through the trade", len(full) >= 0.8 * max(1, len(traffic.blocks)),
-           {"blocks": len(traffic.blocks), "loaded_blocks": len(full), "sent": traffic.sent, "errors": traffic.errors,
+    blocks = traffic.all_blocks()
+    full = [b for b in blocks if b["txs"] > 5]
+    hv.log(case, "blocks stayed loaded through the trade", len(full) >= 0.8 * max(1, len(blocks)),
+           {"blocks": len(blocks), "loaded_blocks": len(full), "sent": traffic.sent, "errors": traffic.errors,
+            "every_block": [(b["h"], b["txs"]) for b in blocks],
             "per_block": [(b["h"], b["txs"], b.get("sent"), b.get("errors"), b.get("last_error")) for b in traffic.blocks],
             "fee_est_before": est0.get("fees")})
     alloc = [p.get("allocation") for p in (hv.safety_state("alice", tid) or {}).get("payouts", [])]

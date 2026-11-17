@@ -393,9 +393,11 @@ as FAIL rows with their cause.
   wallet on `127.0.0.1`, each with its own random login (earlier text here
   said the testnet ran it without a login; that was wrong). s11 shows the
   port refuses calls without or with wrong credentials, is not reachable from
-  another host, and that another uid cannot read the login. Root, or code
-  running as the Haveno user, can still read it from memory and sign without
-  the guard. (SECURITY-REVIEW L3.)
+  another host, and that another uid cannot read the login. Since haveno-monero
+  0003 the process is non-dumpable and the container drops all capabilities, so
+  other processes of the Haveno uid and container root are refused too. The
+  Haveno daemon itself and host root can still sign without the guard.
+  (SECURITY-REVIEW L3.)
 - **The C++ wallet itself** carries none of these checks; any other client of
   the wallet files bypasses them.
 - **Dispute fee-estimate fallback** (`Trade.java`, only when the signed

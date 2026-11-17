@@ -27,8 +27,9 @@ def main(fund_vey=150):
 
     rows = hv.wallet_rpc_binaries()
     hv.log("binaries", "every running monero-wallet-rpc is the patched build",
-           bool(rows) and all(r[2] == PATCHED_WALLET_RPC and r[3] == r[4] for r in rows),
-           [{"pid": r[0], "exe": r[1], "sha256": r[2], "inode_matches_running": r[3] == r[4]} for r in rows],
+           bool(rows) and all(r[2] == PATCHED_WALLET_RPC and (r[3] == r[4] or (r[4] == "na" and int(r[6]) <= int(r[7]))) for r in rows),
+           [{"pid": r[0], "exe": r[1], "sha256": r[2], "inode_matches_running": r[3] == r[4] if r[4] != "na" else "unreadable (non-dumpable)",
+             "file_unchanged_since_start": int(r[6]) <= int(r[7]) if len(r) > 7 else None} for r in rows],
            PATCHED_WALLET_RPC, note=f"unpatched Phase 2 build would be {UNPATCHED_WALLET_RPC}")
 
     addrs = {n: nodes[n].address() for n in ("alice", "bob")}

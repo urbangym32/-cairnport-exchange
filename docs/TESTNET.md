@@ -85,9 +85,9 @@ more blocks it passed at height 248 (1,145 outputs). See
 
 ## Phase 4: Haveno on the isolated testnet
 
-Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0015`;
+Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0019`;
 VEY core `veylorah-wallet@732625c` with Haveno's wallet patches `haveno-dex/monero` `fb75bdf` and
-`6d241ad` (`f12edee` is a consensus change and is not applied); monero-java `0.8.65-vey1`
+`6d241ad` (`f12edee` is a consensus change and is not applied), plus Cairnport `patches/haveno-monero/0003` (non-dumpable wallet-rpc); monero-java `0.8.65-vey1`
 (`patches/` and `scripts/build-jitpack-deps.sh`). Expected hashes: `build/*SHA256SUMS`.
 
 apt inputs for every image come from `snapshot.ubuntu.com` at `APT_SNAPSHOT=20261117T000000Z`
@@ -96,9 +96,9 @@ installed packages (`/src-build-packages.txt`, `/runtime-packages.txt`, `/opt/ha
 
 Build, in order:
 
-    DOCKERFILE=docker/Dockerfile.veylorah-haveno IMAGE_TAG=cairnport/veylorah-core:haveno-patched-732625c \
+    DOCKERFILE=docker/Dockerfile.veylorah-haveno IMAGE_TAG=cairnport/veylorah-core:haveno-patched-732625c-p3 \
       BUILD_LOG=evidence/phase4/docker-build-patched.log scripts/build-image.sh
-    scripts/build-wallet-bins.sh                 # monerod + monero-wallet-rpc archive for Haveno
+    IMAGE_TAG=cairnport/veylorah-core:haveno-patched-732625c-p3 scripts/build-wallet-bins.sh   # Haveno's wallet binaries
     git clone https://github.com/haveno-dex/haveno <haveno> && git -C <haveno> checkout 6af6f0bd
     git -C <haveno> am <repo>/patches/haveno/*.patch
     scripts/build-jitpack-deps.sh <haveno>       # jitpack deps from source into <haveno>/.localnet/m2
@@ -122,7 +122,7 @@ byte-identically).
 
 Run (isolated network only; mainnet and stagenet are refused by the daemon, see s9):
 
-    VEY_IMAGE=cairnport/veylorah-core:haveno-patched-732625c \
+    VEY_IMAGE=cairnport/veylorah-core:haveno-patched-732625c-p3 \
       docker compose -f docker/compose.testnet.yml --profile haveno up -d
     HAVENO=<patched haveno checkout> tests/phase4/gen-stubs.sh
     cd tests/phase4 && RUN_ID=<id> python3 setup.py
@@ -138,8 +138,10 @@ Run (isolated network only; mainnet and stagenet are refused by the daemon, see 
 
 The `haveno` profile also starts the external rollback witness (`tools/witness/witness.py`,
 container `witness`, 172.31.250.50:48100) and passes it to every Haveno node through
-`CAIRNPORT_JAVA_OPTS` (`-Dcairnport.witnessUrl`, `-Dcairnport.witnessTokenFile`). Create the token
-first: `head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > .secrets/witness-token`. To run
+`CAIRNPORT_JAVA_OPTS` (`-Dcairnport.witnessUrl`, `-Dcairnport.witnessTokenFile`). Each node has its own credential: create
+`.secrets/witness/{arbitrator,alice,bob}.token` (32 random bytes, hex) and
+`.secrets/witness/node-tokens.json` mapping each node name to the SHA-256 of its token;
+the witness gets only that file. To run
 without the witness, set `CAIRNPORT_WITNESS_OPTS=` (empty). In production the witness must run on a
 host the trading node's operator cannot roll back, ideally held by another party.
 

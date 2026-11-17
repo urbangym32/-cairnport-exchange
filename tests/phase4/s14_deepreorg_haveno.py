@@ -25,7 +25,7 @@ def main():
     flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked", timeout=1800)
     hv.log(CASE, "trade funded and deposits unlocked before the reorg", True, {"trade": tid})
     before = {k: logs(k, "rescanned and reopened after a deep reorganisation") for k in ("alice", "bob", "arbitrator")}
-    env = dict(os.environ, RUN_ID=hv.RUN + "-deepreorg")
+    env = dict(os.environ, RUN_ID="s14" + "".join(c for c in hv.RUN if c.isalnum())[-24:])  # review_fixes needs [A-Za-z0-9_]{1,32} (run final0019 failed on this; kept)
     r = subprocess.run([sys.executable, "-I", os.path.join(hv.REPO, "tests", "review_fixes.py"), "deepreorg"],
                        env=env, capture_output=True, text=True, timeout=10800)
     tail = (r.stdout + r.stderr).strip().splitlines()[-8:]

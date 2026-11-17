@@ -184,6 +184,27 @@ uid (176 PASS). Residual: root or the Haveno uid can read the login from memory.
 
 **Fee rise** and **apt pinning**: see S8c above and `evidence/remaining/pinning/RESULT.md`.
 
+## Final gaps closed (Haveno 0016-0019, haveno-monero 0003)
+
+Build: Haveno 0001-0019 (daemon jar `1ac44446...`), wallet-rpc `6a5c5eee...`
+(haveno-monero 0003; veylorahd and wallet-cli unchanged). Run ids end in `-final0019`.
+
+| Gap | Change | Result |
+| --- | --- | --- |
+| Trade stalled after a whole data-directory restore (s5a run12, s12 run3) | 0016: the buyer re-sends its signed PaymentSentMessage every few minutes (default 10, testnet 2) until the payout is published; a seller that has it ACKs again | s12 (data directory and anchor restored, witness on): 10 PASS, recovery then **payout without a dispute**, exactly one payout. s5a (data directory restored): 9 PASS, 1 OBSERVED, **payout without a dispute** |
+| Witness credential shared by all nodes | Witness `--node-tokens` (stores only SHA-256 hashes); 0017: each node reads `witness-%n`; witness container described as run by a party other than the traders | s13: 8 PASS. No or wrong credential 401; bob's and the arbitrator's credentials get 403 on alice's records; stale write 409 |
+| wallet-rpc login readable from memory by root or the Haveno uid | haveno-monero 0003: wallet-rpc calls `prctl(PR_SET_DUMPABLE, 0)`; Haveno container runs with `cap_drop: ALL` and `no-new-privileges` | s11: for every wallet-rpc, another process of the same uid and root in the container are refused (`/proc/<pid>/mem`); container root has empty effective and bounding capability sets. setup's binary check first FAILED because `/proc/<pid>/exe` is unreadable for a non-dumpable process (row kept); the check now uses the hash plus the file's change time before process start (`p4-binaries-final0019`, PASS) |
+| Reorgs deeper than 100 blocks needed an operator rescan | 0018: a wallet that refuses the reorg is rescanned from the daemon, reopened and (trade wallets) re-imports multisig info, at most once per 10 minutes; settlement stays suspended by the daemon-only deposit check | S14_RESULT |
+| s8a: 80% of blocks loaded | The generator first splits the miner's funds into ~900 spendable outputs and logs sends and errors per block | S8A_RESULT |
+
+What still cannot be fixed here: the Haveno daemon holds every login (and
+the wallet passwords) in its own memory, and its uid can read the wallet
+files, so anything running as the Haveno user, or root on the host, can
+bypass the guard. The uid is the trust boundary; production must run nothing
+else under it. On testnet the three nodes share one container and uid, so the
+per-node witness credentials show the witness's checks, not isolation between
+the nodes.
+
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
 Results in `evidence/review-fixes/results.jsonl`, runs r1-r4. Details per
@@ -222,17 +243,17 @@ because a row says PASS.
   cap have not been checked against VEY's mainnet hash rate or rental prices.
 - **Full rollback** (wallet plus every guard copy) and copies on another host are
   detected only with the external witness, and only if the witness is not under
-  the restoring party's control. Its token is shared on testnet; production
-  needs per-node authentication. A crash between signing and the witness write
-  leaves it behind (the nonce rule still applies).
-- **Direct wallet-rpc access** is refused except to root or the Haveno uid, which
-  can read the per-instance login from memory (s11).
+  the restoring party's control (per-node credentials since 0017, s13). A crash
+  between signing and the witness write leaves it behind (the nonce rule still applies).
+- **Direct wallet-rpc access** is refused to other uids, other processes of the
+  Haveno uid and container root (s11). The Haveno daemon itself and host root can
+  still bypass the guard.
 - **wallet2's own file write** is not instrumented for crash tests.
 - **Reorgs** deeper than tested, and a reorg racing a payout broadcast, were not
   tested. Haveno's trade phase does not move backwards after a reorg; the guard
   blocks settlement instead.
-- **Restoring a whole data directory mid-trade** is safe but stalls the trade;
-  it needs a dispute to finish (s5a, settled by `settle_stuck.py`).
+- **Restoring a whole data directory mid-trade** completes without a dispute
+  since 0016 (s5a, s12 final0019); runs before 0016 stalled and were settled by dispute.
 - **Seller confirm** does not retry by itself after a lost daemon connection (s7a).
 - **apt package inputs** are pinned to an Ubuntu snapshot (20261117T000000Z); the pinned rebuild matched the tested images package for package and byte for byte (VEY binaries). Not repeated on another host.
 - The scenarios ran one at a time on one host. Concurrency between trades was not tested.

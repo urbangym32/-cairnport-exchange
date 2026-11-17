@@ -48,10 +48,11 @@ class Traffic(threading.Thread):
     """Sends priority-4 (highest tier) self-transfers from the miner wallet continuously, and mines one
     block every `block_secs`, so blocks stay full and the pool keeps a higher-fee backlog."""
 
-    def __init__(self, block_secs=45, mine=True):
+    def __init__(self, block_secs=45, mine=True, min_backlog=0):
         super().__init__(daemon=True)
         self.stop_ev = threading.Event()
-        self.block_secs, self.mine = block_secs, mine
+        self.block_secs, self.mine, self.min_backlog = block_secs, mine, min_backlog
+        self.first_height = None
         self.sent, self.errors, self.blocks = 0, 0, []
         self.sent_since, self.errors_since, self.last_error = 0, 0, None
 
@@ -66,9 +67,20 @@ class Traffic(threading.Thread):
             vey.w("miner", "transfer", {"destinations": [{"address": me, "amount": each}] * 15, "priority": 1})
         vey.settle(me, timeout=1800)
 
+    def all_blocks(self):
+        """Every block mined since the generator started, not only the one sampled per interval: start_mining
+        overshoots (2-7 blocks per call), so the per-interval sample missed most blocks (s8a run final0019)."""
+        top = vey.height() - 1
+        out = []
+        for h in range(self.first_height, top + 1):
+            b = vey.daemon("get_block_header_by_height", {"height": h})["block_header"]
+            out.append({"h": h, "txs": b["num_txes"], "weight": b["block_weight"]})
+        return out
+
     def run(self):
         vey.use("miner", "main")
         me = hv.miner_address()
+        self.first_height = vey.height()
         last = time.time()
         while not self.stop_ev.is_set():
             try:
@@ -80,7 +92,10 @@ class Traffic(threading.Thread):
                 self.errors_since += 1
                 self.last_error = str(e)[:160]
                 time.sleep(2)
-            if self.mine and time.time() - last >= self.block_secs:
+            due = time.time() - last >= self.block_secs
+            if self.min_backlog:  # run final0019b: mine only once the pool holds several full blocks of demand
+                due = due and vey.pool_size(vey.NODE) >= self.min_backlog
+            if self.mine and due:
                 vey.mine_blocks(1, me)
                 top = vey.daemon("get_last_block_header")["block_header"]
                 pool = vey.other(vey.NODE, "get_transaction_pool_stats")["pool_stats"]
