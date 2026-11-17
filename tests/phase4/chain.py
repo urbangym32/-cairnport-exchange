@@ -53,6 +53,18 @@ class Traffic(threading.Thread):
         self.stop_ev = threading.Event()
         self.block_secs, self.mine = block_secs, mine
         self.sent, self.errors, self.blocks = 0, 0, []
+        self.sent_since, self.errors_since, self.last_error = 0, 0, None
+
+    @staticmethod
+    def prime(outputs=900, each=hv.ATOMIC // 2):
+        """s8a runs 8 and 12 (FAIL kept): blocks emptied late in the run while the pool was empty. Give the
+        miner wallet many small unlocked outputs first, so the generator does not run short of spendable
+        inputs while its own change is still locked (10 blocks)."""
+        vey.use("miner", "main")
+        me = hv.miner_address()
+        for _ in range(outputs // 15):
+            vey.w("miner", "transfer", {"destinations": [{"address": me, "amount": each}] * 15, "priority": 1})
+        vey.settle(me, timeout=1800)
 
     def run(self):
         vey.use("miner", "main")
@@ -62,15 +74,20 @@ class Traffic(threading.Thread):
             try:
                 vey.w("miner", "transfer", {"destinations": [{"address": me, "amount": hv.ATOMIC // 1000}] * 15, "priority": 4})
                 self.sent += 1
-            except Exception:
+                self.sent_since += 1
+            except Exception as e:
                 self.errors += 1
+                self.errors_since += 1
+                self.last_error = str(e)[:160]
                 time.sleep(2)
             if self.mine and time.time() - last >= self.block_secs:
                 vey.mine_blocks(1, me)
                 top = vey.daemon("get_last_block_header")["block_header"]
                 pool = vey.other(vey.NODE, "get_transaction_pool_stats")["pool_stats"]
                 self.blocks.append({"h": top["height"], "weight": top["block_weight"], "txs": top["num_txes"],
-                                    "pool_bytes": pool["bytes_total"], "fee_est": vey.daemon("get_fee_estimate").get("fees")})
+                                    "pool_bytes": pool["bytes_total"], "fee_est": vey.daemon("get_fee_estimate").get("fees"),
+                                    "sent": self.sent_since, "errors": self.errors_since, "last_error": self.last_error})
+                self.sent_since, self.errors_since, self.last_error = 0, 0, None
                 last = time.time()
 
     def stop(self):

@@ -28,6 +28,7 @@ def part_a():
     # Run 7 mined every 40 s and 8 of 9 blocks were empty (kept as FAIL), most likely because with Dandelion++ a new tx stays in
     # the stem phase, where it is not eligible for a block template, until its embargo ends. Mining every 150 s
     # lets the backlog fluff first.
+    chain.Traffic.prime()  # run13: spendable inputs first (runs 8 and 12 ran dry late in the run)
     traffic = chain.Traffic(block_secs=150)
     traffic.start()
     time.sleep(330)  # build a backlog before the trade starts
@@ -49,7 +50,8 @@ def part_a():
     full = [b for b in traffic.blocks if b["txs"] > 5]
     hv.log(case, "blocks stayed loaded through the trade", len(full) >= 0.8 * max(1, len(traffic.blocks)),
            {"blocks": len(traffic.blocks), "loaded_blocks": len(full), "sent": traffic.sent, "errors": traffic.errors,
-            "first": traffic.blocks[:2], "last": traffic.blocks[-2:], "fee_est_before": est0.get("fees")})
+            "per_block": [(b["h"], b["txs"], b.get("sent"), b.get("errors"), b.get("last_error")) for b in traffic.blocks],
+            "fee_est_before": est0.get("fees")})
     alloc = [p.get("allocation") for p in (hv.safety_state("alice", tid) or {}).get("payouts", [])]
     amount, bd, sd = int(t.amount), int(t.buyer_security_deposit), int(t.seller_security_deposit)
     want = f"buyer=*:{amount + bd};seller=*:{sd}"

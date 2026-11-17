@@ -6,10 +6,14 @@ PUT /v1/<node>/<trade> {"base": <seq it last saw acknowledged>, "seq": <new seq>
 The write is a compare-and-set: it is accepted only when the stored seq equals "base" (or the body repeats the
 stored seq and digest), and then fsync'd before the reply. So a node restored from an old backup, or a copy of
 it on another host, cannot overwrite a newer state: it gets 409 and the guard stops signing until recovery.
-GET /v1/<node>/<trade> returns the stored entry (404 when none). Optional bearer token: --token-file.
-Usage: witness.py --dir DATA --bind 0.0.0.0 --port 48100 [--token-file FILE]
+GET /v1/<node>/<trade> returns the stored entry (404 when none).
+Authentication: --node-tokens FILE (JSON {"<node>": "<sha256 of that node's token>"}) gives each node its
+own credential, and a node may read and write only its own records (403 otherwise); the witness keeps only
+hashes. --token-file (one shared token) is the older testnet mode.
+Usage: witness.py --dir DATA --bind 0.0.0.0 --port 48100 [--node-tokens FILE | --token-file FILE]
 """
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -21,6 +25,7 @@ NAME = re.compile(r"^/v1/([A-Za-z0-9._-]{1,64})/([A-Za-z0-9._-]{1,128})$")
 LOCK = threading.Lock()
 ARGS = None
 TOKEN = ""
+NODE_TOKENS = {}
 
 
 def path_for(node, trade):
@@ -61,13 +66,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def target(self):
-        if TOKEN and not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + TOKEN):
+        auth = self.headers.get("Authorization", "")
+        if TOKEN and not hmac.compare_digest(auth, "Bearer " + TOKEN):
             self.reply(401, {"error": "unauthorised"})
             return None
         m = NAME.match(self.path)
         if not m:
             self.reply(404, {"error": "not found"})
             return None
+        if NODE_TOKENS:
+            presented = hashlib.sha256(auth[len("Bearer "):].encode()).hexdigest() if auth.startswith("Bearer ") else ""
+            owner = next((n for n, h in NODE_TOKENS.items() if hmac.compare_digest(h, presented)), None)
+            if owner is None:
+                self.reply(401, {"error": "unauthorised"})
+                return None
+            if owner != m.group(1):
+                self.reply(403, {"error": "a node may only use its own records"})
+                return None
         return m.group(1), m.group(2)
 
     def do_GET(self):
@@ -112,7 +127,11 @@ def main():
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=48100)
     ap.add_argument("--token-file")
+    ap.add_argument("--node-tokens")
     ARGS = ap.parse_args()
+    if ARGS.node_tokens:
+        with open(ARGS.node_tokens) as f:
+            NODE_TOKENS.update({str(k): str(v).lower() for k, v in json.load(f).items()})
     if ARGS.token_file:
         with open(ARGS.token_file) as f:
             TOKEN = f.read().strip()
