@@ -3,6 +3,10 @@
     trade (deposit to payout unlock, typically 40+ blocks). Recipient amounts must still equal the
     agreed terms minus each party's share of the payout fee, and the guard's recorded allocation
     (pre-fee terms) must match the contract.
+ C. Fee rise driven by the chain mid-trade: the trade is agreed and funded with an empty pool and empty
+    blocks; then sustained traffic fills blocks and backlogs the pool before the payout. wallet2 picks a
+    higher fee tier on its own when recent blocks are full or the pool is backlogged (adjust_priority),
+    so the payout fee rises. Recipient amounts must still equal the agreed terms minus each party's share.
  B. A payout fee above the configured cap is refused rather than taken from the recipients: the
     seller is restarted with a test cap below the actual fee, must refuse to sign, and no payout may
     appear; restarted with the normal cap, the same agreed amounts settle."""
@@ -55,6 +59,43 @@ def part_a():
     return tid
 
 
+NO_LOAD_PAYOUT_FEE = 2_703_600_000  # s1 run12 on the same build (no traffic): buyer 1,351,800,000 + seller 1,351,800,000
+
+
+def part_c():
+    case = "s8c-fee-rise-mid-trade"
+    n = flow.nodes()
+    alice, bob = n["alice"], n["bob"]
+    vey.settle(hv.miner_address(), timeout=1800)
+    hv.mine(12)  # last 10 blocks empty, so wallet2 starts at its low tier
+    tid = flow.take_offer(alice, flow.post_offer(bob, 6.61).id).trade_id
+    t = flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked without load", timeout=1800)
+    hv.log(case, "trade agreed and funded with an empty pool", True, {"trade": tid, "pool_txs": vey.pool_size(vey.NODE)})
+    traffic = chain.Traffic(block_secs=150)
+    traffic.start()
+    try:
+        time.sleep(330)  # full blocks and a backlog before the payout is built
+        hv.log(case, "traffic running after the trade was agreed", None, {"sent": traffic.sent, "blocks": traffic.blocks[-3:]})
+        alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid))
+        flow.until(bob, tid, "is_payment_sent", "seller sees payment", timeout=900, mine_each=0)
+        bob.call("trades", "ConfirmPaymentReceived", pb.ConfirmPaymentReceivedRequest(trade_id=tid), timeout=600)
+        t = flow.until(alice, tid, "is_payout_published", "payout under load", timeout=2400, mine_each=0)
+    finally:
+        traffic.stop()
+    fee = int(t.buyer_payout_tx_fee) + int(t.seller_payout_tx_fee)
+    hv.log(case, "payout fee rose with the chain load (at least 2x the no-load payout fee on this build)", fee >= 2 * NO_LOAD_PAYOUT_FEE,
+           {"payout_fee": fee, "no_load_payout_fee_s1_run12": NO_LOAD_PAYOUT_FEE, "ratio": round(fee / NO_LOAD_PAYOUT_FEE, 2),
+            "blocks_during_load": traffic.blocks[:3]})
+    flow.payout_check(case, t)
+    hv.log(case, "payout fee within cap", fee <= 50_000_000_000, {"payout_fee": fee, "cap": 50_000_000_000})
+    alloc = [p.get("allocation") for p in (hv.safety_state("alice", tid) or {}).get("payouts", [])]
+    amount, bd, sd = int(t.amount), int(t.buyer_security_deposit), int(t.seller_security_deposit)
+    ok = bool(alloc) and all(a.split(";")[0].endswith(f":{amount + bd}") and a.split(";")[1].endswith(f":{sd}") for a in alloc)
+    hv.log(case, "guard allocation equals contract terms (fee rise not folded into agreed amounts)", ok, alloc, f"buyer=*:{amount + bd};seller=*:{sd}")
+    vey.settle(hv.miner_address(), timeout=1800)
+    return tid
+
+
 def part_b(low_cap=1_000_000_000):
     case = "s8b-fee-cap-refusal"
     n = flow.nodes()
@@ -102,4 +143,4 @@ def part_b(low_cap=1_000_000_000):
 if __name__ == "__main__":
     import sys
     for p in sys.argv[1:] or ["b", "a"]:
-        print({"a": part_a, "b": part_b}[p]())
+        print({"a": part_a, "b": part_b, "c": part_c}[p]())
