@@ -8,7 +8,7 @@ import java.util.List;
  *  review fix 4 (a JVM halted like kill -9 at each save stage via -Dcairnport.test.haltAt, then reloaded),
  *  fix 3 (corrupted/missing guard files), fix 2 (reopen between checks and signature), and the submit-failure
  *  classification (permanent vs temporary vs uncertain).
- *  Modes: init|touch|show|reopen|classify|recover|reorg <dir>.  Driven by tests/phase4/guard_checks.sh. */
+ *  Modes: init|touch|show|reopen|classify|recover|reorg|wbase|wsign|wrecover <dir> [allocation].  Driven by tests/phase4/guard_checks.sh. */
 public class GuardChecks {
     static String tryFresh(CairnportTradeSafety s) {
         try {
@@ -122,6 +122,42 @@ public class GuardChecks {
                 System.out.println((reloaded.isSettlementSuspended() ? "PASS" : "FAIL") + " reorg: suspension survives a reload");
                 reloaded.maybeResume(required);
                 System.out.println((!reloaded.isSettlementSuspended() ? "PASS" : "FAIL") + " reorg: " + required + " confirmations in the new chain -> settlement resumes");
+                break;
+            }
+            case "wbase": { // external witness: a trade with a fresh export and no payout yet
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", false);
+                s.onMultisigExportedAndSaved();
+                System.out.println("wbase done recoveryRequired=" + s.isRecoveryRequired());
+                break;
+            }
+            case "wsign": { // try to sign allocation a[2] through the same checks as the Haveno signing paths
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
+                unspent.known = true;
+                String result;
+                try {
+                    s.onMultisigExportedAndSaved();
+                    s.checkCanCreateOrSign(a[2], CairnportTradeSafety.PayoutKind.NORMAL, null, unspent, true);
+                    s.requireFreshNow("sign a payout");
+                    s.recordPayout(a[2], CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, List.of());
+                    result = "signed";
+                } catch (IllegalStateException e) {
+                    result = "refused(" + e.getMessage().replaceAll("\\s+", "_").substring(0, Math.min(110, e.getMessage().length())) + ")";
+                }
+                System.out.println("wsign " + a[2] + " -> " + result + " recoveryRequired=" + s.isRecoveryRequired());
+                break;
+            }
+            case "wrecover": { // operator recovery with the witness: merges its records, so the old allocation still blocks
+                Path req = dir.resolve("node").resolve("cairnport").resolve("recover");
+                Files.createDirectories(req);
+                Files.writeString(req.resolve("t1"), "guard_checks: restored from old backup, operator checked");
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
+                unspent.known = true;
+                boolean applied = s.applyRecoveryIfEscrowUnspent(unspent);
+                String anchor = Files.readString(CairnportTradeSafety.getAnchorDir().toPath().resolve("t1.json"));
+                System.out.println("wrecover applied=" + applied + " payouts=" + (anchor.split("\"allocation\"").length - 1)
+                        + " merged=" + anchor.contains("merged from the external witness"));
                 break;
             }
             default: throw new IllegalArgumentException(mode);

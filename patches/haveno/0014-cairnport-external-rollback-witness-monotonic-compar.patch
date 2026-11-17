@@ -1,0 +1,279 @@
+From 5ee1ce7e468b65461fe9d1418a6c93e673b6fe42 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 15:04:15 +0000
+Subject: [PATCH 14/15] cairnport: external rollback witness (monotonic
+ compare-and-set counter) for the trade guard
+
+Optional -Dcairnport.witnessUrl. Every guard save is written to the witness as a compare-and-set on the
+last acknowledged seq; a payout record must reach it before the signature or proposal is kept or sent;
+signing is refused while local state does not match the witness (restored backup, or a copy on another
+host) or the witness cannot be reached. Operator recovery merges the witness's payout records.
+Dispute signing now records the payout before the signed tx is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../main/java/haveno/core/trade/Trade.java    |   2 +-
+ .../trade/cairnport/CairnportTradeSafety.java | 170 +++++++++++++++++-
+ 2 files changed, 170 insertions(+), 2 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 09b9975..ee4e3b7 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -1852,9 +1852,9 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 MoneroMultisigSignResult result = signMultisigWithGuard(unsignedPayoutTxHex);
+                 if (result.getSignedMultisigTxHex() == null) throw new RuntimeException("Error signing arbitrator-signed payout tx");
+                 String signedMultisigTxHex = result.getSignedMultisigTxHex();
++                getCairnportSafety().recordPayout(disputeAllocation, CairnportTradeSafety.PayoutKind.DISPUTE, CairnportTradeSafety.PayoutRole.SIGNED, rulingCloseDate, null, getEscrowKeyImagesFromWallet()); // before the signed tx is kept or sent
+                 disputeTxSet.setMultisigTxHex(signedMultisigTxHex);
+                 setPayoutTxHex(signedMultisigTxHex);
+-                getCairnportSafety().recordPayout(disputeAllocation, CairnportTradeSafety.PayoutKind.DISPUTE, CairnportTradeSafety.PayoutRole.SIGNED, rulingCloseDate, null, getEscrowKeyImagesFromWallet());
+                 HavenoUtils.arbitrationManager.requestPersistence(this); // TODO: no need to update disputes so far?
+             } catch (Exception e) {
+                 throw new IllegalStateException(e.getMessage());
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 50e2c73..16ad937 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -24,6 +24,11 @@ import java.io.File;
+ import java.io.FileOutputStream;
+ import java.io.IOException;
+ import java.math.BigInteger;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.time.Duration;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.AtomicMoveNotSupportedException;
+ import java.nio.file.Files;
+@@ -76,6 +81,13 @@ public final class CairnportTradeSafety {
+     public static final BigInteger MAX_PAYOUT_FEE = BigInteger.valueOf(Long.getLong("cairnport.maxPayoutFee", 50_000_000_000L));
+ 
+     private static final int MAX_EVENTS = 300;
++    /**
++     * Optional external rollback witness (a monotonic counter held off this host). When set, every guard save is
++     * sent to it, a payout record must reach it before the signature is used, and signing is refused while the
++     * witness is ahead of local state or cannot be reached. See {@link Witness}.
++     */
++    static final String WITNESS_URL = System.getProperty("cairnport.witnessUrl", "").trim();
++    private static final String WITNESS_TOKEN = System.getProperty("cairnport.witnessToken", "");
+     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
+     private static final Map<String, CairnportTradeSafety> INSTANCES = new ConcurrentHashMap<>();
+ 
+@@ -116,6 +128,8 @@ public final class CairnportTradeSafety {
+         public Map<String, DepositWatch> deposits = new LinkedHashMap<>();
+         public boolean settlementSuspended;
+         public String suspendReason;
++        /** the last guard seq the external witness acknowledged (compare-and-set base for the next write) */
++        public long witnessAcked;
+         public boolean recoveryRequired;
+         public String recoveryReason;
+         public SubmitClassification lastSubmit;
+@@ -203,11 +217,132 @@ public final class CairnportTradeSafety {
+             if (walletExists) requireRecovery("no guard state for a trade that already has a multisig wallet: current state cannot be established");
+             else event("initialised");
+         }
++        Witness.Entry w = witnessGet();
++        if (w != null && !w.unreachable && !witnessMatches(w)) {
++            requireRecovery("guard state does not match the external witness (local seq " + state.seq + ", last acknowledged " + state.witnessAcked
++                    + ", witness seq " + w.seq + "): restored from an old backup, or a copy on another host has moved on");
++        }
+         state.nonceFresh = false; // every load is followed by a wallet open; treat as possibly restored
+         state.nonceReason = "loaded";
+         save();
+     }
+ 
++    // ------------------------------ external rollback witness ------------------------------
++
++    /** Result of a witness read: null when no witness is configured, unreachable=true when it could not be read. */
++    private Witness.Entry witnessGet() {
++        if (WITNESS_URL.isEmpty()) return null;
++        try {
++            return Witness.get(nodeName(), tradeId);
++        } catch (Exception e) {
++            event("external witness unreachable on read: " + e.getMessage());
++            Witness.Entry u = new Witness.Entry();
++            u.unreachable = true;
++            return u;
++        }
++    }
++
++    private static String nodeName() {
++        return Config.appDataDir().getName();
++    }
++
++    /**
++     * Bring the witness up to date before a signature, failing closed: refuses while the witness is ahead of local
++     * state (rollback detected, recovery required) or cannot be reached (current state cannot be established).
++     */
++    private void witnessSyncOrRefuse(String action) {
++        if (WITNESS_URL.isEmpty()) return;
++        Witness.Entry w = witnessGet();
++        if (w.unreachable) throw new Refused("external witness unreachable: current state cannot be established, refusing to " + action);
++        if (!witnessMatches(w)) {
++            requireRecovery("guard state does not match the external witness (local seq " + state.seq + ", last acknowledged " + state.witnessAcked
++                    + ", witness seq " + w.seq + "): restored from an old backup, or a copy on another host has moved on");
++            saveLocal();
++            throw new Refused("signing stopped, recovery required: " + state.recoveryReason);
++        }
++        if (!witnessPut(true)) throw new Refused("external witness did not accept the current guard state; refusing to " + action);
++    }
++
++    /**
++     * The witness is consistent with local state when it holds exactly what this copy last had acknowledged, or
++     * already holds this copy's current state (a crash after the write but before the next local save).
++     */
++    private boolean witnessMatches(Witness.Entry w) {
++        if (w.seq == state.seq && w.digest != null && w.digest.equals(digest())) {
++            state.witnessAcked = w.seq;
++            return true;
++        }
++        return w.seq == state.witnessAcked;
++    }
++
++    /** @return true when the witness holds the current state */
++    private boolean witnessPut(boolean quiet) {
++        if (WITNESS_URL.isEmpty()) return true;
++        try {
++            int code = Witness.put(nodeName(), tradeId, state.witnessAcked, state.seq, digest(), GSON.toJson(state.payouts));
++            if (code == 200) {
++                state.witnessAcked = state.seq; // persisted with the next save; a lag reads as "witness already holds current state"
++                return true;
++            }
++            if (code == 409 && !state.recoveryRequired) {
++                requireRecovery("external witness refused guard seq " + state.seq + " (it holds a newer or different state): restored from an old backup, or a copy on another host has moved on");
++                saveLocal();
++            }
++            return false;
++        } catch (Exception e) {
++            if (!quiet) event("external witness unreachable on write: " + e.getMessage());
++            return false;
++        }
++    }
++
++    private String digest() {
++        try {
++            byte[] h = MessageDigest.getInstance("SHA-256").digest(GSON.toJson(state.payouts).getBytes(StandardCharsets.UTF_8));
++            return HexFormat.of().formatHex(h);
++        } catch (Exception e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    /** Minimal client for the witness: GET/PUT /v1/&lt;node&gt;/&lt;trade&gt; with JSON {seq, digest, payouts}. */
++    static final class Witness {
++        static final class Entry {
++            long base;
++            long seq;
++            String digest;
++            String payouts;
++            transient boolean unreachable;
++        }
++
++        private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
++
++        private static HttpRequest.Builder req(String node, String trade) {
++            HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(WITNESS_URL + "/v1/" + node + "/" + trade)).timeout(Duration.ofSeconds(10));
++            if (!WITNESS_TOKEN.isEmpty()) b.header("Authorization", "Bearer " + WITNESS_TOKEN);
++            return b;
++        }
++
++        static Entry get(String node, String trade) throws Exception {
++            HttpResponse<String> r = HTTP.send(req(node, trade).GET().build(), HttpResponse.BodyHandlers.ofString());
++            if (r.statusCode() == 404) return new Entry();
++            if (r.statusCode() != 200) throw new IOException("witness HTTP " + r.statusCode());
++            Entry e = new Gson().fromJson(r.body(), Entry.class);
++            return e == null ? new Entry() : e;
++        }
++
++        /** Compare-and-set: the witness accepts only when it still holds {@code base} (or the same seq and digest). */
++        static int put(String node, String trade, long base, long seq, String digest, String payoutsJson) throws Exception {
++            Entry e = new Entry();
++            e.base = base;
++            e.seq = seq;
++            e.digest = digest;
++            e.payouts = payoutsJson;
++            HttpResponse<String> r = HTTP.send(req(node, trade).header("Content-Type", "application/json")
++                    .PUT(HttpRequest.BodyPublishers.ofString(new Gson().toJson(e))).build(), HttpResponse.BodyHandlers.ofString());
++            return r.statusCode();
++        }
++    }
++
+     private static State read(File f) {
+         if (!f.exists()) return null;
+         try {
+@@ -223,6 +358,11 @@ public final class CairnportTradeSafety {
+     }
+ 
+     private synchronized void save() {
++        saveLocal();
++        witnessPut(false); // best effort here; signing paths and payout records fail closed (witnessSyncOrRefuse, recordPayout)
++    }
++
++    private synchronized void saveLocal() {
+         state.seq++;
+         String json = GSON.toJson(state);
+         try {
+@@ -316,6 +456,30 @@ public final class CairnportTradeSafety {
+             save();
+             return false;
+         }
++        if (!WITNESS_URL.isEmpty()) {
++            Witness.Entry w = witnessGet();
++            if (w.unreachable) {
++                event("operator recovery refused: external witness unreachable");
++                saveLocal();
++                return false;
++            }
++            int merged = 0;
++            if (w.payouts != null) {
++                PayoutRecord[] known = GSON.fromJson(w.payouts, PayoutRecord[].class);
++                for (PayoutRecord k : known == null ? new PayoutRecord[0] : known) {
++                    boolean have = state.payouts.stream().anyMatch(r -> r.allocation.equals(k.allocation) && r.kind == k.kind && r.role == k.role
++                            && java.util.Objects.equals(r.rulingCloseDate, k.rulingCloseDate));
++                    if (!have) {
++                        k.note = "merged from the external witness during recovery";
++                        state.payouts.add(k);
++                        merged++;
++                    }
++                }
++            }
++            if (w.seq > state.seq) state.seq = w.seq;
++            state.witnessAcked = w.seq;
++            event("external witness records merged during recovery: " + merged + " payout record(s), witness seq " + w.seq + " adopted");
++        }
+         state.recoveryRequired = false;
+         event("operator recovery recorded (escrow verified unspent, earlier payouts unknown): " + reason + " (was: " + state.recoveryReason + ")");
+         state.recoveryReason = null;
+@@ -379,6 +543,7 @@ public final class CairnportTradeSafety {
+      * @param requireFreshNonces false only for the creator path, which exports fresh nonces itself just before
+      */
+     public synchronized void checkCanCreateOrSign(String allocation, PayoutKind kind, Long rulingCloseDate, EscrowChainState chain, boolean requireFreshNonces) {
++        if (!state.recoveryRequired) witnessSyncOrRefuse("create or sign a payout");
+         if (state.recoveryRequired && !applyRecoveryIfEscrowUnspent(chain)) {
+             throw new Refused("signing stopped, recovery required: " + state.recoveryReason);
+         }
+@@ -407,6 +572,7 @@ public final class CairnportTradeSafety {
+         if (state.recoveryRequired) throw new Refused("signing stopped, recovery required: " + state.recoveryReason);
+         if (state.settlementSuspended) throw new Refused("settlement suspended: " + state.suspendReason);
+         if (!state.nonceFresh) throw new Refused("stale data: wallet " + state.nonceReason + " after the safety checks; refusing to " + action + " without a fresh multisig export");
++        witnessSyncOrRefuse(action);
+     }
+ 
+     public synchronized void recordPayout(String allocation, PayoutKind kind, PayoutRole role, Long rulingCloseDate, String txHash, List<String> escrowKeyImages) {
+@@ -433,7 +599,9 @@ public final class CairnportTradeSafety {
+         state.nonceFresh = false;
+         state.nonceReason = (role == PayoutRole.CREATED ? "used to create" : "used to sign") + " a payout";
+         event(role + " " + kind + " payout " + allocation + (rec.txHash == null ? "" : " tx " + rec.txHash));
+-        save();
++        saveLocal();
++        // the witness must hold the record before the signature or proposal leaves this node
++        if (!witnessPut(false)) throw new Refused("external witness did not record the " + role + " payout " + allocation + "; not releasing it");
+     }
+ 
+     public synchronized List<String> getEscrowKeyImages() {
+-- 
+2.43.0
+
