@@ -1,15 +1,25 @@
-# Phase 4 fee review (Haveno 0022-0028, monero-java 0002)
+# Phase 4 fee review (Haveno 0022-0029, monero-java 0002)
 
 Isolated VEY testnet only. All numbers below are measured on the testnet
 (`evidence/phase4/results.jsonl`, case `s15-fee-review`, run ids ending
 `-fee0024`, `-fee0025`, `-fee0026`, `-fee0027`, and for the review fixes `-fee0029`,
-`-fee0028b`, `-fee0028c`). Failed runs are kept and listed at the end. 1 VEY = 10^12 atomic units.
+`-fee0028b`, `-fee0028c`, and for the second review `-fee0029r`, `-fee0029s`, `-fee0029t`). Failed runs are kept and listed at the end. 1 VEY = 10^12 atomic units.
+
+## Review of e29ead7: findings and status
+
+| # | Finding | Change (Haveno 0029) | Result |
+| --- | --- | --- | --- |
+| 1 | Delayed rebroadcast of the dropped deposit could trap funds; release trusted one daemon | Release only after every input of the dropped deposit is spent back to the trader's own wallet and the spends are buried 10+ blocks. Pool absence and time are never treated as cancellation. A mined deposit gives `TRAPPED`, nothing released (section 4) | Separate node (node B) kept the signed deposit and broadcast it after recovery: refused as a double spend, never mined (seller-only and buyer-only, PASS). Broadcast before the recovery's spend and mined: `TRAPPED`, never released (PASS) |
+| 2 | Release flag set before the rescan; a failed rescan was never retried | Persisted per-trade states; a state only advances when its step succeeds, failures retried on the next block or poll (section 4) | Daemon stopped 125 s at the release step: failure logged, still pending, released after the daemon returned, no Haveno restart (PASS). Haveno killed and restarted mid-recovery: resumed, no second spend (PASS). Found on the way: `rescan_spent` refused without a trusted daemon, so the first 0029 build never released (fail-closed; FAIL kept; fixed) |
+| 3 | Spendability not proven | The released outputs are spent by the recovery's own transactions; the test checks each one's key images against the deposit's inputs, its confirmations and the balance | Seller-only and buyer-only, plus outage and restart runs: key images and transaction hashes recorded, 11-59 confirmations (PASS) |
+| 4 | Wording | PR description: "25-32 VEY" exception removed; under default limits a top-tier deposit is refused at every trade size; refund needs a dispute and the arbitrator's ruling, only the other party's release is automatic | docs |
+| 5 | Congestion settlement | Kept open. Evicted payout re-broadcast as the identical signed transaction; Haveno's revert to building a replacement payout is skipped while the signed payout is held; amounts never changed (section 5) | Eviction from both pools, short and 6 blocks: same hash confirmed with the agreed amounts, no revert (PASS; one test-assumption FAIL kept). Settlement under prolonged congestion: **open** |
 
 ## Review of 76f4c40: findings and status
 
 | # | Finding | Change (Haveno 0028) | Result |
 | --- | --- | --- | --- |
-| 1 | Buyer funds not released after a one-sided refund without close and restart | Once the payout confirms, a trader whose own deposit is in neither the chain nor the pool releases its deposit inputs by itself (section 4) | Seller-only and buyer-only refunds, twice each (the last on the final build): the other party's balance, available balance and reservations equal to before the trade with no close or restart (PASS) |
+| 1 | Buyer funds not released after a one-sided refund without close and restart | (Superseded by 0029, see the table above.) Once the payout confirms, a trader whose own deposit is in neither the chain nor the pool releases its deposit inputs by itself (section 4) | Seller-only and buyer-only refunds, twice each (the last on the final build): the other party's balance, available balance and reservations equal to before the trade with no close or restart (PASS) |
 | 2 | Relay fee check skipped or partial when the arbitrator's in-memory record is missing | Fee and weight rebuilt from the deposit txs held unrelayed in the arbitrator's pool, compared with the verified fee saved with the trade; anything missing or different stops the trade with nothing relayed (section 3) | Rebuilt check logged for both deposits on every relay. With the maker's or the taker's saved fee removed (test hook), the arbitrator stopped before relaying and no funds moved (PASS, final build). An arbitrator restart between the two requests: Haveno removes the unfunded trade on startup, so the trade stops with nothing relayed (PASS; first run FAIL kept) |
 | 3 | An earlier approval survives a later request without approval | Approvals carry role and time, expire, are used once, are revoked by an unapproved request, by a fee refusal (taker) and by cancelling the offer (section 3) | Final build: unapproved retries refused (also after a restart), approvals used once, maker expiry and cancel work (all PASS). Found and fixed on the way: a taker's failed attempt used up the maker's approval (FAIL kept) |
 | 4 | Larger-trade explanation wrong | Corrected: under the defaults a top-tier deposit is refused at every trade size; the congestion runs used raised limits (section 6) | docs |
@@ -172,7 +182,7 @@ flag `-Dcairnport.test.relayOnlyMakerDeposit=true`, so only the seller's deposit
   (FAIL row kept). After the buyer closed the trade and its node restarted, its balance and
   reservations were exactly as before the trade (PASS). Release without that restart was not shown.
 
-**Fixed in 0028 (review of 76f4c40): automatic release.** The cause of that FAIL: the trade stays
+**0028 (review of 76f4c40): automatic release. Superseded by 0029, see below: it was unsafe.** The cause of that FAIL: the trade stays
 open on the side whose deposit never committed (Haveno keeps it until the user closes it), and an
 open trade's deposit inputs stay frozen and counted as reserved. Since 0028, once the payout is
 confirmed, each trader checks its own deposit against the daemon. If the deposit is neither in
@@ -193,6 +203,71 @@ three nodes; the party whose deposit is dropped also skips its own re-publish):
 
 In all four runs the trade of the party without a committed deposit stayed open
 (`ARBITRATOR_PUBLISHED_DEPOSIT_TXS`, payout `PAYOUT_UNLOCKED`) while its funds were already free.
+
+**Who decides what.** The refund of the committed party is not automatic. It needs a dispute
+opened by that party and a ruling by the arbitrator, who signs the payout (the runs above).
+What is automatic is the other side: the party whose deposit never committed gets its own,
+uncommitted inputs back without a dispute, a close or a restart (0029, below).
+
+**Why 0028 was unsafe (review of e29ead7).** 0028 freed the inputs once the connected daemon had
+the deposit in neither its chain nor its pool. That proves nothing: another node, or the
+counterparty, may still hold the signed deposit and broadcast it later. Its inputs were still
+unspent, so the deposit stayed valid. If it is mined after the refund, it pays into an escrow
+that has already been paid out, and those funds are trapped in the multisig. 0028 also set its
+"released" flag before `rescanSpent` ran and swallowed a rescan error, so a failed rescan was
+never retried.
+
+**0029: release by spending the inputs.** Pool absence or elapsed time is no longer treated as
+cancellation. The only proof that the old deposit can never be mined is that its inputs are spent
+by something else. So, once the payout is confirmed and the trader's own deposit is in neither the
+chain nor the pool, Haveno spends each input of that deposit back to the trader's own primary
+address (one sweep per key image) and waits until every sweep is buried by at least
+max(10, the trade's required confirmations) blocks. Only then does it re-check the spent state,
+save the wallet and report the funds as released. The re-check uses `rescan_spent` where the
+daemon allows it. Haveno's wallet-rpc does not treat its daemon as trusted, and `rescan_spent`
+then refuses (found in the first 0029 run, FAIL kept), so the wallet is synced and the release is
+proven from both sides: the daemon reports every deposit key image as spent on chain, the wallet
+marks each of those outputs as spent, and each recorded sweep is a confirmed wallet transaction. The steps are persisted per trade in
+`cairnport-deposit-recovery.properties`, so a restart resumes where it stopped:
+
+| State | Meaning | Next step |
+| --- | --- | --- |
+| `PENDING` | deposit missing, inputs still reserved | sweep each input (re-checks the deposit is still absent first) |
+| `SWEEP_SENT` | sweeps relayed, hashes saved | wait for the confirmations; a sweep that vanished while its input is still unspent is sent again |
+| `SWEEP_CONFIRMED` | the old deposit is now invalid (its inputs are spent) | re-check spent state on daemon and wallet, save, update balance |
+| `RELEASED` | funds free and spendable | none |
+| `TRAPPED` | the old deposit was mined before a sweep won | nothing is released; the funds are in the multisig (limitation) |
+
+A failed step (daemon down, rescan error) changes nothing in the state and is tried again on the
+next block or wallet poll, with no restart. Reservations are dropped only from `SWEEP_SENT` on,
+when the inputs are already being spent by the sweep. If an input turns out to be spent by an
+unknown transaction, the step stops and logs it rather than guessing. The sweep pays the normal
+network fee, so the released amount is the deposit inputs minus the sweep fees.
+
+Measured on 0029 (runs `-fee0029r`; test flag `-Dcairnport.test.relayOnlyDeposit` on all three
+nodes; node B keeps a copy of the dropped deposit with `do_not_relay`, standing in for another
+node that retained it):
+
+| Run | Case | Result |
+| --- | --- | --- |
+| `p4-s15-recovery-seller-normal-fee0029s` | seller-only escrow (6.01 VEY trade); buyer recovers | refund to seller 6.9096652 of 6.9115 VEY by dispute and ruling. Buyer's 2 deposit inputs (key images `54b08bb4…`, `1dc690ad…`, read from node B's copy) spent by sweeps `bd7f6476…` (height 29728) and `893ea60a…` (29717), each with exactly that one key image, 17 and 28 confirmations. Not released while unburied; then RELEASED with no close or restart. Buyer's balance = before minus 0.0036672 VEY of sweep fees, reservations unchanged. Node B's copy broadcast afterwards: node A refused it as a double spend, never mined (all PASS) |
+| `p4-s15-recovery-buyer-normal-fee0029s` | buyer-only escrow (6.03 VEY); seller recovers | refund 0.9026676 VEY to buyer. Seller's input `809ba51f…` spent by sweep `0eb1e6ec…` (height 29985, 16 confirmations, one key image). RELEASED; seller's balance = before minus 0.00183 VEY; old deposit refused as a double spend after recovery (all PASS) |
+| `p4-s15-recovery-seller-race-fee0029t` | node B broadcasts the kept deposit during the recovery's sweep hold, and it is mined | recovery `TRAPPED`, no sweeps, nothing released; still `TRAPPED` 12 blocks later (all PASS) |
+| `p4-s15-recovery-buyer-outage-fee0029t` | node A (the daemon Haveno uses) stopped for 125 s at the release step | step failed and logged, state stayed `SWEEP_CONFIRMED`; after node A came back, RELEASED with no Haveno restart. Sweeps `f1afbe98…`, `d6b88938…` spend key images `eb0697e4…`, `b07d7859…` (59 confirmations); balance = before minus 0.0036636 VEY (all PASS) |
+| `p4-s15-recovery-seller-restart-fee0029s` | buyer's Haveno killed and restarted at `SWEEP_SENT` | resumed from the saved state with the same sweep (`ea3dcdbd…` for key image `f10034a4…`, 11 confirmations), no second spend, RELEASED (all PASS) |
+
+The full key images and transaction hashes are in `evidence/phase4/results.jsonl` (check "confirmed
+transactions spend exactly the released outputs"). The sweeps are the transactions that spend the
+formerly reserved outputs: each was built by the wallet, relayed, mined and buried. The recovered
+funds are now in the sweeps' outputs and count in the available balance; a further spend of those
+new outputs was not made in the tests.
+
+The build that first ran these tests (`-fee0029r`) stopped at `SWEEP_CONFIRMED` for good: its release
+step called `rescan_spent`, which the wallet-rpc refuses without a trusted daemon ("This command
+requires a trusted daemon"), on every retry. It failed closed (nothing released). The final build
+proves the spent state from daemon and wallet instead (above); on its first start, the trade stuck
+in that run (`shxaH`) was released by itself.
+
 
 ## 5. Payouts under sustained congestion (s15 load-fee0026)
 
@@ -219,6 +294,41 @@ load, about 0.0102 VEY), so they wait behind top-tier traffic. They are signed a
 the escrow is spent, and only their confirmation waits. They are not raised to the top tier,
 because that would cost about 0.5 VEY out of the recipients' amounts and exceed the 0.05 VEY
 payout cap.
+
+**Prolonged congestion, eviction and re-broadcast (0029, review of e29ead7).** What happens to a
+published payout if the congestion lasts:
+
+1. While it waits, the payout stays in the pools. The escrow outputs are spent by it, and nothing
+   else can spend them without both the buyer's and the seller's (or the arbitrator's) signatures.
+2. A transaction is dropped from a node's pool after 3 days (`CRYPTONOTE_MEMPOOL_TX_LIVETIME`), or
+   earlier if the node restarts without its pool or flushes it. Then the payout is in no pool and
+   the escrow is unspent again.
+3. 0029: on each new block and wallet poll, every party that holds the signed payout checks the
+   daemon. If the payout is in neither the chain nor the pool, it submits the **identical signed
+   transaction** again and checks that the daemon returns the same hash. It never signs a new one.
+4. Unchanged Haveno would, after 3 blocks without the payout, revert the trade to
+   `PAYOUT_UNPUBLISHED`, and the seller would send a new payment-received message, so a second payout
+   with a new fee would be built and signed. That payout would conflict with the first (both spend
+   the escrow) and could pay different amounts. 0029 skips that revert whenever the trade holds the
+   signed payout: the state stays `PAYOUT_PUBLISHED` and the identical payout is re-broadcast.
+5. The recipient amounts are those agreed at signing. Nothing reduces them, and no fee is raised.
+   Under congestion that lasts longer than the pool lifetime, the payout keeps being re-broadcast
+   and keeps waiting.
+
+Measured on 0029:
+
+| Run | Case | Result |
+| --- | --- | --- |
+| `p4-s15-payoutevict-fee0029s` | cooperative payout `db72c78f…` removed from both nodes' pools (`flush_txpool`), one block mined without it | re-broadcast by Haveno as the same hash, confirmed; recipient amounts as agreed (buyer 6.864141, seller 0.894141 VEY, each minus 0.001359 fee share); no state revert (all PASS) |
+| `p4-s15-payoutevict-long-fee0029s` | payout `a9cea54f…` removed, re-broadcast held for 6 blocks (test hook) | absent from height 30138 for at least 6 blocks, longer than Haveno's 3-block revert window; then re-broadcast by the seller as the same hash, mined at 30151; agreed amounts; neither trader's state left `PAYOUT_PUBLISHED`/`PAYOUT_UNLOCKED`; no revert, no replacement (PASS). One FAIL row kept: the test assumed one block per mining call and checked too late; correction row recorded |
+
+In these runs Haveno never entered its revert path: the trade wallets kept listing the payout as
+their own pending transaction, so the 0029 no-revert guard (item 4 above) was not exercised. It is
+there for the case where the wallet also loses the payout.
+
+**Settlement under congestion stays open.** A published payout is not a confirmed settlement. 0029
+only keeps the agreed payout alive; it does not make it confirm sooner. A payout at Haveno's
+default fee confirms only when top-tier traffic leaves room, and there is no time bound on that.
 
 ## 6. Small trades and a minimum trade size (s15 small-fee0026, no load)
 
@@ -256,6 +366,20 @@ the default behaviour.
 Haveno's own minimum is 0.05 VEY, and its minimum security deposit is 0.1 VEY.
 
 ## Failed runs kept
+
+Review of e29ead7 (0029, runs `-fee0029r`, `-fee0029s`, `-fee0029t`):
+
+- recovery-seller-normal-fee0029r: **a real bug.** The release step used `rescan_spent`, which the
+  wallet-rpc refuses without a trusted daemon; recovery stayed at `SWEEP_CONFIRMED` on every retry
+  (fail-closed, nothing released). Run stopped and the FAIL row recorded. Fixed in the final 0029:
+  spent state proven on daemon and wallet.
+- recovery-seller-race-fee0029s: the arbitrator nacked the first dispute message ("Multisig import
+  still needed ... after already importing", a Haveno race) and the seller closed the dispute; the
+  test opened it only once (harness). Test now re-opens after a nack; rerun fee0029t PASS.
+- recovery-buyer-outage-fee0029s: the wait for node A after restarting it did not catch the
+  connection error (harness). Rerun fee0029t PASS.
+- payoutevict-long-fee0029s: one check assumed one block per mining call (test assumption; correction
+  row recorded).
 
 Review fixes (0028, runs `-fee0029`, `-fee0028b`, `-fee0028c`):
 
@@ -306,11 +430,27 @@ Fee review (0022-0027):
   rates. Traffic paying the top tier for longer than the pool expiry (3 days) could still delay it.
 - The quote is a dry run. Between quote and deposit the pool can change, and the approval is
   checked against the actual fee, so the trade may stop and need a re-quote.
-- The one-sided refund and the automatic release were tested with an injected fault (test flag),
-  not with a real double spend or a deposit dropped from every pool.
-- After the release, a copy of the never-committed deposit could in principle still be mined if
-  some other node kept it in its pool; it would send funds to an escrow that has already been paid
-  out. The release does not spend the freed inputs to invalidate such a copy. Not tested.
+- The one-sided refund and the recovery were tested with an injected fault (test flag) and a
+  copy held unrelayed on a second testnet node, not with a real double spend or a real pool drop.
+- The refund of the committed party needs that party to open a dispute and the arbitrator to rule
+  and sign. Only the release of the other party's own, uncommitted inputs is automatic.
+- One-sided trades whose inputs were freed by the earlier 0028 build (test trades only) were later
+  spent by other trades. 0029 finds those inputs spent by a transaction that is not one of its
+  sweeps and stops at `PENDING` with a warning on each block; nothing is released or counted twice.
+- If the wallet itself still flags a deposit input as spent (it saw the deposit in a pool) and
+  `rescan_spent` is refused, that input cannot be swept and recovery stays `PENDING` (fail-closed).
+  Not seen in the runs.
+- **TRAPPED is not recovered automatically.** If someone broadcasts the old deposit and it is mined
+  before the recovery's sweep confirms, the deposit pays into an escrow that is already paid out.
+  Haveno then reports `TRAPPED` and releases nothing. Getting those funds out of the multisig needs
+  the arbitrator and an operator; there is no tool for it yet.
+- The recovery sweeps pay a normal network fee each (one sweep per input), so the released amount
+  is the deposit inputs minus those fees. Under top-tier congestion the sweeps wait like any other
+  default-fee transaction, the funds stay reserved, and the window in which the old deposit could
+  still be mined stays open for that long.
+- Settlement under prolonged congestion stays open: 0029 keeps re-broadcasting the identical signed
+  payout after an eviction and never builds a replacement, but it does not make it confirm. The
+  6-block eviction test used a test hook to hold the re-broadcast; a real 3-day eviction was not run.
 - An arbitrator restart between the two deposit requests stops the trade (Haveno removes the
   unfunded trade on startup), so the rebuilt relay check cannot be shown after a restart; it is
   shown on every relay, and its fail-closed path with an injected missing record.

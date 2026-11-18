@@ -198,6 +198,22 @@
 | p4-s15-oneside-buyer-fee0028c | s15-fee-review | 7 | 0 | 0 |
 | p4-s15-droprecord-maker-fee0028c | s15-fee-review | 2 | 0 | 0 |
 | p4-s15-droprecord-taker-fee0028c | s15-fee-review | 2 | 0 | 0 |
+| p4-setup-fee0029r | setup | 5 | 0 | 0 |
+| p4-setup-fee0029r | binaries | 1 | 0 | 0 |
+| p4-s15-recovery-seller-normal-fee0029r | s15-fee-review | 6 | 1 | 0 |
+| p4-setup-fee0029s | setup | 5 | 0 | 0 |
+| p4-setup-fee0029s | binaries | 1 | 0 | 0 |
+| p4-s15-recovery-seller-normal-fee0029s | s15-fee-review | 10 | 0 | 0 |
+| p4-s15-recovery-buyer-normal-fee0029s | s15-fee-review | 10 | 0 | 0 |
+| p4-s15-payoutevict-fee0029s | s15-fee-review | 3 | 0 | 0 |
+| p4-s15-payoutevict-fee0029s | s15-fee-review payout evicted | 1 | 0 | 0 |
+| p4-s15-payoutevict-long-fee0029s | s15-fee-review | 3 | 1 | 1 |
+| p4-s15-payoutevict-long-fee0029s | s15-fee-review payout evicted for 6 blocks | 1 | 0 | 0 |
+| p4-s15-recovery-seller-race-fee0029s | s15-fee-review | 2 | 1 | 0 |
+| p4-s15-recovery-buyer-outage-fee0029s | s15-fee-review | 5 | 1 | 0 |
+| p4-s15-recovery-seller-restart-fee0029s | s15-fee-review | 10 | 0 | 0 |
+| p4-s15-recovery-seller-race-fee0029t | s15-fee-review | 6 | 0 | 0 |
+| p4-s15-recovery-buyer-outage-fee0029t | s15-fee-review | 9 | 0 | 0 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -431,6 +447,11 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 1200 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
 | 1201 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
 | 1202 | p4-s15-approval-fee0028b | FAIL | approval c: a fresh approval then takes the offer | "Timeout reached. Protocol did not complete in 180 sec. TradeID=952995-52cff77e-b1eb-46d7-897d-332b7fc27982-1130, state=CONTRACT_SIGNATURE_REQUESTED" |
+| 1258 | p4-s15-recovery-seller-normal-fee0029r | FAIL | recovery seller-only normal: recovery RELEASED by itself (no close, no Haveno restart) | {"state": "SWEEP_CONFIRMED after 10+ confirmations", "log": "Nov-18 18:28:40.554 [pool-4-thread-129] WARN  h.c.t.c.CairnportDepositRecovery: Cairnport recovery for ursnxv: step failed, will retry on the next block or poll: deposit input d081b118750f97ae2b06985a36854a99f4f0c3e9605c"} |
+| 1290 | p4-s15-payoutevict-long-fee0029s | FAIL | payout evicted for 6 blocks: payout still missing after 6 blocks (re-broadcast held) | {"payout": "a9cea54fb162d333c63384803f635f117912ae58f00c92bfc955736cf71441e9"} |
+| 1294 | p4-s15-payoutevict-long-fee0029s | OBSERVED | payout evicted for 6 blocks: correction to the FAIL row above (test assumption) | {"missing_since_height": 30138, "held_log": "18:52:03 re-broadcast held until 6 blocks", "rebroadcast_log": "18:52:24 by bob", "confirmed_height": 30151, "guard_log": ""} |
+| 1297 | p4-s15-recovery-seller-race-fee0029s | FAIL | recovery seller-only race: arbitrator sees the dispute | {"trade": "iagtwr", "arbitrator_log": "IllegalStateException: Multisig import still needed for ArbitratorTrade iagtwr after already importing", "seller_log": "DisputeOpenedMessage was nacked. We close the dispute now."} |
+| 1303 | p4-s15-recovery-buyer-outage-fee0029s | FAIL | recovery buyer-only outage: test completes | {"error": "URLError Connection refused in chain_height() while node A restarted"} |
 
 ### evidence/review-fixes/results.jsonl
 

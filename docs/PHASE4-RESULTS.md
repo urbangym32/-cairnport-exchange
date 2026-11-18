@@ -207,7 +207,7 @@ else under it. On testnet the three nodes share one container and uid, so the
 per-node witness credentials show the witness's checks, not isolation between
 the nodes.
 
-## Fee review (Haveno 0023-0028, s15)
+## Fee review (Haveno 0023-0029, s15)
 
 Full write-up with every number: `docs/FEE-REVIEW.md`. Runs `p4-s15-*-fee0024` to `-fee0027b`.
 
@@ -226,11 +226,23 @@ Builds and runs: `build/haveno/HAVENO-BUILDS.txt` (0028 first cut for `-fee0029*
 
 | Finding | Change | Result |
 | --- | --- | --- |
-| 1. Funds of the party whose deposit never committed not released without close and restart | Released by the trader itself once the payout confirms without its deposit | Seller-only and buyer-only refunds on 0028 and on the final build: refund exact, the other party's balance and reservations as before the trade with no close or restart (PASS) |
+| 1. Funds of the party whose deposit never committed not released without close and restart | Released by the trader itself once the payout confirms without its deposit (superseded by 0029: unsafe, it trusted pool absence) | Seller-only and buyer-only refunds on 0028 and on the final build: refund exact, the other party's balance and reservations as before the trade with no close or restart (PASS) |
 | 2. Relay check used an in-memory record | Rebuilt from the deposit txs in the arbitrator's pool and the verified fee saved with the trade; fail closed | Missing maker or taker record: nothing relayed, no funds moved (PASS, final build). Arbitrator restart between the requests: Haveno drops the unfunded trade, nothing relayed (PASS); first run outlasted Haveno's timeout and had a wrong funds check (FAIL kept) |
 | 3. Earlier approval reusable | Role, time and expiry; used once; revoked by an unapproved request, a fee refusal (taker) and cancel; maker approval used only when its deposit is committed | All PASS on the final build, including after a taker restart. FAIL kept: a taker's failed attempt used up the maker's approval on the first cut (fixed); two test-harness runs (offers not yet visible, TakeOffer rate limit) |
 | 4. Larger-trade explanation | Corrected | Under the defaults a top-tier deposit is refused at every trade size; congestion runs used raised limits |
 | Settlement | Not changed | A published payout is not settlement; under top-tier load payouts confirm only after the load stops |
+
+### Review of e29ead7 (Haveno 0029)
+
+Builds and runs: `build/haveno/HAVENO-BUILDS.txt` (0029 first cut for `-fee0029r`, final 0029 `2d42f65` for `-fee0029s` and `-fee0029t`); guard checks 41/41 on each. Details: `docs/FEE-REVIEW.md` sections 4 and 5.
+
+| Finding | Change | Result |
+| --- | --- | --- |
+| 1. A retained deposit broadcast later could trap funds | Release only after the dropped deposit's inputs are spent back to the trader's wallet and buried 10+ blocks; a mined deposit gives `TRAPPED` and nothing is released | Copy kept on a second node and broadcast after recovery: refused as a double spend, never mined (seller-only and buyer-only, PASS). Broadcast during recovery and mined: `TRAPPED`, still `TRAPPED` 12 blocks later (PASS) |
+| 2. No retry after a failed rescan | Persisted states, a step advances only on success, retried on each block or poll | Daemon down 125 s at the release step: logged, still pending, released after reconnect with no Haveno restart (PASS); Haveno killed mid-recovery: resumed, same spend (PASS). FAIL kept: `rescan_spent` needs a trusted daemon, first build never released (fixed) |
+| 3. Spendability | Recovery transactions spend the specific released outputs | Key images and hashes recorded for 4 runs, 11-59 confirmations; balance = before minus sweep fees (PASS) |
+| 4. Wording | PR description and docs | refund needs dispute and ruling; release of the other party's inputs is automatic; "25-32 VEY" sentence removed |
+| 5. Congestion settlement | Evicted payout re-broadcast as the identical signed tx; no revert to a replacement payout | Same hash confirmed with agreed amounts after eviction (1 and 6 blocks, PASS). Settlement under prolonged congestion stays **open** |
 
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
