@@ -37,7 +37,7 @@ def part_a():
     time.sleep(330)  # build a backlog before the trade starts
     hv.log(case, "traffic running before trade", None, {"sent": traffic.sent, "blocks": traffic.blocks[-3:]})
     try:
-        tid = flow.take_offer(alice, flow.post_offer(bob, 6.85).id).trade_id  # 6.81 left open by final0019b (aborted)
+        tid = flow.take_offer(alice, flow.post_offer(bob, 6.87).id).trade_id  # 6.81 left open by final0019b, 6.85 by final0021 (same-amount trades are refused as ambiguous: final0022 FAIL kept)
         t = flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked under load", timeout=3600, mine_each=0)
         hv.log(case, "deposits unlocked under load", True, {"buyer_deposit_fee": int(t.buyer_deposit_tx_fee), "seller_deposit_fee": int(t.seller_deposit_tx_fee)})
         alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid))

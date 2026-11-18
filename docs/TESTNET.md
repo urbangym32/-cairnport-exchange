@@ -85,9 +85,9 @@ more blocks it passed at height 248 (1,145 outputs). See
 
 ## Phase 4: Haveno on the isolated testnet
 
-Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0021`;
+Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0022`;
 VEY core `veylorah-wallet@732625c` with Haveno's wallet patches `haveno-dex/monero` `fb75bdf` and
-`6d241ad` (`f12edee` is a consensus change and is not applied), plus Cairnport `patches/haveno-monero/0003` (non-dumpable wallet-rpc); monero-java `0.8.65-vey1`
+`6d241ad` (`f12edee` is a consensus change and is not applied), plus Cairnport `patches/haveno-monero/0003` (non-dumpable wallet-rpc); monero-java `0.8.65-vey2` (`patches/monero-java/0001-0002`)
 (`patches/` and `scripts/build-jitpack-deps.sh`). Expected hashes: `build/*SHA256SUMS`.
 
 apt inputs for every image come from `snapshot.ubuntu.com` at `APT_SNAPSHOT=20261117T000000Z`
@@ -103,7 +103,7 @@ Build, in order:
     git -C <haveno> am <repo>/patches/haveno/*.patch
     scripts/build-jitpack-deps.sh <haveno>       # jitpack deps from source into <haveno>/.localnet/m2
                                                  # (Tor artifacts are placeholders; testnet uses localhost P2P)
-    scripts/build-monero-java.sh <haveno>        # monero-java 0.8.65-vey1 into <haveno>/.localnet/m2;
+    scripts/build-monero-java.sh <haveno>        # monero-java 0.8.65-vey2 into <haveno>/.localnet/m2;
                                                  # prints its sha256, which must be 56f1b73b...c1fc20
     cp build/cairnport-vey-bins-linux-x86_64.tar.gz <haveno>/.localnet/   # Gradle extracts the wallet binaries from here
     (cd <haveno> && ./gradlew --no-daemon :daemon:shadowJar :seednode:shadowJar)

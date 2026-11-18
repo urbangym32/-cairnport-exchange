@@ -143,6 +143,11 @@
 | p4-s8_fees-a-final0021 | s8a-sustained-fee-pressure | 1 | 1 | 1 |
 | p4-s14-final0021 | s14-deep-reorg-auto-rescan | 5 | 2 | 2 |
 | p4-s14-final0021-retry | s14-deep-reorg-auto-rescan | 2 | 0 | 0 |
+| p4-setup-final0022 | setup | 5 | 0 | 0 |
+| p4-setup-final0022 | binaries | 1 | 0 | 0 |
+| p4-s8_fees-a-final0022 | s8a-sustained-fee-pressure | 0 | 1 | 1 |
+| p4-s8_fees-a-final0022 | infra | 0 | 0 | 5 |
+| p4-s8_fees-a-final0022b | s8a-sustained-fee-pressure | 4 | 1 | 3 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -301,6 +306,17 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 956 | p4-s14-final0021 | FAIL | trade completes after the deep reorg | "<_InactiveRpcError of RPC that terminated with:\n\tstatus = StatusCode.DEADLINE_EXCEEDED\n\tdetails = \"Deadline Exceeded\"\n\tdebug_error_string = \"DEADLINE_EXCEEDED:Deadline Exceeded\"\n>" |
 | 957 | p4-s14-final0021 | OBSERVED | alice guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
 | 958 | p4-s14-final0021 | OBSERVED | bob guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 968 | p4-s8_fees-a-final0022 | OBSERVED | traffic running before trade | {"sent": 0, "blocks": []} |
+| 969 | p4-s8_fees-a-final0022 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 970 | p4-s8_fees-a-final0022 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 971 | p4-s8_fees-a-final0022 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 972 | p4-s8_fees-a-final0022 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 973 | p4-s8_fees-a-final0022 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 974 | p4-s8_fees-a-final0022 | FAIL | take offer under load | "maker NACK: offer temporarily unavailable for the selected amount" |
+| 975 | p4-s8_fees-a-final0022b | OBSERVED | traffic running before trade | {"sent": 603, "blocks": [{"h": 24644, "weight": 597695, "txs": 87, "pool_bytes": 700506, "fee_est": [1200000, 4500000, 18000000, 230000000], "sent": 450, "errors": 0, "last_error": null}]} |
+| 979 | p4-s8_fees-a-final0022b | FAIL | payout unlocked under load | "payout published (no dispute) but not 10 confirmations within 3600 s (TimeoutError 03:44:24Z)" |
+| 980 | p4-s8_fees-a-final0022b | OBSERVED | deposit fee cost at the top tier | {"deposit_fee_each_party_atomic": 486910000000, "vey": 0.48691, "seller_security_deposit_returned": 0.5385} |
+| 981 | p4-s8_fees-a-final0022b | OBSERVED | correction: why the payout did not unlock in the run | {"last_block": "24663 at 02:51:52Z", "miner_wallet_rpc": "exited 139 (segfault) at 03:01:01Z"} |
 
 ### evidence/review-fixes/results.jsonl
 
