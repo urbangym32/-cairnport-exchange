@@ -148,6 +148,34 @@
 | p4-s8_fees-a-final0022 | s8a-sustained-fee-pressure | 0 | 1 | 1 |
 | p4-s8_fees-a-final0022 | infra | 0 | 0 | 5 |
 | p4-s8_fees-a-final0022b | s8a-sustained-fee-pressure | 4 | 1 | 3 |
+| p4-setup-fee0024 | setup | 5 | 0 | 0 |
+| p4-setup-fee0024 | binaries | 1 | 0 | 0 |
+| p4-s15-quote-fee0024 | s15-fee-review | 10 | 0 | 1 |
+| p4-s15-quote-fee0024 | s15-fee-review no load | 1 | 0 | 0 |
+| p4-s15-oneside-fee0024 | s15-fee-review | 1 | 1 | 0 |
+| p4-s15-small-fee0024 | s15-fee-review | 4 | 3 | 5 |
+| p4-s15-small-fee0024 | s15-fee-review small 1.0 | 1 | 0 | 0 |
+| p4-s15-small-fee0024 | s15-fee-review small 2.0 | 1 | 0 | 0 |
+| p4-s15-load-fee0024 | s15-fee-review | 4 | 1 | 2 |
+| p4-setup-fee0025 | setup | 5 | 0 | 0 |
+| p4-setup-fee0025 | binaries | 1 | 0 | 0 |
+| p4-setup-fee0026 | setup | 5 | 0 | 0 |
+| p4-setup-fee0026 | binaries | 1 | 0 | 0 |
+| p4-s15-oneside-fee0026 | s15-fee-review | 3 | 2 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review | 10 | 1 | 11 |
+| p4-s15-small-fee0026 | s15-fee-review small 0.26 | 1 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 0.51 | 1 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 1.01 | 1 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 2.01 | 1 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 5.01 | 1 | 0 | 0 |
+| p4-s15-load-fee0026 | s15-fee-review | 20 | 0 | 6 |
+| p4-s15-load-fee0026 | s15-fee-review load cooperative | 1 | 0 | 0 |
+| p4-s15-load-fee0026 | s15-fee-review load arbitrated | 1 | 0 | 0 |
+| p4-s15-load-fee0026 | s15-fee-review load restart | 1 | 0 | 0 |
+| p4-setup-fee0027 | setup | 5 | 0 | 0 |
+| p4-setup-fee0027 | binaries | 1 | 0 | 0 |
+| p4-s15-oneside-fee0027 | s15-fee-review | 1 | 0 | 0 |
+| p4-s15-oneside-fee0027b | s15-fee-review | 5 | 1 | 0 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -317,6 +345,40 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 979 | p4-s8_fees-a-final0022b | FAIL | payout unlocked under load | "payout published (no dispute) but not 10 confirmations within 3600 s (TimeoutError 03:44:24Z)" |
 | 980 | p4-s8_fees-a-final0022b | OBSERVED | deposit fee cost at the top tier | {"deposit_fee_each_party_atomic": 486910000000, "vey": 0.48691, "seller_security_deposit_returned": 0.5385} |
 | 981 | p4-s8_fees-a-final0022b | OBSERVED | correction: why the payout did not unlock in the run | {"last_block": "24663 at 02:51:52Z", "miner_wallet_rpc": "exited 139 (segfault) at 03:01:01Z"} |
+| 997 | p4-s15-quote-fee0024 | OBSERVED | no load: fee breakdown | {"trade_amount_vey": 6.91, "buyer_security_deposit_agreed_vey": 1.0365, "buyer_security_deposit_in_escrow_vey": 1.0365, "seller_security_deposit_agreed_vey": 1.0365, "seller_security_deposit_in_escrow_vey": 1.0365, "maker_fee_vey": 0.010365, "taker_fee_vey": 0.03455, "deposit_tier": 1, "tier_rate_at |
+| 1002 | p4-s15-small-fee0024 | FAIL | small 0.25: trade taken | "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 12586500000 (weight 2797) exceeds the limit 5000000000 (approval 5000000000, max 50000000000, 2.0% of trade amount 250000000000). The trade was stopped before any deposit was committed; re-quote and a |
+| 1003 | p4-s15-small-fee0024 | FAIL | small 0.5: trade taken | "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 12586500000 (weight 2797) exceeds the limit 10000000000 (approval 10000000000, max 50000000000, 2.0% of trade amount 500000000000). The trade was stopped before any deposit was committed; re-quote and |
+| 1004 | p4-s15-small-fee0024 | OBSERVED | small 1.0: fee breakdown | {"trade_amount_vey": 1.0, "buyer_security_deposit_agreed_vey": 0.15, "buyer_security_deposit_in_escrow_vey": 0.15, "seller_security_deposit_agreed_vey": 0.15, "seller_security_deposit_in_escrow_vey": 0.15, "maker_fee_vey": 0.0015, "taker_fee_vey": 0.005, "deposit_tier": 2, "tier_rate_atomic_per_byte |
+| 1006 | p4-s15-oneside-fee0024 | FAIL | oneside: only the maker deposit is on chain | "both deposits in the pool after the fault; the run then timed out waiting for a mined maker deposit (no blocks were mined: test bug)" |
+| 1009 | p4-s15-small-fee0024 | OBSERVED | small 1.0: measured costs | {"amount_vey": 1.0, "maker_fee": 0.0015, "taker_fee": 0.005, "buyer_deposit_fee": 0.0125865, "seller_deposit_fee": 0.009531, "payout_fee": 0.0027168, "miner_fees_vey": 0.0248343, "miner_fees_pct": 2.483, "all_fees_pct": 3.133, "security_deposits_vey": [0.15, 0.15]} |
+| 1010 | p4-s15-small-fee0024 | OBSERVED | small 2.0: fee breakdown | {"trade_amount_vey": 2.0, "buyer_security_deposit_agreed_vey": 0.3, "buyer_security_deposit_in_escrow_vey": 0.3, "seller_security_deposit_agreed_vey": 0.3, "seller_security_deposit_in_escrow_vey": 0.3, "maker_fee_vey": 0.003, "taker_fee_vey": 0.01, "deposit_tier": 1, "tier_rate_atomic_per_byte": 120 |
+| 1014 | p4-s15-small-fee0024 | OBSERVED | small 2.0: measured costs | {"amount_vey": 2.0, "maker_fee": 0.003, "taker_fee": 0.01, "buyer_deposit_fee": 0.0033528, "seller_deposit_fee": 0.002538, "payout_fee": 0.0027192, "miner_fees_vey": 0.00861, "miner_fees_pct": 0.43, "all_fees_pct": 1.081, "security_deposits_vey": [0.3, 0.3]} |
+| 1015 | p4-s15-small-fee0024 | OBSERVED | small: cost table | [{"amount_vey": 1.0, "maker_fee": 0.0015, "taker_fee": 0.005, "buyer_deposit_fee": 0.0125865, "seller_deposit_fee": 0.009531, "payout_fee": 0.0027168, "miner_fees_vey": 0.0248343, "miner_fees_pct": 2.483, "all_fees_pct": 3.133, "security_deposits_vey": [0.15, 0.15]}, {"amount_vey": 2.0, "maker_fee": |
+| 1016 | p4-s15-load-fee0024 | OBSERVED | load: quote under load | {"tier": 4, "rate_per_byte": 230000000, "clearing_rate": 230000000, "pool_weight": 212912, "block_weight": 246, "estimated_weight": 2200, "estimated_fee": 506000000000, "configured_limit": 50000000000, "max_deposit_fee": 50000000000, "max_deposit_fee_pct": 2.0, "fee_on_top": true, "approval_required |
+| 1017 | p4-s15-small-fee0024 | FAIL | small: deposits used the default fee tier on a quiet chain | {"buyer_deposit_fee_rate": "4.5M/byte (tier 2) on 0.25/0.5/1.0", "quote_tier_no_load": 1} |
+| 1022 | p4-s15-load-fee0024 | OBSERVED | load: blocks loaded during the run | {"blocks": 0, "loaded": 0, "sent": 230, "errors": 0, "generator_restarts": 0} |
+| 1029 | p4-s15-load-fee0024 | FAIL | load: trades funded under load after the user raised limits | "maker (seller) deposit refused: fee 1.73926 VEY (weight 7562) above its approval 0.759 VEY" |
+| 1038 | p4-s15-oneside-fee0026 | FAIL | oneside: seller (committed) opens a dispute | "The deposit transactions are not confirmed and available. You cannot open an arbitration dispute with a pending deposit transaction. Please wait until both deposit transasctions are confirmed and available.\n\nFor further help, please contact Haveno support in our Matrix chatroom." |
+| 1040 | p4-s15-small-fee0026 | FAIL | small 0.1: trade taken | "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 3352800000 (weight 2794) exceeds the limit 2000000000 (approval 2000000000, max 50000000000, 2.0% of trade amount 100000000000). The trade was stopped before any deposit was committed; re-quote and ap |
+| 1041 | p4-s15-small-fee0026 | OBSERVED | small 0.26: fee breakdown | {"trade_amount_vey": 0.26, "buyer_security_deposit_agreed_vey": 0.1, "buyer_security_deposit_in_escrow_vey": 0.1, "seller_security_deposit_agreed_vey": 0.1, "seller_security_deposit_in_escrow_vey": 0.1, "maker_fee_vey": 0.00039, "taker_fee_vey": 0.0013, "deposit_tier": 1, "tier_rate_atomic_per_byte" |
+| 1045 | p4-s15-oneside-fee0026 | FAIL | oneside: arbitrator refunds the committed deposit | "ResolveDispute refused: payout amounts 1.0455 + 8.0155 exceed the escrow balance 8.0155 (no funds moved)" |
+| 1046 | p4-s15-small-fee0026 | OBSERVED | small 0.26: measured costs | {"amount_vey": 0.26, "maker_fee": 0.00039, "taker_fee": 0.0013, "buyer_deposit_fee": 0.0033528, "seller_deposit_fee": 0.002532, "payout_fee": 0.0027132, "miner_fees_vey": 0.008598, "miner_fees_pct": 3.307, "all_fees_pct": 3.957, "security_deposits_vey": [0.1, 0.1]} |
+| 1047 | p4-s15-small-fee0026 | OBSERVED | small 0.51: fee breakdown | {"trade_amount_vey": 0.51, "buyer_security_deposit_agreed_vey": 0.1, "buyer_security_deposit_in_escrow_vey": 0.1, "seller_security_deposit_agreed_vey": 0.1, "seller_security_deposit_in_escrow_vey": 0.1, "maker_fee_vey": 0.000765, "taker_fee_vey": 0.00255, "deposit_tier": 1, "tier_rate_atomic_per_byt |
+| 1051 | p4-s15-small-fee0026 | OBSERVED | small 0.51: measured costs | {"amount_vey": 0.51, "maker_fee": 0.000765, "taker_fee": 0.00255, "buyer_deposit_fee": 0.0033516, "seller_deposit_fee": 0.0025356, "payout_fee": 0.0027084, "miner_fees_vey": 0.0085956, "miner_fees_pct": 1.685, "all_fees_pct": 2.335, "security_deposits_vey": [0.1, 0.1]} |
+| 1052 | p4-s15-small-fee0026 | OBSERVED | small 1.01: fee breakdown | {"trade_amount_vey": 1.01, "buyer_security_deposit_agreed_vey": 0.1515, "buyer_security_deposit_in_escrow_vey": 0.1515, "seller_security_deposit_agreed_vey": 0.1515, "seller_security_deposit_in_escrow_vey": 0.1515, "maker_fee_vey": 0.001515, "taker_fee_vey": 0.00505, "deposit_tier": 1, "tier_rate_at |
+| 1056 | p4-s15-small-fee0026 | OBSERVED | small 1.01: measured costs | {"amount_vey": 1.01, "maker_fee": 0.001515, "taker_fee": 0.00505, "buyer_deposit_fee": 0.003354, "seller_deposit_fee": 0.0033516, "payout_fee": 0.0027144, "miner_fees_vey": 0.00942, "miner_fees_pct": 0.933, "all_fees_pct": 1.583, "security_deposits_vey": [0.1515, 0.1515]} |
+| 1057 | p4-s15-small-fee0026 | OBSERVED | small 2.01: fee breakdown | {"trade_amount_vey": 2.01, "buyer_security_deposit_agreed_vey": 0.3015, "buyer_security_deposit_in_escrow_vey": 0.3015, "seller_security_deposit_agreed_vey": 0.3015, "seller_security_deposit_in_escrow_vey": 0.3015, "maker_fee_vey": 0.003015, "taker_fee_vey": 0.01005, "deposit_tier": 1, "tier_rate_at |
+| 1061 | p4-s15-small-fee0026 | OBSERVED | small 2.01: measured costs | {"amount_vey": 2.01, "maker_fee": 0.003015, "taker_fee": 0.01005, "buyer_deposit_fee": 0.002538, "seller_deposit_fee": 0.0033564, "payout_fee": 0.002712, "miner_fees_vey": 0.0086064, "miner_fees_pct": 0.428, "all_fees_pct": 1.078, "security_deposits_vey": [0.3015, 0.3015]} |
+| 1062 | p4-s15-small-fee0026 | OBSERVED | small 5.01: fee breakdown | {"trade_amount_vey": 5.01, "buyer_security_deposit_agreed_vey": 0.7515, "buyer_security_deposit_in_escrow_vey": 0.7515, "seller_security_deposit_agreed_vey": 0.7515, "seller_security_deposit_in_escrow_vey": 0.7515, "maker_fee_vey": 0.007515, "taker_fee_vey": 0.02505, "deposit_tier": 1, "tier_rate_at |
+| 1066 | p4-s15-small-fee0026 | OBSERVED | small 5.01: measured costs | {"amount_vey": 5.01, "maker_fee": 0.007515, "taker_fee": 0.02505, "buyer_deposit_fee": 0.0033528, "seller_deposit_fee": 0.0033552, "payout_fee": 0.0027108, "miner_fees_vey": 0.0094188, "miner_fees_pct": 0.188, "all_fees_pct": 0.838, "security_deposits_vey": [0.7515, 0.7515]} |
+| 1067 | p4-s15-small-fee0026 | OBSERVED | small: cost table | [{"amount_vey": 0.26, "maker_fee": 0.00039, "taker_fee": 0.0013, "buyer_deposit_fee": 0.0033528, "seller_deposit_fee": 0.002532, "payout_fee": 0.0027132, "miner_fees_vey": 0.008598, "miner_fees_pct": 3.307, "all_fees_pct": 3.957, "security_deposits_vey": [0.1, 0.1]}, {"amount_vey": 0.51, "maker_fee" |
+| 1068 | p4-s15-load-fee0026 | OBSERVED | load: quote under load | {"tier": 4, "rate_per_byte": 230000000, "clearing_rate": 230000000, "pool_weight": 446469, "block_weight": 300000, "estimated_weight": 2119, "estimated_fee": 487370000000, "from_wallet_dry_run": true, "security_deposit": 1081500000000, "deposit_amount": 1081500000000, "configured_limit": 50000000000 |
+| 1077 | p4-s15-load-fee0026 | OBSERVED | load cooperative: fee breakdown | {"trade_amount_vey": 7.23, "buyer_security_deposit_agreed_vey": 1.0845, "buyer_security_deposit_in_escrow_vey": 1.0845, "seller_security_deposit_agreed_vey": 1.0845, "seller_security_deposit_in_escrow_vey": 1.0845, "maker_fee_vey": 0.010845, "taker_fee_vey": 0.03615, "deposit_tier": 4, "tier_rate_at |
+| 1080 | p4-s15-load-fee0026 | OBSERVED | load arbitrated: fee breakdown | {"trade_amount_vey": 7.27, "buyer_security_deposit_agreed_vey": 1.0905, "buyer_security_deposit_in_escrow_vey": 1.0905, "seller_security_deposit_agreed_vey": 1.0905, "seller_security_deposit_in_escrow_vey": 1.0905, "maker_fee_vey": 0.010905, "taker_fee_vey": 0.03635, "deposit_tier": 4, "tier_rate_at |
+| 1083 | p4-s15-load-fee0026 | OBSERVED | load restart: fee breakdown | {"trade_amount_vey": 7.29, "buyer_security_deposit_agreed_vey": 1.0935, "buyer_security_deposit_in_escrow_vey": 1.0935, "seller_security_deposit_agreed_vey": 1.0935, "seller_security_deposit_in_escrow_vey": 1.0935, "maker_fee_vey": 0.010935, "taker_fee_vey": 0.03645, "deposit_tier": 4, "tier_rate_at |
+| 1092 | p4-s15-load-fee0026 | OBSERVED | load: payouts confirmed while the top-tier load continued (15 min observed) | {"confirmed": {"cooperative": false, "arbitrated": false, "restart": false}, "payout_fee_vey": {"cooperative": 0.010152, "arbitrated": 0.0101745, "restart": 0.0101655}, "generator_restarts": 0} |
+| 1093 | p4-s15-load-fee0026 | OBSERVED | load: blocks loaded during the run | {"blocks": 13, "loaded": 13, "sent": 1727, "errors": 0, "generator_restarts": 0} |
+| 1108 | p4-s15-oneside-fee0027b | FAIL | oneside: buyer's uncommitted deposit inputs are released (balance and reservations as before, less nothing) | {"before": {"balance": 2283269341083322, "available": 2283269341083322, "reserved": 27082522066666}, "after": {"balance": 2282182535883322, "available": 2242496358283322, "reserved": 28131022066666}, "buyer_trade_state": "ARBITRATOR_PUBLISHED_DEPOSIT_TXS"} |
 
 ### evidence/review-fixes/results.jsonl
 

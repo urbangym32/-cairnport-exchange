@@ -207,6 +207,19 @@ else under it. On testnet the three nodes share one container and uid, so the
 per-node witness credentials show the witness's checks, not isolation between
 the nodes.
 
+## Fee review (Haveno 0023-0027, s15)
+
+Full write-up with every number: `docs/FEE-REVIEW.md`. Runs `p4-s15-*-fee0024` to `-fee0027b`.
+
+| Item | Change | Result |
+| --- | --- | --- |
+| Top fee rate | 0023: deposits use the lowest tier above the pool's clearing rate; top tier (230M atomic/byte, ~190x tier 1) only when nothing cheaper clears | Under top-tier load a deposit cost 0.487 VEY (1 input) to 0.643 VEY (2 inputs); no load 0.0025 VEY |
+| Who pays | 0023: deposit fee paid on top by the depositor; escrow holds exactly the agreed amounts | Escrow = agreed deposits on all 12 s15 trades (PASS); payout = agreed minus own half of payout fee (PASS) |
+| Quote, approval, limits | 0023/0026: `GetDepositFeeQuote` (dry run), `approved_max_deposit_fee`, limit min(approval, 0.05 VEY, 2% of amount); over the limit the trade stops before funds are committed | No approval, low approval and default limits under load all refused with balances unchanged and the offer open (PASS). 0024 weight estimate refused a 7,562-weight deposit (FAIL kept, fixed by 0026) |
+| One deposit committed | 0027: a one-sided escrow is refunded whole to the party that funded it | Seller got 8.0366688 of 8.0385 escrow, buyer 0 (PASS); fee0026 stuck trade refunded too. FAIL kept: fee0026 ruling over-allocated; buyer balance only correct after close and restart |
+| Payouts under congestion | none (default fee, 0.05 VEY cap) | Cooperative, arbitrated and restart payouts published with exact amounts (PASS); none confirmed during 15 more minutes of load; all unlocked after the load stopped |
+| Small trades | proposed 1 VEY minimum (not enforced) | 0.26 VEY: 3.96% all fees; 1.01: 1.58%; 5.01: 0.84%; 0.10 refused by the 2% limit |
+
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
 Results in `evidence/review-fixes/results.jsonl`, runs r1-r4. Details per
@@ -257,11 +270,12 @@ because a row says PASS.
   blocks settlement instead.
 - **Restoring a whole data directory mid-trade** completes without a dispute
   since 0016 (s5a, s12 final0019); runs before 0016 stalled and were settled by dispute.
+- **Fees:** payouts are not fee-raised and wait out top-tier congestion; top-tier deposits cost 45-60% of a ~1 VEY security deposit; the 1 VEY minimum is not enforced; the one-sided refund was shown with an injected fault only (`docs/FEE-REVIEW.md`).
 - **Seller confirm** does not retry by itself after a lost daemon connection (s7a).
 - **apt package inputs** are pinned to an Ubuntu snapshot (20261117T000000Z); the pinned rebuild matched the tested images package for package and byte for byte (VEY binaries). Not repeated on another host.
-- **Fees under load:** deposits now use the top fee tier when the pool is backlogged (0022), which
-  cost each party 0.487 VEY of its own security deposit in s8a. Payouts still pay the default fee
-  (cap 0.05 VEY) and were not tested under continued top-tier load; they confirm once it eases.
+- **Fees under load:** in s8a (0022) each party paid 0.487 VEY out of its own security deposit.
+  Since 0023 the fee is paid on top and limited (fee review above). Payouts pay the default fee
+  (cap 0.05 VEY); in s15 they were published under top-tier load but confirmed only after it eased.
 - The scenarios ran one at a time on one host. Concurrency between trades was not tested.
 
 ## How to rerun
