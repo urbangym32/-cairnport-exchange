@@ -85,7 +85,7 @@ more blocks it passed at height 248 (1,145 outputs). See
 
 ## Phase 4: Haveno on the isolated testnet
 
-Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0028`;
+Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0029`;
 VEY core `veylorah-wallet@732625c` with Haveno's wallet patches `haveno-dex/monero` `fb75bdf` and
 `6d241ad` (`f12edee` is a consensus change and is not applied), plus Cairnport `patches/haveno-monero/0003` (non-dumpable wallet-rpc); monero-java `0.8.65-vey2` (`patches/monero-java/0001-0002`)
 (`patches/` and `scripts/build-jitpack-deps.sh`). Expected hashes: `build/*SHA256SUMS`.

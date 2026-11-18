@@ -1,0 +1,545 @@
+From 2d42f65ccdc682da2e5ae6413dfe056e2dbbb847 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 18 Nov 2026 18:59:29 +0000
+Subject: [PATCH] Cairnport: one-sided deposit recovery by spending the inputs;
+ keep evicted payouts identical
+
+Review of e29ead7 (testnet only).
+
+- Replace the 0028 release (pool absence on the connected daemon) with a
+  persisted recovery: PENDING -> SWEEP_SENT -> SWEEP_CONFIRMED -> RELEASED,
+  or TRAPPED. Each input of the never-committed deposit is spent back to the
+  trader's own address; funds are released only after every sweep is buried
+  by max(10, required confirmations) blocks and the spent state is proven on
+  daemon and wallet (rescan_spent where the daemon is trusted). A failed step
+  leaves the state unchanged and is retried on the next block or poll.
+- If the old deposit is mined first, report TRAPPED and release nothing.
+- A published payout missing from chain and pool is re-broadcast as the
+  identical signed tx; with the signed payout held, the 3-block revert that
+  would build a replacement payout is skipped.
+- Test hooks: recoveryHoldSec/recoveryHoldStep, recoveryRescanFailures,
+  payoutRebroadcastSkipBlocks; dropped test deposits written for a second node.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../main/java/haveno/core/trade/Trade.java    |  76 ++--
+ .../cairnport/CairnportDepositRecovery.java   | 328 ++++++++++++++++++
+ .../ArbitratorProcessDepositRequest.java      |   9 +
+ .../core/xmr/wallet/XmrWalletService.java     |  22 +-
+ 4 files changed, 390 insertions(+), 45 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index e6333b4..bd12f4e 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -3108,36 +3108,52 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         return getPayoutState().ordinal() >= PayoutState.PAYOUT_PUBLISHED.ordinal();
+     }
+ 
+-    // Cairnport (review of 76f4c40): a trader whose own deposit never reached escrow (one-sided escrow refunded by a
+-    // dispute) kept its deposit inputs frozen and counted as reserved until the trade was closed and the node restarted.
+-    private volatile boolean cairnportOwnDepositUncommitted;
+-
+-    /** True once this trader's own deposit is known never to have been committed while the payout confirmed without it. */
+-    public boolean isCairnportOwnDepositUncommitted() {
+-        return cairnportOwnDepositUncommitted;
++    /**
++     * Cairnport (Haveno 0029, review of e29ead7): recovery of this trader's own deposit after a one-sided escrow refund.
++     * The 0028 release trusted the deposit's absence from the connected daemon; now the deposit's inputs are spent back
++     * to this wallet and released only once those spends are buried (see CairnportDepositRecovery).
++     */
++    public void maybeReleaseUncommittedCairnportDeposit() {
++        if (isArbitrator() || !isPayoutConfirmed()) return;
++        haveno.core.trade.cairnport.CairnportDepositRecovery.step(this);
+     }
+ 
+     /**
+-     * After the payout is confirmed, if this trader's own deposit tx is neither in the chain nor in the daemon's pool,
+-     * the escrow was paid out without it, so its inputs are no longer reserved: thaw them and re-check their spent
+-     * state against the daemon. Runs on every new block and poll until it applies once; no restart is needed.
++     * Cairnport (Haveno 0029): a published payout that is in neither the chain nor the daemon's pool (evicted after
++     * prolonged congestion, or dropped) is broadcast again as the identical signed transaction, so the agreed recipient
++     * amounts are unchanged. No replacement payout is ever created here.
+      */
+-    public void maybeReleaseUncommittedCairnportDeposit() {
+-        if (cairnportOwnDepositUncommitted || isArbitrator() || !isPayoutConfirmed()) return;
+-        String ownDeposit = getSelf().getDepositTxHash();
+-        if (ownDeposit == null || getSelf().getReserveTxKeyImages() == null || getSelf().getReserveTxKeyImages().isEmpty()) return;
++    private volatile Long cairnportPayoutRebroadcastHeight;
++    private volatile Long cairnportPayoutMissingSince;
++
++    public void maybeRebroadcastCairnportPayout() {
++        if (!isPayoutPublished() || isPayoutConfirmed() || getPayoutTxHex() == null || getPayoutTxId() == null) return;
+         try {
+             MoneroDaemon monerod = xmrConnectionService.getMonerod();
+             if (monerod == null) return;
+-            if (monerod.getTx(ownDeposit) != null) return; // committed (in the chain or still pending): its inputs stay reserved or spent
+-            for (MoneroTx tx : monerod.getTxPool()) if (ownDeposit.equals(tx.getHash())) return;
+-            cairnportOwnDepositUncommitted = true;
+-            log.warn("Cairnport: own deposit {} of {} {} was never committed and the payout is confirmed without it; releasing its inputs",
+-                    ownDeposit, getClass().getSimpleName(), getShortId());
+-            xmrWalletService.releaseUncommittedDepositInputs(this, new java.util.ArrayList<>(getSelf().getReserveTxKeyImages()));
++            long height = monerod.getHeight();
++            if (cairnportPayoutRebroadcastHeight != null && cairnportPayoutRebroadcastHeight == height) return; // once per block
++            if (monerod.getTx(getPayoutTxId()) != null) { cairnportPayoutMissingSince = null; return; } // in the chain or a pool
++            cairnportPayoutRebroadcastHeight = height;
++            if (cairnportPayoutMissingSince == null) cairnportPayoutMissingSince = height;
++            long skip = Long.getLong("cairnport.test.payoutRebroadcastSkipBlocks", 0L); // test only: simulate a long eviction
++            if (height - cairnportPayoutMissingSince < skip) {
++                log.warn("Cairnport TEST: payout {} of {} missing since height {}, re-broadcast held until {} blocks", getPayoutTxId(), getShortId(), cairnportPayoutMissingSince, skip);
++                return;
++            }
++            synchronized (walletLock) {
++                MoneroWallet w = getWallet();
++                if (w == null) return;
++                List<String> ids = w.submitMultisigTxHex(getPayoutTxHex());
++                if (ids == null || !ids.contains(getPayoutTxId())) {
++                    log.error("Cairnport: re-broadcast of the signed payout for {} returned {} instead of {}; not retried as a replacement", getShortId(), ids, getPayoutTxId());
++                    return;
++                }
++            }
++            log.warn("Cairnport: payout {} of {} {} was in neither the chain nor the pool; re-broadcast the identical signed transaction",
++                    getPayoutTxId(), getClass().getSimpleName(), getShortId());
+         } catch (Exception e) {
+-            cairnportOwnDepositUncommitted = false;
+-            log.warn("Cairnport: could not check or release the uncommitted deposit of {}: {}", getShortId(), e.getMessage());
++            log.warn("Cairnport: payout re-broadcast for {} failed (retried next block): {}", getShortId(), e.getMessage());
+         }
+     }
+ 
+@@ -3546,7 +3562,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             pollInProgress = true;
+         }
+         if (!isPayoutPublished()) checkCairnportDepositsOnDaemon(); // cairnport: daemon-only reorg check on every poll
+-        else maybeReleaseUncommittedCairnportDeposit();
++        else {
++            maybeRebroadcastCairnportPayout();
++            maybeReleaseUncommittedCairnportDeposit();
++        }
+         try {
+             doPollWallet();
+         } finally {
+@@ -4379,7 +4398,15 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         } else if (poolChecked && isPayoutPublished()) { // payout tx seen then lost (e.g. reorg)
+ 
+             // skip reverting state until confirmations
+-            if (firstPayoutTxMissingHeight != null && walletHeight.get() > firstPayoutTxMissingHeight + REVERT_AFTER_NUM_CONFIRMATIONS - 1) {
++            if (firstPayoutTxMissingHeight != null && walletHeight.get() > firstPayoutTxMissingHeight + REVERT_AFTER_NUM_CONFIRMATIONS - 1 && getPayoutTxHex() != null) {
++
++                // Cairnport (0029): we hold the fully signed payout. Reverting here would let the protocol build and
++                // sign a second, conflicting payout with a new fee (changing the agreed recipient amounts). Keep the
++                // trade on the identical signed payout and re-broadcast it instead; the state is never reverted.
++                log.warn("Cairnport: payout {} of {} {} unseen since height {}; not reverting state or building a replacement, re-broadcasting the signed payout",
++                        payoutTxId, getClass().getSimpleName(), getShortId(), firstPayoutTxMissingHeight);
++                maybeRebroadcastCairnportPayout();
++            } else if (firstPayoutTxMissingHeight != null && walletHeight.get() > firstPayoutTxMissingHeight + REVERT_AFTER_NUM_CONFIRMATIONS - 1) {
+ 
+                 // reset payment received and dispute closed messages
+                 for (TradePeer peer : getAllPeers()) {
+@@ -4815,6 +4842,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                     // cairnport: an idling trader polls its wallet only every 28 minutes; check the deposits' blocks
+                     // against the daemon on every new block instead (s6 run 9: the idle seller missed a reorg)
+                     if (isInitialized && !isShutDownStarted && !isPayoutPublished()) checkCairnportDepositsOnDaemon();
++                    if (isInitialized && !isShutDownStarted && isPayoutPublished()) maybeRebroadcastCairnportPayout();
+                     if (isInitialized && !isShutDownStarted && isPayoutConfirmed()) maybeReleaseUncommittedCairnportDeposit();
+ 
+                     // skip unless idling or waiting for finalization
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+new file mode 100644
+index 0000000..5fda944
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -0,0 +1,328 @@
++package haveno.core.trade.cairnport;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Properties;
++import java.util.concurrent.ConcurrentHashMap;
++
++import haveno.core.trade.Trade;
++import haveno.core.xmr.wallet.XmrWalletService;
++import lombok.extern.slf4j.Slf4j;
++import monero.daemon.MoneroDaemon;
++import monero.daemon.model.MoneroKeyImageSpentStatus;
++import monero.daemon.model.MoneroTx;
++import monero.wallet.MoneroWallet;
++import monero.wallet.model.MoneroOutputQuery;
++import monero.wallet.model.MoneroOutputWallet;
++import monero.wallet.model.MoneroTxConfig;
++import monero.wallet.model.MoneroTxWallet;
++import monero.daemon.model.MoneroKeyImage;
++
++/**
++ * Cairnport (review of e29ead7, Haveno 0029): recovery of a trader's own deposit that never reached escrow, after a
++ * one-sided escrow was refunded to the other party.
++ *
++ * Absence of the deposit from the connected daemon's pool, or elapsed time, does not prove the deposit is cancelled:
++ * anyone who kept the signed deposit (another node, the arbitrator, a participant) can broadcast it later, and it would
++ * then pay into an escrow that has already been paid out. The deposit is cancelled only when one of its inputs is spent
++ * by another transaction that is buried deep enough. So recovery spends every input of the deposit back to this wallet
++ * (one sweep per input, which is also a spend of exactly the released outputs) and declares the funds released only
++ * when every sweep has the trade's required confirmations and the wallet has re-checked its spent flags.
++ *
++ * States, persisted per trade in appDataDir/cairnport-deposit-recovery.properties so recovery resumes after a restart:
++ *   PENDING          detected (payout confirmed without this deposit); inputs still reserved; sweeps not all sent
++ *   SWEEP_SENT       every input has a sweep in the pool or chain; waiting for confirmations
++ *   SWEEP_CONFIRMED  every sweep has the required confirmations; the deposit can no longer be mined
++ *   RELEASED         spent flags re-checked and balances updated: the funds are released
++ *   TRAPPED          the deposit itself was mined (or is pending) after all: its funds went to the paid-out escrow.
++ *                    Nothing is released; an operator and the arbitrator must recover them from the escrow wallet.
++ * A state only advances when its step succeeds; any failure (daemon unreachable, wallet error) leaves it to be retried
++ * on the next block or wallet poll, without a restart.
++ */
++@Slf4j
++public final class CairnportDepositRecovery {
++
++    public enum State { PENDING, SWEEP_SENT, SWEEP_CONFIRMED, RELEASED, TRAPPED }
++
++    static final class Record {
++        State state = State.PENDING;
++        final Map<String, String> sweeps = new LinkedHashMap<>(); // deposit input key image -> sweep tx hash
++        String note = "";
++        long updatedMs;
++
++        String encode() {
++            StringBuilder sb = new StringBuilder();
++            for (Map.Entry<String, String> e : sweeps.entrySet()) {
++                if (sb.length() > 0) sb.append(',');
++                sb.append(e.getKey()).append('=').append(e.getValue());
++            }
++            return state + ";" + sb + ";" + updatedMs + ";" + note.replace(";", ",").replace("\n", " ");
++        }
++
++        static Record decode(String v) {
++            String[] f = v.split(";", 4);
++            Record r = new Record();
++            r.state = State.valueOf(f[0]);
++            if (f.length > 1 && !f[1].isEmpty()) for (String p : f[1].split(",")) { String[] kv = p.split("="); r.sweeps.put(kv[0], kv[1]); }
++            if (f.length > 2) r.updatedMs = Long.parseLong(f[2]);
++            if (f.length > 3) r.note = f[3];
++            return r;
++        }
++    }
++
++    private static final Map<String, Record> RECORDS = new ConcurrentHashMap<>();
++    private static final Map<String, Object> LOCKS = new ConcurrentHashMap<>();
++    private static volatile File file;
++
++    private CairnportDepositRecovery() {}
++
++    private static synchronized void ensureLoaded() {
++        if (file != null) return;
++        file = new File(haveno.common.config.Config.appDataDir(), "cairnport-deposit-recovery.properties");
++        if (!file.exists()) return;
++        Properties p = new Properties();
++        try (FileInputStream in = new FileInputStream(file)) {
++            p.load(in);
++            for (String k : p.stringPropertyNames()) RECORDS.put(k, Record.decode(p.getProperty(k)));
++        } catch (Exception e) {
++            log.warn("Cairnport recovery: could not read {}: {}", file, e.getMessage());
++        }
++    }
++
++    private static synchronized void persist() {
++        Properties p = new Properties();
++        for (Map.Entry<String, Record> e : RECORDS.entrySet()) p.setProperty(e.getKey(), e.getValue().encode());
++        try {
++            File tmp = new File(file.getPath() + ".tmp");
++            try (FileOutputStream out = new FileOutputStream(tmp)) { p.store(out, "Cairnport deposit recovery"); out.getFD().sync(); }
++            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++        } catch (Exception e) {
++            throw new IllegalStateException("Cairnport recovery: could not save state: " + e.getMessage(), e);
++        }
++    }
++
++    private static void save(String tradeId, Record r, String note) {
++        r.updatedMs = System.currentTimeMillis();
++        if (note != null) r.note = note;
++        RECORDS.put(tradeId, r);
++        persist();
++    }
++
++    /** Current state, or null if no recovery was started for this trade. */
++    public static State getState(String tradeId) {
++        ensureLoaded();
++        Record r = RECORDS.get(tradeId);
++        return r == null ? null : r.state;
++    }
++
++    /** The deposit inputs are no longer this trade's reservation: they are spent by our sweeps or by the deposit. */
++    public static boolean excludesReservation(String tradeId) {
++        State s = getState(tradeId);
++        return s == State.SWEEP_SENT || s == State.SWEEP_CONFIRMED || s == State.RELEASED || s == State.TRAPPED;
++    }
++
++    private static long requiredConfirmations(Trade trade) {
++        long n = CairnportTradeSafety.MIN_CONFIRMATIONS;
++        try {
++            Integer req = trade.getCairnportSafety().getRequiredConfirmations();
++            if (req != null) n = Math.max(n, req);
++        } catch (Exception e) {
++            // keep the minimum
++        }
++        return Math.max(n, Long.getLong("cairnport.recoveryConfirmations", 0L));
++    }
++
++    private static void testHold(String step, String tradeId) {
++        long sec = Long.getLong("cairnport.test.recoveryHoldSec", 0L);
++        if (sec > 0 && step.equals(System.getProperty("cairnport.test.recoveryHoldStep"))) {
++            log.warn("Cairnport TEST: recovery holding {} s before {} for {}", sec, step, tradeId);
++            try { Thread.sleep(sec * 1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
++        }
++    }
++
++    /**
++     * Advances recovery for a trader whose payout is confirmed. Called on every new block and wallet poll. Returns quietly
++     * when nothing applies; never throws (a failed step is retried on the next call).
++     */
++    public static void step(Trade trade) {
++        if (trade.isArbitrator() || !trade.isPayoutConfirmed()) return;
++        String depositHash = trade.getSelf().getDepositTxHash();
++        List<String> keyImages = trade.getSelf().getReserveTxKeyImages() == null ? null : new ArrayList<>(trade.getSelf().getReserveTxKeyImages());
++        if (depositHash == null || keyImages == null || keyImages.isEmpty()) return;
++        ensureLoaded();
++        Record existing = RECORDS.get(trade.getId());
++        if (existing != null && (existing.state == State.RELEASED || existing.state == State.TRAPPED)) return;
++        Object lock = LOCKS.computeIfAbsent(trade.getId(), k -> new Object());
++        synchronized (lock) {
++            try {
++                doStep(trade, depositHash, keyImages);
++            } catch (Throwable t) {
++                log.warn("Cairnport recovery for {}: step failed, will retry on the next block or poll: {}", trade.getShortId(), t.getMessage());
++            }
++        }
++    }
++
++    private static void doStep(Trade trade, String depositHash, List<String> keyImages) {
++        String id = trade.getId();
++        XmrWalletService walletService = trade.getXmrWalletService();
++        MoneroDaemon monerod = walletService.getMonerod();
++        if (monerod == null) throw new IllegalStateException("no daemon connection");
++        Record r = RECORDS.get(id);
++
++        // the deposit itself: on chain means its funds went into the escrow, which was already paid out (trapped)
++        MoneroTx deposit = monerod.getTx(depositHash);
++        if (r == null) {
++            if (deposit != null) return; // committed or pending: this is not a one-sided escrow for this party
++            r = new Record();
++            save(id, r, "payout confirmed without this party's deposit " + depositHash);
++            log.warn("Cairnport recovery for {} {}: own deposit {} not committed and the payout is confirmed without it; "
++                    + "its inputs stay reserved until they are spent back to this wallet and buried", trade.getClass().getSimpleName(), trade.getShortId(), depositHash);
++        }
++        if (deposit != null) {
++            if (Boolean.TRUE.equals(deposit.isConfirmed())) {
++                r.state = State.TRAPPED;
++                save(id, r, "deposit " + depositHash + " was mined at height " + deposit.getHeight()
++                        + " after the escrow was paid out; its funds are in the escrow wallet and are NOT released");
++                log.error("Cairnport recovery for {}: own deposit {} was mined after the escrow was paid out (height {}). Funds are in the escrow "
++                        + "wallet, not released; recovery from the escrow needs the arbitrator and an operator.", trade.getShortId(), depositHash, deposit.getHeight());
++            } else {
++                save(id, r, "deposit " + depositHash + " is in a pool (rebroadcast?); waiting, inputs stay reserved");
++                log.warn("Cairnport recovery for {}: own deposit {} is in a pool again; not released, waiting", trade.getShortId(), depositHash);
++            }
++            return;
++        }
++
++        List<MoneroKeyImageSpentStatus> statuses = monerod.getKeyImageSpentStatuses(keyImages);
++        long height = monerod.getHeight();
++        long need = requiredConfirmations(trade);
++
++        if (r.state == State.PENDING) {
++            List<String> toSweep = new ArrayList<>();
++            for (int i = 0; i < keyImages.size(); i++) {
++                String ki = keyImages.get(i);
++                if (r.sweeps.containsKey(ki)) continue;
++                if (statuses.get(i) != MoneroKeyImageSpentStatus.NOT_SPENT) {
++                    save(id, r, "input " + ki + " spent by a transaction that is not a recorded sweep; not released");
++                    throw new IllegalStateException("deposit input " + ki + " is spent by an unknown transaction (" + statuses.get(i) + ")");
++                }
++                toSweep.add(ki);
++            }
++            if (!toSweep.isEmpty()) {
++                testHold("sweep", id);
++                if (monerod.getTx(depositHash) != null) throw new IllegalStateException("own deposit appeared before the sweep; re-checking");
++                MoneroWallet wallet = walletService.getWallet();
++                if (wallet == null) throw new IllegalStateException("main wallet not open");
++                String address = wallet.getPrimaryAddress();
++                synchronized (walletService.getWalletLock()) {
++                    // the wallet may have seen the deposit in a pool and still flag its inputs as spent; the daemon says
++                    // they are not, so re-read the spent flags from the daemon first
++                    for (String ki : toSweep) {
++                        if (walletService.getOutputs(new MoneroOutputQuery().setKeyImage(new MoneroKeyImage(ki)).setIsSpent(false)).isEmpty()) {
++                            try {
++                                wallet.rescanSpent();
++                            } catch (Exception e) {
++                                // wallet-rpc allows rescan_spent only with a trusted daemon. Without it the wallet's flag
++                                // cannot be corrected here, so this input cannot be swept yet: stay PENDING (nothing released)
++                                throw new IllegalStateException("wallet flags deposit input " + ki + " as spent and rescan_spent failed: " + e.getMessage());
++                            }
++                            break;
++                        }
++                    }
++                    walletService.thawOutputs(toSweep);
++                    try {
++                        for (String ki : toSweep) {
++                            List<MoneroOutputWallet> outs = walletService.getOutputs(new MoneroOutputQuery().setKeyImage(new MoneroKeyImage(ki)).setIsSpent(false));
++                            if (outs.isEmpty()) throw new IllegalStateException("wallet has no unspent output for deposit input " + ki);
++                            MoneroTxWallet sweep = wallet.sweepOutput(new MoneroTxConfig().setAddress(address).setKeyImage(ki).setRelay(true));
++                            r.sweeps.put(ki, sweep.getHash());
++                            save(id, r, null); // record each sweep as soon as it is relayed
++                            log.info("Cairnport recovery for {}: deposit input {} spent back to this wallet by {} (fee {})", trade.getShortId(), ki, sweep.getHash(), sweep.getFee());
++                        }
++                    } finally {
++                        walletService.fixReservedOutputs(); // re-freeze anything not swept (still reserved while PENDING)
++                    }
++                    walletService.saveWallet();
++                }
++            }
++            r.state = State.SWEEP_SENT;
++            save(id, r, "every deposit input has a sweep; waiting for " + need + " confirmations");
++        }
++
++        if (r.state == State.SWEEP_SENT) {
++            boolean allBuried = true;
++            for (Map.Entry<String, String> e : new ArrayList<>(r.sweeps.entrySet())) {
++                MoneroTx sweep = monerod.getTx(e.getValue());
++                if (sweep == null) {
++                    // dropped from every pool we can see: only safe to re-sweep if its input is still unspent
++                    int i = keyImages.indexOf(e.getKey());
++                    if (i >= 0 && statuses.get(i) == MoneroKeyImageSpentStatus.NOT_SPENT) {
++                        r.sweeps.remove(e.getKey());
++                        r.state = State.PENDING;
++                        save(id, r, "sweep " + e.getValue() + " disappeared with its input unspent; sweeping again");
++                        log.warn("Cairnport recovery for {}: sweep {} disappeared, input {} unspent; will sweep again", trade.getShortId(), e.getValue(), e.getKey());
++                        return;
++                    }
++                    allBuried = false;
++                    continue;
++                }
++                if (!Boolean.TRUE.equals(sweep.isConfirmed()) || sweep.getHeight() == null || height - sweep.getHeight() < need) allBuried = false;
++            }
++            if (!allBuried) return;
++            r.state = State.SWEEP_CONFIRMED;
++            save(id, r, "every sweep has at least " + need + " confirmations; the deposit can no longer be mined");
++        }
++
++        if (r.state == State.SWEEP_CONFIRMED) {
++            testHold("rescan", id);
++            if (Integer.getInteger("cairnport.test.recoveryRescanFailures", 0) > TEST_RESCAN_FAILURES.getAndIncrement()) {
++                throw new IllegalStateException("Cairnport TEST: injected daemon failure during rescan");
++            }
++            synchronized (walletService.getWalletLock()) {
++                MoneroWallet wallet = walletService.getWallet();
++                if (wallet == null) throw new IllegalStateException("main wallet not open");
++                refreshSpentFlags(wallet, monerod, trade, keyImages, r); // throws if not proven: stays SWEEP_CONFIRMED and is retried
++                walletService.saveWallet();
++            }
++            walletService.updateBalanceListeners();
++            r.state = State.RELEASED;
++            save(id, r, "released: deposit inputs spent back by " + r.sweeps.values() + ", buried " + need + "+ blocks, spent flags re-checked");
++            log.info("Cairnport recovery for {} {}: RELEASED; deposit {} can no longer be mined; sweeps {}", trade.getClass().getSimpleName(), trade.getShortId(), depositHash, r.sweeps);
++        }
++    }
++
++    /**
++     * Re-read the spent state of the deposit inputs. rescan_spent is used when the daemon allows it (trusted daemon).
++     * Otherwise (0029 test run fee0029r: "This command requires a trusted daemon") the wallet is synced and the result
++     * is proven from both sides instead: the daemon reports every deposit key image as spent on chain, the wallet marks
++     * every matching output as spent, and every recorded sweep is a confirmed tx in the wallet. Any gap throws.
++     */
++    private static void refreshSpentFlags(MoneroWallet wallet, MoneroDaemon monerod, Trade trade, List<String> keyImages, Record r) {
++        try {
++            wallet.rescanSpent();
++            return;
++        } catch (Exception e) {
++            if (e.getMessage() == null || !e.getMessage().contains("trusted daemon")) throw e;
++            log.info("Cairnport recovery for {}: rescan_spent needs a trusted daemon; syncing and checking spent state on both sides", trade.getShortId());
++        }
++        wallet.sync(); // throws if the daemon cannot be reached
++        List<MoneroKeyImageSpentStatus> st = monerod.getKeyImageSpentStatuses(keyImages);
++        for (int i = 0; i < keyImages.size(); i++) {
++            String ki = keyImages.get(i);
++            if (st.get(i) != MoneroKeyImageSpentStatus.CONFIRMED) throw new IllegalStateException("daemon reports deposit input " + ki + " as " + st.get(i));
++            List<MoneroOutputWallet> outs = wallet.getOutputs(new MoneroOutputQuery().setKeyImage(new MoneroKeyImage(ki)));
++            if (outs.isEmpty() || outs.stream().anyMatch(o -> !Boolean.TRUE.equals(o.isSpent()))) throw new IllegalStateException("wallet does not show deposit input " + ki + " as spent");
++            String sweepHash = r.sweeps.get(ki);
++            MoneroTxWallet sw = sweepHash == null ? null : wallet.getTx(sweepHash);
++            if (sw == null || !Boolean.TRUE.equals(sw.isConfirmed())) throw new IllegalStateException("sweep " + sweepHash + " of input " + ki + " is not a confirmed wallet tx");
++        }
++    }
++
++    private static final java.util.concurrent.atomic.AtomicInteger TEST_RESCAN_FAILURES = new java.util.concurrent.atomic.AtomicInteger();
++}
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+index d4aa7a8..1157b2c 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+@@ -210,6 +210,15 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+                     int keep = "maker".equals(relayOnly) ? 0 : 1;
+                     log.warn("Cairnport TEST: relaying only the {} deposit for {} and dropping the other", relayOnly, trade.getId());
+                     monerod.flushTxPool(txHashes.get(1 - keep));
++                    // the signed deposit is kept, as any participant or node could keep it, for the rebroadcast test
++                    try {
++                        java.io.File dir = new java.io.File(haveno.common.config.Config.appDataDir(), "cairnport-test-dropped");
++                        dir.mkdirs();
++                        String hex = keep == 0 ? processModel.getTaker().getDepositTxHex() : processModel.getMaker().getDepositTxHex();
++                        java.nio.file.Files.writeString(new java.io.File(dir, trade.getId() + ".hex").toPath(), txHashes.get(1 - keep) + "\n" + hex + "\n");
++                    } catch (Exception e) {
++                        log.warn("Cairnport TEST: could not keep the dropped deposit: {}", e.getMessage());
++                    }
+                     txHashes = new ArrayList<>(List.of(txHashes.get(keep)));
+                 }
+ 
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index d0c4e3d..6954500 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -952,26 +952,6 @@ public class XmrWalletService extends XmrWalletBase {
+         }
+     }
+ 
+-    /**
+-     * Cairnport: release the inputs of a trader's own deposit that never reached escrow (the payout confirmed without it).
+-     * Thaws them (they are no longer reserved), re-checks the wallet's spent flags against the daemon (the wallet may
+-     * have seen the deposit in the pool before it was dropped), saves, and updates balances. No restart needed.
+-     */
+-    public void releaseUncommittedDepositInputs(Trade trade, java.util.List<String> keyImages) {
+-        synchronized (walletLock) {
+-            if (wallet == null) throw new IllegalStateException("main wallet not open");
+-            fixReservedOutputs(keyImages);
+-            try {
+-                wallet.rescanSpent();
+-            } catch (Exception e) {
+-                log.warn("Cairnport: rescan of spent outputs after releasing {} failed: {}", trade.getShortId(), e.getMessage());
+-            }
+-            saveWallet();
+-        }
+-        updateBalanceListeners();
+-        log.info("Cairnport: released {} deposit input(s) of {} {}", keyImages.size(), trade.getClass().getSimpleName(), trade.getShortId());
+-    }
+-
+     /**
+      * Freeze reserved outputs and thaw unreserved outputs.
+      */
+@@ -1005,7 +985,7 @@ public class XmrWalletService extends XmrWalletBase {
+         Set<String> reservedKeyImages = new HashSet<String>();
+         for (Trade trade : HavenoUtils.tradeManager.getOpenTrades()) {
+             if (trade.getSelf().getReserveTxKeyImages() == null) continue;
+-            if (trade.isCairnportOwnDepositUncommitted()) continue; // Cairnport: own deposit never committed, payout confirmed
++            if (haveno.core.trade.cairnport.CairnportDepositRecovery.excludesReservation(trade.getId())) continue; // Cairnport: inputs spent by recovery sweeps (or by the deposit)
+             reservedKeyImages.addAll(trade.getSelf().getReserveTxKeyImages());
+         }
+         for (OpenOffer openOffer : openOffers) {
+-- 
+2.43.0
+
