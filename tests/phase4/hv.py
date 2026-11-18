@@ -143,7 +143,7 @@ def wait(pred, what, timeout=900, every=4, mine_each=0):
     raise TimeoutError(f"timed out waiting for {what}; last={last}")
 
 
-def node_cmd(action, node):
+def node_cmd(action, node, opts=""):
     """Start or kill one Haveno node inside the container (crash tests)."""
     if action == "kill":
         hexec(f"kill -9 $(cat /home/vey/haveno/{node}.pid) 2>/dev/null; pkill -9 -f '[a]ppDataDir=/home/vey/haveno/{node} ' || true; "
@@ -152,7 +152,8 @@ def node_cmd(action, node):
         hexec(f"kill $(cat /home/vey/haveno/{node}.pid) 2>/dev/null; true")
     elif action == "start":
         spec = {"arbitrator": "arbitrator daemon 4444 9998 38090", "alice": "alice daemon 5555 9999 38091", "bob": "bob daemon 6666 10000 38092"}[node]
-        hexec(f"bash /opt/haveno/haveno-stack.sh start {spec}")
+        # opts are appended to the container's CAIRNPORT_JAVA_OPTS (witness and nudge settings stay)
+        hexec((f'CAIRNPORT_JAVA_OPTS="$CAIRNPORT_JAVA_OPTS {opts}" ' if opts else "") + f"bash /opt/haveno/haveno-stack.sh start {spec}")
 
 
 def wallet_rpc_binaries():

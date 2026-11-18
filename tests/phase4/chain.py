@@ -92,6 +92,16 @@ class Traffic(threading.Thread):
                 self.errors_since += 1
                 self.last_error = str(e)[:160]
                 time.sleep(2)
+                # final0022b: the generator's own wallet-rpc crashed (exit 139) and mining stopped with it; restart it
+                if self.errors_since and self.errors_since % 20 == 0:
+                    hv.sh("docker start cairnport-vey-testnet-wallet-miner-1", check=False)
+                    self.restarts = getattr(self, "restarts", 0) + 1
+                    time.sleep(10)
+                    try:
+                        vey.forget("miner")
+                        vey.use("miner", "main")
+                    except Exception:
+                        pass
             due = time.time() - last >= self.block_secs
             if self.min_backlog:  # mine only once several full blocks of demand were sent since the last block
                 # (final0019b used the pool size and never mined: get_transaction_pool did not list the stem-phase
