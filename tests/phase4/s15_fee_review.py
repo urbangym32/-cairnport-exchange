@@ -325,6 +325,273 @@ def part_oneside(committed="seller"):
         restart_nodes(FLAG_NODES)
 
 
+def recovery_state(node, tid):
+    """The loser's persisted recovery record (Haveno 0029): state, {deposit input key image: sweep hash}, note."""
+    raw = hv.hexec(f"cat /home/vey/haveno/{node}/cairnport-deposit-recovery.properties 2>/dev/null || true")
+    for line in raw.splitlines():
+        if line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.replace("\\", "") != tid:
+            continue
+        v = v.replace("\\=", "=").replace("\\:", ":").replace("\\,", ",")
+        f = v.split(";", 3)
+        sweeps = dict(p.split("=", 1) for p in f[1].split(",") if p) if len(f) > 1 and f[1] else {}
+        return {"state": f[0], "sweeps": sweeps, "note": f[3] if len(f) > 3 else ""}
+    return None
+
+
+def tx_full(url, txid):
+    r = vey.other(url, "get_transactions", {"txs_hashes": [txid], "decode_as_json": True})
+    t = (r.get("txs") or [None])[0]
+    if not t:
+        return None
+    import json
+    j = json.loads(t["as_json"])
+    return {"hash": txid, "in_pool": t.get("in_pool"), "height": t.get("block_height") if not t.get("in_pool") else None,
+            "key_images": [i["key"]["k_image"] for i in j.get("vin", []) if "key" in i], "fee": j.get("rct_signatures", {}).get("txnFee")}
+
+
+def node_b_pool_tx(txid):
+    import json
+    r = vey.other(vey.NODE_B, "get_transaction_pool", {})
+    for t in r.get("transactions", []) or []:
+        if t.get("id_hash") == txid:
+            j = json.loads(t["tx_json"])
+            return [i["key"]["k_image"] for i in j.get("vin", []) if "key" in i]
+    return None
+
+
+def chain_height():
+    return int(vey.daemon("get_info")["height"])
+
+
+def part_recovery(committed="seller", variant="normal", amount=None):
+    """Haveno 0029 (review of e29ead7). One-sided escrow: only `committed`'s deposit is relayed; the arbitrator keeps
+    the dropped deposit (as any participant could) and the test hands it to node B, a separate node.
+      normal   node B keeps it unrelayed while the loser's recovery spends the deposit's inputs back to its own wallet;
+               after recovery node B broadcasts it: refused (inputs already spent); funds released; spend proof recorded.
+      race     node B broadcasts it before the recovery's spend and it is mined: recovery must report TRAPPED, never RELEASED.
+      outage   the connected daemon (node A) is stopped while recovery re-checks spent flags; recovery retries and
+               completes after node A is back, without restarting Haveno.
+      restart  the loser's Haveno is killed after the spends are sent and before they are buried; recovery resumes from
+               its saved state without a second spend."""
+    keep = "maker" if committed == "seller" else "taker"
+    loser = "alice" if committed == "seller" else "bob"
+    tag = f"recovery {committed}-only {variant}"
+    hold = {"normal": "-Dcairnport.test.recoveryHoldSec=120 -Dcairnport.test.recoveryHoldStep=sweep",
+            "race": "-Dcairnport.test.recoveryHoldSec=180 -Dcairnport.test.recoveryHoldStep=sweep",
+            "outage": "-Dcairnport.test.recoveryHoldSec=45 -Dcairnport.test.recoveryHoldStep=rescan",
+            "restart": ""}[variant]
+    flag = f"-Dcairnport.test.relayOnlyDeposit={keep}"
+    for k in FLAG_NODES:
+        hv.node_cmd("stop", k)
+    time.sleep(15)
+    for k in FLAG_NODES:
+        hv.node_cmd("start", k, flag + (" " + hold if k == loser and hold else ""))
+        hv.Node(k).ready(timeout=900)
+    arb, alice, bob = hv.Node("arbitrator"), hv.Node("alice"), hv.Node("bob")
+    winner_node, loser_node = (bob, alice) if committed == "seller" else (alice, bob)
+    amounts = {("seller", "normal"): 5.81, ("buyer", "normal"): 5.83, ("seller", "race"): 5.85, ("buyer", "race"): 5.87,
+               ("seller", "outage"): 5.89, ("buyer", "outage"): 5.91, ("seller", "restart"): 5.93, ("buyer", "restart"): 5.95}
+    try:
+        loser_before = balances(loser_node)
+        o = flow.post_offer(bob, float(amount) if amount else amounts[(committed, variant)])  # reruns pass a new amount
+        tid = flow.take_offer(alice, o.id).trade_id
+        kept_attr = "maker_deposit_tx_id" if keep == "maker" else "taker_deposit_tx_id"
+        hv.wait(lambda: (tx_info(getattr(alice.trade(tid), kept_attr)) or {}).get("height"), f"{keep} deposit mined", timeout=1200, every=10, mine_each=1)
+        hv.mine(12)
+        kept_file = hv.hexec(f"cat /home/vey/haveno/arbitrator/cairnport-test-dropped/{tid}.hex 2>/dev/null || true").split()
+        dropped_hash, dropped_hex = (kept_file + [None, None])[:2]
+        hv.log(CASE, f"{tag}: only the {committed}'s deposit is on chain; the other deposit is kept off-chain (as a participant could)",
+               bool(dropped_hex) and tx_info(dropped_hash) is None, {"dropped_deposit": dropped_hash})
+        opened, last = None, None
+        t0 = time.time()
+        while time.time() - t0 < 900 and not opened:
+            try:
+                winner_node.call("disputes", "OpenDispute", pb.OpenDisputeRequest(trade_id=tid))
+                opened = committed
+            except Exception as e:
+                last = (getattr(e, "details", lambda: str(e))() or str(e))[:300]
+                hv.mine(1)
+                time.sleep(20)
+        hv.log(CASE, f"{tag}: the {committed} opens a dispute (the refund needs a dispute and the arbitrator's decision)", opened is not None, opened or last)
+        if not opened:
+            return
+        # fee0029s race: the arbitrator nacked the first DisputeOpenedMessage ("Multisig import still needed ... after
+        # already importing") and the winner closed the dispute; Haveno lets it be opened again, so retry
+        arb_sees = lambda: any(d.trade_id == tid for d in arb.call("disputes", "GetDisputes", pb.GetDisputesRequest()).disputes)
+        for attempt in range(6):
+            try:
+                hv.wait(arb_sees, "arbitrator sees dispute", timeout=150, every=6)
+                break
+            except TimeoutError:
+                nack = hv.hexec(f"grep 'DisputeOpenedMessage was nacked' /home/vey/haveno/{'bob' if committed == 'seller' else 'alice'}/haveno.log | grep -c {tid} || true").strip()
+                print(f"dispute not seen by the arbitrator (nacks so far: {nack}); opening again", flush=True)
+                hv.mine(1)
+                try:
+                    winner_node.call("disputes", "OpenDispute", pb.OpenDisputeRequest(trade_id=tid))
+                except Exception as e:
+                    print("reopen:", (getattr(e, "details", lambda: str(e))() or str(e))[:200], flush=True)
+        hv.wait(arb_sees, "arbitrator sees dispute", timeout=60, every=6)
+        arb.call("disputes", "ResolveDispute", pb.ResolveDisputeRequest(trade_id=tid, winner=winner(committed.upper()), reason=reason("OTHER"),
+                                                                       summary_notes=f"s15 refund of the only committed deposit ({committed})"), timeout=900, retries=1)
+        flow.until(winner_node, tid, "is_payout_published", f"{tag}: refund published", timeout=2400, mine_each=0)
+        tw = winner_node.trade(tid)
+        amount = int(tw.amount)
+        escrow = amount + agreed_deposit(amount, o.seller_security_deposit_pct) if committed == "seller" else agreed_deposit(amount, o.buyer_security_deposit_pct)
+        fee = int(tw.buyer_payout_tx_fee) + int(tw.seller_payout_tx_fee)
+        got = int(tw.seller_payout_amount) if committed == "seller" else int(tw.buyer_payout_amount)
+        hv.log(CASE, f"{tag}: arbitrator's ruling refunds the {committed}'s whole escrow minus the payout fee", got == escrow - fee,
+               {"refund": got, "escrow": escrow, "payout_fee": fee})
+
+        # the refund confirms one block at a time; recovery starts on the loser once it is confirmed
+        dep_kis = None
+        if variant in ("normal", "race"):
+            hv.wait(lambda: "recovery holding" in hv.hexec(f"grep 'recovery holding' /home/vey/haveno/{loser}/haveno.log | grep {tid} || true"),
+                    "loser's recovery reaches the spend step (held)", timeout=1200, every=6, mine_each=1)
+            if variant == "normal":
+                r = vey.other(vey.NODE_B, "send_raw_transaction", {"tx_as_hex": dropped_hex, "do_not_relay": True})
+                dep_kis = node_b_pool_tx(dropped_hash)
+                hv.log(CASE, f"{tag}: node B (a separate node) holds the signed deposit, unrelayed, before recovery",
+                       r.get("status") == "OK" and bool(dep_kis), {"node_b": {k: r.get(k) for k in ("status", "reason", "double_spend")}, "deposit_key_images": dep_kis})
+            else:
+                r = vey.other(vey.NODE_B, "send_raw_transaction", {"tx_as_hex": dropped_hex, "do_not_relay": False})
+                hv.log(CASE, f"{tag}: node B broadcasts the kept deposit before the recovery's spend", r.get("status") == "OK",
+                       {k: r.get(k) for k in ("status", "reason", "double_spend")})
+                hv.wait(lambda: (tx_info(dropped_hash) or {}).get("height"), "late deposit mined", timeout=600, every=6, mine_each=1)
+                hv.mine(2)
+                hv.wait(lambda: (recovery_state(loser, tid) or {}).get("state") == "TRAPPED", "recovery reports TRAPPED", timeout=900, every=10, mine_each=1)
+                rs = recovery_state(loser, tid)
+                released = hv.hexec(f"grep -c 'RELEASED.*' /home/vey/haveno/{loser}/haveno.log | head -1; grep 'Cairnport recovery for' /home/vey/haveno/{loser}/haveno.log | grep -c '{tid.split('-')[0]}: RELEASED' || true").strip().splitlines()[-1]
+                hv.log(CASE, f"{tag}: deposit mined after the refund: recovery reports TRAPPED and does not declare the funds released",
+                       rs["state"] == "TRAPPED" and released in ("", "0"), {"recovery": rs, "late_deposit": tx_info(dropped_hash), "released_lines": released})
+                hv.mine(12)
+                rs2 = recovery_state(loser, tid)
+                hv.log(CASE, f"{tag}: still TRAPPED 12 blocks later (never released while the deposit is valid)", rs2["state"] == "TRAPPED", rs2)
+                return
+
+        # spends sent; for restart, kill and restart the loser before they are buried
+        hv.wait(lambda: (recovery_state(loser, tid) or {}).get("state") in ("SWEEP_SENT", "SWEEP_CONFIRMED", "RELEASED"),
+                "recovery spends sent", timeout=1200, every=6, mine_each=1)
+        rs = recovery_state(loser, tid)
+        hv.log(CASE, f"{tag}: recovery spent every deposit input back to the loser's wallet", rs["state"] in ("SWEEP_SENT", "SWEEP_CONFIRMED", "RELEASED") and len(rs["sweeps"]) >= 1, rs)
+        mid = balances(loser_node)
+        hv.log(CASE, f"{tag}: not declared released while the spends are not buried", rs["state"] != "RELEASED", {"recovery": rs, "balances": mid})
+        if variant == "restart":
+            before_restart = dict(rs["sweeps"])
+            hv.node_cmd("kill", loser)
+            time.sleep(5)
+            hv.node_cmd("start", loser)
+            loser_node = hv.Node(loser)
+            loser_node.ready(timeout=900)
+            hv.log(CASE, f"{tag}: loser killed and restarted mid-recovery", True, {"state_before": rs["state"]})
+        if variant == "outage":
+            hv.wait(lambda: "before rescan" in hv.hexec(f"grep 'recovery holding' /home/vey/haveno/{loser}/haveno.log | grep {tid} || true"),
+                    "recovery reaches the rescan step (held)", timeout=2400, every=6, mine_each=1)
+            hv.sh("docker stop cairnport-vey-testnet-vey-node-a-1")
+            t_stop = time.time()
+            time.sleep(120)
+            failed = hv.hexec(f"grep 'Cairnport recovery for' /home/vey/haveno/{loser}/haveno.log | grep 'step failed' | grep -c {tid.split('-')[0]} || true").strip()
+            st = recovery_state(loser, tid)
+            hv.sh("docker start cairnport-vey-testnet-vey-node-a-1")
+            def node_a_up():  # fee0029s: chain_height() raised while node A was still starting (FAIL kept)
+                try:
+                    return chain_height() > 0
+                except Exception:
+                    return False
+            hv.wait(node_a_up, "node A back", timeout=300, every=5)
+            hv.log(CASE, f"{tag}: node A stopped during the rescan step: the step fails and recovery stays pending (not released)",
+                   failed not in ("", "0") and st["state"] == "SWEEP_CONFIRMED", {"failed_lines": failed, "state_during_outage": st["state"], "outage_s": int(time.time() - t_stop)})
+        hv.wait(lambda: (recovery_state(loser, tid) or {}).get("state") == "RELEASED", "recovery RELEASED", timeout=3600, every=8, mine_each=1)
+        rs = recovery_state(loser, tid)
+        hv.log(CASE, f"{tag}: recovery RELEASED by itself (no close{', no Haveno restart' if variant != 'restart' else ''})", True, rs)
+        if variant == "restart":
+            hv.log(CASE, f"{tag}: the restart did not cause a second spend (same spends before and after)", rs["sweeps"] == before_restart,
+                   {"before": before_restart, "after": rs["sweeps"]})
+
+        # finding 3: the released outputs are spent by a confirmed tx whose inputs are exactly the deposit's inputs
+        h = chain_height()
+        proof = []
+        for ki, sh_ in rs["sweeps"].items():
+            t = tx_full(vey.NODE, sh_)
+            proof.append({"deposit_input_key_image": ki, "spend_tx": sh_, "spend_tx_key_images": t and t["key_images"],
+                          "height": t and t["height"], "confirmations": (h - t["height"]) if t and t["height"] else None, "fee": t and t["fee"]})
+        ok = all(p["spend_tx_key_images"] == [p["deposit_input_key_image"]] and p["confirmations"] and p["confirmations"] >= 10 for p in proof)
+        if dep_kis is not None:
+            ok = ok and sorted(dep_kis) == sorted(rs["sweeps"].keys())
+        hv.log(CASE, f"{tag}: confirmed transactions spend exactly the released outputs (the deposit's inputs)", ok,
+               {"spends": proof, "deposit_key_images_from_node_b": dep_kis})
+        fees = sum(int(p["fee"] or 0) for p in proof)
+        after = balances(loser_node)
+        hv.log(CASE, f"{tag}: loser's funds as before the trade minus only the recovery spend fees; nothing reserved for the trade",
+               after["balance"] == loser_before["balance"] - fees and after["reserved"] == loser_before["reserved"],
+               {"before": loser_before, "after": after, "spend_fees": fees})
+        if variant == "normal":
+            outs = []
+            for url, name in ((vey.NODE_B, "node B"), (vey.NODE, "node A")):
+                r = vey.other(url, "send_raw_transaction", {"tx_as_hex": dropped_hex, "do_not_relay": False})
+                outs.append({"node": name, **{k: r.get(k) for k in ("status", "reason", "double_spend")}})
+            hv.mine(3)
+            # node B may still list its own unrelayed copy, so its answer is recorded; what matters is that the deposit
+            # is refused as a double spend where it would be mined and never reaches the chain
+            hv.log(CASE, f"{tag}: the kept deposit broadcast after recovery is refused (double spend) and never mined",
+                   outs[1]["status"] != "OK" and tx_info(dropped_hash) is None, {"broadcast": outs, "deposit_on_chain": tx_info(dropped_hash)})
+    finally:
+        restart_nodes(FLAG_NODES)
+
+
+def part_payoutevict(variant="quick"):
+    """Finding 5: a published payout evicted from every pool is broadcast again as the identical signed tx (Haveno 0029).
+    variant=long: the re-broadcast is held for 6 blocks (test-only -Dcairnport.test.payoutRebroadcastSkipBlocks), longer
+    than Haveno's 3-block revert window. The trade must not revert or build a replacement payout."""
+    long_ = variant == "long"
+    tag = "payout evicted" + (" for 6 blocks" if long_ else "")
+    n = restart_nodes(FLAG_NODES, "-Dcairnport.test.payoutRebroadcastSkipBlocks=6") if long_ else flow.nodes()
+    alice, bob = n["alice"], n["bob"]
+    try:
+        o = flow.post_offer(bob, 5.99 if long_ else 5.97)
+        tid = flow.take_offer(alice, o.id).trade_id
+        flow.until(alice, tid, "is_deposits_unlocked", f"{tag}: deposits unlocked", timeout=1800)
+        alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid), timeout=900)
+        flow.until(bob, tid, "is_payment_sent", f"{tag}: seller sees payment sent", timeout=1800, mine_each=0)
+        bob.call("trades", "ConfirmPaymentReceived", pb.ConfirmPaymentReceivedRequest(trade_id=tid), timeout=1500)
+        t = flow.until(alice, tid, "is_payout_published", f"{tag}: payout published", timeout=2400, mine_each=0)
+        pid = t.payout_tx_id
+        before = tx_full(vey.NODE, pid)
+        for url in (vey.NODE, vey.NODE_B):
+            vey.call(url, "flush_txpool", {"txids": [pid]})
+        gone = tx_full(vey.NODE, pid) is None and tx_full(vey.NODE_B, pid) is None
+        hv.log(CASE, f"{tag}: payout removed from both nodes' pools (as after a long congestion: pool lifetime 3 days)", gone, {"payout": pid, "before": before})
+        states = []
+        if long_:
+            for _ in range(6):  # 6 blocks without the payout, one at a time
+                hv.mine(1)
+                time.sleep(20)
+                states.append([alice.trade(tid).payout_state, bob.trade(tid).payout_state])
+            missing = all(tx_full(u, pid) is None for u in (vey.NODE, vey.NODE_B))
+            hv.log(CASE, f"{tag}: payout still missing after 6 blocks (re-broadcast held)", missing, {"payout": pid})
+        else:
+            hv.mine(1)  # a block without the payout
+        hv.wait(lambda: "re-broadcast the identical signed transaction" in hv.hexec(f"grep 'payout {pid}' /home/vey/haveno/*/haveno.log || true"),
+                "Haveno re-broadcasts the payout", timeout=900, every=6, mine_each=1 if long_ else 0)
+        back = tx_full(vey.NODE, pid) or tx_full(vey.NODE_B, pid)
+        who = hv.hexec(f"grep -l 'payout {pid}' /home/vey/haveno/*/haveno.log || true").split()
+        hv.log(CASE, f"{tag}: the identical signed payout (same hash) is back in the pool or mined; no replacement payout", back is not None,
+               {"payout": pid, "back": back, "rebroadcast_by": [w.split('/')[4] for w in who]})
+        hv.wait(lambda: alice.trade(tid).payout_state in ("PAYOUT_CONFIRMED", "PAYOUT_UNLOCKED"), f"{tag}: payout confirmed", timeout=1800, every=6, mine_each=1)
+        t = alice.trade(tid)
+        reverted = hv.hexec(f"grep -h 'Reverting state of .* {tid}\\|Resetting missing or failed payout tx after payout error for .* {tid}' /home/vey/haveno/*/haveno.log | head -3 || true").strip()
+        kept = hv.hexec(f"grep -h 'payout {pid} .*not reverting state' /home/vey/haveno/*/haveno.log | head -2 | cut -c1-240 || true").strip()
+        hv.log(CASE, f"{tag}: the confirmed payout is the original one; no state revert and no replacement built",
+               t.payout_tx_id == pid and not reverted and all("UNPUBLISHED" not in x for st in states for x in st),
+               {"payout": t.payout_tx_id, "payout_states_per_block": states, "revert_log": reverted, "guard_log": kept})
+        flow.payout_check(CASE + f" {tag}", t)
+    finally:
+        if long_:
+            restart_nodes(FLAG_NODES)
+
+
 def part_arbrestart():
     """Finding 2: the arbitrator restarts after the maker's DepositRequest and before the taker's. The relay check must be
     rebuilt from the deposit txs (log line) or the trade must stop with nothing relayed."""
@@ -551,5 +818,5 @@ def part_small():
 if __name__ == "__main__":
     part = sys.argv[1]
     parts = {"quote": part_quote, "load": part_load, "oneside": part_oneside, "small": part_small,
-             "arbrestart": part_arbrestart, "approval": part_approval, "droprecord": part_droprecord}
+             "arbrestart": part_arbrestart, "approval": part_approval, "droprecord": part_droprecord, "recovery": part_recovery, "payoutevict": part_payoutevict}
     parts[part](*sys.argv[2:])
