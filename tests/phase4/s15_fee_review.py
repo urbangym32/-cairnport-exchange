@@ -11,7 +11,12 @@ Parts (argv[1]):
   oneside   the arbitrator relays only the maker's deposit (test fault): the maker's funds sit alone in escrow;
             the maker opens a dispute and the arbitrator refunds the maker's escrowed amount; the taker's inputs are released.
   small     trades of 0.25, 0.5, 1 and 2 VEY without load: every fee measured; the minimum trade size is derived.
-Secrets are never printed. Run ids end -fee0024.
+  oneside seller|buyer  (0028) only the seller's or only the buyer's deposit is relayed; the funding party is refunded
+            and the other party's funds are released by themselves, without closing the trade or a restart.
+  droprecord maker|taker (0028) a depositor's saved fee record is missing at relay: nothing is relayed.
+  arbrestart (0028) the arbitrator restarts between the two deposit requests; the relay check is rebuilt from the txs.
+  approval  (0028) approval revoke on refusal, unapproved retry (also after a restart), consumption, maker expiry, cancel.
+Secrets are never printed.
 """
 import decimal
 import sys
@@ -236,76 +241,282 @@ def part_load():
         hv.Node(k).ready(timeout=900)
 
 
-def part_oneside():
-    n = flow.nodes()
-    alice, bob, arb = n["alice"], n["bob"], n["arbitrator"]
-    # fee0024 run: the taker re-published its own deposit (Haveno does this for redundancy), so the fault did not
-    # hold (FAIL kept); the flag now also stops the taker's re-publish, so it is set on the arbitrator and the taker
-    for k in ("arbitrator", "alice"):
+FLAG_NODES = ("arbitrator", "alice", "bob")
+
+
+def restart_nodes(names, opts=""):
+    for k in names:
         hv.node_cmd("stop", k)
     time.sleep(15)
-    for k in ("arbitrator", "alice"):
-        hv.node_cmd("start", k, "-Dcairnport.test.relayOnlyMakerDeposit=true")
+    for k in names:
+        hv.node_cmd("start", k, opts)
         hv.Node(k).ready(timeout=900)
-    arb, alice = hv.Node("arbitrator"), hv.Node("alice")
+    return {k: hv.Node(k) for k in ("arbitrator", "alice", "bob")}
+
+
+def part_oneside(committed="seller"):
+    """One-sided escrow (Haveno 0027 refund, 0028 release). committed=seller: only the maker's (bob, seller) deposit is
+    relayed; committed=buyer: only the taker's (alice, buyer). The party whose deposit never committed must get its
+    funds back by itself, without closing the trade or restarting (review of 76f4c40, finding 1)."""
+    keep = "maker" if committed == "seller" else "taker"
+    tag = f"oneside {committed}-only"
+    n = restart_nodes(FLAG_NODES, f"-Dcairnport.test.relayOnlyDeposit={keep}")
+    arb, alice, bob = n["arbitrator"], n["alice"], n["bob"]
+    winner_node, loser_node = (bob, alice) if committed == "seller" else (alice, bob)
+    loser_name = "buyer (alice)" if committed == "seller" else "seller (bob)"
     try:
-        alice_before = balances(alice)
-        o = flow.post_offer(bob, 6.99)  # 6.93 (fee0024) and 6.97 (fee0026) left open
+        loser_before = balances(loser_node)
+        o = flow.post_offer(bob, 6.21 if committed == "seller" else 6.23)  # distinct amounts (Haveno refuses same-amount trades); fee0029 used 6.61/6.63
         tid = flow.take_offer(alice, o.id).trade_id
-        hv.log(CASE, "oneside: trade taken; arbitrator relays only the maker (seller) deposit", True, {"trade": tid})
-        t = alice.trade(tid)
-        hv.wait(lambda: (tx_info(alice.trade(tid).maker_deposit_tx_id) or {}).get("height"), "maker deposit mined", timeout=1200, every=10, mine_each=1)
+        hv.log(CASE, f"{tag}: trade taken; arbitrator relays only the {keep} ({committed}) deposit", True, {"trade": tid})
+        kept_attr = "maker_deposit_tx_id" if keep == "maker" else "taker_deposit_tx_id"
+        drop_attr = "taker_deposit_tx_id" if keep == "maker" else "maker_deposit_tx_id"
+        hv.wait(lambda: (tx_info(getattr(alice.trade(tid), kept_attr)) or {}).get("height"), f"{keep} deposit mined", timeout=1200, every=10, mine_each=1)
         hv.mine(12)
-        mk, tk = tx_info(alice.trade(tid).maker_deposit_tx_id), tx_info(alice.trade(tid).taker_deposit_tx_id)
-        hv.log(CASE, "oneside: only the maker deposit is on chain", bool(mk and mk.get("height")) and not tk, {"maker": mk, "taker": tk})
-        hv.wait(lambda: bob.trade(tid).state, "seller trade state", timeout=60, every=5, mine_each=0)
-        # the seller funded the escrow alone, so it asks for its money back; its wallet must first see its own deposit
-        # unlocked (fee0026: tried once right away and Haveno refused; the buyer then opened it; FAIL kept)
+        kept, dropped = tx_info(getattr(alice.trade(tid), kept_attr)), tx_info(getattr(alice.trade(tid), drop_attr))
+        hv.log(CASE, f"{tag}: only the {committed}'s deposit is on chain", bool(kept and kept.get("height")) and not dropped, {"kept": kept, "dropped": dropped})
         opened, last = None, None
         t0 = time.time()
         while time.time() - t0 < 900 and not opened:
             try:
-                bob.call("disputes", "OpenDispute", pb.OpenDisputeRequest(trade_id=tid))
-                opened = "seller (committed)"
+                winner_node.call("disputes", "OpenDispute", pb.OpenDisputeRequest(trade_id=tid))
+                opened = committed
             except Exception as e:
                 last = (getattr(e, "details", lambda: str(e))() or str(e))[:300]
                 hv.mine(1)
                 time.sleep(20)
-        if not opened:
-            hv.log(CASE, "oneside: seller (committed) opens a dispute within 15 minutes", False, last)
-            try:
-                alice.call("disputes", "OpenDispute", pb.OpenDisputeRequest(trade_id=tid))
-                opened = "buyer"
-            except Exception as e:
-                hv.log(CASE, "oneside: buyer opens a dispute", False, (getattr(e, "details", lambda: str(e))() or str(e))[:300])
-        hv.log(CASE, "oneside: dispute opened for the one-sided escrow", opened is not None, opened)
+        hv.log(CASE, f"{tag}: the {committed} (deposit committed) opens a dispute", opened is not None, opened or last)
         if not opened:
             return
         hv.wait(lambda: any(d.trade_id == tid for d in arb.call("disputes", "GetDisputes", pb.GetDisputesRequest()).disputes),
                 "arbitrator sees dispute", timeout=900, every=6)
-        # refund: everything in escrow goes back to the seller (maker), who alone funded it
-        arb.call("disputes", "ResolveDispute", pb.ResolveDisputeRequest(trade_id=tid, winner=winner("SELLER"), reason=reason("OTHER"),
-                                                                       summary_notes="s15 refund of the only committed deposit"), timeout=900, retries=1)
-        t = flow.until(bob, tid, "is_payout_published", "oneside: refund payout published", timeout=2400)
-        tb = bob.trade(tid)
-        escrow = int(tb.amount) + agreed_deposit(int(tb.amount), o.seller_security_deposit_pct)
-        fee = int(tb.buyer_payout_tx_fee) + int(tb.seller_payout_tx_fee)
-        hv.log(CASE, "oneside: seller refunded its escrowed amount minus the payout fee; buyer receives nothing",
-               int(tb.seller_payout_amount) == escrow - fee and int(tb.buyer_payout_amount) == 0,
-               {"seller_payout": int(tb.seller_payout_amount), "buyer_payout": int(tb.buyer_payout_amount), "escrow": escrow, "payout_fee": fee})
-        flow.until(bob, tid, "is_payout_unlocked", "oneside: refund unlocked", timeout=2400)
-        time.sleep(30)
-        alice_after = balances(alice)
-        hv.log(CASE, "oneside: buyer's uncommitted deposit inputs are released (balance and reservations as before, less nothing)",
-               alice_after["balance"] == alice_before["balance"] and alice_after["reserved"] == alice_before["reserved"],
-               {"before": alice_before, "after": alice_after, "buyer_trade_state": alice.trade(tid).state})
+        arb.call("disputes", "ResolveDispute", pb.ResolveDisputeRequest(trade_id=tid, winner=winner(committed.upper()), reason=reason("OTHER"),
+                                                                       summary_notes=f"s15 refund of the only committed deposit ({committed})"), timeout=900, retries=1)
+        t = flow.until(winner_node, tid, "is_payout_published", f"{tag}: refund payout published", timeout=2400)
+        tw = winner_node.trade(tid)
+        amount = int(tw.amount)
+        escrow = amount + agreed_deposit(amount, o.seller_security_deposit_pct) if committed == "seller" else agreed_deposit(amount, o.buyer_security_deposit_pct)
+        fee = int(tw.buyer_payout_tx_fee) + int(tw.seller_payout_tx_fee)
+        got = int(tw.seller_payout_amount) if committed == "seller" else int(tw.buyer_payout_amount)
+        other = int(tw.buyer_payout_amount) if committed == "seller" else int(tw.seller_payout_amount)
+        hv.log(CASE, f"{tag}: the {committed} gets its whole escrow back minus the payout fee; the other party receives nothing from escrow",
+               got == escrow - fee and other == 0, {"refund": got, "other": other, "escrow": escrow, "payout_fee": fee})
+        flow.until(winner_node, tid, "is_payout_unlocked", f"{tag}: refund unlocked", timeout=2400)
+        # finding 1: the party whose deposit never committed gets its funds back by itself: no CompleteTrade, no restart
+        t0 = time.time()
+        after = None
+        while time.time() - t0 < 900:
+            after = balances(loser_node)
+            if after["balance"] == loser_before["balance"] and after["reserved"] == loser_before["reserved"]:
+                break
+            hv.mine(1)
+            time.sleep(15)
+        lt = loser_node.trade(tid)
+        hv.log(CASE, f"{tag}: {loser_name}'s uncommitted deposit inputs released automatically (balance and reservations as before the trade; no close, no restart)",
+               after["balance"] == loser_before["balance"] and after["reserved"] == loser_before["reserved"],
+               {"before": loser_before, "after": after, "seconds_after_refund_unlocked": int(time.time() - t0),
+                "trade_state": lt.state, "payout_state": lt.payout_state, "trade_closed_by_user": False})
+        log_hit = hv.hexec(f"grep -c 'released .* deposit input(s) of .* {tid.split('-')[0]}' /home/vey/haveno/{'alice' if committed == 'seller' else 'bob'}/haveno.log || true").strip()
+        hv.log(CASE, f"{tag}: release logged by Haveno (0028)", log_hit not in ("", "0"), {"log_lines": log_hit})
+        spend = loser_node.balances()
+        hv.log(CASE, f"{tag}: released funds are spendable (available balance covers the released deposit)",
+               int(spend.available_balance) >= loser_before["available"] - 10 ** 9, {"available_before": loser_before["available"], "available_after": int(spend.available_balance)})
     finally:
-        for k in ("arbitrator", "alice"):
-            hv.node_cmd("stop", k)
-        time.sleep(15)
-        for k in ("arbitrator", "alice"):
-            hv.node_cmd("start", k)
-            hv.Node(k).ready(timeout=900)
+        restart_nodes(FLAG_NODES)
+
+
+def part_arbrestart():
+    """Finding 2: the arbitrator restarts after the maker's DepositRequest and before the taker's. The relay check must be
+    rebuilt from the deposit txs (log line) or the trade must stop with nothing relayed."""
+    tag = "arbitrator restart between deposits"
+    n = restart_nodes(("alice",), "-Dcairnport.test.delayDepositRequestSec=150")  # fee0029: 240 s outlasted the 180 s protocol timeout
+    arb, alice, bob = n["arbitrator"], n["alice"], n["bob"]
+    try:
+        a_before, b_before = balances(alice), balances(bob)
+        o = flow.post_offer(bob, 6.77)  # fee0029 used 6.65 (its offer re-opened and stays open)
+        import threading
+        res = {}
+        def take():
+            try:
+                res["trade"] = flow.take_offer(alice, o.id).trade_id
+            except Exception as e:
+                res["error"] = (getattr(e, "details", lambda: str(e))() or str(e))[:400]
+        th = threading.Thread(target=take, daemon=True)
+        th.start()
+        hv.wait(lambda: "holding the taker DepositRequest" in hv.hexec(f"grep 'holding the taker DepositRequest' /home/vey/haveno/alice/haveno.log | grep {o.id[:8]} || true"),
+                "taker holds its DepositRequest", timeout=600, every=5)
+        maker_seen = hv.hexec(f"grep -c 'waiting for deposit request from taker for trade {o.id}' /home/vey/haveno/arbitrator/haveno.log || true").strip()
+        hv.log(CASE, f"{tag}: arbitrator has the maker's deposit request and waits for the taker's", maker_seen not in ("", "0"), {"log_lines": maker_seen})
+        hv.node_cmd("kill", "arbitrator")  # fee0029b: kill (faster than a graceful stop), so it is back within the hold
+        time.sleep(3)
+        hv.node_cmd("start", "arbitrator")
+        arb = hv.Node("arbitrator")
+        arb.ready(timeout=900)
+        hv.log(CASE, f"{tag}: arbitrator restarted while the taker's request was held", True, None)
+        th.join(timeout=1800)
+        time.sleep(60)
+        rebuilt = hv.hexec(f"grep 'rebuilt from the pool before relay' /home/vey/haveno/arbitrator/haveno.log | grep -c {o.id} || true").strip()
+        refused = hv.hexec(f"grep 'neither deposit was relayed' /home/vey/haveno/arbitrator/haveno.log | grep -c {o.id} || true").strip()
+        published = hv.hexec(f"grep -c 'Arbitrator published deposit txs for trade {o.id}' /home/vey/haveno/arbitrator/haveno.log || true").strip()
+        tid = res.get("trade")
+        if published not in ("", "0"):
+            ok = rebuilt not in ("", "0") and int(rebuilt) >= 2
+            hv.log(CASE, f"{tag}: deposits relayed only after both fees were rebuilt from the pool", ok,
+                   {"rebuilt_lines": rebuilt, "published": published, "take": res})
+            flow.until(alice, tid, "is_deposits_unlocked", f"{tag}: deposits unlocked", timeout=1800)
+            breakdown(tag, alice, bob, tid, o, {"rate_per_byte": 0})
+            complete(tag, alice, bob, tid)
+        else:
+            mk = None
+            hv.log(CASE, f"{tag}: trade stopped and nothing relayed", True, {"refused_lines": refused, "take": res})
+            time.sleep(120)
+            a_after, b_after = balances(alice), balances(bob)
+            # fee0029: compared bob's balance alone, but the maker's offer re-opens after a failed take and its funds
+            # are reserved for it again (balance moves to reserved; FAIL kept). Totals must be unchanged, and the
+            # offer open again.
+            total = lambda b: b["balance"] + b["reserved"]
+            hv.log(CASE, f"{tag}: no funds lost: taker unchanged, maker's total unchanged and its offer open again",
+                   a_after == a_before and total(b_after) == total(b_before) and offer_open(bob, o.id),
+                   {"alice": [a_before, a_after], "bob_total": [total(b_before), total(b_after)], "offer_open": offer_open(bob, o.id)})
+    finally:
+        restart_nodes(("alice",))
+
+
+def part_droprecord(role="maker"):
+    """Finding 2: if a depositor's saved fee record is missing at relay time, nothing is relayed (Haveno 0028; the record
+    is dropped with the test-only -Dcairnport.test.dropDepositFeeRecord on the arbitrator)."""
+    tag = f"relay check with the {role}'s fee record missing"
+    n = restart_nodes(("arbitrator",), f"-Dcairnport.test.dropDepositFeeRecord={role}")
+    arb, alice, bob = n["arbitrator"], n["alice"], n["bob"]
+    total = lambda b: b["balance"] + b["reserved"]
+    try:
+        a_before, b_before = balances(alice), balances(bob)
+        o = flow.post_offer(bob, 6.25 if role == "maker" else 6.27)  # fee0028b used 6.53/6.57
+        try:
+            tid = flow.take_offer(alice, o.id).trade_id
+            err = None
+        except Exception as e:
+            tid, err = None, (getattr(e, "details", lambda: str(e))() or str(e))
+        refused = hv.hexec(f"grep -h 'no verified fee recorded for the {role} deposit of {o.id}' /home/vey/haveno/arbitrator/haveno.log | head -1 | cut -c1-260").strip()
+        published = hv.hexec(f"grep -c 'Arbitrator published deposit txs for trade {o.id}' /home/vey/haveno/arbitrator/haveno.log || true").strip()
+        hv.log(CASE, f"{tag}: arbitrator stops before relaying", tid is None and bool(refused) and published in ("", "0"),
+               {"take_error": (err or "")[:300], "arbitrator_log": refused, "published_lines": published})
+        time.sleep(120)
+        hv.mine(2)
+        a_after, b_after = balances(alice), balances(bob)
+        hv.log(CASE, f"{tag}: no funds lost: taker unchanged, maker's total unchanged and its offer open again",
+               a_after == a_before and total(b_after) == total(b_before) and offer_open(bob, o.id),
+               {"alice": [a_before, a_after], "bob_total": [total(b_before), total(b_after)], "offer_open": offer_open(bob, o.id)})
+    finally:
+        restart_nodes(("arbitrator",))
+
+
+def approvals_file(node):
+    return hv.hexec(f"cat /home/vey/haveno/{node}/cairnport-fee-approvals.properties 2>/dev/null | grep -v '^#' || true").strip()
+
+
+def take_raw(alice, offer_id, approval, wait_visible=True):
+    acct = flow.accounts()["alice"]
+    if wait_visible:  # fee0029: took before the offer was on the buyer's book ("not found"; test bug, FAIL kept)
+        hv.wait(lambda: any(x.id == offer_id for x in alice.call("offers", "GetOffers", pb.GetOffersRequest(direction="SELL", currency_code="BTC")).offers),
+                "offer visible to the buyer", timeout=1200, every=10)
+    # fee0029b: the offer was briefly reserved after a previous attempt ("temporarily unavailable", "offer taken") and
+    # quick retries hit Haveno's 3 TakeOffer calls per minute; those are infrastructure answers, so wait and retry
+    transient = ("temporarily unavailable", "takeoffer calls", "offer taken")
+    err = None
+    for attempt in range(8):
+        time.sleep(25)
+        try:
+            r = alice.call("trades", "TakeOffer", pb.TakeOfferRequest(offer_id=offer_id, payment_account_id=acct, approved_max_deposit_fee=approval), timeout=900, retries=1)
+            if r.HasField("failure_reason") and r.failure_reason.description:
+                err = r.failure_reason.description
+            else:
+                return r.trade.trade_id, None
+        except Exception as e:
+            err = (getattr(e, "details", lambda: str(e))() or str(e))
+        if not any(x in err.lower() for x in transient):
+            return None, err
+        hv.log("infra", "approval test: take retried after a transient answer", None, err[:160])
+    return None, err
+
+
+def part_approval():
+    """Finding 3: approval expiry, revocation and retry (Haveno 0028)."""
+    n = flow.nodes()
+    alice, bob = n["alice"], n["bob"]
+
+    # (a) an approved take refused by a fee limit, then an unapproved retry: the retry must not reuse the approval
+    o = flow.post_offer(bob, 6.31)
+    tid, err = take_raw(alice, o.id, 1)
+    hv.log(CASE, "approval a: approved take refused by the fee limit (approval 1 atomic unit)", tid is None and "exceeds the limit" in (err or ""), (err or "")[:300])
+    hv.log(CASE, "approval a: the refused take's approval was revoked", o.id not in approvals_file("alice"), approvals_file("alice")[:300])
+    tid, err = take_raw(alice, o.id, 0)
+    hv.log(CASE, "approval a: unapproved retry refused (needs a new approval)", tid is None and "needs the user's approval" in (err or ""), (err or "")[:300])
+
+    # (b) an approved take that fails for another reason (maker offline), then an unapproved retry
+    o2 = flow.post_offer(bob, 6.33)
+    hv.wait(lambda: any(x.id == o2.id for x in alice.call("offers", "GetOffers", pb.GetOffersRequest(direction="SELL", currency_code="BTC")).offers),
+            "offer visible", timeout=300, every=5)
+    ok_approval = flow.default_approval(alice, 6.33)
+    # fee0029: the maker was stopped to make the take fail, but its offers did not come back on the book after its restart
+    # (test design, FAIL kept); the arbitrator is stopped instead, so the offer stays on the book
+    hv.node_cmd("stop", "arbitrator")
+    time.sleep(20)
+    tid, err = take_raw(alice, o2.id, ok_approval)
+    hv.log(CASE, "approval b: approved take fails while the arbitrator is offline", tid is None, (err or "")[:300])
+    stored = approvals_file("alice")
+    hv.log(CASE, "approval b: that approval is stored with role and time", o2.id in stored and ",taker," in stored, stored[:300])
+    hv.node_cmd("start", "arbitrator")
+    hv.Node("arbitrator").ready(timeout=900)
+    tid, err = take_raw(alice, o2.id, 0)
+    hv.log(CASE, "approval b: unapproved retry refused; the earlier approval was not reused", tid is None and "needs the user's approval" in (err or ""), (err or "")[:300])
+    hv.log(CASE, "approval b: the unapproved request revoked the stored approval", o2.id not in approvals_file("alice"), approvals_file("alice")[:300])
+
+    # (c) as (b), with a taker restart between the approved attempt and the unapproved retry; then an approved take works
+    o3 = flow.post_offer(bob, 6.35)
+    hv.wait(lambda: any(x.id == o3.id for x in alice.call("offers", "GetOffers", pb.GetOffersRequest(direction="SELL", currency_code="BTC")).offers),
+            "offer visible", timeout=300, every=5)
+    ok_approval = flow.default_approval(alice, 6.35)
+    hv.node_cmd("stop", "arbitrator")
+    time.sleep(20)
+    tid, err = take_raw(alice, o3.id, ok_approval)
+    hv.log(CASE, "approval c: approved take fails while the arbitrator is offline", tid is None, (err or "")[:300])
+    n = restart_nodes(("alice",))
+    alice = n["alice"]
+    hv.log(CASE, "approval c: approval survived the taker restart (stored with time, so expiry still applies)", o3.id in approvals_file("alice"), approvals_file("alice")[:300])
+    hv.node_cmd("start", "arbitrator")
+    hv.Node("arbitrator").ready(timeout=900)
+    tid, err = take_raw(alice, o3.id, 0)
+    hv.log(CASE, "approval c: after the restart, the unapproved retry is refused", tid is None and "needs the user's approval" in (err or ""), (err or "")[:300])
+    # fee0028b: the unapproved retry had already used up the maker's approval (consumed when the maker created its
+    # deposit), so this take failed (FAIL kept); since 0028c the maker's approval is consumed only when its deposit is committed
+    tid, err = take_raw(alice, o3.id, ok_approval)
+    hv.log(CASE, "approval c: a fresh approval then takes the offer", tid is not None, err and err[:300])
+    if tid:
+        flow.until(alice, tid, "is_deposits_unlocked", "approval c: deposits unlocked", timeout=1800)
+        hv.log(CASE, "approval c: the used approval is consumed", o3.id not in approvals_file("alice"), approvals_file("alice")[:300])
+        hv.log(CASE, "approval c: the maker's approval is consumed once its deposit is committed (not by the failed attempts before)",
+               o3.id not in approvals_file("bob"), approvals_file("bob")[:300])
+        complete("approval c", alice, bob, tid)
+
+    # (d) maker approval expiry: bob runs with a 60 s maker approval lifetime
+    n = restart_nodes(("bob",), "-Dcairnport.makerApprovalTtlSec=60")
+    alice, bob = n["alice"], n["bob"]
+    try:
+        o4 = flow.post_offer(bob, 6.51)
+        time.sleep(90)
+        tid, err = take_raw(alice, o4.id, flow.default_approval(alice, 6.51))
+        expired = hv.hexec(f"grep -c 'approval for {o4.id} revoked: expired' /home/vey/haveno/bob/haveno.log || true").strip()
+        hv.log(CASE, "approval d: take of an offer whose maker approval expired is stopped before the maker's deposit",
+               tid is None and expired not in ("", "0"), {"error": (err or "")[:300], "maker_log_expired": expired, "trade": tid})
+        # (e) cancel revokes: the maker cancels the offer and its approval is removed
+        o5 = flow.post_offer(bob, 6.55)
+        had = o5.id in approvals_file("bob")
+        bob.call("offers", "CancelOffer", pb.CancelOfferRequest(id=o5.id))
+        time.sleep(10)
+        hv.log(CASE, "approval e: cancelling an offer revokes its maker approval", had and o5.id not in approvals_file("bob"), {"had": had})
+    finally:
+        restart_nodes(("bob",))
 
 
 def part_small():
@@ -339,4 +550,6 @@ def part_small():
 
 if __name__ == "__main__":
     part = sys.argv[1]
-    {"quote": part_quote, "load": part_load, "oneside": part_oneside, "small": part_small}[part]()
+    parts = {"quote": part_quote, "load": part_load, "oneside": part_oneside, "small": part_small,
+             "arbrestart": part_arbrestart, "approval": part_approval, "droprecord": part_droprecord}
+    parts[part](*sys.argv[2:])
