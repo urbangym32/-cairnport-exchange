@@ -1,9 +1,19 @@
-# Phase 4 fee review (Haveno 0022-0027, monero-java 0002)
+# Phase 4 fee review (Haveno 0022-0028, monero-java 0002)
 
 Isolated VEY testnet only. All numbers below are measured on the testnet
 (`evidence/phase4/results.jsonl`, case `s15-fee-review`, run ids ending
-`-fee0024`, `-fee0025`, `-fee0026`, `-fee0027`). Failed runs are kept and listed
-at the end. 1 VEY = 10^12 atomic units.
+`-fee0024`, `-fee0025`, `-fee0026`, `-fee0027`, and for the review fixes `-fee0029`,
+`-fee0028b`, `-fee0028c`). Failed runs are kept and listed at the end. 1 VEY = 10^12 atomic units.
+
+## Review of 76f4c40: findings and status
+
+| # | Finding | Change (Haveno 0028) | Result |
+| --- | --- | --- | --- |
+| 1 | Buyer funds not released after a one-sided refund without close and restart | Once the payout confirms, a trader whose own deposit is in neither the chain nor the pool releases its deposit inputs by itself (section 4) | Seller-only and buyer-only refunds, twice each (the last on the final build): the other party's balance, available balance and reservations equal to before the trade with no close or restart (PASS) |
+| 2 | Relay fee check skipped or partial when the arbitrator's in-memory record is missing | Fee and weight rebuilt from the deposit txs held unrelayed in the arbitrator's pool, compared with the verified fee saved with the trade; anything missing or different stops the trade with nothing relayed (section 3) | Rebuilt check logged for both deposits on every relay. With the maker's or the taker's saved fee removed (test hook), the arbitrator stopped before relaying and no funds moved (PASS, final build). An arbitrator restart between the two requests: Haveno removes the unfunded trade on startup, so the trade stops with nothing relayed (PASS; first run FAIL kept) |
+| 3 | An earlier approval survives a later request without approval | Approvals carry role and time, expire, are used once, are revoked by an unapproved request, by a fee refusal (taker) and by cancelling the offer (section 3) | Final build: unapproved retries refused (also after a restart), approvals used once, maker expiry and cancel work (all PASS). Found and fixed on the way: a taker's failed attempt used up the maker's approval (FAIL kept) |
+| 4 | Larger-trade explanation wrong | Corrected: under the defaults a top-tier deposit is refused at every trade size; the congestion runs used raised limits (section 6) | docs |
+| - | Publishing a payout is not settlement | Stated in section 5 and in the limitations; not fixed: payouts are not fee-raised and wait out top-tier congestion | open |
 
 ## 1. What "top fee rate" means
 
@@ -74,7 +84,33 @@ load (Haveno's default priority picks tier 2 when blocks are full). It is capped
 - **Approval:** `TakeOfferRequest.approved_max_deposit_fee` and
   `PostOfferRequest.approved_max_deposit_fee` hold the ceiling the user approved after
   seeing the quote. With `-Dcairnport.requireDepositFeeApproval=true` (default), a deposit with
-  no approval is refused. Maker approvals are saved per offer, so they survive restarts.
+  no approval is refused.
+- **Approval rules (0028, review of 76f4c40).** Before 0028 an approval was kept per offer
+  with no expiry, and a request without an approval left an earlier one in place, so a retry
+  could reuse earlier consent. Now:
+
+  | Event | Taker approval | Maker approval |
+  | --- | --- | --- |
+  | Set | by each `TakeOffer` request; it replaces any earlier one | by `PostOffer` for that offer |
+  | Request without approval (absent or 0) | **revokes** any earlier approval for the offer | the offer has none |
+  | Expiry | `-Dcairnport.takerApprovalTtlSec`, default 600 s | `-Dcairnport.makerApprovalTtlSec`, default 24 h |
+  | Deposit created within the limit | consumed (used once) | kept until the deposit is committed |
+  | Deposit committed (relayed by the arbitrator) | - | consumed (used once) |
+  | Attempt fails before the deposits are relayed | the next request sets or revokes it | kept (the deposit was never committed, so the consent was not used) |
+  | Deposit refused by a fee limit | revoked; a retry needs a new approval | unchanged (the fee was above it, so it was not used) |
+  | Offer cancelled | - | revoked |
+  | Restart | kept with its creation time, so expiry still applies; approvals saved before 0028 (no role or time) are dropped | same |
+
+  Measured on the final 0028 build (`p4-s15-approval-fee0028c`, all PASS):
+
+  | Case | Result |
+  | --- | --- |
+  | a. Take approved at 1 atomic unit, refused by the fee limit; retry without approval | refused ("exceeds the limit"), approval revoked; retry refused ("needs the user's approval") |
+  | b. Approved take fails (arbitrator offline); retry without approval | approval stored with role and time; retry refused and the stored approval revoked |
+  | c. As b, with a taker restart in between; then a fresh approval | approval still stored after the restart; unapproved retry refused; fresh approval takes the offer, the taker's approval is used up, the maker's approval is used up when its deposit is committed; payout amounts exact |
+  | d. Maker approval lifetime set to 60 s, take after 90 s | stopped before the maker's deposit; maker logs the expiry |
+  | e. Maker cancels the offer | its approval is removed |
+
 - **Limits:** a deposit is created only if its **actual** fee is at or below
   `min(approval, -Dcairnport.maxDepositFee [default 0.05 VEY], -Dcairnport.maxDepositFeePct
   [default 2%] x trade amount)`.
@@ -89,6 +125,22 @@ load (Haveno's default priority picks tier 2 when blocks are full). It is capped
 - **Relay-time re-check:** the arbitrator relays both deposits together. Right before relaying,
   it re-reads the pool. If either deposit would now sit below the clearing rate (and is not
   at the top tier), neither is relayed and the trade stops (0023).
+  **Fixed in 0028 (review of 76f4c40):** 0023 read each deposit's fee and weight from an in-memory
+  map. After an arbitrator restart between the two deposit requests, a missing maker record
+  skipped the check, and a missing taker record left that deposit out. Since 0028 the
+  arbitrator first submits both deposits to its daemon without relaying them. It then reads each
+  deposit's fee and weight from the transaction in its pool and compares the fee with the fee it
+  verified and saved for that depositor (saved with the trade, so it survives a restart). If either
+  deposit is missing from the pool, has no fee or weight, has no saved fee, or the fees differ,
+  both are flushed and nothing is relayed. The clearing rate is computed without the two deposits.
+
+  Measured: every relay in the review runs logged both rebuilt records (4 of 4 lines in the fee0029
+  runs). With `-Dcairnport.test.dropDepositFeeRecord=maker` or `=taker` on the arbitrator, the take
+  failed with "no verified fee recorded for the maker (taker) deposit ... neither deposit was
+  relayed"; the taker's funds were unchanged and the maker's offer was open again with its funds
+  (`p4-s15-droprecord-*-fee0028b` and `-fee0028c`, PASS). An arbitrator restart while the taker held
+  its deposit request (`p4-s15-arbrestart-fee0029b`): on startup Haveno removed the arbitrator's
+  unfunded trade, the taker's late request was refused, nothing was relayed and no funds moved (PASS).
 
 ## 4. One deposit committed, the other not
 
@@ -120,6 +172,28 @@ flag `-Dcairnport.test.relayOnlyMakerDeposit=true`, so only the seller's deposit
   (FAIL row kept). After the buyer closed the trade and its node restarted, its balance and
   reservations were exactly as before the trade (PASS). Release without that restart was not shown.
 
+**Fixed in 0028 (review of 76f4c40): automatic release.** The cause of that FAIL: the trade stays
+open on the side whose deposit never committed (Haveno keeps it until the user closes it), and an
+open trade's deposit inputs stay frozen and counted as reserved. Since 0028, once the payout is
+confirmed, each trader checks its own deposit against the daemon. If the deposit is neither in
+the chain nor in the pool, the payout cannot depend on it, so its inputs are no longer reserved:
+Haveno thaws them, re-checks the wallet's spent flags against the daemon, saves the wallet and
+updates the balance. This runs on every new block and wallet poll, with no close or restart.
+
+Measured on 0028 with both cases (test flag `-Dcairnport.test.relayOnlyDeposit=maker|taker` on all
+three nodes; the party whose deposit is dropped also skips its own re-publish):
+
+| Run | Committed | Refund | Other party's funds without close or restart |
+| --- | --- | --- | --- |
+| `p4-s15-oneside-seller-fee0029` | seller only (maker, 6.61 VEY trade) | seller 7.5996652 of 7.6015 escrow, minus 0.0018348 payout fee; buyer 0 (PASS) | buyer's balance, available balance and reservations equal to before the trade by the time the refund unlocked; release logged (PASS) |
+| `p4-s15-oneside-buyer-fee0029` | buyer only (taker, 6.63 VEY trade) | buyer 0.992664 of 0.9945 escrow, minus 0.001836 payout fee; seller 0 (PASS) | seller's balance, available balance and reservations equal to before the trade by the time the refund unlocked; release logged (PASS) |
+
+| `p4-s15-oneside-seller-fee0028c` (final build) | seller only (6.21 VEY trade) | seller 7.1396688 of 7.1415 escrow, minus 0.0018312 payout fee; buyer 0 (PASS) | buyer's funds as before the trade; release logged (PASS) |
+| `p4-s15-oneside-buyer-fee0028c` (final build) | buyer only (6.23 VEY trade) | buyer 0.93267 of 0.9345 escrow, minus 0.00183 payout fee; seller 0 (PASS) | seller's funds as before the trade; release logged (PASS) |
+
+In all four runs the trade of the party without a committed deposit stayed open
+(`ARBITRATOR_PUBLISHED_DEPOSIT_TXS`, payout `PAYOUT_UNLOCKED`) while its funds were already free.
+
 ## 5. Payouts under sustained congestion (s15 load-fee0026)
 
 Load: top-tier self-transfers keep every block full (13 of 13 loaded, 1,727 sends).
@@ -130,6 +204,14 @@ Three trades funded under that load, and each deposit unlocked. Then, with the l
 | Cooperative | yes, no dispute | buyer 8.309424, seller 1.079424 = agreed minus 0.005076 each (PASS) | no | unlocked (PASS) |
 | Arbitrated (buyer wins) | yes | buyer 8.35541275, seller 1.08541275 = ruling minus 0.00508725 each (PASS) | no | unlocked (PASS) |
 | Seller killed and restarted after payment sent | yes, no dispute | buyer 8.37841725, seller 1.08841725 (PASS) | no | unlocked (PASS) |
+
+**Publishing a payout is not settlement.** None of the three payouts confirmed while the load
+ran (15 minutes observed). Until a payout confirms (and unlocks after 10 blocks), the trade is
+not settled: the escrow is spent by a transaction that sits in the pool and the recipients cannot
+spend the funds. Under a longer top-tier load the payout would wait for as long as the load
+lasts. All three confirmed and unlocked only after the load stopped. In Haveno's trade state this
+is `PAYOUT_PUBLISHED`, which comes before `PAYOUT_CONFIRMED` and `PAYOUT_UNLOCKED`; only the
+last one means the recipients have their money.
 
 Funding source: the payout fee comes out of escrow, split equally. The deposit fees were
 paid on top by each depositor (section 2). Payouts pay Haveno's default fee (tier 2 under
@@ -154,13 +236,46 @@ payout). Under top-tier load they are about 0.97-1.29 VEY per trade (two deposit
 each, plus the payout).
 
 **Proposed minimum trade size:** **1 VEY**. At 1 VEY, miner fees are under 1% and all fees
-under 1.6% without load. The default 2% deposit-fee limit also pauses itself under
-congestion: a top-tier deposit (0.49-0.64 VEY) passes the 2% limit only for trades of about
-25-32 VEY or more. Below that, trades stop before funds are committed until fees fall or the
-user raises the limit. The minimum is a recommendation and is not yet enforced in the code.
+under 1.6% without load. The minimum is a recommendation and is not yet enforced in the code.
+
+**Correction (review of 76f4c40).** An earlier version of this section said that a top-tier
+deposit passes the default limits for trades of about 25-32 VEY or more. That was wrong. The
+default limit is the **lower** of 0.05 VEY and 2% of the trade amount, so it is never above
+0.05 VEY. A top-tier deposit fee of 0.49-0.64 VEY is therefore refused at **every** trade size
+under the default settings. A larger trade only raises the 2% part, not the 0.05 VEY cap.
+
+| Setting | Limit for a deposit | Top-tier deposit (0.49-0.64 VEY) |
+| --- | --- | --- |
+| Defaults (`maxDepositFee` 0.05 VEY, `maxDepositFeePct` 2%) | 2% of the amount below 2.5 VEY, 0.05 VEY above | refused at every trade size; the trade stops before funds are committed |
+| Raised for the s15 congestion tests (`maxDepositFee` 1 VEY, `maxDepositFeePct` 20%, approval = quote x 1.25) | 20% of the amount below 5 VEY, 1 VEY above | allowed from about 2.5-3.2 VEY of trade amount |
+
+So, in normal operation (defaults), trading pauses during top-tier congestion. The s15 load
+runs that funded trades under congestion used the raised settings above, which an operator
+would have to set and each user would have to approve. They show the mechanics under load, not
+the default behaviour.
 Haveno's own minimum is 0.05 VEY, and its minimum security deposit is 0.1 VEY.
 
 ## Failed runs kept
+
+Review fixes (0028, runs `-fee0029`, `-fee0028b`, `-fee0028c`):
+
+- arbrestart-fee0029: the taker held its deposit request for 240 s, longer than Haveno's 180 s
+  protocol timeout, so the trade timed out before the relay step (coverage FAIL; nothing relayed).
+  The same run's funds check compared the maker's balance alone and FAILED, because the maker's
+  offer re-opens after a failed take and its funds are reserved for it again; totals were unchanged
+  (correction row PASS). Rerun with a 150 s hold and a kill instead of a graceful stop (fee0029b):
+  on restart Haveno removes the arbitrator's unfunded trade, so the trade stops with nothing relayed.
+  The relay step is therefore not reachable after an arbitrator restart; the missing-record path was
+  tested directly instead (droprecord).
+- approval-fee0029: the test took offers before they were on the buyer's book, and the maker's
+  offers did not reappear after its restart (test design; 5 FAIL rows). approval-fee0029b: Haveno
+  answered "temporarily unavailable" and limited TakeOffer to 3 calls a minute (test retries; 5 FAIL
+  rows).
+- approval-fee0028b: **a real bug.** A taker's attempt that failed after the maker had created its
+  deposit used up the maker's approval, so the next, approved take failed (FAIL kept). Fixed in the
+  final 0028 build: the maker's approval is consumed only when its deposit is committed.
+
+Fee review (0022-0027):
 
 - s8a final0021: deposits at the default tier were starved for an hour (fixed by 0022).
 - s8a final0022: same-amount trade refused (harness). final0022b: the generator's wallet-rpc
@@ -181,14 +296,30 @@ Haveno's own minimum is 0.05 VEY, and its minimum security deposit is 0.1 VEY.
 
 - Top-tier deposits are expensive on VEY (about 190 times tier 1). The limits stop a trade
   instead of overpaying, but a user who raises them pays about 45-60% of a 1 VEY-scale deposit.
-- Payouts are not fee-raised. Under sustained top-tier load they confirm only when the load
-  eases. Funds are already out of escrow but not yet spendable.
+- **Settlement under congestion is not established.** Payouts are not fee-raised. Under sustained
+  top-tier load they are published but confirm only when the load eases (s15: none confirmed during
+  15 minutes of load). Funds are out of escrow but not spendable, and a trade is not settled until
+  its payout unlocks.
+- Under the default limits, trading pauses during top-tier congestion at every trade size (section 6
+  correction). Trades funded under load in s15 used raised limits.
 - A deposit that ties at the top tier relies on first-come-first-served ordering among equal
   rates. Traffic paying the top tier for longer than the pool expiry (3 days) could still delay it.
 - The quote is a dry run. Between quote and deposit the pool can change, and the approval is
   checked against the actual fee, so the trade may stop and need a re-quote.
-- The one-sided refund was tested with an injected fault (test flag), not with a real double
-  spend.
+- The one-sided refund and the automatic release were tested with an injected fault (test flag),
+  not with a real double spend or a deposit dropped from every pool.
+- After the release, a copy of the never-committed deposit could in principle still be mined if
+  some other node kept it in its pool; it would send funds to an escrow that has already been paid
+  out. The release does not spend the freed inputs to invalidate such a copy. Not tested.
+- An arbitrator restart between the two deposit requests stops the trade (Haveno removes the
+  unfunded trade on startup), so the rebuilt relay check cannot be shown after a restart; it is
+  shown on every relay, and its fail-closed path with an injected missing record.
+- Expired approvals stay in the approvals file until that offer id is used again; they are never
+  accepted (the expiry is checked on use).
+- When a maker's approval has expired, the taker only sees a protocol timeout or a generic peer
+  error, not the reason (the maker's log has it).
+- A maker approval has no gRPC call to renew it; after it expires or is used, the maker must cancel
+  and post the offer again.
 - The 1 VEY minimum is a proposal and is not enforced.
 - The load tests ran with one load pattern (top-tier self-transfers from one wallet) on a
   two-node testnet. Real congestion has mixed fee rates, where the clearing-rate rule picks a

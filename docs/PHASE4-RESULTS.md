@@ -207,7 +207,7 @@ else under it. On testnet the three nodes share one container and uid, so the
 per-node witness credentials show the witness's checks, not isolation between
 the nodes.
 
-## Fee review (Haveno 0023-0027, s15)
+## Fee review (Haveno 0023-0028, s15)
 
 Full write-up with every number: `docs/FEE-REVIEW.md`. Runs `p4-s15-*-fee0024` to `-fee0027b`.
 
@@ -219,6 +219,18 @@ Full write-up with every number: `docs/FEE-REVIEW.md`. Runs `p4-s15-*-fee0024` t
 | One deposit committed | 0027: a one-sided escrow is refunded whole to the party that funded it | Seller got 8.0366688 of 8.0385 escrow, buyer 0 (PASS); fee0026 stuck trade refunded too. FAIL kept: fee0026 ruling over-allocated; buyer balance only correct after close and restart |
 | Payouts under congestion | none (default fee, 0.05 VEY cap) | Cooperative, arbitrated and restart payouts published with exact amounts (PASS); none confirmed during 15 more minutes of load; all unlocked after the load stopped |
 | Small trades | proposed 1 VEY minimum (not enforced) | 0.26 VEY: 3.96% all fees; 1.01: 1.58%; 5.01: 0.84%; 0.10 refused by the 2% limit |
+
+### Review of 76f4c40 (Haveno 0028)
+
+Builds and runs: `build/haveno/HAVENO-BUILDS.txt` (0028 first cut for `-fee0029*`, 0028b, final 0028 for `-fee0028c`); guard checks 41/41 on each.
+
+| Finding | Change | Result |
+| --- | --- | --- |
+| 1. Funds of the party whose deposit never committed not released without close and restart | Released by the trader itself once the payout confirms without its deposit | Seller-only and buyer-only refunds on 0028 and on the final build: refund exact, the other party's balance and reservations as before the trade with no close or restart (PASS) |
+| 2. Relay check used an in-memory record | Rebuilt from the deposit txs in the arbitrator's pool and the verified fee saved with the trade; fail closed | Missing maker or taker record: nothing relayed, no funds moved (PASS, final build). Arbitrator restart between the requests: Haveno drops the unfunded trade, nothing relayed (PASS); first run outlasted Haveno's timeout and had a wrong funds check (FAIL kept) |
+| 3. Earlier approval reusable | Role, time and expiry; used once; revoked by an unapproved request, a fee refusal (taker) and cancel; maker approval used only when its deposit is committed | All PASS on the final build, including after a taker restart. FAIL kept: a taker's failed attempt used up the maker's approval on the first cut (fixed); two test-harness runs (offers not yet visible, TakeOffer rate limit) |
+| 4. Larger-trade explanation | Corrected | Under the defaults a top-tier deposit is refused at every trade size; congestion runs used raised limits |
+| Settlement | Not changed | A published payout is not settlement; under top-tier load payouts confirm only after the load stops |
 
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
@@ -270,7 +282,7 @@ because a row says PASS.
   blocks settlement instead.
 - **Restoring a whole data directory mid-trade** completes without a dispute
   since 0016 (s5a, s12 final0019); runs before 0016 stalled and were settled by dispute.
-- **Fees:** payouts are not fee-raised and wait out top-tier congestion; top-tier deposits cost 45-60% of a ~1 VEY security deposit; the 1 VEY minimum is not enforced; the one-sided refund was shown with an injected fault only (`docs/FEE-REVIEW.md`).
+- **Fees and settlement:** a published payout is not settlement; payouts are not fee-raised and wait out top-tier congestion; under the default limits trading pauses during top-tier congestion; top-tier deposits cost 45-60% of a ~1 VEY security deposit; the 1 VEY minimum is not enforced; the one-sided refund was shown with an injected fault only (`docs/FEE-REVIEW.md`).
 - **Seller confirm** does not retry by itself after a lost daemon connection (s7a).
 - **apt package inputs** are pinned to an Ubuntu snapshot (20261117T000000Z); the pinned rebuild matched the tested images package for package and byte for byte (VEY binaries). Not repeated on another host.
 - **Fees under load:** in s8a (0022) each party paid 0.487 VEY out of its own security deposit.

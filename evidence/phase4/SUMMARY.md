@@ -176,6 +176,28 @@
 | p4-setup-fee0027 | binaries | 1 | 0 | 0 |
 | p4-s15-oneside-fee0027 | s15-fee-review | 1 | 0 | 0 |
 | p4-s15-oneside-fee0027b | s15-fee-review | 5 | 1 | 0 |
+| p4-setup-fee0029 | setup | 5 | 0 | 0 |
+| p4-setup-fee0029 | binaries | 1 | 0 | 0 |
+| p4-s15-oneside-seller-fee0029 | s15-fee-review | 7 | 0 | 0 |
+| p4-s15-oneside-buyer-fee0029 | s15-fee-review | 7 | 0 | 0 |
+| p4-s15-arbrestart-fee0029 | s15-fee-review | 4 | 2 | 0 |
+| p4-s15-approval-fee0029 | s15-fee-review | 7 | 6 | 0 |
+| p4-s15-arbrestart-fee0029b | s15-fee-review | 5 | 0 | 1 |
+| p4-s15-approval-fee0029b | s15-fee-review | 7 | 6 | 0 |
+| p4-setup-fee0028b | setup | 5 | 0 | 0 |
+| p4-setup-fee0028b | binaries | 1 | 0 | 0 |
+| p4-s15-droprecord-maker-fee0028b | s15-fee-review | 2 | 0 | 0 |
+| p4-s15-droprecord-taker-fee0028b | s15-fee-review | 2 | 0 | 0 |
+| p4-s15-approval-fee0028b | s15-fee-review | 12 | 1 | 0 |
+| p4-s15-approval-fee0028b | infra | 0 | 0 | 14 |
+| p4-setup-fee0028c | setup | 5 | 0 | 0 |
+| p4-setup-fee0028c | binaries | 1 | 0 | 0 |
+| p4-s15-approval-fee0028c | s15-fee-review | 16 | 0 | 0 |
+| p4-s15-approval-fee0028c | s15-fee-review approval c | 1 | 0 | 0 |
+| p4-s15-oneside-seller-fee0028c | s15-fee-review | 7 | 0 | 0 |
+| p4-s15-oneside-buyer-fee0028c | s15-fee-review | 7 | 0 | 0 |
+| p4-s15-droprecord-maker-fee0028c | s15-fee-review | 2 | 0 | 0 |
+| p4-s15-droprecord-taker-fee0028c | s15-fee-review | 2 | 0 | 0 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -379,6 +401,36 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 1092 | p4-s15-load-fee0026 | OBSERVED | load: payouts confirmed while the top-tier load continued (15 min observed) | {"confirmed": {"cooperative": false, "arbitrated": false, "restart": false}, "payout_fee_vey": {"cooperative": 0.010152, "arbitrated": 0.0101745, "restart": 0.0101655}, "generator_restarts": 0} |
 | 1093 | p4-s15-load-fee0026 | OBSERVED | load: blocks loaded during the run | {"blocks": 13, "loaded": 13, "sent": 1727, "errors": 0, "generator_restarts": 0} |
 | 1108 | p4-s15-oneside-fee0027b | FAIL | oneside: buyer's uncommitted deposit inputs are released (balance and reservations as before, less nothing) | {"before": {"balance": 2283269341083322, "available": 2283269341083322, "reserved": 27082522066666}, "after": {"balance": 2282182535883322, "available": 2242496358283322, "reserved": 28131022066666}, "buyer_trade_state": "ARBITRATOR_PUBLISHED_DEPOSIT_TXS"} |
+| 1133 | p4-s15-arbrestart-fee0029 | FAIL | arbitrator restart between deposits: both parties' funds unchanged after the stopped trade | {"alice": [{"balance": 2306226182149988, "available": 2306226182149988, "reserved": 4087336200000}, {"balance": 2306226182149988, "available": 2306226182149988, "reserved": 4087336200000}], "bob": [{"balance": 118943105150000, "available": 118943105150000, "reserved": 254049311300000}, {"balance": 1 |
+| 1134 | p4-s15-approval-fee0029 | FAIL | approval a: approved take refused by the fee limit (approval 1 atomic unit) | "offer with id 'LSUVs9U-bb0355fc-ad05-4d68-87e6-567258016267-1130' not found" |
+| 1135 | p4-s15-approval-fee0029 | FAIL | approval a: the refused take's approval was revoked | "LSUVs9U-bb0355fc-ad05-4d68-87e6-567258016267-1130=1,taker,1795015362237" |
+| 1136 | p4-s15-approval-fee0029 | FAIL | approval a: unapproved retry refused (needs a new approval) | "offer with id 'LSUVs9U-bb0355fc-ad05-4d68-87e6-567258016267-1130' not found" |
+| 1139 | p4-s15-arbrestart-fee0029 | FAIL | arbitrator restart between deposits: relay check after the restart exercised | "the 240 s hold outlasted Haveno's 180 s protocol timeout: the taker failed the trade at 15:19:07Z and the arbitrator (back up, trade kept) refused the late request as timed out at 15:20:07Z, before the relay step. Nothing was relayed. Rerun with a 150 s hold (fee0029b)" |
+| 1141 | p4-s15-approval-fee0029 | FAIL | approval b: unapproved retry refused; the earlier approval was not reused | "offer with id 'bxtsqhs-b9fc1ee5-a85d-4316-8973-9cdb2ed00120-1130' not found" |
+| 1145 | p4-s15-approval-fee0029 | FAIL | approval c: after the restart, the unapproved retry is refused | "offer with id 'OXJRCOT-322b2c47-2511-44f3-9436-9716f4559116-1130' not found" |
+| 1146 | p4-s15-approval-fee0029 | FAIL | approval c: a fresh approval then takes the offer | "offer with id 'OXJRCOT-322b2c47-2511-44f3-9436-9716f4559116-1130' not found" |
+| 1153 | p4-s15-approval-fee0029b | FAIL | approval a: approved take refused by the fee limit (approval 1 atomic unit) | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 1154 | p4-s15-approval-fee0029b | FAIL | approval a: the refused take's approval was revoked | "OXJRCOT-322b2c47-2511-44f3-9436-9716f4559116-1130=50000000000,taker,1795016103015\nrhan0iti-f0b53e5c-01ed-4402-a389-b852320ac6f8-1130=1,taker,1795016747469" |
+| 1155 | p4-s15-approval-fee0029b | FAIL | approval a: unapproved retry refused (needs a new approval) | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 1156 | p4-s15-arbrestart-fee0029b | OBSERVED | arbitrator restart between deposits: what the restart does | {"arbitrator_log_on_restart": ["Nov-18 15:39:57.018 [pool-4-thread-6] WARN  h.c.trade.Trade: Scheduling to remove trade if unfunded for ArbitratorTrade VFPZEM-8db63ff4-9e0d-446f-b760-3894845e1643-1130 from height 25849", "Nov-18 15:39:57.019 [pool-4-thread-6] INFO  h.c.t.TradeManager: TradeManager.r |
+| 1160 | p4-s15-approval-fee0029b | FAIL | approval b: unapproved retry refused; the earlier approval was not reused | "the maximum allowed number of takeoffer calls (3/minute) has been exceeded" |
+| 1161 | p4-s15-approval-fee0029b | FAIL | approval b: the unapproved request revoked the stored approval | "OXJRCOT-322b2c47-2511-44f3-9436-9716f4559116-1130=50000000000,taker,1795016103015\nUBWCUUEE-5f21a2fc-5ad6-4cb8-bc17-20196945d6bc-1130=50000000000,taker,1795016775395" |
+| 1165 | p4-s15-approval-fee0029b | FAIL | approval c: a fresh approval then takes the offer | "offer taken" |
+| 1180 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1181 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1182 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1183 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1184 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1185 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1186 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1195 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1196 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1197 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1198 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1199 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1200 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1201 | p4-s15-approval-fee0028b | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 1202 | p4-s15-approval-fee0028b | FAIL | approval c: a fresh approval then takes the offer | "Timeout reached. Protocol did not complete in 180 sec. TradeID=952995-52cff77e-b1eb-46d7-897d-332b7fc27982-1130, state=CONTRACT_SIGNATURE_REQUESTED" |
 
 ### evidence/review-fixes/results.jsonl
 
