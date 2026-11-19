@@ -48,8 +48,9 @@ class Traffic(threading.Thread):
     """Sends priority-4 (highest tier) self-transfers from the miner wallet continuously, and mines one
     block every `block_secs`, so blocks stay full and the pool keeps a higher-fee backlog."""
 
-    def __init__(self, block_secs=45, mine=True, min_backlog=0):
+    def __init__(self, block_secs=45, mine=True, min_backlog=0, priorities=(4,)):
         super().__init__(daemon=True)
+        self.priorities = priorities  # s16 mixed-rate load cycles through these wallet2 tiers
         self.stop_ev = threading.Event()
         self.block_secs, self.mine, self.min_backlog = block_secs, mine, min_backlog
         self.first_height = None
@@ -84,7 +85,8 @@ class Traffic(threading.Thread):
         last = time.time()
         while not self.stop_ev.is_set():
             try:
-                vey.w("miner", "transfer", {"destinations": [{"address": me, "amount": hv.ATOMIC // 1000}] * 15, "priority": 4})
+                vey.w("miner", "transfer", {"destinations": [{"address": me, "amount": hv.ATOMIC // 1000}] * 15,
+                                            "priority": self.priorities[self.sent % len(self.priorities)]})
                 self.sent += 1
                 self.sent_since += 1
             except Exception as e:
