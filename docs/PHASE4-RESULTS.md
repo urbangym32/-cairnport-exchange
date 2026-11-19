@@ -207,7 +207,7 @@ else under it. On testnet the three nodes share one container and uid, so the
 per-node witness credentials show the witness's checks, not isolation between
 the nodes.
 
-## Fee review (Haveno 0023-0029, s15)
+## Fee review (Haveno 0023-0030, s15, s16)
 
 Full write-up with every number: `docs/FEE-REVIEW.md`. Runs `p4-s15-*-fee0024` to `-fee0027b`.
 
@@ -243,6 +243,24 @@ Builds and runs: `build/haveno/HAVENO-BUILDS.txt` (0029 first cut for `-fee0029r
 | 3. Spendability | Recovery transactions spend the specific released outputs | Key images and hashes recorded for 4 runs, 11-59 confirmations; balance = before minus sweep fees (PASS) |
 | 4. Wording | PR description and docs | refund needs dispute and ruling; release of the other party's inputs is automatic; "25-32 VEY" sentence removed |
 | 5. Congestion settlement | Evicted payout re-broadcast as the identical signed tx; no revert to a replacement payout | Same hash confirmed with agreed amounts after eviction (1 and 6 blocks, PASS). Settlement under prolonged congestion stays **open** |
+
+### Review of 9507ffa (Haveno 0030)
+
+Builds and runs: `build/haveno/HAVENO-BUILDS.txt` (0030 first cut for `-fee0030`, final 0030 `c9c9832` for
+`-fee0030b`..`-fee0030e`, 0031 `7be11fe` for `-fee0031`); guard checks 41/41 on each. Case `s16-review-9507ffa`
+(`tests/phase4/s16_review_9507ffa.py`). Per-item table with expected and observed results, failed runs
+and limitations: `docs/FEE-REVIEW.md` ("Review of 9507ffa").
+
+| Item | Change | Result |
+| --- | --- | --- |
+| 1. TRAPPED recovery | One-sided escrow wallets kept; `tools/recover_trapped.py` (trader + arbitrator, 2-of-3) | Late deposit mined after a reorg: `TRAPPED`, tool paid it back minus the network fee, confirmed and unlocked (PASS, twice) |
+| 2. Reorgs during recovery | Spend watched each block to 100 blocks deep; orphaned spend: back to `SWEEP_SENT`/`PENDING`, inputs reserved again | After `RELEASED`: `TRAPPED` (PASS). At `SWEEP_CONFIRMED`: `PENDING`, spent again, released only after the new spend was buried (PASS) |
+| 3. Payout no-revert guard | Test hook removes the payout from the wallet's records too | Revert path reached, guard held the state through a seller restart, identical payout confirmed with agreed amounts (PASS) |
+| 4. Spendable recovered funds | Test hook sends the recovered outputs on | Disposable wallet received, confirmed (12, 16) and unlocked them (PASS) |
+| 5. Recovery-fee approval and limits | Fee limit min(0.05 VEY, 2%); `ApproveRecoveryFee`; `UNECONOMIC` | Above the limit: waits, a too-small approval refused, approval used (PASS); `UNECONOMIC` not reached |
+| 6. Mixed-rate congestion | `settlement_status`: "Awaiting confirmation: ..." with the reason, no deadline | Funded within the default limits and approvals under mixed load; payout showed "Awaiting confirmation" with the real fee rate and queue, no deadline, confirmed with agreed amounts (PASS, 0031). 0030 status showed rate 0 (bug, fixed in 0031 `7be11fe`) |
+| 7. State wording | Docs (FEE-REVIEW sections 5 and 7) | done |
+| 8. FCFS claim | Checked against VEY `tx_pool`; removed | not guaranteed |
 
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 

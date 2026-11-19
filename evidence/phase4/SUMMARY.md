@@ -214,6 +214,39 @@
 | p4-s15-recovery-seller-restart-fee0029s | s15-fee-review | 10 | 0 | 0 |
 | p4-s15-recovery-seller-race-fee0029t | s15-fee-review | 6 | 0 | 0 |
 | p4-s15-recovery-buyer-outage-fee0029t | s15-fee-review | 9 | 0 | 0 |
+| p4-setup-fee0030 | setup | 5 | 0 | 0 |
+| p4-setup-fee0030 | binaries | 1 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fee0030 | s16-review-9507ffa | 9 | 2 | 0 |
+| p4-s16-recovery-buyer-spend-fee0030 | s16-review-9507ffa | 10 | 1 | 0 |
+| p4-s16-recovery-seller-feelimit-fee0030 | s16-review-9507ffa | 7 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-fee0030 | s16-review-9507ffa | 10 | 1 | 0 |
+| p4-s16-recovery-buyer-reorgconf-fee0030 | s16-review-9507ffa | 5 | 1 | 0 |
+| p4-s16-payoutguard-fee0030 | s16-review-9507ffa | 3 | 1 | 1 |
+| p4-s16-payoutguard-fee0030 | s16-review-9507ffa payout guard | 1 | 0 | 0 |
+| p4-s16-mixedload-fee0030 | s16-review-9507ffa | 0 | 1 | 0 |
+| p4-setup-fee0030b | setup | 5 | 0 | 0 |
+| p4-setup-fee0030b | binaries | 1 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fee0030b | s16-review-9507ffa | 11 | 1 | 0 |
+| p4-s16-recovery-buyer-spend-fee0030b | s16-review-9507ffa | 11 | 1 | 0 |
+| p4-s16-recovery-seller-reorg-fee0030b | s16-review-9507ffa | 11 | 0 | 0 |
+| p4-s16-recovery-buyer-reorgconf-fee0030b | s16-review-9507ffa | 5 | 1 | 0 |
+| p4-s16-payoutguard-fee0030b | s16-review-9507ffa | 0 | 1 | 0 |
+| p4-s16-mixedload-fee0030b | s16-review-9507ffa | 1 | 1 | 0 |
+| p4-s16-recovery-buyer-reorgconf-fee0030c | s16-review-9507ffa | 0 | 1 | 0 |
+| p4-harness-fixspent-fee0030c | harness | 2 | 0 | 0 |
+| p4-s16-payoutguard-fee0030c | s16-review-9507ffa | 0 | 1 | 0 |
+| p4-s16-payoutguard-fee0030d | s16-review-9507ffa | 0 | 1 | 0 |
+| p4-s16-mixedload-fee0030c-stopped | s16-review-9507ffa | 0 | 1 | 0 |
+| p4-s16-payoutguard-fee0030e | s16-review-9507ffa | 4 | 0 | 0 |
+| p4-s16-payoutguard-fee0030e | s16-review-9507ffa payout guard | 1 | 0 | 0 |
+| p4-s16-mixedload-fee0030c | s16-review-9507ffa | 1 | 1 | 2 |
+| p4-s16-recovery-buyer-reorgconf-fee0030d | s16-review-9507ffa | 8 | 0 | 0 |
+| p4-s16-mixedload-fee0030d | s16-review-9507ffa | 4 | 2 | 2 |
+| p4-s16-mixedload-fee0030d | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 |
+| p4-setup-fee0031 | setup | 5 | 0 | 0 |
+| p4-setup-fee0031 | binaries | 1 | 0 | 0 |
+| p4-s16-mixedload-fee0031 | s16-review-9507ffa | 7 | 0 | 1 |
+| p4-s16-mixedload-fee0031 | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -452,6 +485,31 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 1294 | p4-s15-payoutevict-long-fee0029s | OBSERVED | payout evicted for 6 blocks: correction to the FAIL row above (test assumption) | {"missing_since_height": 30138, "held_log": "18:52:03 re-broadcast held until 6 blocks", "rebroadcast_log": "18:52:24 by bob", "confirmed_height": 30151, "guard_log": ""} |
 | 1297 | p4-s15-recovery-seller-race-fee0029s | FAIL | recovery seller-only race: arbitrator sees the dispute | {"trade": "iagtwr", "arbitrator_log": "IllegalStateException: Multisig import still needed for ArbitratorTrade iagtwr after already importing", "seller_log": "DisputeOpenedMessage was nacked. We close the dispute now."} |
 | 1303 | p4-s15-recovery-buyer-outage-fee0029s | FAIL | recovery buyer-only outage: test completes | {"error": "URLError Connection refused in chain_height() while node A restarted"} |
+| 1343 | p4-s16-recovery-seller-spend-fee0030 | FAIL | recovery seller-only spend: disposable wallet received, confirmed and unlocked every recovered output | {"rows": [{"tx": "ac7122659c15dfb271c9a178aeabf55e66fb17e7c092812ed39ec6e3a1ffc817", "sent": 7271124600000, "received": 7271124600000, "confirmations": 13, "unlocked": true}], "unlocked_balance": 57263795000000, "expected": 7271124600000} |
+| 1344 | p4-s16-recovery-seller-spend-fee0030 | FAIL | recovery seller-only spend: loser's balance = before - recovery fee - what it sent away; reservations unchanged | {"before": {"balance": 2322390030149988, "available": 2266560699483322, "reserved": 4994836200000}, "after": {"balance": 2272391862549988, "available": 2216562531883322, "reserved": 4994836200000}, "recovery_fee": 1832400000, "sent_to_disposable": 7272960600000} |
+| 1355 | p4-s16-recovery-buyer-spend-fee0030 | FAIL | recovery buyer-only spend: loser's balance = before - recovery fee - what it sent away; reservations unchanged | {"before": {"balance": 220489091050000, "available": 220489091050000, "reserved": 584042345000000}, "after": {"balance": 220487256250000, "available": 220487256250000, "reserved": 584042345000000}, "recovery_fee": 1834800000, "sent_to_disposable": 30857362000000} |
+| 1371 | p4-s16-recovery-seller-reorg-fee0030 | FAIL | recovery seller-only reorg: the loser's escrow wallet is kept (one-sided escrow) | null |
+| 1380 | p4-s16-recovery-buyer-reorgconf-fee0030 | FAIL | recovery buyer-only reorgconf: recovery goes back to waiting after the reorg | {"state": "SWEEP_CONFIRMED (not RELEASED)", "log": "09:53:12 step failed: daemon reports deposit input 5aa2734a... as TX_POOL"} |
+| 1383 | p4-s16-payoutguard-fee0030 | FAIL | payout guard: Haveno's revert path was reached and the guard kept the state (no revert, no new payout) | {"guard_log": "", "states": [{"h": 31535, "alice": "PAYOUT_PUBLISHED", "bob": "PAYOUT_PUBLISHED", "in_pool": false}, {"event": "seller killed and restarted while the payout was missing"}, {"h": 31539, "alice": "PAYOUT_PUBLISHED", "bob": "PAYOUT_PUBLISHED", "in_pool": false}]} |
+| 1386 | p4-s16-payoutguard-fee0030 | OBSERVED | payout guard: correction to the FAIL row above (test timing) | {"missing_since_height": 31533, "rebroadcast": "10:09:24 by the seller after its restart"} |
+| 1387 | p4-s16-mixedload-fee0030 | FAIL | mixed-rate load: load generator primed | {"error": "TimeoutError: transactions never left the pool"} |
+| 1403 | p4-s16-recovery-seller-spend-fee0030b | FAIL | recovery seller-only spend: loser's balance = before - recovery fee - what it sent away; reservations unchanged | {"before": {"balance": 2278928240349988, "available": 2215514626483322, "reserved": 4994836200000}, "after": {"balance": 2278926558449988, "available": 2215512944583322, "reserved": 4994836200000}, "recovery_fee": 1681900000, "sent_to_disposable": 7710930100000} |
+| 1415 | p4-s16-recovery-buyer-spend-fee0030b | FAIL | recovery buyer-only spend: loser's balance = before - recovery fee - what it sent away; reservations unchanged | {"before": {"balance": 183203377450000, "available": 183203377450000, "reserved": 584042345000000}, "after": {"balance": 183201698850000, "available": 183201698850000, "reserved": 584042345000000}, "recovery_fee": 1678600000, "sent_to_disposable": 27882959400000} |
+| 1434 | p4-s16-recovery-buyer-reorgconf-fee0030b | FAIL | recovery buyer-only reorgconf: recovery noticed the orphaned spend and went back to waiting; never RELEASED meanwhile | {"states_seen": "SWEEP_CONFIRMED only, then RELEASED 11:34:23 and FINAL 11:34:38 (spend buried 236 blocks)", "orphaned_spend": "a6a0c5b74497b671b4bf6249ebd0537a1ca945d9660fed2247c2141852f9229d", "reorg_on_node_a": "11:29:33 (alternative blocks from 35946)", "spend_mined_again_at": 35976} |
+| 1435 | p4-s16-payoutguard-fee0030b | FAIL | payout guard: run did not start | {"error": "MemoryError in the test's fee quote call"} |
+| 1437 | p4-s16-mixedload-fee0030b | FAIL | mixed-rate load: run stopped before the trade | {"error": "MemoryError in the test's fee quote call (same harness bug as the payout guard run)"} |
+| 1438 | p4-s16-recovery-buyer-reorgconf-fee0030c | FAIL | recovery buyer-only reorgconf: trade did not start | {"error": "arbitrator refused the taker's reserve tx: isDoubleSpend true (ArbitratorProcessReserveTx)"} |
+| 1441 | p4-s16-payoutguard-fee0030c | FAIL | payout guard: trade did not start | {"error": "arbitrator refused the taker's reserve tx: isDoubleSpend true"} |
+| 1442 | p4-s16-payoutguard-fee0030d | FAIL | payout guard: trade did not start | {"error": "deposit fee 615120000000 (weight 2796) exceeds the limit 50000000000 (2.0% of 6.65 VEY); trade stopped before any deposit was committed"} |
+| 1443 | p4-s16-mixedload-fee0030c-stopped | FAIL | mixed-rate load: run stopped by the operator | {"stopped": "during priming, to reorder the queue"} |
+| 1450 | p4-s16-mixedload-fee0030c | OBSERVED | mixed-rate load: quotes (tier chosen by the clearing rate) | {"seller": {"tier": 4, "rate_per_byte": 220000000, "clearing_rate": 18000000, "pool_weight": 2664652, "block_weight": 300000, "estimated_weight": 2800, "estimated_fee": 616000000000, "from_wallet_dry_run": true, "security_deposit": 991500000000, "deposit_amount": 7601500000000, "configured_limit": 5 |
+| 1451 | p4-s16-mixedload-fee0030c | OBSERVED | mixed-rate load: trade under default limits | {"refused": "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 465520000000 (weight 2116) exceeds the limit 50000000000 (approval 581900000000, max 50000000000, 2.0% of trade amount 6610000000000). The trade was stopped before any deposit was committe |
+| 1452 | p4-s16-mixedload-fee0030c | FAIL | mixed-rate load: test design (correction to the rows above) | {"pool_bytes": 2664652, "block_weight": 300000, "clearing_rate": 18000000, "tier": 4, "deposit_fee_quoted": {"seller": 616000000000, "buyer": 465520000000}, "cap": 50000000000} |
+| 1461 | p4-s16-mixedload-fee0030d | FAIL | mixed-rate load: pool holds transactions at several fee rates | {"pool_bytes": 549417, "txs": 80, "rate_counts": {"tier1": 53, "tier2": 27}} |
+| 1462 | p4-s16-mixedload-fee0030d | OBSERVED | mixed-rate load: quotes (tier chosen by the clearing rate) | {"seller": {"tier": 2, "rate_per_byte": 4400000, "clearing_rate": 1100000, "pool_weight": 549417, "block_weight": 300000, "estimated_weight": 2793, "estimated_fee": 12289200000, "from_wallet_dry_run": true, "security_deposit": 1003500000000, "deposit_amount": 7693500000000, "configured_limit": 50000 |
+| 1465 | p4-s16-mixedload-fee0030d | OBSERVED | mixed-rate load: congestion raised for the payout (tiers 2-3, backlog growing) | {"rate_counts": {"tier3": 42, "tier2": 21}, "pool": 432694} |
+| 1469 | p4-s16-mixedload-fee0030d | FAIL | mixed-rate load: the status gives the payout's real fee rate | {"status": "Awaiting confirmation: payout 927c96bc\u2026 pays 0 atomic units per weight unit (fee 9944000000). 93 pool transaction(s) with 638725 weight pay a higher rate ..."} |
+| 1477 | p4-s16-mixedload-fee0031 | OBSERVED | mixed-rate load: quotes (tier chosen by the clearing rate) | {"seller": {"tier": 2, "rate_per_byte": 4400000, "clearing_rate": 1100000, "pool_weight": 556322, "block_weight": 300000, "estimated_weight": 2794, "estimated_fee": 12293600000, "from_wallet_dry_run": true, "security_deposit": 1006500000000, "deposit_amount": 7716500000000, "configured_limit": 50000 |
 
 ### evidence/review-fixes/results.jsonl
 

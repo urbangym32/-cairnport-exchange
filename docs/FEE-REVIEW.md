@@ -1,9 +1,28 @@
-# Phase 4 fee review (Haveno 0022-0029, monero-java 0002)
+# Phase 4 fee review (Haveno 0022-0031, monero-java 0002)
 
 Isolated VEY testnet only. All numbers below are measured on the testnet
 (`evidence/phase4/results.jsonl`, case `s15-fee-review`, run ids ending
 `-fee0024`, `-fee0025`, `-fee0026`, `-fee0027`, and for the review fixes `-fee0029`,
-`-fee0028b`, `-fee0028c`, and for the second review `-fee0029r`, `-fee0029s`, `-fee0029t`). Failed runs are kept and listed at the end. 1 VEY = 10^12 atomic units.
+`-fee0028b`, `-fee0028c`, and for the second review `-fee0029r`, `-fee0029s`, `-fee0029t`; for the third review case
+`s16-review-9507ffa`, run ids `p4-s16-*-fee0030*`). Failed runs are kept and listed at the end. 1 VEY = 10^12 atomic units.
+
+## Review of 9507ffa: items and status (Haveno 0030 = `c9c9832`, 0031 = `7be11fe`)
+
+Fixes are in Haveno 0030 (`patches/haveno/0030-*.patch`, commit `c9c9832` on the Haveno branch), Haveno 0031
+(`7be11fe`, the settlement status's fee rate, found by the item 6 run) and in `tools/recover_trapped.py`; tests are
+`tests/phase4/s16_review_9507ffa.py`, run ids `p4-s16-*-fee0030*` and `p4-s16-mixedload-fee0031` in
+`evidence/phase4/results.jsonl`. Limitations are listed separately under each item and at the end.
+
+| # | Item | Fix (commit) | Expected | Observed (run id) | Limitation |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Recovery for TRAPPED funds | 0030: one-sided escrow wallets are never deleted on any node; `tools/recover_trapped.py` + `docs/TRAPPED-RECOVERY.md` | trader and arbitrator pay the late deposit out of the 2-of-3 escrow to the trader, minus the network fee | `reorg-fee0030` and `seller-reorg-fee0030b`: late deposit mined after a reorg, `TRAPPED`, escrow wallets kept, tool paid 0.9716688 / 0.9718225 VEY (fee 0.0018312 / 0.0016775) to the trader; confirmed, unlocked, balance up by exactly that (PASS). First run: kept-wallet flag missed a deposit mined after the payout (FAIL kept, fixed) | needs the arbitrator; third-key path and two late deposits in one escrow not built; operator procedure, no UI |
+| 2 | Reorgs during recovery | 0030: the spend is watched every block until 100 blocks deep (`FINAL`); an orphaned spend sends the state back to `SWEEP_SENT`/`PENDING` and reserves the inputs again; a mined deposit gives `TRAPPED` | after `RELEASED`: deposit mined in the new chain gives `TRAPPED`; at `SWEEP_CONFIRMED`: state goes back, never released until a spend is buried on the new chain | after `RELEASED` (`seller-reorg-fee0030b`): `TRAPPED`, note "state before: RELEASED" (PASS). At `SWEEP_CONFIRMED` (`buyer-reorgconf-fee0030d`): states seen `SWEEP_CONFIRMED` x3 then `PENDING` ("spend ... is gone and input ... is unspent"), new spend `fd229752…` mined on the new chain, `RELEASED` only after 10+ confirmations (PASS). Two earlier runs FAIL kept (test design) | a reorg deeper than 100 blocks after `FINAL` is not handled; steps run only on new blocks |
+| 3 | Payout no-revert guard | 0029 guard, plus 0030 test hook `forgetPayoutInWallet` (trade wallet rescanned from scratch) | payout gone from both pools and the wallets; Haveno reaches its revert path; the guard keeps the state; only the identical signed payout is re-broadcast and confirms | `payoutguard-fee0030e`: payout `3cdf3058…` flushed from both pools, trade wallet rescanned ("wallet lists it: 0"), guard logged "not reverting state or building a replacement", seller killed and restarted while missing, states stayed `PAYOUT_PUBLISHED`, same hash confirmed, escrow spent only by it, amounts as agreed (PASS). Earlier runs: guard not reached in the window (FAIL kept), two harness/environment FAILs | a real 3-day pool expiry was not run; the eviction is simulated with `flush_txpool` |
+| 4 | Recovered funds spendable | test hook `recoverySpendTo` (runs only for trades whose recovery started in that run) | every recovered output is sent to a separate disposable wallet, received, confirmed, unlocked | `seller-spend-fee0030b`: 7.7092504 VEY received in `e6094928…`, 12 confirmations, unlocked. `buyer-spend-fee0030b`: 27.8812753 VEY in `5f96cbff…`, 16 confirmations, unlocked (PASS). First run: hook also emptied older test trades (FAIL kept, fixed) | Haveno's cached balance lagged by minutes (FAIL rows kept, correction rows PASS) |
+| 5 | Recovery-fee approval and limits | 0030: dry-run fee check against min(0.05 VEY, 2% of the input); above it `FEE_APPROVAL_NEEDED` until `Trades.ApproveRecoveryFee`; input not larger than its fee: `UNECONOMIC` | nothing spent above the limit; a too-small approval is refused; an approval at or above the fee lets it proceed | `seller-feelimit-fee0030` (limit lowered to 0.01%): fee 0.0018372 over limit 0.000747, waits, inputs reserved; approval 0.0009186 refused; approval 0.0036744 spent with fee 0.0018372, `RELEASED` (PASS) | `UNECONOMIC` not reached in tests (deposit inputs ~1 VEY) |
+| 6 | Sustained congestion, mixed fee rates | 0030: `settlement_status` in `GetCairnportStatus`: "Awaiting confirmation: ..." with the payout's fee rate, how much pool weight pays more, blocks at the median block weight, "No settlement time can be given" | agreed amounts and approval limits unchanged; status shows the reason, no deadline | `mixedload-fee0031` (0031): pool mixed tiers 1-2 while funding; quote tier 2, deposit fees 0.0030734 each within approvals of 0.015367 and the default limits; then tiers 1-3 with a growing backlog. Payout `692b5c25…` at 1,100,000 per weight unit showed "Awaiting confirmation" with 54 then 129 higher-rate pool txs (1.2 then 3.0 blocks) and "No settlement time can be given"; it confirmed about 2 minutes later with the agreed amounts (PASS). First 0030 run: the status showed a rate of 0 and counted every pool tx as ahead (real bug, FAIL kept, fixed in 0031) | no fee raising; a payout waits as long as higher-paying traffic lasts |
+| 7 | Transaction-state wording | docs: section 5 and section 7 table | | done (section 7) | |
+| 8 | "Equal fees are first come, first served" | checked against `tx_pool.h` `txCompare` and `fill_block_template`; claim removed | | not guaranteed: order is per node, by fee per weight, then that node's receive time in seconds (reset when a stem tx is fluffed), then hash; templates skip transactions that do not fit (section 7) | |
 
 ## Review of e29ead7: findings and status
 
@@ -46,8 +65,8 @@ bulletproof "clawback"): a deposit with 1 input and 3 outputs is 1,655 bytes but
 that rule: a deposit now uses the **lowest tier whose rate beats the "clearing rate"**,
 the fee per byte of the transaction at one block's depth when the pool is sorted by fee
 per byte. Only when nothing beats the clearing rate (every pending transaction already
-pays the top tier, as in the s8a load) does it use the top tier, where equal rates are
-mined first come, first served. With less than one block pending (0025: measured against
+pays the top tier, as in the s8a load) does it use the top tier. Equal rates are **not**
+guaranteed to be mined in arrival order (section 7). With less than one block pending (0025: measured against
 the median block weight, 300,000), it uses the default tier.
 
 ### Measured trades
@@ -218,8 +237,9 @@ that has already been paid out, and those funds are trapped in the multisig. 002
 never retried.
 
 **0029: release by spending the inputs.** Pool absence or elapsed time is no longer treated as
-cancellation. The only proof that the old deposit can never be mined is that its inputs are spent
-by something else. So, once the payout is confirmed and the trader's own deposit is in neither the
+cancellation. A deposit cannot be mined while one of its inputs is spent by another transaction
+in the chain; that holds only as long as that spend stays in the chain (a reorg can remove it, see
+0030 below). So, once the payout is confirmed and the trader's own deposit is in neither the
 chain nor the pool, Haveno spends each input of that deposit back to the trader's own primary
 address (one sweep per key image) and waits until every sweep is buried by at least
 max(10, the trade's required confirmations) blocks. Only then does it re-check the spent state,
@@ -259,14 +279,50 @@ node that retained it):
 The full key images and transaction hashes are in `evidence/phase4/results.jsonl` (check "confirmed
 transactions spend exactly the released outputs"). The sweeps are the transactions that spend the
 formerly reserved outputs: each was built by the wallet, relayed, mined and buried. The recovered
-funds are now in the sweeps' outputs and count in the available balance; a further spend of those
-new outputs was not made in the tests.
+funds are now in the sweeps' outputs and count in the available balance. (0029 did not spend those
+new outputs further; 0030 does, see below.)
 
 The build that first ran these tests (`-fee0029r`) stopped at `SWEEP_CONFIRMED` for good: its release
 step called `rescan_spent`, which the wallet-rpc refuses without a trusted daemon ("This command
 requires a trusted daemon"), on every retry. It failed closed (nothing released). The final build
 proves the spent state from daemon and wallet instead (above); on its first start, the trade stuck
 in that run (`shxaH`) was released by itself.
+
+
+**0030 (review of 9507ffa): one spend, a fee limit, and watching for reorgs.** Changes to the 0029
+recovery:
+
+- **One input is enough.** A transaction is invalid while any one of its inputs is spent elsewhere,
+  so 0030 spends only the deposit's largest input back to the trader's own address. The other inputs
+  stay reserved until that spend has the required confirmations, and are then released without any
+  spend (no fee).
+- **Who pays and who approves the recovery fee.** The spend pays the normal network fee out of the
+  trader's own input. Haveno first builds it without relaying and sends it only if the fee is within
+  min(`-Dcairnport.maxRecoveryFee`, default 0.05 VEY; `-Dcairnport.maxRecoveryFeePct`, default 2% of the
+  spent input). The node operator sets these limits; above them the trader approves a ceiling for that
+  trade with `Trades.ApproveRecoveryFee`. Until then the state is `FEE_APPROVAL_NEEDED`: nothing is
+  spent, the old deposit stays valid and the inputs stay reserved. If even the largest input is not
+  larger than its own spend fee, the state is `UNECONOMIC` and nothing can be done by spending; the
+  inputs stay reserved (not reached in tests; deposits here are about 1 VEY and the fee about 0.0018).
+- **Watching after release.** `RELEASED` is no longer the end. On every block Haveno checks that the
+  spend is still in the chain at the required depth. If a reorg removes it (back in the pool, or
+  gone), the state goes back to `SWEEP_SENT` (or `PENDING`, to spend again) and the unspent inputs are
+  reserved again. If the late deposit is mined instead, the state is `TRAPPED`. Watching stops at
+  `FINAL`, when the spend is 100 blocks deep (`-Dcairnport.recoveryFinalDepth`).
+- **TRAPPED is recoverable.** The escrow wallet of a one-sided trade is kept on every node, and the
+  trader and the arbitrator can pay the late deposit back with `tools/recover_trapped.py`
+  (`docs/TRAPPED-RECOVERY.md`).
+- **Status.** `Trades.GetCairnportStatus` returns the recovery state and note, the approved fee, and
+  whether the escrow wallet is kept.
+
+Measured on 0030 (case `s16-review-9507ffa`):
+
+| Run | Case | Result |
+| --- | --- | --- |
+| `p4-s16-recovery-seller-spend-fee0030b`, `-buyer-spend-fee0030b` | normal recovery while node B holds the signed deposit unrelayed | one spend of one input (`c42ff26d…`, `7800d2cc…`), 18 / 22 confirmations, `RELEASED`; recovered outputs sent to a disposable wallet, received, confirmed and unlocked; the kept deposit broadcast afterwards is refused as a double spend and never mined (PASS) |
+| `p4-s16-recovery-seller-feelimit-fee0030` | fee limit 0.01% of the input | `FEE_APPROVAL_NEEDED`, inputs reserved; approval below the fee refused; approval of twice the fee: spend `0298cc71…` paid 0.0018372, `RELEASED` (PASS) |
+| `p4-s16-recovery-seller-reorg-fee0030b` | partition; spend `29db9803…` buried on node A and `RELEASED`; node B's longer chain with the late deposit at 35781 replaces it | `TRAPPED` (state before: `RELEASED`); escrow wallets kept on the loser and the arbitrator; `recover_trapped.py` paid 0.9718225 VEY (fee 0.0016775) in `2c5e704d…` at 35843; loser's balance up by exactly that (PASS) |
+| `p4-s16-recovery-buyer-reorgconf-fee0030d` | partition; spend `ccd5e311…` buried on node A, recovery held at `SWEEP_CONFIRMED`; node B's longer chain without the spend replaces it; the orphaned spend is kept out of new blocks | `PENDING` ("gone ... unspent; spending again"), inputs reserved again, never `RELEASED` meanwhile; new spend `fd229752…` mined on the new chain; `RELEASED` after 10+ confirmations (PASS) |
 
 
 ## 5. Payouts under sustained congestion (s15 load-fee0026)
@@ -282,27 +338,30 @@ Three trades funded under that load, and each deposit unlocked. Then, with the l
 
 **Publishing a payout is not settlement.** None of the three payouts confirmed while the load
 ran (15 minutes observed). Until a payout confirms (and unlocks after 10 blocks), the trade is
-not settled: the escrow is spent by a transaction that sits in the pool and the recipients cannot
-spend the funds. Under a longer top-tier load the payout would wait for as long as the load
+not settled: the escrow outputs are still unspent on chain, the payout that would spend them waits
+in the pool, and the recipients cannot spend anything yet. A pending payout has not moved the funds
+out of escrow, irrevocably or otherwise. Under a longer top-tier load the payout would wait for as long as the load
 lasts. All three confirmed and unlocked only after the load stopped. In Haveno's trade state this
 is `PAYOUT_PUBLISHED`, which comes before `PAYOUT_CONFIRMED` and `PAYOUT_UNLOCKED`; only the
 last one means the recipients have their money.
 
 Funding source: the payout fee comes out of escrow, split equally. The deposit fees were
 paid on top by each depositor (section 2). Payouts pay Haveno's default fee (tier 2 under
-load, about 0.0102 VEY), so they wait behind top-tier traffic. They are signed and published,
-the escrow is spent, and only their confirmation waits. They are not raised to the top tier,
+load, about 0.0102 VEY), so they wait behind top-tier traffic. They are signed and published;
+the escrow outputs stay unspent on chain until a payout is mined. They are not raised to the top tier,
 because that would cost about 0.5 VEY out of the recipients' amounts and exceed the 0.05 VEY
 payout cap.
 
 **Prolonged congestion, eviction and re-broadcast (0029, review of e29ead7).** What happens to a
 published payout if the congestion lasts:
 
-1. While it waits, the payout stays in the pools. The escrow outputs are spent by it, and nothing
-   else can spend them without both the buyer's and the seller's (or the arbitrator's) signatures.
-2. A transaction is dropped from a node's pool after 3 days (`CRYPTONOTE_MEMPOOL_TX_LIVETIME`), or
-   earlier if the node restarts without its pool or flushes it. Then the payout is in no pool and
-   the escrow is unspent again.
+1. While it waits, the payout sits in the pools. The escrow outputs are not spent on chain until it
+   is mined. Nothing else can spend them without two of the three signatures (buyer, seller,
+   arbitrator).
+2. A transaction is dropped from a node's pool after 3 days (`CRYPTONOTE_MEMPOOL_TX_LIVETIME`), when
+   the pool exceeds its size limit (lowest fee per weight first, 648 MB by default), or if the node
+   restarts without its pool or flushes it. Eviction does not invalidate the signed payout: it stays
+   valid and can be broadcast again as long as the escrow outputs are unspent.
 3. 0029: on each new block and wallet poll, every party that holds the signed payout checks the
    daemon. If the payout is in neither the chain nor the pool, it submits the **identical signed
    transaction** again and checks that the daemon returns the same hash. It never signs a new one.
@@ -322,9 +381,32 @@ Measured on 0029:
 | `p4-s15-payoutevict-fee0029s` | cooperative payout `db72c78f…` removed from both nodes' pools (`flush_txpool`), one block mined without it | re-broadcast by Haveno as the same hash, confirmed; recipient amounts as agreed (buyer 6.864141, seller 0.894141 VEY, each minus 0.001359 fee share); no state revert (all PASS) |
 | `p4-s15-payoutevict-long-fee0029s` | payout `a9cea54f…` removed, re-broadcast held for 6 blocks (test hook) | absent from height 30138 for at least 6 blocks, longer than Haveno's 3-block revert window; then re-broadcast by the seller as the same hash, mined at 30151; agreed amounts; neither trader's state left `PAYOUT_PUBLISHED`/`PAYOUT_UNLOCKED`; no revert, no replacement (PASS). One FAIL row kept: the test assumed one block per mining call and checked too late; correction row recorded |
 
-In these runs Haveno never entered its revert path: the trade wallets kept listing the payout as
-their own pending transaction, so the 0029 no-revert guard (item 4 above) was not exercised. It is
-there for the case where the wallet also loses the payout.
+In these 0029 runs Haveno never entered its revert path: the trade wallets kept listing the payout as
+their own pending transaction, so the no-revert guard (item 4 above) was not exercised.
+
+**0030: the guard exercised** (`p4-s16-payoutguard-fee0030e`). The payout `3cdf3058…` was flushed from
+both pools at height 36732, and a test hook (`-Dcairnport.test.forgetPayoutInWallet`) rescanned the
+trade wallet from scratch so it no longer listed the payout ("wallet lists it: 0"); Haveno kept the
+signed payout. Re-broadcast was held for 40 blocks. Haveno reached its revert path and the guard logged
+"unseen since height 36738; not reverting state or building a replacement". The seller was killed and
+restarted while the payout was missing. Both traders stayed at `PAYOUT_PUBLISHED`; after the hold the
+seller re-broadcast the identical transaction, which confirmed; the escrow's key images were spent only
+by it, and the recipient amounts were as agreed (buyer 7.6692581, seller 0.9992581 VEY, each after a
+0.0012419 fee share). All PASS. The first attempt (`-fee0030`) confirmed the identical payout but the
+guard was never reached inside its 6-block window (FAIL kept; window raised to 40 blocks).
+
+**Mixed fee rates (s16, review of 9507ffa item 6).** `p4-s16-mixedload-fee0031`: while the trade was
+funded the pool held tier 1 and 2 traffic that blocks could carry; the quote picked tier 2 and both
+deposits (0.0030734 VEY each) stayed within the traders' approvals and the default limits. Before
+payment was confirmed the load was raised to tiers 1-3 with a backlog growing each block. The payout
+(`692b5c25…`, Haveno's default fee, 1,100,000 per weight unit) was published and `GetCairnportStatus`
+returned "Awaiting confirmation: ... 54 (then 129) pool transaction(s) with 370,866 (885,939) weight pay
+a higher rate ... about 1.2 (3.0) block(s) ... No settlement time can be given". It confirmed about two
+minutes later, during the load, with the agreed recipient amounts. The status names the reason and no
+deadline; how long a payout waits depends on how long higher-paying traffic lasts, which this run does
+not bound. The first run (`-fee0030d`) showed a rate of 0 and overstated the queue; fixed in 0031.
+Earlier runs with heavier load (`-fee0030c`) show the other outcome: when the clearing rate needs the top
+tier, a new deposit is refused by the cap whatever the trader approves, and nothing is committed.
 
 **Settlement under congestion stays open.** A published payout is not a confirmed settlement. 0029
 only keeps the agreed payout alive; it does not make it confirm sooner. A payout at Haveno's
@@ -365,7 +447,79 @@ would have to set and each user would have to approve. They show the mechanics u
 the default behaviour.
 Haveno's own minimum is 0.05 VEY, and its minimum security deposit is 0.1 VEY.
 
+## 7. Transaction states, and what they do not mean (review of 9507ffa)
+
+| State | What it means | What it does not mean |
+| --- | --- | --- |
+| Signed, not broadcast | a valid transaction exists; whoever holds it can broadcast it | that it will never be broadcast |
+| In a pool (pending) | that node will consider it for its block templates | that the inputs are spent: the escrow (or deposit inputs) are still unspent on chain, and a conflicting transaction can still be mined first |
+| Evicted / not in any pool we can see | no node we ask has it right now | that it is invalid: a signed transaction stays valid while its inputs are unspent, and anyone holding it can broadcast it again |
+| Mined, N confirmations | its inputs are spent in the current chain | that this is permanent: a reorg deeper than N removes it, and a conflicting transaction (for example the old deposit) can be mined in its place |
+| Conflicting spend mined | the other transaction cannot be mined in this chain | permanence: the conflicting spend can itself be undone by a deep enough reorg |
+
+So: a pending payout has not moved funds out of escrow; pool eviction does not cancel a payout or a
+deposit; confirmations make a reversal less likely but never impossible. 0030 watches the recovery
+spend until it is buried 100 blocks (`-Dcairnport.recoveryFinalDepth`), not forever; a reorg deeper
+than that is not handled.
+
+**Ordering of equal fee rates (item 8).** Earlier text said transactions at the same rate are mined
+first come, first served. Checked against VEY's block template code
+(`vendor/veylorah-core/src/cryptonote_core/tx_pool.h` `txCompare`, `tx_pool.cpp`
+`fill_block_template`): a node sorts its pool by fee per weight unit (a `double`, highest first),
+then by the time **that node** received the transaction (whole seconds), then by transaction hash.
+Its template then skips any transaction that would exceed the block weight limit or lower the
+block reward, and continues with later ones. So:
+
+- the order is per node: another node, or a miner with its own software, may have received the
+  transactions in a different order or may select differently;
+- within the same second the order is by hash, not arrival;
+- a later, smaller transaction can be included while an earlier, larger one at the same rate is
+  skipped;
+- the receive time is reset when a stem (Dandelion++) transaction is fluffed.
+
+First come, first served is therefore **not guaranteed**, and the claim is removed. Nothing in the
+exchange relies on it.
+
 ## Failed runs kept
+
+Review of 9507ffa (0030, runs `p4-s16-*-fee0030`, `-fee0030b`..`-fee0030e`):
+
+- recovery-seller-spend-fee0030: **a real bug in the test hook.** `recoverySpendTo` also emptied two
+  older, already released test trades into the disposable wallet (25 VEY each, testnet). Fixed: the
+  hook runs only for trades whose recovery started in that run. The buyer run on the same build FAILED
+  for the same reason.
+- recovery-seller-reorg-fee0030: **a real bug.** After the late deposit was mined, `one_sided_escrow_kept`
+  was false, because the deposit was then "confirmed". Fixed: a deposit mined at or after the payout
+  height also counts as one-sided. Recovery itself (TRAPPED, tool payout) passed in the same run.
+- recovery-buyer-reorgconf-fee0030: release was correctly refused (the spend's key image was back in
+  the pool) but the state stayed `SWEEP_CONFIRMED` because the test mined no block after the reorg and
+  steps run per block (test design).
+- recovery-buyer-reorgconf-fee0030b: the reorg happened while the release step was held by the test
+  hook; the test's own mining put the orphaned spend into the new chain before Haveno stepped again,
+  so the release was correct but the orphaned state was not observable (test design). The test now
+  keeps the orphaned spend out of new blocks; fee0030d PASS.
+- recovery-buyer-reorgconf-fee0030c, payoutguard-fee0030c: **environment.** Alice's main wallet had 2
+  outputs marked unspent that the chain had spent: wallet2 unmarks the inputs of a pool transaction
+  that disappears, and the test had flushed a recovery spend that conflicted with a mined late
+  deposit. Haveno's take was refused by the arbitrator as a double spend (nothing moved). Repaired with
+  `tests/phase4/fix_spent_flags.py` (`rescan_spent` on the stopped node's wallet, testnet daemon trusted).
+- payoutguard-fee0030: identical payout confirmed with the agreed amounts, but Haveno did not poll
+  inside the 6-block window, so the guard was not reached (FAIL plus a correction row). Window 40 blocks.
+- payoutguard-fee0030b, mixedload-fee0030b: harness bug (the amount from the command line was a string;
+  `MemoryError` in the quote call); no trade.
+- payoutguard-fee0030d: the pool still held 377 mixed-rate transactions from a stopped run, the quote
+  was at the top tier and the deposit was refused by the 0.05 VEY cap (correct). Pools now drained
+  before each test.
+- mixedload-fee0030: priming timed out on stale conflicting pool transactions (now flushed first).
+  mixedload-fee0030c: the backlog (about 9 blocks of tiers 1-3) made the clearing rate tier 4, so the
+  deposit was refused by the cap whatever the trader approved; the payout was never reached. Test
+  changed to two phases; reruns fee0030d (found the status bug) and fee0031 PASS.
+- mixedload-fee0030d: **a real bug.** The settlement status said the payout "pays 0 atomic units per
+  weight unit" and counted every pool transaction as ahead of it, because `get_transactions` does not
+  report a pool transaction's weight. Fixed in 0031 (fee and weight from the pool listing). The same
+  run's phase-1 check expected 3 fee tiers although phase 1 is tiers 1-2 by design (threshold fixed).
+- spend-seller-fee0030b, spend-buyer-fee0030b: Haveno's cached balance lagged the test spend by
+  minutes; re-read later matched exactly (correction rows PASS).
 
 Review of e29ead7 (0029, runs `-fee0029r`, `-fee0029s`, `-fee0029t`):
 
@@ -418,16 +572,24 @@ Fee review (0022-0027):
 
 ## Remaining limitations
 
+- Review of 9507ffa: recovery of a TRAPPED deposit needs the arbitrator and an operator running
+  `tools/recover_trapped.py`; reorgs deeper than 100 blocks after `FINAL` are not handled; `UNECONOMIC`
+  was not reached in tests; the payout eviction is simulated with `flush_txpool`, not a real 3-day expiry.
+- A wallet that sees a conflicting pool transaction disappear can mark already-spent outputs unspent
+  again (wallet2 behaviour). Haveno's next deposit using such an output is refused as a double spend,
+  so nothing is lost, but the trade fails until the wallet's spent flags are re-synced. Haveno's main
+  wallet has no trusted daemon, so `rescan_spent` is not available to it; seen only after the test
+  flushed such transactions by hand.
 - Top-tier deposits are expensive on VEY (about 190 times tier 1). The limits stop a trade
   instead of overpaying, but a user who raises them pays about 45-60% of a 1 VEY-scale deposit.
 - **Settlement under congestion is not established.** Payouts are not fee-raised. Under sustained
   top-tier load they are published but confirm only when the load eases (s15: none confirmed during
-  15 minutes of load). Funds are out of escrow but not spendable, and a trade is not settled until
-  its payout unlocks.
+  15 minutes of load). Until the payout is mined the escrow outputs are unspent; until it unlocks
+  the recipients cannot spend; a trade is not settled before that, and no time can be promised.
 - Under the default limits, trading pauses during top-tier congestion at every trade size (section 6
   correction). Trades funded under load in s15 used raised limits.
-- A deposit that ties at the top tier relies on first-come-first-served ordering among equal
-  rates. Traffic paying the top tier for longer than the pool expiry (3 days) could still delay it.
+- A deposit at the top tier has no guaranteed place among transactions at the same rate (section 7);
+  traffic paying the top tier can delay it for as long as it lasts.
 - The quote is a dry run. Between quote and deposit the pool can change, and the approval is
   checked against the actual fee, so the trade may stop and need a re-quote.
 - The one-sided refund and the recovery were tested with an injected fault (test flag) and a
@@ -440,14 +602,19 @@ Fee review (0022-0027):
 - If the wallet itself still flags a deposit input as spent (it saw the deposit in a pool) and
   `rescan_spent` is refused, that input cannot be swept and recovery stays `PENDING` (fail-closed).
   Not seen in the runs.
-- **TRAPPED is not recovered automatically.** If someone broadcasts the old deposit and it is mined
-  before the recovery's sweep confirms, the deposit pays into an escrow that is already paid out.
-  Haveno then reports `TRAPPED` and releases nothing. Getting those funds out of the multisig needs
-  the arbitrator and an operator; there is no tool for it yet.
-- The recovery sweeps pay a normal network fee each (one sweep per input), so the released amount
-  is the deposit inputs minus those fees. Under top-tier congestion the sweeps wait like any other
-  default-fee transaction, the funds stay reserved, and the window in which the old deposit could
-  still be mined stays open for that long.
+- **TRAPPED is not recovered automatically.** If the old deposit is mined before the recovery's
+  spend (or a reorg puts it in place of the spend), it pays into an escrow that is already paid out.
+  Haveno reports `TRAPPED`, releases nothing and keeps the escrow wallet. The trader and the
+  arbitrator recover it with `tools/recover_trapped.py` (`docs/TRAPPED-RECOVERY.md`): an operator
+  procedure that needs the arbitrator; the third-key path (other trader) and two late deposits in
+  one escrow are not built or tested.
+- The recovery spend (one input, 0030) pays a normal network fee. Under top-tier congestion it waits
+  like any other default-fee transaction, the inputs stay reserved, and the window in which the old
+  deposit could still be mined stays open for that long. A spend above the fee limit waits for the
+  trader's approval (`FEE_APPROVAL_NEEDED`); an input not larger than its fee is `UNECONOMIC` and
+  stays reserved. `UNECONOMIC` was not reached in the tests.
+- The recovery is watched for reorgs until the spend is 100 blocks deep (`FINAL`); a deeper reorg is
+  not handled. Recovery steps run once per new block, so nothing advances while no block arrives.
 - Settlement under prolonged congestion stays open: 0029 keeps re-broadcasting the identical signed
   payout after an eviction and never builds a replacement, but it does not make it confirm. The
   6-block eviction test used a test hook to hold the re-broadcast; a real 3-day eviction was not run.
@@ -461,6 +628,5 @@ Fee review (0022-0027):
 - A maker approval has no gRPC call to renew it; after it expires or is used, the maker must cancel
   and post the offer again.
 - The 1 VEY minimum is a proposal and is not enforced.
-- The load tests ran with one load pattern (top-tier self-transfers from one wallet) on a
-  two-node testnet. Real congestion has mixed fee rates, where the clearing-rate rule picks a
-  cheaper tier; that mix was not tested.
+- The load tests ran on a two-node testnet with self-transfers from one wallet; s15 used the top
+  tier only, s16 mixed tiers 1-3 (section 5). Real traffic has more senders and other patterns.
