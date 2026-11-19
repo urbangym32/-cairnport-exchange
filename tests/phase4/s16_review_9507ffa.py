@@ -338,8 +338,12 @@ def trapped_recovery(tag, tid, n, dropped_hash):
     out["export_loser"] = run(loser, f"export --wallet {lwp} --workdir {wd}/loser --out {wd}/loser.info")
     out["export_arbitrator"] = run("arbitrator", f"export --wallet {awp} --workdir {wd}/arb --out {wd}/arb.info")
     out["create"] = run(loser, f"create --wallet {lwp} --workdir {wd}/loser --import {wd}/arb.info --to {to} --out {wd}/recovery.txset")
+    # review of 8972622: the arbitrator signs only within a fee ceiling and a minimum amount (0.01 VEY; the escrow balance
+    # the arbitrator's own export shows, minus that ceiling)
+    max_fee = 10 ** 10
+    arb_bal = int(json.loads([l for l in out["export_arbitrator"].splitlines() if l.startswith('{"exported"')][0])["unlocked_balance"])
     out["sign_submit"] = run("arbitrator", f"sign-submit --wallet {awp} --workdir {wd}/arb --import {wd}/loser.info --txset {wd}/recovery.txset "
-                                           f"--expect-to {to} --expect-deposit {dropped_hash}")
+                                           f"--expect-to {to} --expect-deposit {dropped_hash} --max-fee {max_fee} --min-amount {arb_bal - max_fee}")
     sub = [l for l in out["sign_submit"].splitlines() if l.startswith("{\"submitted\"")]
     info = json.loads(sub[0]) if sub else None
     hv.log(CASE, f"{tag}: TRAPPED recovery: loser and arbitrator signed a payout of the late deposit from the escrow to the loser",
