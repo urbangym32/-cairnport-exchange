@@ -436,13 +436,17 @@ def part_mixedload(amount=6.41, minutes=20):
             vey.call(url, "flush_txpool", {"txids": stale})
             print("flushed stale pool txs", url, stale, flush=True)
     chain.Traffic.prime()
-    traffic = chain.Traffic(block_secs=60, min_backlog=450, priorities=(1, 1, 2, 2, 2, 3))
+    # fee0030b: a backlog of 450 sends per block (tiers 1-3) made the clearing rate tier 4, so the deposit was refused by
+    # the 0.05 VEY cap whatever the trader approved (OBSERVED rows kept). Now two phases: a mixed load that blocks can
+    # still carry (tiers 1-2, 40 sends per block) while the trade is funded, then a growing tier 2-3 backlog for the
+    # payout. Recipient amounts and approval limits are unchanged in both.
+    traffic = chain.Traffic(block_secs=60, min_backlog=40, priorities=(1, 1, 2))
     traffic.start()
     try:
         time.sleep(240)
         pool = vey.other(vey.NODE, "get_transaction_pool_stats")["pool_stats"]
         rates = mixed_rates()
-        hv.log(CASE, f"{tag}: pool holds transactions at several fee rates", len(rates) >= 3, {"pool_bytes": pool["bytes_total"], "txs": pool["txs_total"], "rate_counts": rates})
+        hv.log(CASE, f"{tag}: pool holds transactions at several fee rates (phase 1)", len(rates) >= 2, {"pool_bytes": pool["bytes_total"], "txs": pool["txs_total"], "rate_counts": rates})
         qb, qa = flow.quote(bob, amount), flow.quote(alice, amount)
         hv.log(CASE, f"{tag}: quotes (tier chosen by the clearing rate)", None, {"seller": qb, "buyer": qa})
         ab, aa = int(int(qb["estimated_fee"]) * 1.25), int(int(qa["estimated_fee"]) * 1.25)
@@ -458,6 +462,12 @@ def part_mixedload(amount=6.41, minutes=20):
         ta, tb = alice.trade(tid), bob.trade(tid)
         hv.log(CASE, f"{tag}: deposit fees within each approval", int(ta.buyer_deposit_tx_fee) <= aa and int(tb.seller_deposit_tx_fee) <= ab,
                {"buyer_fee": ta.buyer_deposit_tx_fee, "seller_fee": tb.seller_deposit_tx_fee, "approved": {"buyer": aa, "seller": ab}})
+        # phase 2 (fee0030d: a 120-send backlog was cleared in about a minute; now 220, about 5 blocks of demand per block)
+        traffic.priorities, traffic.min_backlog = (1, 2, 3, 3), 220
+        time.sleep(420)
+        r2 = mixed_rates()
+        hv.log(CASE, f"{tag}: congestion raised for the payout (tiers 1-3 mixed, backlog growing)", len(r2) >= 2 and len(set(r2) | set(rates)) >= 3,
+               {"rate_counts": r2, "pool": vey.other(vey.NODE, "get_transaction_pool_stats")["pool_stats"]["bytes_total"]})
         alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid), timeout=900)
         flow.until(bob, tid, "is_payment_sent", f"{tag}: seller sees payment sent", timeout=1800, mine_each=0)
         bob.call("trades", "ConfirmPaymentReceived", pb.ConfirmPaymentReceivedRequest(trade_id=tid), timeout=1500)
@@ -473,6 +483,11 @@ def part_mixedload(amount=6.41, minutes=20):
         aw = [x for x in samples if x["status"].startswith("Awaiting confirmation")]
         hv.log(CASE, f"{tag}: while the payout waits, the trade shows 'Awaiting confirmation' with the reason and no deadline",
                bool(aw) and all("No settlement time can be given" in x["status"] for x in aw), {"samples": samples[:3] + samples[-2:], "n": len(samples)})
+        # fee0030d (FAIL kept): the status said the payout "pays 0 atomic units per weight unit" (no weight for a pool tx
+        # from get_transactions) and so counted every pool tx as ahead of it; 0031 takes fee and weight from the pool listing
+        import re
+        bad = [x["status"][:200] for x in aw if re.search(r"pays 0 atomic units", x["status"])]
+        hv.log(CASE, f"{tag}: the status gives the payout's real fee rate", bool(aw) and not bad, {"bad": bad[:2]})
     finally:
         traffic.stop()
     hv.wait(lambda: alice.trade(tid).payout_state in ("PAYOUT_CONFIRMED", "PAYOUT_UNLOCKED"), f"{tag}: payout confirms after the load", timeout=3600, every=10, mine_each=1)
