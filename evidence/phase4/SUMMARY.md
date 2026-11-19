@@ -247,6 +247,16 @@
 | p4-setup-fee0031 | binaries | 1 | 0 | 0 |
 | p4-s16-mixedload-fee0031 | s16-review-9507ffa | 7 | 0 | 1 |
 | p4-s16-mixedload-fee0031 | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 |
+| p4-setup-fee0032 | setup | 6 | 0 | 0 |
+| p4-setup-fee0032 | binaries | 2 | 0 | 0 |
+| p4-setup-fee0032b | setup | 5 | 0 | 0 |
+| p4-setup-fee0032b | binaries | 1 | 0 | 0 |
+| p4-s17-toolauth-fee0032 | s17-review-8972622 | 0 | 1 | 1 |
+| p4-s17-depth-slow-fee0032 | s17-review-8972622 | 9 | 0 | 0 |
+| p4-s17-depth-fail-fee0032 | s17-review-8972622 | 10 | 0 | 0 |
+| p4-s17-halt-fee0032 | s17-review-8972622 | 6 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-fee0032 | s16-review-9507ffa | 11 | 0 | 0 |
+| p4-s17-toolauth-fee0032b | s17-review-8972622 | 1 | 0 | 0 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -510,6 +520,8 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 1465 | p4-s16-mixedload-fee0030d | OBSERVED | mixed-rate load: congestion raised for the payout (tiers 2-3, backlog growing) | {"rate_counts": {"tier3": 42, "tier2": 21}, "pool": 432694} |
 | 1469 | p4-s16-mixedload-fee0030d | FAIL | mixed-rate load: the status gives the payout's real fee rate | {"status": "Awaiting confirmation: payout 927c96bc\u2026 pays 0 atomic units per weight unit (fee 9944000000). 93 pool transaction(s) with 638725 weight pay a higher rate ..."} |
 | 1477 | p4-s16-mixedload-fee0031 | OBSERVED | mixed-rate load: quotes (tier chosen by the clearing rate) | {"seller": {"tier": 2, "rate_per_byte": 4400000, "clearing_rate": 1100000, "pool_weight": 556322, "block_weight": 300000, "estimated_weight": 2794, "estimated_fee": 12293600000, "from_wallet_dry_run": true, "security_deposit": 1006500000000, "deposit_amount": 7716500000000, "configured_limit": 50000 |
+| 1499 | p4-s17-toolauth-fee0032 | FAIL | recovery tool: wallet-rpc refuses requests without its login (401), the login is not on the command line, its config file is deleted | {"raw": "wallet-rpc did not start\n"} |
+| 1503 | p4-s17-toolauth-fee0032 | OBSERVED | recovery tool: login (cause of the FAIL row above) | {"error": "wallet-rpc did not start"} |
 
 ### evidence/review-fixes/results.jsonl
 

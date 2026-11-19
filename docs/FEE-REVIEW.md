@@ -1,10 +1,30 @@
-# Phase 4 fee review (Haveno 0022-0031, monero-java 0002)
+# Phase 4 fee review (Haveno 0022-0032, monero-java 0002)
 
 Isolated VEY testnet only. All numbers below are measured on the testnet
 (`evidence/phase4/results.jsonl`, case `s15-fee-review`, run ids ending
 `-fee0024`, `-fee0025`, `-fee0026`, `-fee0027`, and for the review fixes `-fee0029`,
 `-fee0028b`, `-fee0028c`, and for the second review `-fee0029r`, `-fee0029s`, `-fee0029t`; for the third review case
 `s16-review-9507ffa`, run ids `p4-s16-*-fee0030*`). Failed runs are kept and listed at the end. 1 VEY = 10^12 atomic units.
+
+## Review of 8972622: findings and status (Haveno 0032 = `d8db85e`, `tools/recover_trapped.py`)
+
+Targeted regression tests only (as asked): case `s17-review-8972622` (`tests/phase4/s17_review_8972622.py`), the mocked
+policy test `tests/test_recover_trapped.py`, and one live TRAPPED recovery with the hardened tool. Guard checks 41/41 on
+0032 (`evidence/review-fixes/haveno-guard-checks-run20-fee0032.txt`). A review-only pass by the agency-agents Code
+Reviewer and AppSec Engineer on the fixes is in `evidence/phase4/review-8972622/AGENT-REVIEWS.md`.
+
+| # | Finding | Fix | Regression test (run id) | Result |
+| --- | --- | --- | --- | --- |
+| 1 | Release too early after a reorg: SWEEP_CONFIRMED did not recheck depth; a failed release then a reorg, and the retry still released | 0032: the watch block sends SWEEP_CONFIRMED back to SWEEP_SENT when the spend's depth is below the requirement; the release step re-reads every spend's depth from the daemon right before releasing | `p4-s17-depth-slow-fee0032`: release step held, reorg, spend mined again at depth 5 of 40: "spend depth is 5 at release time (reorg); not released", back to SWEEP_SENT. `p4-s17-depth-fail-fee0032`: release attempt fails (injected), reorg, spend at depth 7: the retry logs "spend depth fell to 7 (reorg) before release; not released". In both, RELEASED only at 40+ (238 and 253 blocks, late because the test hook holds every release attempt for 7 minutes), never while shallow | PASS |
+| 2 | TRAPPED tool signs without a fee ceiling, minimum amount or unlock-time check | `sign-submit` requires `--max-fee` (above 0, at most 0.05 VEY) and `--min-amount` (above 0, not below the late deposit minus the fee ceiling). It signs only one transaction paying only the trader's address, with positive amounts, the fee within the ceiling, the amount at least the minimum, no unlock time, no change, amount plus fee equal to the whole unlocked escrow balance, which must equal the late deposit's incoming amount in this escrow; the deposit needs 10+ confirmations; missing fields are refused | `tests/test_recover_trapped.py`: 17/17 (each condition refused before `sign_multisig` is called). The same test on the 8972622 tool: 7 of 10 original cases fail (`evidence/phase4/review-8972622/tool-policy-test-before-fix-8972622.txt`). Live: `p4-s16-recovery-seller-reorg-fee0032`: TRAPPED, the tool (with limits) paid 1.0078214 VEY (fee 0.0016786) to the trader in `7936ae83…`, confirmed, unlocked, balance up by exactly that | PASS |
+| 3 | Crash between broadcasting the recovery spend and saving its hash | 0032: the spend's hash is saved (fsync, atomic rename) before it is relayed; a recorded spend that never reached the daemon is found gone with the input unspent and spent again | `p4-s17-halt-fee0032`: JVM halted right after the broadcast (test hook): the saved record already held SWEEP_SENT with that hash; after the restart recovery followed the same spend to RELEASED, one spend, no "not a recorded spend" stop | PASS |
+| 4 | Tool's wallet-rpc without authentication | Random login per run in a 0600 config file (deleted once wallet-rpc started), digest authentication; work directory must be this user's, 0700; before the wallet password is sent the tool checks its own wallet-rpc is running, the listener on the port is this user's, and an unauthenticated request gets 401 | `p4-s17-toolauth-fee0032b` (in the container, on a copy of an escrow wallet): no login 401, wrong password 401, with the login it answers; no `--disable-rpc-login` and no password on the command line; no config file left. First run (`-fee0032`, FAIL kept): with the login the tool never got an answer, because epee keeps the digest nonce per connection and urllib retries on a new one; fixed by answering the challenge on the same connection | PASS |
+
+Open after this round (also in the agent reviews): if the relay call fails although the daemon accepted the spend,
+recovery can spend again with a new hash; if the first spend is the one mined, recovery waits in `SWEEP_SENT` (no loss,
+inputs stay reserved; AppSec M1). The test hooks are in production code and must be removed or disabled before any
+mainnet build (AppSec L4). Also open from the agent reviews: when the relayed hash differs from the planned one the record is saved once more (nit); no wallet save after a demotion to `SWEEP_SENT`; no fsync of the directory after the rename. Not verified here: that wallet2's `sign_multisig` checks the transaction against what
+`describe_transfer` showed.
 
 ## Review of 9507ffa: items and status (Haveno 0030 = `c9c9832`, 0031 = `7be11fe`)
 

@@ -262,6 +262,19 @@ and limitations: `docs/FEE-REVIEW.md` ("Review of 9507ffa").
 | 7. State wording | Docs (FEE-REVIEW sections 5 and 7) | done |
 | 8. FCFS claim | Checked against VEY `tx_pool`; removed | not guaranteed |
 
+### Review of 8972622 (Haveno 0032)
+
+Build `d8db85e` (0032), guard checks 41/41. Targeted tests only: case `s17-review-8972622`
+(`tests/phase4/s17_review_8972622.py`), mocked `tests/test_recover_trapped.py`, one live TRAPPED recovery. Details:
+`docs/FEE-REVIEW.md` ("Review of 8972622"); agent reviews: `evidence/phase4/review-8972622/AGENT-REVIEWS.md`.
+
+| Finding | Change | Result |
+| --- | --- | --- |
+| 1. Release too early after a reorg | Depth rechecked in the watch block and right before release; below it, back to `SWEEP_SENT` | Held release and failed-then-retried release, spend re-mined at depth 5 and 7 of 40: not released; released only at 40+ (PASS, both) |
+| 2. TRAPPED tool signing policy | Required `--max-fee`/`--min-amount`; one tx, only the trader, no unlock time, no change, whole balance = the late deposit, 10+ confirmations | Mocked 17/17 (7 of 10 fail on 8972622); live payout 1.0078214 VEY, fee 0.0016786 (PASS) |
+| 3. Crash before the spend hash is saved | Hash saved before relaying | JVM halted after the broadcast: record already held the hash; after restart the same spend reached `RELEASED` (PASS) |
+| 4. Tool wallet-rpc without login | Random digest login, private work dir, server checks before the password is sent | No login / wrong login 401, nothing on the command line, config deleted (PASS; first run FAIL kept, digest client fixed) |
+
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
 Results in `evidence/review-fixes/results.jsonl`, runs r1-r4. Details per

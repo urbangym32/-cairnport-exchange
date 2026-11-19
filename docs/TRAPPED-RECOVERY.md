@@ -48,17 +48,28 @@ deposit has 10 confirmations (unlocked).
     trader$     recover_trapped.py create --wallet <...> --workdir T --import arb.info --to <trader address> --out recovery.txset
     # arbitrator: check and co-sign, then submit
     arbitrator$ recover_trapped.py sign-submit --wallet <...> --workdir A --import trader.info --txset recovery.txset \
-                    --expect-to <trader address> --expect-deposit <late deposit hash>
+                    --expect-to <trader address> --expect-deposit <late deposit hash> \
+                    --max-fee <atomic units, at most 50000000000> --min-amount <atomic units>
+
+`sign-submit` refuses to sign unless: the late deposit has 10+ confirmations and is an incoming transfer of this
+escrow; the set is one transaction paying only `--expect-to`, with positive amounts, no unlock time and no change;
+the fee is at most `--max-fee`; the amount is at least `--min-amount`, which must not be below the deposit minus
+`--max-fee`; and amount plus fee equal the whole unlocked escrow balance, which equals the deposit.
 
 The wallet password is read from `--password-file` or `CAIRNPORT_WALLET_PASSWORD` (Haveno's default
 when the account has no password). The tool starts its own `monero-wallet-rpc` on 127.0.0.1 with
-the binary next to the node's wallet directory.
+the binary next to the node's wallet directory, with a random digest login for that run (in a 0600 config file that
+is deleted once wallet-rpc has started). `--workdir` must be owned by the user running the tool and mode 0700. Before
+it sends the wallet password the tool checks that its wallet-rpc is running, owns the listening port, and refuses
+requests without the login.
 
 ## Tested
 
 See `docs/FEE-REVIEW.md` section 4 (s16 `reorg`): the late deposit was mined after a reorg replaced
 the chain that held the recovery spend; Haveno reported `TRAPPED`; the trader and the arbitrator
-ran the steps above; the trader received the deposit minus the network fee, confirmed and unlocked.
+ran the steps above; the trader received the deposit minus the network fee, confirmed and unlocked. Repeated with
+the signing limits and login (`p4-s16-recovery-seller-reorg-fee0032`, PASS); policy checks in
+`tests/test_recover_trapped.py`, login checks in `p4-s17-toolauth-fee0032b`.
 
 ## Limits
 
