@@ -90,9 +90,12 @@ def part_depth(variant, amount):
         seen.append(s2)
         st = status(L, tid)
         d1 = depth_of(spend)
-        want_note = "before release" if variant == "fail" else "at release time"
+        # "fail": the retry may find the shallow depth either in its own recheck ("before release") or, when a poll already
+        # moved it back to SWEEP_SENT and it was confirmed again, in the release step ("at release time"); both are the 0032 checks
+        # (-fee0033b required the first wording only and is kept as FAIL)
+        want_notes = ("before release", "at release time") if variant == "fail" else ("at release time",)
         hv.log(CASE, f"{tag}: not released at depth {d1} < {NEED}; back to SWEEP_SENT",
-               s2 == "SWEEP_SENT" and want_note in st["recovery_note"] and d1 is not None and d1 < NEED,
+               s2 == "SWEEP_SENT" and any(w in st["recovery_note"] for w in want_notes) and d1 is not None and d1 < NEED,
                {"state": s2, "depth": d1, "note": st["recovery_note"], "log": log_lines(loser, "not released", tid)[-400:]})
         # release only at the required depth (Code Reviewer D: the depth read after RELEASED is seen only bounds it from
         # above). Sample the state and depth before each mining call, and derive the chain height at the moment of release

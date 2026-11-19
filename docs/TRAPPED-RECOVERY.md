@@ -54,7 +54,19 @@ deposit has 10 confirmations (unlocked).
 `sign-submit` refuses to sign unless: the late deposit has 10+ confirmations and is an incoming transfer of this
 escrow; the set is one transaction paying only `--expect-to`, with positive amounts, no unlock time and no change;
 the fee is at most `--max-fee`; the amount is at least `--min-amount`, which must not be below the deposit minus
-`--max-fee`; and amount plus fee equal the whole unlocked escrow balance, which equals the deposit.
+`--max-fee`; and amount plus fee equal the whole unlocked escrow balance, which equals the deposit. Since the review
+of f6b3f44 it also refuses a payment id, any `tx_extra` field other than the transaction public key, one 8-byte
+encrypted payment-id nonce and additional public keys, any field that appears twice, and any input that is not an
+output of the late deposit (the first 32 bytes of each described source, its one-time key, must be one of the deposit
+transaction's output keys as reported by the daemon).
+
+Why the description can be trusted: the pinned VEY wallet's `sign_multisig` rebuilds the transaction from the set's
+construction data (`tx_builder_ringct_t::init` with `reconstruction=true`), the same data `describe_transfer` reads,
+and the set is checked when it is loaded (output keys and amounts reproduced, unlock time 0, fee consistent). Tested by
+tampering with sets (`tests/phase4/s18_multisig_tamper.py`): a changed transaction is refused or signed as the
+untampered one; changed construction data is refused. One exception was found: signing keeps only the first
+payment-id nonce of `tx_extra`, so a second one added to the construction data is shown by `describe_transfer` but is
+not in the signed transaction. No amount or destination changes; the tool refuses such a set.
 
 The wallet password is read from `--password-file` or `CAIRNPORT_WALLET_PASSWORD` (Haveno's default
 when the account has no password). The tool starts its own `monero-wallet-rpc` on 127.0.0.1 with
@@ -63,13 +75,31 @@ is deleted once wallet-rpc has started). `--workdir` must be owned by the user r
 it sends the wallet password the tool checks that its wallet-rpc is running, owns the listening port, and refuses
 requests without the login.
 
+How an unrelated listener is excluded (review of f6b3f44). Nothing is sent to the port until all of these hold:
+wallet-rpc (started by the tool, logging to its own file) is still running; its log says "Starting wallet RPC server",
+which it writes only after its bind succeeded (wallet-rpc does not set SO_REUSEPORT and exits if the bind fails); the
+kernel's socket table (`/proc/net/tcp`, `tcp6`) shows exactly one listener that accepts 127.0.0.1 on that port; and
+that listener belongs to the tool's uid. Because the kernel does not allow a second listener on a port held without
+SO_REUSEPORT, a listener that was there first makes wallet-rpc exit (refused), and one that appears later cannot
+coexist with it (two listeners: refused). When the tool can read the child's file descriptors (run as root or as a
+dedicated user that may inspect its children), the listener's socket inode must also be one of the child's sockets,
+which proves the listener is the spawned process. As a normal user the wallet-rpc process is not dumpable, so that last
+check is not possible; a process of the **same** uid is then not excluded (it could also read the work directory, so
+it is out of scope), but any other user's listener is. The checks run again before `open_wallet` and before `close`.
+Tests: `tests/phase4/tool_identity_check.py` (a recording listener placed before start, with SO_REUSEPORT, on 0.0.0.0,
+taking the port after the child died; two listeners; not yet started; another uid; wrong pid): 8/8 as a normal user,
+3/3 as root, 0 bytes received by every impostor.
+
 ## Tested
 
 See `docs/FEE-REVIEW.md` section 4 (s16 `reorg`): the late deposit was mined after a reorg replaced
 the chain that held the recovery spend; Haveno reported `TRAPPED`; the trader and the arbitrator
 ran the steps above; the trader received the deposit minus the network fee, confirmed and unlocked. Repeated with
 the signing limits and login (`p4-s16-recovery-seller-reorg-fee0032`, PASS); policy checks in
-`tests/test_recover_trapped.py`, login checks in `p4-s17-toolauth-fee0032b`.
+`tests/test_recover_trapped.py`, login checks in `p4-s17-toolauth-fee0032b`. On the final tool of the review of
+f6b3f44: `p4-s16-recovery-seller-reorg-fee0033c` (PASS; the first run `-fee0033b` was refused by the new source
+check, which compared the whole 64-byte ctkey instead of its first 32 bytes; FAIL kept, fixed), mocked policy tests
+22/22, identity checks, login checks (`evidence/review-fixes/tool-*-fee0033.txt`).
 
 ## Limits
 
@@ -80,3 +110,10 @@ the signing limits and login (`p4-s16-recovery-seller-reorg-fee0032`, PASS); pol
 - If the other trader's late deposit is not the only thing in the escrow (for example a partly
   failed payout), check the balance printed by `export` before creating the payout.
 - Operator procedure; no user interface.
+- As a normal user the identity of the listener is shown by uid, not by process (see above); run the tool as root
+  or a dedicated account to get the process check. Not done: a challenge proving the server holds the per-run login
+  on the same connection, or a pinned TLS certificate (agent review F1).
+- The default wallet password fallback ("password", Haveno's default) is still accepted; `--password-file`
+  permissions are not checked.
+- Data written by the first 0033 build (`spendhex.*` keys) is not read by the final build, and older builds cannot
+  read 0033's records: no downgrade or upgrade from the first cut (none exists on this testnet; checked).

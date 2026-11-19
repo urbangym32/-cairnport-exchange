@@ -115,15 +115,80 @@ def private_workdir(path):
         raise SystemExit(f"refusing: work directory {path} must be owned by this user with mode 0700 (is {oct(st.st_mode & 0o777)})")
 
 
-def listener_uid(port):
-    """uid of the process listening on 127.0.0.1:port, from /proc/net/tcp; None if nothing listens there."""
-    want = "0100007F:%04X" % port
-    with open("/proc/net/tcp") as f:
-        for line in f.readlines()[1:]:
+# local addresses of a listening socket that accepts connections to 127.0.0.1 (IPv4 and dual-stack IPv6 forms)
+_V4_ACCEPTS_LOOPBACK = ("0100007F", "00000000")
+_V6_ACCEPTS_LOOPBACK = ("00000000000000000000000000000000", "0000000000000000FFFF00000100007F", "0000000000000000FFFF000000000000")
+
+
+def listeners(port):
+    """Every LISTEN socket that could accept a connection to 127.0.0.1:port: [(uid, inode)], from /proc/net/tcp{,6}."""
+    out = []
+    for path, local in (("/proc/net/tcp", _V4_ACCEPTS_LOOPBACK), ("/proc/net/tcp6", _V6_ACCEPTS_LOOPBACK)):
+        try:
+            lines = open(path).read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
             c = line.split()
-            if c[1] == want and c[3] == "0A":  # 0A = LISTEN
-                return int(c[7])
-    return None
+            addr, p = c[1].split(":")
+            if int(p, 16) == port and addr in local and c[3] == "0A":  # 0A = LISTEN
+                out.append((int(c[7]), int(c[9])))
+    return out
+
+
+def socket_inodes(pid):
+    """Socket inodes held by pid, or None if its fd table cannot be read (a non-dumpable wallet-rpc, run as a normal user)."""
+    try:
+        names = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return None
+    inodes = set()
+    for n in names:
+        try:
+            t = os.readlink(f"/proc/{pid}/fd/{n}")
+        except OSError:
+            continue
+        m = re.match(r"socket:\[(\d+)\]$", t)
+        if m:
+            inodes.add(int(m.group(1)))
+    return inodes
+
+
+def check_listener(port, proc, logfile):
+    """Review of f6b3f44: is the only listener on 127.0.0.1:port the wallet-rpc this tool started? Returns how that was shown;
+    raises SystemExit otherwise. Nothing is sent to the port before this passes.
+
+    1. our wallet-rpc process is still running;
+    2. its own log (in the 0700 work directory) says its RPC server started, which it only does after bind() and listen()
+       on 127.0.0.1:port succeeded (a failed bind makes wallet-rpc exit: epee abstract_tcp_server2.inl, require IPv4);
+    3. exactly one socket can accept connections to 127.0.0.1:port (IPv4 127.0.0.1 or 0.0.0.0, or IPv6 :: / v4-mapped),
+       and it belongs to this uid. wallet-rpc sets SO_REUSEADDR but not SO_REUSEPORT, so the kernel lets no second
+       socket listen on that address while ours does: the single listener is therefore our child's;
+    4. where the child's fd table is readable (run as root, or a dumpable build), the listener's inode must be one of
+       the child's own sockets. wallet-rpc marks itself non-dumpable (haveno-monero 0003), so as a normal user this
+       direct check is not possible and 1-3 decide.
+    A process of the SAME user is not excluded by any of this, and does not need to be: it can already read the wallet
+    copy and the password file in this user's work directory."""
+    if proc.poll() is not None:
+        raise SystemExit("refusing: the wallet-rpc started by this tool is not running; something else may answer on the port")
+    try:
+        started = "Starting wallet RPC server" in open(logfile, errors="replace").read()
+    except OSError:
+        started = False
+    if not started:
+        raise SystemExit("refusing: the wallet-rpc started by this tool has not reported that its RPC server is listening")
+    ls = listeners(port)
+    if len(ls) != 1:
+        raise SystemExit(f"refusing: {len(ls)} listening sockets can accept connections to 127.0.0.1:{port}, expected exactly 1")
+    uid, inode = ls[0]
+    if uid != os.geteuid():
+        raise SystemExit(f"refusing: the listener on 127.0.0.1:{port} belongs to uid {uid}, not this user")
+    own = socket_inodes(proc.pid)
+    if own is not None:
+        if inode not in own:
+            raise SystemExit(f"refusing: the listener on 127.0.0.1:{port} (inode {inode}) is not a socket of wallet-rpc pid {proc.pid}")
+        return "listener inode is a socket of the spawned wallet-rpc"
+    return "spawned wallet-rpc running and listening; the only listener, owned by this uid (fd table not readable: non-dumpable)"
 
 
 class Wallet:
@@ -148,21 +213,26 @@ class Wallet:
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(f"rpc-login={self.user}:{self.pw}\n")
+            self.logfile = os.path.join(a.workdir, f"wallet-rpc-{self.port}.log")
+            if os.path.exists(self.logfile):
+                os.unlink(self.logfile)  # a stale "started" line must not count
             args = [a.rpc_bin, "--rpc-bind-ip", "127.0.0.1", "--rpc-bind-port", str(self.port), "--config-file", conf,
-                    "--wallet-dir", a.workdir, "--daemon-address", a.daemon, "--log-file", os.path.join(a.workdir, "wallet-rpc.log"),
+                    "--wallet-dir", a.workdir, "--daemon-address", a.daemon, "--log-file", self.logfile,
                     "--non-interactive"]
             if a.testnet:
                 args.append("--testnet")
             self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.rpc = Rpc(self.port, self.user, self.pw)
+            # review of f6b3f44: wait for the child to report it is listening, without sending anything to the port
             for _ in range(120):
                 if self.proc.poll() is not None:
                     raise SystemExit("wallet-rpc exited during startup (port taken?)")
                 try:
-                    self.rpc("get_version", timeout=5)
-                    break
-                except Exception:
-                    time.sleep(1)
+                    if "Starting wallet RPC server" in open(self.logfile, errors="replace").read() and listeners(self.port):
+                        break
+                except OSError:
+                    pass
+                time.sleep(1)
             else:
                 raise SystemExit("wallet-rpc did not start")
         except BaseException:
@@ -173,21 +243,18 @@ class Wallet:
                 os.unlink(conf)  # wallet-rpc has read it; the login now lives only in this process and wallet-rpc
         try:
             self.check_server()
-            self.rpc("open_wallet", {"filename": self.name, "password": password(a)})
-            self.rpc("refresh", timeout=3600)
+            self.rpc("get_version", timeout=20)  # authenticated, only after the identity and 401 checks
+            self.check_server()  # again right before the wallet password is sent
+            self.call("open_wallet", {"filename": self.name, "password": password(a)})
+            self.call("refresh", timeout=3600)
         except BaseException:
             self.close()
             raise
 
     def check_server(self):
-        """Before the wallet password is sent (review of 8972622: urllib sends the body before any digest challenge): the
-        wallet-rpc started here is still running, the listener on the port belongs to this user, and it refuses requests
-        without the login."""
-        if self.proc.poll() is not None:
-            raise SystemExit("refusing: the wallet-rpc started by this tool is not running; something else answers on the port")
-        uid = listener_uid(self.port)
-        if uid != os.geteuid():
-            raise SystemExit(f"refusing: the listener on 127.0.0.1:{self.port} belongs to uid {uid}, not this user")
+        """Before anything is sent (review of 8972622 and f6b3f44): the only listener on the port is the wallet-rpc started
+        here (check_listener), then it refuses a request without the login (401), then it answers with the login."""
+        self.identity = check_listener(self.port, self.proc, self.logfile)
         req = urllib.request.Request(self.rpc.url, data=b'{"jsonrpc":"2.0","id":"0","method":"get_version"}',
                                      headers={"Content-Type": "application/json"})
         try:
@@ -198,14 +265,22 @@ class Wallet:
             raise SystemExit(f"refusing: unauthenticated request got HTTP {e.code}, expected 401")
         raise SystemExit("refusing: wallet-rpc answered without its login")
 
+    def call(self, method, params=None, timeout=900):
+        """Every request after startup: our wallet-rpc must still be running (if it died, another process could take the port)."""
+        if self.proc.poll() is not None:
+            raise SystemExit("refusing: the wallet-rpc started by this tool exited; not sending " + method)
+        return self.rpc(method, params, timeout)
+
     def close(self):
         if self.proc is None:
             return
-        try:
-            self.rpc("store")
-            self.rpc("close_wallet")
-        except Exception:
-            pass
+        # review of f6b3f44: talk to the port only if it was shown to be our wallet-rpc and that process still runs
+        if getattr(self, "identity", None) and self.proc.poll() is None:
+            try:
+                self.rpc("store")
+                self.rpc("close_wallet")
+            except Exception:
+                pass
         self.proc.terminate()
         try:
             self.proc.wait(timeout=30)
@@ -222,21 +297,21 @@ def password(a):
 def cmd_export(a):
     w = Wallet(a)
     try:
-        info = w.rpc("is_multisig")
+        info = w.call("is_multisig")
         if not info.get("multisig") or not info.get("ready"):
             raise SystemExit("not a ready multisig wallet")
         log(f"escrow: {info['threshold']}-of-{info['total']} multisig")
-        hexinfo = w.rpc("export_multisig_info")["info"]
+        hexinfo = w.call("export_multisig_info")["info"]
         open(a.out, "w").write(hexinfo)
-        bal = w.rpc("get_balance")
+        bal = w.call("get_balance")
         log(json.dumps({"exported": a.out, "balance": bal["balance"], "unlocked_balance": bal["unlocked_balance"]}))
     finally:
         w.close()
 
 
 def import_info(w, path):
-    n = w.rpc("import_multisig_info", {"info": [open(path).read().strip()]})["n_outputs"]
-    w.rpc("refresh", timeout=3600)
+    n = w.call("import_multisig_info", {"info": [open(path).read().strip()]})["n_outputs"]
+    w.call("refresh", timeout=3600)
     log(f"imported the other signer's multisig info ({n} outputs)")
 
 
@@ -244,10 +319,10 @@ def cmd_create(a):
     w = Wallet(a)
     try:
         import_info(w, a.import_)
-        bal = w.rpc("get_balance")
+        bal = w.call("get_balance")
         if int(bal["unlocked_balance"]) == 0:
             raise SystemExit(f"nothing unlocked in the escrow (balance {bal['balance']}); is the late deposit unlocked?")
-        r = w.rpc("sweep_all", {"address": a.to, "do_not_relay": True, "get_tx_hex": True})
+        r = w.call("sweep_all", {"address": a.to, "do_not_relay": True, "get_tx_hex": True})
         txset = r.get("multisig_txset")
         if not txset:
             raise SystemExit("no multisig tx set returned")
@@ -267,6 +342,68 @@ def daemon_tx(daemon, h):
     return txs[0] if txs else None
 
 
+def deposit_output_keys(daemon, h):
+    """One-time output keys of the late deposit transaction, from the daemon (review of f6b3f44: the signed inputs must be
+    the deposit's outputs)."""
+    req = urllib.request.Request(daemon.rstrip("/") + "/get_transactions", data=json.dumps({"txs_hashes": [h], "decode_as_json": True}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r:
+        txs = json.loads(r.read()).get("txs") or []
+    if not txs:
+        return set()
+    keys = set()
+    for o in json.loads(txs[0]["as_json"]).get("vout", []):
+        t = o.get("target", {})
+        k = t.get("tagged_key", {}).get("key") or t.get("key")
+        if k:
+            keys.add(k)
+    return keys
+
+
+def _varint(b, i):
+    n = shift = 0
+    while True:
+        x = b[i]
+        i += 1
+        n |= (x & 0x7F) << shift
+        shift += 7
+        if not x & 0x80:
+            return n, i
+
+
+def extra_ok(extra_hex):
+    """Only standard tx_extra fields: 0x01 tx pubkey, 0x02 nonce holding an 8-byte encrypted payment id (wallet2 adds a dummy
+    one), 0x04 additional pubkeys, 0x00 padding to the end (same rule as the Phase 3 escrow checks, tests/escrow.py). Each field
+    at most once: signing keeps only the first nonce (multisig_tx_builder_ringct set_tx_extra removes every nonce and adds the
+    first back), so a description with two nonces would show a field that is not in the signed transaction (s18 cd-extra)."""
+    try:
+        b = bytes.fromhex(extra_hex or "")
+        i = 0
+        seen = set()
+        while i < len(b):
+            tag = b[i]
+            i += 1
+            if tag in seen and tag != 0x00:
+                return False
+            seen.add(tag)
+            if tag == 0x00:
+                return all(x == 0 for x in b[i:])
+            if tag == 0x01:
+                i += 32
+            elif tag == 0x02:
+                if b[i] != 9 or b[i + 1] != 0x01:
+                    return False
+                i += 10
+            elif tag == 0x04:
+                n, i = _varint(b, i)
+                i += 32 * n
+            else:
+                return False
+        return i == len(b)
+    except (IndexError, ValueError):
+        return False
+
+
 def check_limits(a):
     if a.max_fee <= 0 or a.max_fee > MAX_FEE_CAP:
         raise SystemExit(f"refusing: --max-fee must be above 0 and at most {MAX_FEE_CAP}")
@@ -274,7 +411,7 @@ def check_limits(a):
         raise SystemExit("refusing: --min-amount must be above 0")
 
 
-def check_policy(desc, a, escrow_unlocked, deposit_in):
+def check_policy(desc, a, escrow_unlocked, deposit_in, deposit_keys=None):
     """Signing policy (review of 8972622). Returns (amount, fee) or raises SystemExit before anything is signed. Every field
     read must be present (no defaults: a description without them is refused)."""
     if len(desc) != 1:
@@ -302,6 +439,17 @@ def check_policy(desc, a, escrow_unlocked, deposit_in):
                          "(other funds in the escrow need per-output selection)")
     if amount + fee != escrow_unlocked:
         raise SystemExit(f"refusing to sign: amount {amount} + fee {fee} is not the escrow's unlocked balance {escrow_unlocked}")
+    # review of f6b3f44 (agent findings F8, I1): no payment id, only standard extra fields, inputs are the deposit's outputs
+    if t.get("payment_id", "").strip("0"):
+        raise SystemExit(f"refusing to sign: the transaction carries payment id {t['payment_id']}")
+    if "extra" not in t or not extra_ok(t["extra"]):
+        raise SystemExit("refusing to sign: tx_extra holds non-standard fields")
+    # describe_transfer's "pubkey" is the real ring member's ctkey (output key, then commitment): 64 bytes in hex; the first 32
+    # bytes are the one-time output key (wallet_rpc_server.cpp on_describe_transfer). The first live run compared all 64 bytes
+    # and refused a correct set (-fee0033b, kept as FAIL).
+    srcs = [(x.get("pubkey") or "")[:64] for x in t.get("sources", [])]
+    if not srcs or not deposit_keys or any(k not in deposit_keys for k in srcs):
+        raise SystemExit("refusing to sign: the inputs are not outputs of the late deposit")
     return amount, fee
 
 
@@ -323,9 +471,9 @@ def cmd_sign_submit(a):
     w = Wallet(a)
     try:
         import_info(w, a.import_)
-        bal = w.rpc("get_balance")
+        bal = w.call("get_balance")
         try:  # the late deposit must pay this escrow
-            tin = w.rpc("get_transfer_by_txid", {"txid": a.expect_deposit})
+            tin = w.call("get_transfer_by_txid", {"txid": a.expect_deposit})
             ts = tin.get("transfers") or [tin.get("transfer")]
             deposit_in = sum(int(x["amount"]) for x in ts if x and x.get("type") == "in")
         except Exception as e:
@@ -335,12 +483,12 @@ def cmd_sign_submit(a):
         if a.min_amount < deposit_in - a.max_fee:
             raise SystemExit(f"refusing: --min-amount {a.min_amount} is below the late deposit {deposit_in} minus --max-fee {a.max_fee}")
         txset = open(a.txset).read().strip()
-        desc = w.rpc("describe_transfer", {"multisig_txset": txset})["desc"]
-        amount, fee = check_policy(desc, a, int(bal["unlocked_balance"]), deposit_in)
+        desc = w.call("describe_transfer", {"multisig_txset": txset})["desc"]
+        amount, fee = check_policy(desc, a, int(bal["unlocked_balance"]), deposit_in, deposit_output_keys(a.daemon, a.expect_deposit))
         log(json.dumps({"checked": "one tx; every destination is the trader's address; fee within --max-fee; amount at least "
-                        "--min-amount; whole unlocked balance; no change; no unlock time", "amount": amount, "fee": fee}))
-        signed = w.rpc("sign_multisig", {"tx_data_hex": txset})
-        hashes = w.rpc("submit_multisig", {"tx_data_hex": signed["tx_data_hex"]})["tx_hash_list"]
+                        "--min-amount; whole unlocked balance; no change; no unlock time; no payment id; standard extra; inputs are the deposit's outputs", "amount": amount, "fee": fee}))
+        signed = w.call("sign_multisig", {"tx_data_hex": txset})
+        hashes = w.call("submit_multisig", {"tx_data_hex": signed["tx_data_hex"]})["tx_hash_list"]
         log(json.dumps({"submitted": hashes, "amount": amount, "fee": fee, "to": a.expect_to}))
     finally:
         w.close()

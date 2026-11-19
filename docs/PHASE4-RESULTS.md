@@ -275,6 +275,22 @@ Build `d8db85e` (0032), guard checks 41/41. Targeted tests only: case `s17-revie
 | 3. Crash before the spend hash is saved | Hash saved before relaying | JVM halted after the broadcast: record already held the hash; after restart the same spend reached `RELEASED` (PASS) |
 | 4. Tool wallet-rpc without login | Random digest login, private work dir, server checks before the password is sent | No login / wrong login 401, nothing on the command line, config deleted (PASS; first run FAIL kept, digest client fixed) |
 
+### Review of f6b3f44 (Haveno 0033)
+
+Build `82430d1` (0033), guard checks 41/41, hook checks 15/15. Targeted tests first (cases `s19-review-f6b3f44`,
+`s18-multisig-tamper`, tool identity and login checks, `s17`/`s16` reruns), then one full suite on this build (runs
+`*-final0033`, section below). Details, failed runs and remaining limitations: `docs/FEE-REVIEW.md` ("Review of
+f6b3f44"); agent reviews of the first cut and of the final version: `evidence/phase4/review-f6b3f44/`.
+
+| Asked for | Change | Result |
+| --- | --- | --- |
+| Accepted relay, lost response | Signed hex saved before relay; identical re-broadcast; replacement only after two invalid rejections | Lost response, restart with the spend forgotten by both daemons, spend visible only on another node: one spend, same hash, released (PASS; two first runs FAIL kept, harness) |
+| Test hooks on mainnet | Allow-list VEY_TESTNET plus a daemon that reported TESTNET; MAINNET sticky off; not compiled out | Ignored on every other network and daemon type, works only on the testnet (15/15) |
+| Signing vs `describe_transfer` | Source verified; tool checks payment id, extra, input origin | Tampered sets refused or signed as proposed; a second payment-id nonce is shown but not signed (finding; tool refuses it) |
+| RPC identity | One listener, our uid, child alive and listening; inode of the child when readable | 8/8 as a user, 3/3 as root, nothing sent to impostors |
+| Record durability, wallet updates | fsync + atomic move + directory fsync; stale memory reloaded; failed wallet updates retried | Save failure before broadcast: not broadcast, reloaded, one spend, wallet update retried, same after restart (PASS) |
+| Final-version review | Code Reviewer and AppSec, read-only | No blocker, no path that loses funds; continue testnet piloting only |
+
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
 Results in `evidence/review-fixes/results.jsonl`, runs r1-r4. Details per

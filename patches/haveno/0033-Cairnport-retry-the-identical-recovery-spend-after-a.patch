@@ -1,0 +1,798 @@
+From 82430d172d9a21a92ef2d3b629b19096c55798cf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 19 Nov 2026 20:08:21 +0000
+Subject: [PATCH] Cairnport: retry the identical recovery spend after a relay
+ error; test hooks only on VEY testnet; durable recovery state
+
+Review of f6b3f44:
+- the signed recovery spend (full hex) is saved with its record before broadcasting; an error or lost response
+  keeps it; when no daemon has it and the input is unspent the identical transaction is broadcast again; a new
+  spend is built only after the daemon rejects that transaction as invalid, and every spend ever signed for an
+  input is followed (any of them mined counts)
+- every -Dcairnport.test.* hook is read through CairnportTestHooks: ignored unless the network is VEY_TESTNET and
+  the connected daemon reported a non-mainnet network type (a mainnet report is sticky)
+- recovery state: directory fsync after the rename; a failed save drops memory and reloads from disk before the
+  next step; an unreadable state file keeps inputs reserved; failed wallet updates (re-freeze and save) are
+  remembered and retried first on the next step
+---
+ .../haveno/core/api/XmrConnectionService.java |   1 +
+ .../main/java/haveno/core/trade/Trade.java    |   4 +-
+ .../cairnport/CairnportDepositRecovery.java   | 343 +++++++++++++++---
+ .../trade/cairnport/CairnportTestHooks.java   |  89 +++++
+ .../trade/cairnport/CairnportTradeSafety.java |  16 +-
+ .../ArbitratorProcessDepositRequest.java      |   2 +-
+ .../protocol/tasks/SendDepositRequest.java    |   2 +-
+ .../core/xmr/wallet/CairnportFeePolicy.java   |   4 +-
+ 8 files changed, 404 insertions(+), 57 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportTestHooks.java
+
+diff --git a/core/src/main/java/haveno/core/api/XmrConnectionService.java b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+index d9d39b4..4b68ac1 100644
+--- a/core/src/main/java/haveno/core/api/XmrConnectionService.java
++++ b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+@@ -1502,6 +1502,7 @@ public final class XmrConnectionService {
+                     } else {
+                         lastInfo = applyInfo;
+                     }
++                    haveno.core.trade.cairnport.CairnportTestHooks.onDaemonInfo(lastInfo.getNetworkType()); // Cairnport: test hooks off unless a non-mainnet daemon
+ 
+                     // throw if no peer connections
+                     if (getNumOutgoingConnections(lastInfo) == 0) {
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 79cccce..7bc5f82 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -3215,8 +3215,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             if (monerod.getTx(getPayoutTxId()) != null) { cairnportPayoutMissingSince = null; return; } // in the chain or a pool
+             cairnportPayoutRebroadcastHeight = height;
+             if (cairnportPayoutMissingSince == null) cairnportPayoutMissingSince = height;
+-            long skip = Long.getLong("cairnport.test.payoutRebroadcastSkipBlocks", 0L); // test only: simulate a long eviction
+-            if (Boolean.getBoolean("cairnport.test.forgetPayoutInWallet") && !cairnportTestForgotPayout) {
++            long skip = haveno.core.trade.cairnport.CairnportTestHooks.getLong("cairnport.test.payoutRebroadcastSkipBlocks", 0L); // test only: simulate a long eviction
++            if (haveno.core.trade.cairnport.CairnportTestHooks.getBoolean("cairnport.test.forgetPayoutInWallet") && !cairnportTestForgotPayout) {
+                 // test only: make the trade wallet lose its record of the payout too (the daemons already have no copy),
+                 // so Haveno's own missing-payout path runs; the signed payout hex is kept in the trade
+                 cairnportTestForgotPayout = true;
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index 4befa52..c3a99f9 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -62,20 +62,63 @@ public final class CairnportDepositRecovery {
+     static final class Record {
+         State state = State.PENDING;
+         final Map<String, String> sweeps = new LinkedHashMap<>(); // deposit input key image -> spend tx hash
++        // review of f6b3f44: every spend ever signed for an input (oldest first). Any of them being mined is our spend;
++        // a replacement is only built after the daemon rejected the identical recorded spend as invalid.
++        final Map<String, List<String>> candidates = new LinkedHashMap<>();
++        // the signed spend (full hex) by hash, saved with the record before it is broadcast, so the identical transaction
++        // can be broadcast again after an error, a lost response or a restart (kept in the record: saved and reloaded with it)
++        final Map<String, String> hexes = new LinkedHashMap<>();
+         String note = "";
+         long updatedMs;
+ 
++        List<String> candidatesOf(String keyImage) {
++            List<String> l = new ArrayList<>(candidates.getOrDefault(keyImage, List.of()));
++            String cur = sweeps.get(keyImage);
++            if (cur != null && !l.contains(cur)) l.add(cur);
++            return l;
++        }
++
++        void addCandidate(String keyImage, String hash) {
++            List<String> l = candidates.computeIfAbsent(keyImage, k -> new ArrayList<>());
++            if (!l.contains(hash)) l.add(hash);
++        }
++
+         String encode() {
+             StringBuilder sb = new StringBuilder();
+             for (Map.Entry<String, String> e : sweeps.entrySet()) {
+                 if (sb.length() > 0) sb.append(',');
+                 sb.append(e.getKey()).append('=').append(e.getValue());
+             }
+-            return state + ";" + sb + ";" + updatedMs + ";" + note.replace(";", ",").replace("\n", " ");
++            StringBuilder cb = new StringBuilder();
++            for (Map.Entry<String, List<String>> e : candidates.entrySet()) {
++                if (cb.length() > 0) cb.append(',');
++                cb.append(e.getKey()).append('=').append(String.join("+", e.getValue()));
++            }
++            StringBuilder hb = new StringBuilder();
++            for (Map.Entry<String, String> e : hexes.entrySet()) {
++                if (hb.length() > 0) hb.append(',');
++                hb.append(e.getKey()).append('=').append(e.getValue());
++            }
++            // review of f6b3f44 (Code Reviewer F2): an explicit v2 format; records written by 0030-0032 decode as before
++            return "v2;" + state + ";" + sb + ";" + updatedMs + ";" + cb + ";" + hb + ";" + note.replace(";", ",").replace("\n", " ");
+         }
+ 
+         static Record decode(String v) {
+-            String[] f = v.split(";", 4);
++            if (v.startsWith("v2;")) {
++                String[] f = v.split(";", 7);
++                Record r = new Record();
++                r.state = State.valueOf(f[1]);
++                if (!f[2].isEmpty()) for (String p : f[2].split(",")) { String[] kv = p.split("="); r.sweeps.put(kv[0], kv[1]); }
++                r.updatedMs = Long.parseLong(f[3]);
++                if (!f[4].isEmpty()) for (String p : f[4].split(",")) {
++                    String[] kv = p.split("=");
++                    r.candidates.put(kv[0], new ArrayList<>(java.util.Arrays.asList(kv[1].split("\\+"))));
++                }
++                if (!f[5].isEmpty()) for (String p : f[5].split(",")) { String[] kv = p.split("="); r.hexes.put(kv[0], kv[1]); }
++                r.note = f[6];
++                return r;
++            }
++            String[] f = v.split(";", 4); // 0030-0032 format: state;sweeps;updated;note
+             Record r = new Record();
+             r.state = State.valueOf(f[0]);
+             if (f.length > 1 && !f[1].isEmpty()) for (String p : f[1].split(",")) { String[] kv = p.split("="); r.sweeps.put(kv[0], kv[1]); }
+@@ -90,25 +133,50 @@ public final class CairnportDepositRecovery {
+     private static final Map<String, String> TEST_SPENDS = new ConcurrentHashMap<>();  // tradeId -> test spends to a disposable wallet
+     private static final Map<String, Object> LOCKS = new ConcurrentHashMap<>();
+     private static final java.util.Set<String> STARTED_THIS_RUN = ConcurrentHashMap.newKeySet(); // test hook scope
++    // spend hash -> how many steps in a row the daemon rejected the identical spend as invalid (replacement needs 2)
++    private static final Map<String, Integer> INVALID_REJECTIONS = new ConcurrentHashMap<>();
++    static final int MAX_SPENDS_PER_INPUT = 3; // more replacements stop for operator review (AppSec N2)
++    // trades whose wallet update (re-freeze reserved outputs and save the wallet) failed; retried first on the next step
++    private static final java.util.Set<String> WALLET_UPDATE_PENDING = ConcurrentHashMap.newKeySet();
++    // set when the state file could not be written: memory may be ahead of disk, so the next step reloads from disk first
++    private static volatile boolean reloadNeeded;
+     private static volatile File file;
+ 
+     private CairnportDepositRecovery() {}
+ 
+     private static synchronized void ensureLoaded() {
+-        if (file != null) return;
+-        file = new File(haveno.common.config.Config.appDataDir(), "cairnport-deposit-recovery.properties");
+-        if (!file.exists()) return;
+-        Properties p = new Properties();
+-        try (FileInputStream in = new FileInputStream(file)) {
+-            p.load(in);
+-            for (String k : p.stringPropertyNames()) {
+-                if (k.startsWith("fee.")) APPROVED_FEES.put(k.substring(4), Long.parseLong(p.getProperty(k)));
+-                else if (k.startsWith("testspend.")) TEST_SPENDS.put(k.substring(10), p.getProperty(k));
+-                else RECORDS.put(k, Record.decode(p.getProperty(k)));
++        if (file != null && !reloadNeeded) return;
++        File f = new File(haveno.common.config.Config.appDataDir(), "cairnport-deposit-recovery.properties");
++        Map<String, Record> recs = new java.util.HashMap<>();
++        Map<String, Long> fees = new java.util.HashMap<>();
++        Map<String, String> tests = new java.util.HashMap<>();
++        java.util.Set<String> walletPending = new java.util.HashSet<>();
++        if (f.exists()) {
++            Properties p = new Properties();
++            try (FileInputStream in = new FileInputStream(f)) {
++                p.load(in);
++                for (String k : p.stringPropertyNames()) {
++                    if (k.startsWith("fee.")) fees.put(k.substring(4), Long.parseLong(p.getProperty(k)));
++                    else if (k.startsWith("testspend.")) tests.put(k.substring(10), p.getProperty(k));
++                    else if (k.startsWith("walletupdate.")) walletPending.add(k.substring(13));
++                    else recs.put(k, Record.decode(p.getProperty(k)));
++                }
++            } catch (Exception e) {
++                // review of f6b3f44: an unreadable state file must not look like "no recovery started"
++                throw new IllegalStateException("Cairnport recovery: could not read " + f + ": " + e.getMessage(), e);
+             }
+-        } catch (Exception e) {
+-            log.warn("Cairnport recovery: could not read {}: {}", file, e.getMessage());
+         }
++        // review of f6b3f44 (AppSec N1): swap in without a moment where a known trade has no record
++        RECORDS.putAll(recs);
++        RECORDS.keySet().retainAll(recs.keySet());
++        APPROVED_FEES.putAll(fees);
++        APPROVED_FEES.keySet().retainAll(fees.keySet());
++        TEST_SPENDS.putAll(tests);
++        TEST_SPENDS.keySet().retainAll(tests.keySet());
++        WALLET_UPDATE_PENDING.addAll(walletPending); // in-memory wallet retries are kept even if their save failed
++        if (reloadNeeded) log.warn("Cairnport recovery: state reloaded from {} after a failed save", f);
++        reloadNeeded = false;
++        file = f;
+     }
+ 
+     private static synchronized void persist() {
+@@ -116,22 +184,68 @@ public final class CairnportDepositRecovery {
+         for (Map.Entry<String, Record> e : RECORDS.entrySet()) p.setProperty(e.getKey(), e.getValue().encode());
+         for (Map.Entry<String, Long> e : APPROVED_FEES.entrySet()) p.setProperty("fee." + e.getKey(), Long.toString(e.getValue()));
+         for (Map.Entry<String, String> e : TEST_SPENDS.entrySet()) p.setProperty("testspend." + e.getKey(), e.getValue());
++        for (String id : WALLET_UPDATE_PENDING) p.setProperty("walletupdate." + id, "1");
++        // after a failed save memory may be ahead of disk; nothing is written until the next step has reloaded the file
++        if (reloadNeeded) throw new IllegalStateException("Cairnport recovery: state reload pending after a failed save; retried on the next step");
+         try {
++            testPersistFault(lastNote);
+             File tmp = new File(file.getPath() + ".tmp");
+             try (FileOutputStream out = new FileOutputStream(tmp)) { p.store(out, "Cairnport deposit recovery"); out.getFD().sync(); }
+             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++            // review of f6b3f44: the rename is durable only once the directory entry is on disk
++            try (java.nio.channels.FileChannel dir = java.nio.channels.FileChannel.open(file.getAbsoluteFile().getParentFile().toPath(), java.nio.file.StandardOpenOption.READ)) {
++                dir.force(true);
++            }
+         } catch (Exception e) {
++            reloadNeeded = true;
+             throw new IllegalStateException("Cairnport recovery: could not save state: " + e.getMessage(), e);
+         }
+     }
+ 
+-    private static void save(String tradeId, Record r, String note) {
++    private static volatile String lastNote = "";
++
++    private static synchronized void save(String tradeId, Record r, String note) {
+         r.updatedMs = System.currentTimeMillis();
+         if (note != null) r.note = note;
+         RECORDS.put(tradeId, r);
++        lastNote = r.note;
+         persist();
+     }
+ 
++    // test only (-Dcairnport.test.recoveryPersistFail=<text in the note>, -Dcairnport.test.recoveryPersistFailCount=N):
++    // the first N saves whose note contains the text fail as if the disk were full
++    private static int testPersistFaults;
++    private static void testPersistFault(String note) {
++        String match = CairnportTestHooks.get("cairnport.test.recoveryPersistFail");
++        if (match == null || note == null || !note.contains(match)) return;
++        if (testPersistFaults >= CairnportTestHooks.getInt("cairnport.test.recoveryPersistFailCount", 1)) return;
++        testPersistFaults++;
++        throw new IllegalStateException("Cairnport TEST: injected save failure " + testPersistFaults + " (No space left on device)");
++    }
++
++    /**
++     * Re-freeze the outputs still reserved and save the wallet. A failure is remembered (in memory and, when it can be
++     * saved, in the state file) and retried first on the next step, so a demotion or release is never left half-applied.
++     */
++    private static void walletUpdate(XmrWalletService walletService, String tradeId) {
++        try {
++            if (CairnportTestHooks.getInt("cairnport.test.recoveryWalletSaveFailures", 0) > TEST_WALLET_SAVE_FAILURES.getAndIncrement()) {
++                throw new IllegalStateException("Cairnport TEST: injected wallet save failure " + TEST_WALLET_SAVE_FAILURES.get());
++            }
++            synchronized (walletService.getWalletLock()) { walletService.fixReservedOutputs(); walletService.saveWallet(); }
++        } catch (RuntimeException e) {
++            if (WALLET_UPDATE_PENDING.add(tradeId)) {
++                try { persist(); } catch (Exception ignored) { /* kept in memory; retried anyway */ }
++            }
++            log.warn("Cairnport recovery for {}: wallet update failed, will retry on the next step: {}", tradeId, e.getMessage());
++            throw e;
++        }
++        if (WALLET_UPDATE_PENDING.remove(tradeId)) {
++            log.warn("Cairnport recovery for {}: wallet update retried and saved", tradeId);
++            try { persist(); } catch (Exception e) { log.warn("Cairnport recovery: {}", e.getMessage()); } // a stale flag only retries once more
++        }
++    }
++
+     /** Current state, or null if no recovery was started for this trade. */
+     public static State getState(String tradeId) {
+         ensureLoaded();
+@@ -144,7 +258,13 @@ public final class CairnportDepositRecovery {
+      * itself (TRAPPED). Until RELEASED the inputs that were not spent stay reserved, and an orphaned spend re-reserves them.
+      */
+     public static boolean excludesReservation(String tradeId) {
+-        State s = getState(tradeId);
++        State s;
++        try {
++            s = getState(tradeId);
++        } catch (RuntimeException e) { // state file unreadable: keep everything reserved
++            log.error("Cairnport recovery: {}; deposit inputs of {} stay reserved", e.getMessage(), tradeId);
++            return false;
++        }
+         return s == State.RELEASED || s == State.FINAL || s == State.TRAPPED;
+     }
+ 
+@@ -169,7 +289,12 @@ public final class CairnportDepositRecovery {
+             sb.append('"').append(r.state).append("\",\"recovery_note\":\"").append(r.note.replace("\\", "\\\\").replace("\"", "'")).append("\",\"recovery_spends\":{");
+             int i = 0;
+             for (Map.Entry<String, String> e : r.sweeps.entrySet()) sb.append(i++ > 0 ? "," : "").append('"').append(e.getKey()).append("\":\"").append(e.getValue()).append('"');
+-            sb.append("},\"recovery_updated_ms\":").append(r.updatedMs);
++            sb.append("},\"recovery_candidates\":{");
++            int j = 0;
++            for (Map.Entry<String, List<String>> e : r.candidates.entrySet()) sb.append(j++ > 0 ? "," : "").append('"').append(e.getKey()).append("\":\"").append(String.join(",", e.getValue())).append('"');
++            sb.append("},\"recovery_signed_saved\":").append(r.sweeps.values().stream().allMatch(r.hexes::containsKey));
++            sb.append(",\"recovery_wallet_update_pending\":").append(WALLET_UPDATE_PENDING.contains(tradeId));
++            sb.append(",\"recovery_updated_ms\":").append(r.updatedMs);
+         }
+         Long a = APPROVED_FEES.get(tradeId);
+         sb.append(",\"approved_recovery_fee\":").append(a == null ? "null" : Long.toString(a));
+@@ -190,7 +315,7 @@ public final class CairnportDepositRecovery {
+     }
+ 
+     private static long finalDepth(long need) {
+-        return Math.max(need, Long.getLong("cairnport.recoveryFinalDepth", 100L));
++        return Math.max(need, Math.max(100L, Long.getLong("cairnport.recoveryFinalDepth", 100L))); // can only be raised
+     }
+ 
+     /** Automatic fee limit for the recovery spend of an input of {@code amount}. */
+@@ -201,8 +326,8 @@ public final class CairnportDepositRecovery {
+     }
+ 
+     private static void testHold(String step, String tradeId) {
+-        long sec = Long.getLong("cairnport.test.recoveryHoldSec", 0L);
+-        if (sec > 0 && java.util.Arrays.asList(System.getProperty("cairnport.test.recoveryHoldStep", "").split(",")).contains(step)) {
++        long sec = CairnportTestHooks.getLong("cairnport.test.recoveryHoldSec", 0L);
++        if (sec > 0 && java.util.Arrays.asList(CairnportTestHooks.get("cairnport.test.recoveryHoldStep", "").split(",")).contains(step)) {
+             log.warn("Cairnport TEST: recovery holding {} s before {} for {}", sec, step, tradeId);
+             try { Thread.sleep(sec * 1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+         }
+@@ -217,12 +342,21 @@ public final class CairnportDepositRecovery {
+         String depositHash = trade.getSelf().getDepositTxHash();
+         List<String> keyImages = trade.getSelf().getReserveTxKeyImages() == null ? null : new ArrayList<>(trade.getSelf().getReserveTxKeyImages());
+         if (depositHash == null || keyImages == null || keyImages.isEmpty()) return;
+-        ensureLoaded();
++        try {
++            ensureLoaded();
++        } catch (RuntimeException e) {
++            log.error("Cairnport recovery for {}: {}; not stepping, inputs stay reserved", trade.getShortId(), e.getMessage());
++            return;
++        }
+         Record existing = RECORDS.get(trade.getId());
+-        if (existing != null && (existing.state == State.FINAL || existing.state == State.TRAPPED)) return;
++        if (existing != null && (existing.state == State.FINAL || existing.state == State.TRAPPED) && !WALLET_UPDATE_PENDING.contains(trade.getId())) return;
+         Object lock = LOCKS.computeIfAbsent(trade.getId(), k -> new Object());
+         synchronized (lock) {
+             try {
++                if (WALLET_UPDATE_PENDING.contains(trade.getId())) {
++                    log.warn("Cairnport recovery for {}: retrying the wallet update that failed earlier", trade.getShortId());
++                    walletUpdate(trade.getXmrWalletService(), trade.getId());
++                }
+                 doStep(trade, depositHash, keyImages);
+             } catch (Throwable t) {
+                 log.warn("Cairnport recovery for {}: step failed, will retry on the next block or poll: {}", trade.getShortId(), t.getMessage());
+@@ -255,9 +389,11 @@ public final class CairnportDepositRecovery {
+                         + " after the escrow was paid out (state before: " + before + "); its funds are in the escrow wallet and are NOT released");
+                 log.error("Cairnport recovery for {}: own deposit {} was mined after the escrow was paid out (height {}, state before {}). Funds are in the escrow "
+                         + "wallet, not released; recover them with the arbitrator (docs/TRAPPED-RECOVERY.md).", trade.getShortId(), depositHash, deposit.getHeight(), before);
+-                synchronized (walletService.getWalletLock()) { walletService.fixReservedOutputs(); }
++                r.hexes.clear();
++                save(id, r, null);
++                walletUpdate(walletService, id);
+             } else {
+-                if (r.state == State.RELEASED) { r.state = State.SWEEP_SENT; reReserve(walletService); }
++                if (r.state == State.RELEASED) { r.state = State.SWEEP_SENT; reReserve(walletService, id); }
+                 save(id, r, "deposit " + depositHash + " is in a pool (rebroadcast?); not released, waiting");
+                 log.warn("Cairnport recovery for {}: own deposit {} is in a pool; not released, waiting", trade.getShortId(), depositHash);
+             }
+@@ -272,7 +408,20 @@ public final class CairnportDepositRecovery {
+         if (r.state == State.SWEEP_SENT || r.state == State.SWEEP_CONFIRMED || r.state == State.RELEASED) {
+             long minDepth = Long.MAX_VALUE;
+             for (Map.Entry<String, String> e : new ArrayList<>(r.sweeps.entrySet())) {
+-                MoneroTx sweep = monerod.getTx(e.getValue());
++                // review of f6b3f44: any spend ever signed for this input counts; prefer a mined one
++                MoneroTx sweep = null;
++                for (String h : r.candidatesOf(e.getKey())) {
++                    MoneroTx t = monerod.getTx(h);
++                    if (t == null) continue;
++                    if (Boolean.TRUE.equals(t.isConfirmed()) && t.getHeight() != null) { sweep = t; break; }
++                    if (sweep == null) sweep = t;
++                }
++                if (sweep != null && !sweep.getHash().equals(e.getValue())) {
++                    log.warn("Cairnport recovery for {}: earlier spend {} of input {} is the one the daemon has (recorded {})", trade.getShortId(), sweep.getHash(), e.getKey(), e.getValue());
++                    r.sweeps.put(e.getKey(), sweep.getHash());
++                    save(id, r, "earlier spend " + sweep.getHash() + " of input " + e.getKey() + " is the one the daemon has; following it");
++                    e.setValue(sweep.getHash());
++                }
+                 boolean confirmed = sweep != null && Boolean.TRUE.equals(sweep.isConfirmed()) && sweep.getHeight() != null;
+                 if (!confirmed) {
+                     int i = keyImages.indexOf(e.getKey());
+@@ -283,14 +432,25 @@ public final class CairnportDepositRecovery {
+                                 sweep == null ? "unknown to the daemon" : "back in the pool", r.state);
+                     }
+                     if (sweep == null && inputUnspent) {
+-                        r.sweeps.remove(e.getKey());
+-                        r.state = State.PENDING;
+-                        save(id, r, "spend " + e.getValue() + " is gone and input " + e.getKey() + " is unspent (reorg or eviction); spending again");
++                        // review of f6b3f44: the daemon knows none of our spends and the input is unspent (never reached the
++                        // daemon, response lost before it was relayed, evicted, or orphaned). Broadcast the IDENTICAL signed
++                        // spend again; a replacement is only built if the daemon rejects that transaction as invalid.
++                        String hash = null, hex = null; // the newest spend of this input whose signed hex is saved
++                        List<String> cs = r.candidatesOf(e.getKey());
++                        for (int c = cs.size() - 1; c >= 0 && hex == null; c--) { hex = r.hexes.get(cs.get(c)); hash = cs.get(c); }
++                        if (hex == null) { // a record from before f6b3f44 without the signed spend
++                            r.addCandidate(e.getKey(), e.getValue()); // still followed if it appears later (Code Reviewer F3)
++                            r.sweeps.remove(e.getKey());
++                            r.state = State.PENDING;
++                            save(id, r, "spend " + e.getValue() + " is gone, input " + e.getKey() + " is unspent and the signed spend was not saved; spending again");
++                        } else {
++                            resubmit(trade, monerod, r, e.getKey(), hash, hex, need);
++                        }
+                     } else {
+                         r.state = State.SWEEP_SENT;
+                         save(id, r, "spend " + e.getValue() + " not confirmed (" + (sweep == null ? "not seen" : "in the pool") + "); waiting for " + need + " confirmations");
+                     }
+-                    reReserve(walletService);
++                    reReserve(walletService, id);
+                     return;
+                 }
+                 minDepth = Math.min(minDepth, height - sweep.getHeight());
+@@ -305,6 +465,7 @@ public final class CairnportDepositRecovery {
+                 r.state = State.SWEEP_SENT;
+                 save(id, r, "spend depth fell to " + minDepth + " (reorg) before release; waiting for " + need + " confirmations again");
+                 log.warn("Cairnport recovery for {}: spend depth fell to {} before release (reorg); not released", trade.getShortId(), minDepth);
++                walletUpdate(walletService, id);
+                 return;
+             }
+             if (r.state == State.RELEASED) {
+@@ -312,13 +473,14 @@ public final class CairnportDepositRecovery {
+                 if (minDepth < need) { // shallower than before: a reorg replaced blocks
+                     r.state = State.SWEEP_SENT;
+                     save(id, r, "spend depth fell to " + minDepth + " (reorg); waiting for " + need + " confirmations again");
+-                    reReserve(walletService);
++                    reReserve(walletService, id);
+                     log.error("Cairnport recovery for {}: spend depth fell to {} after release (reorg); inputs reserved again", trade.getShortId(), minDepth);
+                     return;
+                 }
+                 maybeTestSpend(trade, walletService, r, keyImages);
+                 if (minDepth >= fin) {
+                     r.state = State.FINAL;
++                    r.hexes.clear(); // no longer needed
+                     save(id, r, "spend buried " + minDepth + " blocks (final depth " + fin + "); no longer watched");
+                     log.info("Cairnport recovery for {}: FINAL (spend buried {} blocks)", trade.getShortId(), minDepth);
+                 }
+@@ -327,6 +489,19 @@ public final class CairnportDepositRecovery {
+         }
+ 
+         if (r.state == State.PENDING || r.state == State.FEE_APPROVAL_NEEDED || r.state == State.UNECONOMIC) {
++            // review of f6b3f44: an earlier spend of ours that the daemon now has (late, after a lost response) is followed,
++            // not replaced
++            for (String ki : keyImages) {
++                for (String h : r.candidatesOf(ki)) {
++                    if (monerod.getTx(h) != null) {
++                        r.sweeps.put(ki, h);
++                        r.state = State.SWEEP_SENT;
++                        save(id, r, "earlier spend " + h + " of input " + ki + " is known to the daemon; following it, no new spend");
++                        log.warn("Cairnport recovery for {}: earlier spend {} appeared; following it", trade.getShortId(), h);
++                        return;
++                    }
++                }
++            }
+             for (int i = 0; i < keyImages.size(); i++) {
+                 if (statuses.get(i) != MoneroKeyImageSpentStatus.NOT_SPENT) {
+                     save(id, r, "input " + keyImages.get(i) + " spent by a transaction that is not a recorded spend; not released");
+@@ -387,17 +562,45 @@ public final class CairnportDepositRecovery {
+                     // review of 8972622: record the spend before it is broadcast. A crash after the broadcast then finds its own
+                     // spend on restart instead of an unknown transaction. If it was never broadcast, the watch finds it gone with
+                     // the input unspent and spends again.
++                    // review of f6b3f44: the signed transaction itself is saved too, so an error, a lost response or a restart
++                    // retries this identical transaction instead of building a replacement.
+                     String planned = dry.getHash();
+-                    if (planned == null || planned.isEmpty()) throw new IllegalStateException("spend has no hash before relay");
++                    String hex = dry.getFullHex();
++                    if (planned == null || planned.isEmpty() || hex == null || hex.isEmpty()) throw new IllegalStateException("spend has no hash or hex before relay");
++                    String snapshot = r.encode();
+                     r.sweeps.put(best, planned);
++                    r.addCandidate(best, planned);
++                    r.hexes.put(planned, hex);
+                     r.state = State.SWEEP_SENT;
+-                    save(id, r, "spend " + planned + " of input " + best + " recorded; broadcasting");
+-                    String hash = wallet.relayTx(dry);
++                    try {
++                        save(id, r, "spend " + planned + " of input " + best + " recorded; broadcasting");
++                    } catch (RuntimeException se) {
++                        // not saved: not broadcast. This trade's record goes back to what it was (Code Reviewer F1); nothing
++                        // is written until the next step has reloaded the file.
++                        RECORDS.put(id, Record.decode(snapshot));
++                        log.error("Cairnport recovery for {}: planned spend {} NOT broadcast because the state could not be saved: {}", trade.getShortId(), planned, se.getMessage());
++                        throw se;
++                    }
++                    String hash;
++                    try {
++                        hash = wallet.relayTx(dry);
++                        if (CairnportTestHooks.getInt("cairnport.test.relayLoseResponse", 0) > TEST_LOST_RESPONSES.getAndIncrement()) {
++                            log.warn("Cairnport TEST: daemon accepted recovery spend {} for {}; dropping the response", hash, id);
++                            throw new IllegalStateException("Cairnport TEST: injected lost response (Request timed out)");
++                        }
++                    } catch (RuntimeException re) {
++                        save(id, r, "broadcast of spend " + planned + " returned an error (" + re.getMessage() + "); the daemon may have accepted it. "
++                                + "Not replaced: the identical signed spend is broadcast again until the daemon has it");
++                        log.warn("Cairnport recovery for {}: broadcast of spend {} returned an error ({}); keeping it, no replacement", trade.getShortId(), planned, re.getMessage());
++                        return;
++                    }
+                     if (!planned.equals(hash)) {
+                         log.error("Cairnport recovery for {}: relayed hash {} differs from the recorded {}; recording the relayed one", trade.getShortId(), hash, planned);
+                         r.sweeps.put(best, hash);
++                        r.addCandidate(best, hash);
++                        r.hexes.put(hash, hex); // AppSec N3
+                     }
+-                    if (Boolean.getBoolean("cairnport.test.haltAfterRelay")) {
++                    if (CairnportTestHooks.getBoolean("cairnport.test.haltAfterRelay")) {
+                         log.warn("Cairnport TEST: halting the JVM right after relaying recovery spend {} for {}", hash, id);
+                         Runtime.getRuntime().halt(137);
+                     }
+@@ -406,8 +609,7 @@ public final class CairnportDepositRecovery {
+                     log.info("Cairnport recovery for {}: deposit input {} spent back to this wallet by {} (fee {}, limit {}); other inputs stay reserved until it is buried",
+                             trade.getShortId(), best, hash, fee, limit);
+                 } finally {
+-                    walletService.fixReservedOutputs(); // re-freeze everything still reserved
+-                    walletService.saveWallet();
++                    walletUpdate(walletService, id); // re-freeze everything still reserved; retried on the next step if it fails
+                 }
+             }
+             return;
+@@ -415,7 +617,7 @@ public final class CairnportDepositRecovery {
+ 
+         if (r.state == State.SWEEP_CONFIRMED) {
+             testHold("rescan", id);
+-            if (Integer.getInteger("cairnport.test.recoveryRescanFailures", 0) > TEST_RESCAN_FAILURES.getAndIncrement()) {
++            if (CairnportTestHooks.getInt("cairnport.test.recoveryRescanFailures", 0) > TEST_RESCAN_FAILURES.getAndIncrement()) {
+                 throw new IllegalStateException("Cairnport TEST: injected daemon failure during rescan");
+             }
+             synchronized (walletService.getWalletLock()) {
+@@ -430,15 +632,14 @@ public final class CairnportDepositRecovery {
+                     save(id, r, "spend depth is " + (depthNow < 0 ? "unconfirmed" : Long.toString(depthNow)) + " at release time (reorg); not released; waiting for "
+                             + need + " confirmations again");
+                     log.warn("Cairnport recovery for {}: spend depth {} below {} at release time; not released", trade.getShortId(), depthNow, need);
+-                    walletService.fixReservedOutputs();
++                    walletUpdate(walletService, id);
+                     return;
+                 }
+                 r.state = State.RELEASED;
+                 save(id, r, "released: input(s) " + r.sweeps.keySet() + " spent by " + r.sweeps.values() + ", buried " + need
+                         + "+ blocks; other inputs released; watched until buried " + finalDepth(need) + " blocks");
+-                walletService.fixReservedOutputs(); // thaws the inputs that were not spent
+-                walletService.saveWallet();
+             }
++            walletUpdate(walletService, id); // thaws the inputs that were not spent; retried on the next step if it fails
+             walletService.updateBalanceListeners();
+             log.info("Cairnport recovery for {} {}: RELEASED; deposit {} cannot be mined unless a reorg removes {}", trade.getClass().getSimpleName(),
+                     trade.getShortId(), depositHash, r.sweeps);
+@@ -457,12 +658,63 @@ public final class CairnportDepositRecovery {
+         return r.sweeps.isEmpty() ? -1 : min;
+     }
+ 
+-    private static void reReserve(XmrWalletService walletService) {
++    private static void reReserve(XmrWalletService walletService, String tradeId) {
+         try {
+-            synchronized (walletService.getWalletLock()) { walletService.fixReservedOutputs(); walletService.saveWallet(); }
++            walletUpdate(walletService, tradeId);
+             walletService.updateBalanceListeners();
+         } catch (Exception e) {
+-            log.warn("Cairnport recovery: could not re-reserve inputs yet: {}", e.getMessage());
++            log.warn("Cairnport recovery: could not re-reserve inputs yet (retried on the next step): {}", e.getMessage());
++        }
++    }
++
++    /**
++     * Broadcast the recorded signed spend again, unchanged (review of f6b3f44). A transport error or timeout keeps it and is
++     * retried on the next step; only a rejection that makes this exact transaction invalid (bad ring or input, overspend,
++     * too big, failed sanity check) moves to PENDING, where a new spend is built and recorded beside this one.
++     */
++    private static void resubmit(Trade trade, MoneroDaemon monerod, Record r, String keyImage, String hash, String hex, long need) {
++        String id = trade.getId();
++        monero.daemon.model.MoneroSubmitTxResult res;
++        try {
++            if (CairnportTestHooks.getInt("cairnport.test.recoveryResubmitFailures", 0) > TEST_RESUBMIT_FAILURES.getAndIncrement()) {
++                throw new IllegalStateException("Cairnport TEST: injected re-broadcast failure (Request timed out)");
++            }
++            res = monerod.submitTxHex(hex);
++        } catch (RuntimeException ex) {
++            r.state = State.SWEEP_SENT;
++            save(id, r, "spend " + hash + " not seen by the daemon; re-broadcast of the identical spend failed (" + ex.getMessage() + "); retrying, no replacement");
++            log.warn("Cairnport recovery for {}: re-broadcast of identical spend {} failed ({}); retrying on the next step", trade.getShortId(), hash, ex.getMessage());
++            return;
++        }
++        if (Boolean.TRUE.equals(res.isGood())) {
++            r.state = State.SWEEP_SENT;
++            save(id, r, "spend " + hash + " was not seen by the daemon; the identical signed spend was broadcast again; waiting for " + need + " confirmations");
++            log.warn("Cairnport recovery for {}: identical spend {} broadcast again", trade.getShortId(), hash);
++            return;
++        }
++        boolean invalid = Boolean.TRUE.equals(res.hasInvalidInput()) || Boolean.TRUE.equals(res.hasInvalidOutput()) || Boolean.TRUE.equals(res.isOverspend())
++                || Boolean.TRUE.equals(res.isTooBig()) || Boolean.TRUE.equals(res.isMixinTooLow()) || Boolean.TRUE.equals(res.getSanityCheckFailed());
++        int rejections = invalid ? INVALID_REJECTIONS.merge(hash, 1, Integer::sum) : 0;
++        if (invalid && rejections < 2) { // AppSec N2: one answer of one daemon does not make a replacement
++            r.state = State.SWEEP_SENT;
++            save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + ") once; retrying it on the next step before any replacement");
++            log.warn("Cairnport recovery for {}: identical spend {} rejected as invalid ({}); retrying once more", trade.getShortId(), hash, res.getReason());
++        } else if (invalid && r.candidatesOf(keyImage).size() >= MAX_SPENDS_PER_INPUT) {
++            r.state = State.SWEEP_SENT;
++            save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + "); " + MAX_SPENDS_PER_INPUT
++                    + " spends already signed for input " + keyImage + "; no further replacement, operator review needed. Inputs stay reserved");
++            log.error("Cairnport recovery for {}: {} spends of input {} rejected; stopping for operator review", trade.getShortId(), MAX_SPENDS_PER_INPUT, keyImage);
++        } else if (invalid) {
++            INVALID_REJECTIONS.remove(hash);
++            r.addCandidate(keyImage, hash);
++            r.sweeps.remove(keyImage); // kept in candidates: if it is ever mined after all, it is followed
++            r.state = State.PENDING;
++            save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + "); a new spend is built, the old one stays recorded");
++            log.error("Cairnport recovery for {}: identical spend {} rejected as invalid ({}); building a new spend", trade.getShortId(), hash, res.getReason());
++        } else {
++            r.state = State.SWEEP_SENT;
++            save(id, r, "spend " + hash + " re-broadcast not accepted (" + res.getReason() + "); retrying the identical spend, no replacement");
++            log.warn("Cairnport recovery for {}: identical spend {} not accepted ({}); retrying", trade.getShortId(), hash, res.getReason());
+         }
+     }
+ 
+@@ -498,7 +750,7 @@ public final class CairnportDepositRecovery {
+      * outputs and the released deposit inputs) to a disposable wallet, one transaction per output, to prove they spend.
+      */
+     private static void maybeTestSpend(Trade trade, XmrWalletService walletService, Record r, List<String> keyImages) {
+-        String to = System.getProperty("cairnport.test.recoverySpendTo");
++        String to = CairnportTestHooks.get("cairnport.test.recoverySpendTo");
+         // only trades whose recovery started in this process (fee0030 run: the hook also emptied earlier test trades)
+         if (to == null || to.isEmpty() || TEST_SPENDS.containsKey(trade.getId()) || !STARTED_THIS_RUN.contains(trade.getId())) return;
+         synchronized (walletService.getWalletLock()) {
+@@ -527,4 +779,7 @@ public final class CairnportDepositRecovery {
+     }
+ 
+     private static final java.util.concurrent.atomic.AtomicInteger TEST_RESCAN_FAILURES = new java.util.concurrent.atomic.AtomicInteger();
++    private static final java.util.concurrent.atomic.AtomicInteger TEST_LOST_RESPONSES = new java.util.concurrent.atomic.AtomicInteger();
++    private static final java.util.concurrent.atomic.AtomicInteger TEST_RESUBMIT_FAILURES = new java.util.concurrent.atomic.AtomicInteger();
++    private static final java.util.concurrent.atomic.AtomicInteger TEST_WALLET_SAVE_FAILURES = new java.util.concurrent.atomic.AtomicInteger();
+ }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTestHooks.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTestHooks.java
+new file mode 100644
+index 0000000..c3f7381
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTestHooks.java
+@@ -0,0 +1,89 @@
++package haveno.core.trade.cairnport;
++
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++import haveno.common.config.BaseCurrencyNetwork;
++import haveno.common.config.Config;
++import lombok.extern.slf4j.Slf4j;
++import monero.daemon.model.MoneroNetworkType;
++
++/**
++ * Cairnport (review of f6b3f44): the only way production code reads a test hook ({@code -Dcairnport.test.*}).
++ *
++ * A hook takes effect only when BOTH hold, and neither can be changed by a {@code cairnport.test.*} flag:
++ *   1. Haveno runs on a network in {@link #ALLOWED_NETWORKS} (the isolated VEY testnet only; any mainnet, and any
++ *      network added later, is excluded because this is an allow-list), and
++ *   2. the connected daemon has reported its network type and it is TESTNET (not MAINNET or STAGENET) ({@link #onDaemonInfo}). Until a
++ *      daemon has answered, hooks are off.
++ * Otherwise every hook reads as unset (the default the production code uses) and the first attempt is logged.
++ * The guard check {@code tests/phase4/check_test_hooks.sh} fails the build if any other class reads a
++ * {@code cairnport.test.} property.
++ */
++@Slf4j
++public final class CairnportTestHooks {
++
++    public static final String PREFIX = "cairnport.test.";
++    static final Set<BaseCurrencyNetwork> ALLOWED_NETWORKS = Set.of(BaseCurrencyNetwork.VEY_TESTNET);
++
++    private static volatile MoneroNetworkType daemonNetwork;
++    private static final Set<String> REFUSED_LOGGED = ConcurrentHashMap.newKeySet();
++
++    private CairnportTestHooks() {}
++
++    /** Called with every daemon info the connection service applies. A MAINNET report turns hooks off for good. */
++    public static void onDaemonInfo(MoneroNetworkType type) {
++        if (type == null) return;
++        if (daemonNetwork == MoneroNetworkType.MAINNET) return; // sticky: once a mainnet daemon was seen, never back on
++        daemonNetwork = type;
++    }
++
++    /** True only on an allowed network with a connected non-mainnet daemon. */
++    public static boolean enabled() {
++        return enabled(Config.baseCurrencyNetwork(), daemonNetwork);
++    }
++
++    static boolean enabled(BaseCurrencyNetwork network, MoneroNetworkType daemon) {
++        return network != null && ALLOWED_NETWORKS.contains(network) && daemon == MoneroNetworkType.TESTNET; // AppSec N4: TESTNET only
++    }
++
++    /** The hook's value, or null when it is unset or hooks are not allowed here. */
++    public static String get(String name) {
++        if (!name.startsWith(PREFIX)) throw new IllegalArgumentException("not a test hook: " + name);
++        String v = System.getProperty(name);
++        if (v == null || v.isEmpty()) return null;
++        if (!enabled()) {
++            if (REFUSED_LOGGED.add(name)) {
++                log.error("Cairnport: test hook -D{} is set but IGNORED (network {}, daemon {}); test hooks run only on {} with a non-mainnet daemon",
++                        name, Config.baseCurrencyNetwork(), daemonNetwork, ALLOWED_NETWORKS);
++            }
++            return null;
++        }
++        return v;
++    }
++
++    public static String get(String name, String def) {
++        String v = get(name);
++        return v == null ? def : v;
++    }
++
++    public static boolean getBoolean(String name) {
++        return "true".equalsIgnoreCase(get(name));
++    }
++
++    public static long getLong(String name, long def) {
++        String v = get(name);
++        return v == null ? def : Long.parseLong(v.trim());
++    }
++
++    public static int getInt(String name, int def) {
++        String v = get(name);
++        return v == null ? def : Integer.parseInt(v.trim());
++    }
++
++    /** Test support only: resets the daemon state (unit tests). */
++    static void resetForTest() {
++        daemonNetwork = null;
++        REFUSED_LOGGED.clear();
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 1f89ed1..6f8ca3b 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -421,12 +421,13 @@ public final class CairnportTradeSafety {
+     // -Dcairnport.test.haltAt=<stage>[:<n>] halts the JVM (no shutdown hooks, like kill -9) at the n-th time
+     // (default 1st) the save reaches <stage>: anchor-tmp-partial, anchor-tmp-written, anchor-replaced,
+     // mirror-tmp-partial, mirror-tmp-written, mirror-replaced.
+-    private static final String HALT_AT = System.getProperty("cairnport.test.haltAt", "");
++    private static String haltAt() { return CairnportTestHooks.get("cairnport.test.haltAt", ""); }
+     private static int haltCount;
+ 
+     private static synchronized boolean testHaltHere(String stage) {
+-        if (HALT_AT.isEmpty()) return false;
+-        String[] parts = HALT_AT.split(":");
++        String haltAt = haltAt();
++        if (haltAt.isEmpty()) return false;
++        String[] parts = haltAt.split(":");
+         if (!parts[0].equals(stage)) return false;
+         int n = parts.length > 1 ? Integer.parseInt(parts[1]) : 1;
+         return ++haltCount == n;
+@@ -700,12 +701,13 @@ public final class CairnportTradeSafety {
+     // ---- test-only fault injection for the payout submit (unset in normal runs) ----
+     // -Dcairnport.test.submitFault=<timeout|temporary|permanent>:<n> makes the first n payout submits throw before
+     // reaching the daemon, with an error of that class, so the retry and classification paths can be exercised.
+-    private static final String SUBMIT_FAULT = System.getProperty("cairnport.test.submitFault", "");
++    private static String submitFault() { return CairnportTestHooks.get("cairnport.test.submitFault", ""); }
+     private static int submitFaults;
+ 
+     public static synchronized void testSubmitFault() {
+-        if (SUBMIT_FAULT.isEmpty()) return;
+-        String[] parts = SUBMIT_FAULT.split(":");
++        String fault = submitFault();
++        if (fault.isEmpty()) return;
++        String[] parts = fault.split(":");
+         int n = parts.length > 1 ? Integer.parseInt(parts[1]) : 1;
+         if (submitFaults >= n) return;
+         submitFaults++;
+@@ -713,7 +715,7 @@ public final class CairnportTradeSafety {
+             case "timeout": throw new RuntimeException("Cairnport test fault " + submitFaults + "/" + n + ": Request timed out (submit outcome unknown)");
+             case "temporary": throw new RuntimeException("Cairnport test fault " + submitFaults + "/" + n + ": tx was not relayed, fee too low");
+             case "permanent": throw new RuntimeException("Cairnport test fault " + submitFaults + "/" + n + ": invalid input");
+-            default: throw new IllegalArgumentException("unknown cairnport.test.submitFault " + SUBMIT_FAULT);
++            default: throw new IllegalArgumentException("unknown cairnport.test.submitFault " + fault);
+         }
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+index 1157b2c..6a1ccf8 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+@@ -194,7 +194,7 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+                 // persisted for each depositor, never taken from memory (review of 76f4c40: an in-memory record lost in an
+                 // arbitrator restart skipped the check). If either is missing or differs, nothing is relayed (flushed below).
+                 // (test only, -Dcairnport.test.dropDepositFeeRecord=maker|taker: treat that depositor's saved fee as missing)
+-                String dropRecord = System.getProperty("cairnport.test.dropDepositFeeRecord");
++                String dropRecord = haveno.core.trade.cairnport.CairnportTestHooks.get("cairnport.test.dropDepositFeeRecord");
+                 BigInteger makerRecorded = "maker".equals(dropRecord) ? BigInteger.ZERO : processModel.getMaker().getDepositTxFee();
+                 BigInteger takerRecorded = "taker".equals(dropRecord) ? BigInteger.ZERO : processModel.getTaker().getDepositTxFee();
+                 long[] makerDeposit = CairnportFeePolicy.depositFromPool(monerod, trade.getId(), "maker", txHashes.get(0), makerRecorded);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+index 748fee3..a75616f 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+@@ -92,7 +92,7 @@ public class SendDepositRequest extends TradeTask {
+ 
+                 // Cairnport test only (-Dcairnport.test.delayDepositRequestSec=N on the taker): hold the taker's request so the
+                 // arbitrator can be restarted between the two deposit requests. Never set outside tests.
+-                long cairnportDelaySec = Long.getLong("cairnport.test.delayDepositRequestSec", 0L);
++                long cairnportDelaySec = haveno.core.trade.cairnport.CairnportTestHooks.getLong("cairnport.test.delayDepositRequestSec", 0L);
+                 if (cairnportDelaySec > 0 && trade instanceof haveno.core.trade.TakerTrade) {
+                     log.warn("Cairnport TEST: holding the taker DepositRequest for {} s for {}", cairnportDelaySec, trade.getId());
+                     HavenoUtils.waitFor(cairnportDelaySec * 1000);
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+index f0fe4a0..a6d9ff7 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+@@ -232,8 +232,8 @@ public class CairnportFeePolicy {
+ 
+     /** Test fault (never set outside tests): which single deposit the arbitrator relays, "maker" or "taker", or null. */
+     public static String testRelayOnly() {
+-        String v = System.getProperty("cairnport.test.relayOnlyDeposit");
+-        if (v == null && Boolean.getBoolean("cairnport.test.relayOnlyMakerDeposit")) v = "maker";
++        String v = haveno.core.trade.cairnport.CairnportTestHooks.get("cairnport.test.relayOnlyDeposit");
++        if (v == null && haveno.core.trade.cairnport.CairnportTestHooks.getBoolean("cairnport.test.relayOnlyMakerDeposit")) v = "maker";
+         return "maker".equals(v) || "taker".equals(v) ? v : null;
+     }
+ 
+-- 
+2.43.0
+

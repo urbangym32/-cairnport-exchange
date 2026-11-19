@@ -1,10 +1,65 @@
-# Phase 4 fee review (Haveno 0022-0032, monero-java 0002)
+# Phase 4 fee review (Haveno 0022-0033, monero-java 0002)
 
 Isolated VEY testnet only. All numbers below are measured on the testnet
 (`evidence/phase4/results.jsonl`, case `s15-fee-review`, run ids ending
 `-fee0024`, `-fee0025`, `-fee0026`, `-fee0027`, and for the review fixes `-fee0029`,
 `-fee0028b`, `-fee0028c`, and for the second review `-fee0029r`, `-fee0029s`, `-fee0029t`; for the third review case
 `s16-review-9507ffa`, run ids `p4-s16-*-fee0030*`). Failed runs are kept and listed at the end. 1 VEY = 10^12 atomic units.
+
+## Review of f6b3f44: findings and status (Haveno 0033 = `82430d1`, `tools/recover_trapped.py`)
+
+Targeted regressions first, then one full suite on the final build (results in `docs/PHASE4-RESULTS.md`, runs
+`*-final0033`). Final jars: daemon `a1b44f87…`, seednode `c15aa335…` (`build/haveno/HAVENO-BUILDS.txt`). Guard checks
+41/41 and hook checks 15/15 on the final jar. Case `s19-review-f6b3f44` (`tests/phase4/s19_review_f6b3f44.py`), case
+`s18-multisig-tamper`, `tests/phase4/tool_identity_check.py`, `tests/phase4/check_test_hooks.sh`. The agency-agents Code
+Reviewer and AppSec Engineer reviewed the first cut and then, read-only, the final tool and 0033 including every change
+made after their first review: `evidence/phase4/review-f6b3f44/`.
+
+**Fixed (tested)**
+
+| # | Asked for | Change | Regression test (run id) | Result |
+| --- | --- | --- | --- | --- |
+| 1 | Relay accepted by the daemon but an error returned: keep the signed spend, retry that identical transaction, no automatic replacement on a timeout | 0033: the signed hex is saved with the record (fsync, atomic rename, directory fsync) before relaying; a relay error keeps `SWEEP_SENT` and notes it; a spend no daemon has, with the input still unspent, is re-broadcast from the saved hex; a transport error or timeout retries the same hex. Only a reply flagged invalid twice builds a replacement (old hashes stay followed; at most 3 spends per input, then stop for the operator) | `p4-s19-lost-fee0033b` (accepted, response lost: same spend released). `p4-s19-restart-fee0033c` (and Haveno killed, spend flushed from both pools: after restart the identical spend, same hash, was broadcast again and released). `p4-s19-delayed-fee0033c` (spend only on another node while Haveno's node fails every re-broadcast: identical spend retried, no replacement; after the partition healed it was mined there and released). One spend ever signed in each | PASS |
+| 2 | Test hooks out of production builds, or a network restriction flags cannot override; test mainnet cannot activate them | 0033 `CairnportTestHooks`: the only reader of `cairnport.test.*`. A hook works only on the VEY_TESTNET allow-list **and** after the connected daemon reported TESTNET; a MAINNET report turns hooks off for good. No flag changes either condition. Not compiled out | `check_test_hooks.sh` on the final jar: every hook ignored on XMR_MAINNET, STAGENET, LOCAL, with a MAINNET or STAGENET daemon, MAINNET then testnet, or no daemon; works on VEY_TESTNET + TESTNET; "IGNORED" logged; source scan finds no other reader: 15/15 | PASS |
+| 3 | Verify in the pinned VEY wallet source that multisig signing checks the transaction against what `describe_transfer` shows; tampering tests | Source (vendor/veylorah-core, not patched): loading a set reproduces output keys and amounts, requires unlock 0 and a consistent fee; `sign_multisig_tx` rebuilds the transaction from the construction data (`tx_builder_ringct_t::init`, reconstruction) which `describe_transfer` reads. Tool: no payment id, standard extra fields each at most once, inputs must be the late deposit's outputs | `s18` (`p4_s18_tamper_b`, `_d`, `_f`): tampered transaction (vout, fee, unlock, extra) refused at load or signed as the untampered transaction; tampered construction data (destination, amount, unlock, change) refused; the signed tampered set paid exactly the described 1 VEY on chain. **Finding:** a second payment-id nonce added to the construction data is shown by `describe_transfer` but dropped by signing (`set_tx_extra` keeps the first nonce). Funds unaffected; the tool now refuses duplicate extra fields (unit test) and `_f` passes | PASS, with the finding |
+| 4 | Local RPC identity: listener owned by the spawned process; explain and test how an unrelated listener is excluded before the password is sent | Tool: nothing is sent until the child is alive, has logged that it listens (after its bind), and the kernel shows exactly one 127.0.0.1-reachable listener of our uid; when the child's fd table is readable (root) the listener's inode must be the child's socket. Rechecked before `open_wallet` and before `close`. Explanation in `docs/TRAPPED-RECOVERY.md` | `tool_identity_check.py` on the final tool: normal user 8/8 (impostor before start, SO_REUSEPORT, 0.0.0.0, child died and impostor took the port, two listeners, not started, control; IPv6 skipped, no IPv6 in the container), root 3/3 (wrong pid, other uid, control); 0 bytes reached any impostor. Login checks pass | PASS (process proven as root; as a normal user, uid) |
+| 5 | Recovery-record durability; retry wallet updates after a failed save | Record saved with fsync, atomic move and directory fsync; a failed save marks memory stale, refuses further writes and reloads; a spend whose record could not be saved is not broadcast. A failed wallet update (reserved outputs + save) is remembered and retried every step until saved | `p4-s19-durable-fee0033b`: save before broadcast failed once and the first two wallet saves failed: that spend never reached a daemon, state reloaded, the next step recorded and broadcast one spend, wallet update retried and saved, RELEASED, same state after a restart | PASS |
+| 6 | Reviewers check the final tool, including later changes | Second read-only pass on the final tool and 0033 | Both: no blocker, no path that loses funds, fit for continued isolated-testnet piloting, not mainnet | done |
+
+Earlier regressions on the final build: `p4-s17-halt-fee0033b` PASS; `p4-s17-depth-fail-fee0033c` (see PHASE4-RESULTS);
+TRAPPED recovery with the final tool `p4-s16-recovery-seller-reorg-fee0033c` PASS.
+
+**Failed rows kept (this round)**
+
+- `p4-s19-lost` on the first 0033 build (chain55, no rows): the test trade's deposit was refused as a double spend
+  because a harness flush had left a wallet's spent flags wrong; repaired with `fix_spent_flags.py`; harness only.
+- `p4_s18_tamper_b`/`_c` cd-extra FAIL: the tamper helper saved with `save_multisig_tx`, which rewrites the
+  construction data's extra, so the tamper never took effect. `_d` with a raw save: FAIL that is the finding above.
+- `p4-s19-restart-fee0033b` FAIL: the spend was mined before Haveno was killed (the test mined while waiting); the
+  test now holds the recovery and stops mining. `p4-s19-delayed-fee0033b` FAIL: recovery steps run once per block and
+  only node B mined, so Haveno never looked while the spend was hidden; the test now mines 2 blocks on node A too.
+- `p4-s16-recovery-seller-reorg-fee0033b` FAIL: the new source check compared the whole 64-byte ctkey from
+  `describe_transfer` to the deposit's 32-byte output keys and refused a correct set. Fixed (first 32 bytes).
+- `p4-s17-depth-fail-fee0033b` FAIL: not released at depth 6 of 40 and back to `SWEEP_SENT`, as required, but the
+  shallow depth was caught by the release-time check instead of the retry's check, and the test required the second
+  wording. Criterion widened to accept either 0032 check.
+
+**Remaining limitations (not fixed)**
+
+- Test hooks are gated, not compiled out; the daemon's network type is self-reported; the source scan matches only
+  literal hook names. Other `cairnport.*` settings (confirmation counts, fee caps, deposit-fee approval) are not
+  network-gated and can weaken safety if set (AppSec N5). Mainnet stays on hold.
+- Identity as a normal user is proven by uid, not by process; a same-uid process is not excluded (no login challenge
+  on the same connection, no pinned TLS). The tool still accepts Haveno's default wallet password.
+- Untested live: replacement after two invalid rejections, the 3-spends-per-input stop, resubmit from `RELEASED` or
+  `SWEEP_CONFIRMED`; a permanent non-invalid rejection (fee too low) retries forever with only a log line.
+- When the relayed hash differs from the planned one, the planned hex is filed under the relayed hash (no fund risk;
+  both spend the same key image). The invalid-rejection counter is in memory only.
+- The recovery state file uses the default umask; a failed save can leave a `.tmp` file holding signed hex (no keys).
+- No downgrade from 0033, and 0033's first cut wrote keys the final build cannot read (no such file on this testnet).
+- s18 does not tamper with sources, subaddress indices or tx keys; the policy does not bound dummy outputs or ring size.
+- Everything listed under "Remaining limitations" below still applies (settlement under congestion, TRAPPED needs
+  the arbitrator and an operator, reorgs deeper than 100 blocks after `FINAL`, `UNECONOMIC` untested).
 
 ## Review of 8972622: findings and status (Haveno 0032 = `d8db85e`, `tools/recover_trapped.py`)
 

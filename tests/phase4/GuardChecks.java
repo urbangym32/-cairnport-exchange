@@ -23,6 +23,8 @@ public class GuardChecks {
         String mode = a[0];
         Path dir = Path.of(a[1]);
         new Config("--appDataDir=" + dir.resolve("node"), "--baseCurrencyNetwork=VEY_TESTNET");
+        // review of f6b3f44: test hooks (haltAt, submitFault) need a non-mainnet daemon; this harness has none, so it reports one
+        haveno.core.trade.cairnport.CairnportTestHooks.onDaemonInfo(monero.daemon.model.MoneroNetworkType.TESTNET);
         switch (mode) {
             case "init": {
                 CairnportTradeSafety s = CairnportTradeSafety.get("t1", false);

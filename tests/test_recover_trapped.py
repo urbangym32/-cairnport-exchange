@@ -21,10 +21,13 @@ TO = "TRADERADDR"
 DEP = "ab" * 32
 BAL = 973_500_000_000
 FEE = 1_677_500_000
+KEY = "cd" * 32
+EXTRA = "01" + "ab" * 32 + "020901" + "00" * 8
 
 
 def good_desc():
-    return [{"recipients": [{"address": TO, "amount": BAL - FEE}], "fee": FEE, "unlock_time": 0, "change_amount": 0}]
+    return [{"recipients": [{"address": TO, "amount": BAL - FEE}], "fee": FEE, "unlock_time": 0, "change_amount": 0,
+             "payment_id": "", "extra": EXTRA, "sources": [{"amount": BAL, "pubkey": KEY + "cd" * 32, "global_index": 1}]}]
 
 
 class FakeWallet:
@@ -36,7 +39,7 @@ class FakeWallet:
     def __init__(self, a):
         FakeWallet.calls = []
 
-    def rpc(self, method, params=None, timeout=900):
+    def call(self, method, params=None, timeout=900):
         FakeWallet.calls.append(method)
         if method == "import_multisig_info":
             return {"n_outputs": 2}
@@ -68,6 +71,7 @@ class SignPolicy(unittest.TestCase):
         rt.Wallet = FakeWallet
         rt.daemon_tx = lambda daemon, h: {"in_pool": False, "block_height": 35781}
         rt.daemon_height = lambda daemon: 35781 + 20
+        rt.deposit_output_keys = lambda daemon, h: {KEY, "ef" * 32}
         rt.log = lambda msg: None
         FakeWallet.desc, FakeWallet.balance, FakeWallet.deposit_in = good_desc(), BAL, BAL
         self.argv = sys.argv[:]
@@ -157,6 +161,28 @@ class SignPolicy(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             rt.cmd_sign_submit(self.args())
         self.assertIn("not on chain", str(cm.exception))
+
+    # review of f6b3f44 (agent findings F8, I1)
+    def test_payment_id(self):
+        FakeWallet.desc[0]["payment_id"] = "1122334455667788"
+        self.refused(self.args(), "payment id")
+
+    def test_nonstandard_extra(self):
+        FakeWallet.desc[0]["extra"] = EXTRA + "de0400000000"
+        self.refused(self.args(), "non-standard")
+
+    def test_second_payment_id_nonce(self):
+        # s18 cd-extra: signing keeps only the first nonce, so a second one would be shown but not signed
+        FakeWallet.desc[0]["extra"] = EXTRA + "020901" + "11" * 8
+        self.refused(self.args(), "non-standard")
+
+    def test_input_not_from_deposit(self):
+        FakeWallet.desc[0]["sources"].append({"amount": 1, "pubkey": "99" * 32, "global_index": 2})
+        self.refused(self.args(), "not outputs of the late deposit")
+
+    def test_no_sources(self):
+        FakeWallet.desc[0]["sources"] = []
+        self.refused(self.args(), "not outputs of the late deposit")
 
     def test_limits_are_required_arguments(self):
         sys.argv = ["recover_trapped.py", "sign-submit", "--wallet", "w", "--workdir", self.tmp, "--import", self.info,
