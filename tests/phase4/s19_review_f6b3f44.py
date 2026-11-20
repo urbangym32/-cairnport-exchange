@@ -62,7 +62,9 @@ def lost_response(tag, amount, opts):
     st = status(L, tid)
     spend = list(st["recovery_spends"].values())[0]
     hv.log(CASE, f"{tag}: after the lost response the spend stays recorded (SWEEP_SENT, signed hex saved), the error is noted, no replacement",
-           st["recovery_state"] == "SWEEP_SENT" and st["recovery_signed_saved"] is True and "returned an error" in st["recovery_note"]
+           st["recovery_state"] == "SWEEP_SENT" and st["recovery_signed_saved"] is True
+           # the note can already be overwritten by the next step ("not confirmed (in the pool)"; -final0033 FAIL kept): check the log
+           and ("returned an error" in st["recovery_note"] or bool(log_lines(LOSER, "returned an error", tid)))
            and cands(st) == {k: [spend] for k in st["recovery_spends"]},
            {"state": st["recovery_state"], "spend": spend, "signed_saved": st["recovery_signed_saved"], "note": st["recovery_note"][:200],
             "where": where(spend)})

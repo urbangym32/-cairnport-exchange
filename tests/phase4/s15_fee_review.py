@@ -19,6 +19,7 @@ Parts (argv[1]):
 Secrets are never printed.
 """
 import decimal
+import os
 import sys
 import time
 
@@ -32,6 +33,18 @@ CASE = "s15-fee-review"
 VEY = hv.ATOMIC
 RAISED = "-Dcairnport.maxDepositFee=1000000000000 -Dcairnport.maxDepositFeePct=20"  # 1 VEY, 20% (user raised limits)
 
+
+
+def confirm_payment_sent(alice, tid, tries=20):
+    """ConfirmPaymentSent, retried while Haveno says the seller's payment account details have not arrived yet (a race in
+    the test, seen in -final0033 approval c and payoutevict; the trades completed when retried later)."""
+    for i in range(tries):
+        try:
+            return alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid), timeout=900)
+        except hv.grpc.RpcError as e:
+            if "payment account details have been received" not in (e.details() or "") or i == tries - 1:
+                raise
+            time.sleep(15)
 
 def v(atomic):
     return round(int(atomic) / VEY, 12)
@@ -122,7 +135,7 @@ def expect_refused(tag, alice, bob, offer, approve, needle):
 
 
 def complete(tag, alice, bob, tid, mine_each=1, unlock=True):
-    alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid), timeout=900)
+    confirm_payment_sent(alice, tid)
     flow.until(bob, tid, "is_payment_sent", f"{tag}: seller sees payment sent", timeout=1800, mine_each=0)
     bob.call("trades", "ConfirmPaymentReceived", pb.ConfirmPaymentReceivedRequest(trade_id=tid), timeout=1500)
     t = flow.until(alice, tid, "is_payout_published", f"{tag}: payout published", timeout=2400, mine_each=0)
@@ -136,7 +149,7 @@ def complete(tag, alice, bob, tid, mine_each=1, unlock=True):
 def part_quote():
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
-    amount = 6.91
+    amount = float(os.environ.get("S15_QUOTE_AMOUNT", "6.91"))  # distinct per run: a refused take of the same amount is remembered as "offer taken"
     q = flow.quote(alice, amount)
     hv.log(CASE, "quote: deposit fee quote without load", q["tier"] in (1, 2) and int(q["estimated_fee"]) < int(q["configured_limit"]), q)
     offer = flow.post_offer(bob, amount)
@@ -190,7 +203,7 @@ def part_load():
         complete("load cooperative", alice, bob, tid, unlock=False)
         # arbitrated payout while load continues
         tid = trades["arbitrated"][0]
-        alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid), timeout=900)
+        confirm_payment_sent(alice, tid)
         flow.until(bob, tid, "is_payment_sent", "load arbitrated: seller sees payment sent", timeout=1800, mine_each=0)
         bob.call("disputes", "OpenDispute", pb.OpenDisputeRequest(trade_id=tid))
         hv.wait(lambda: any(d.trade_id == tid for d in arb.call("disputes", "GetDisputes", pb.GetDisputesRequest()).disputes),
@@ -202,7 +215,7 @@ def part_load():
         flow.payout_check(CASE + " load arbitrated", t)
         # restart the seller before it confirms payment, under load
         tid = trades["restart"][0]
-        alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid), timeout=900)
+        confirm_payment_sent(alice, tid)
         flow.until(bob, tid, "is_payment_sent", "load restart: seller sees payment sent", timeout=1800, mine_each=0)
         hv.node_cmd("kill", "bob")
         time.sleep(10)
@@ -266,7 +279,7 @@ def part_oneside(committed="seller"):
     loser_name = "buyer (alice)" if committed == "seller" else "seller (bob)"
     try:
         loser_before = balances(loser_node)
-        o = flow.post_offer(bob, 6.21 if committed == "seller" else 6.23)  # distinct amounts (Haveno refuses same-amount trades); fee0029 used 6.61/6.63
+        o = flow.post_offer(bob, float(os.environ.get("S15_ONESIDE_AMOUNT", 6.21 if committed == "seller" else 6.23)))  # distinct amounts (Haveno refuses same-amount trades); fee0029 used 6.61/6.63
         tid = flow.take_offer(alice, o.id).trade_id
         hv.log(CASE, f"{tag}: trade taken; arbitrator relays only the {keep} ({committed}) deposit", True, {"trade": tid})
         kept_attr = "maker_deposit_tx_id" if keep == "maker" else "taker_deposit_tx_id"
@@ -302,25 +315,29 @@ def part_oneside(committed="seller"):
         hv.log(CASE, f"{tag}: the {committed} gets its whole escrow back minus the payout fee; the other party receives nothing from escrow",
                got == escrow - fee and other == 0, {"refund": got, "other": other, "escrow": escrow, "payout_fee": fee})
         flow.until(winner_node, tid, "is_payout_unlocked", f"{tag}: refund unlocked", timeout=2400)
-        # finding 1: the party whose deposit never committed gets its funds back by itself: no CompleteTrade, no restart
+        # finding 1: the party whose deposit never committed gets its funds back by itself: no CompleteTrade, no restart.
+        # Since 0030 this is a recovery spend of the largest uncommitted deposit input to the loser's own wallet (it pays a
+        # network fee within the recovery-fee limit), released once buried. The 0028 expectations (balance exactly as
+        # before, "released ... deposit input(s)" log line) were replaced here after -final0033 (FAIL rows kept).
+        loser_key = "alice" if committed == "seller" else "bob"
         t0 = time.time()
-        after = None
-        while time.time() - t0 < 900:
-            after = balances(loser_node)
-            if after["balance"] == loser_before["balance"] and after["reserved"] == loser_before["reserved"]:
+        rs = None
+        while time.time() - t0 < 1800:
+            rs = recovery_state(loser_key, tid)
+            if rs and rs["state"] in ("RELEASED", "FINAL"):
                 break
             hv.mine(1)
             time.sleep(15)
+        after = balances(loser_node)
+        cost = loser_before["balance"] - after["balance"]
         lt = loser_node.trade(tid)
-        hv.log(CASE, f"{tag}: {loser_name}'s uncommitted deposit inputs released automatically (balance and reservations as before the trade; no close, no restart)",
-               after["balance"] == loser_before["balance"] and after["reserved"] == loser_before["reserved"],
-               {"before": loser_before, "after": after, "seconds_after_refund_unlocked": int(time.time() - t0),
-                "trade_state": lt.state, "payout_state": lt.payout_state, "trade_closed_by_user": False})
-        log_hit = hv.hexec(f"grep -c 'released .* deposit input(s) of .* {tid.split('-')[0]}' /home/vey/haveno/{'alice' if committed == 'seller' else 'bob'}/haveno.log || true").strip()
-        hv.log(CASE, f"{tag}: release logged by Haveno (0028)", log_hit not in ("", "0"), {"log_lines": log_hit})
+        hv.log(CASE, f"{tag}: {loser_name}'s uncommitted deposit inputs recovered automatically (0030 recovery spend RELEASED; balance as before minus one network fee within the 0.05 VEY limit; reservations as before; no close, no restart)",
+               bool(rs) and rs["state"] in ("RELEASED", "FINAL") and 0 <= cost <= 5 * 10 ** 10 and after["reserved"] == loser_before["reserved"],
+               {"recovery": {k: rs[k] for k in ("state", "sweeps")} if rs else None, "before": loser_before, "after": after, "recovery_fee": cost,
+                "seconds_after_refund_unlocked": int(time.time() - t0), "trade_state": lt.state, "payout_state": lt.payout_state})
         spend = loser_node.balances()
-        hv.log(CASE, f"{tag}: released funds are spendable (available balance covers the released deposit)",
-               int(spend.available_balance) >= loser_before["available"] - 10 ** 9, {"available_before": loser_before["available"], "available_after": int(spend.available_balance)})
+        hv.log(CASE, f"{tag}: recovered funds are spendable (available balance covers the deposit minus the recovery fee)",
+               int(spend.available_balance) >= loser_before["available"] - 5 * 10 ** 10, {"available_before": loser_before["available"], "available_after": int(spend.available_balance)})
     finally:
         restart_nodes(FLAG_NODES)
 
@@ -335,6 +352,9 @@ def recovery_state(node, tid):
         if k.replace("\\", "") != tid:
             continue
         v = v.replace("\\=", "=").replace("\\:", ":").replace("\\,", ",")
+        if v.startswith("v2;"):  # 0033: v2;state;sweeps;updatedMs;candidates;hexes;note
+            g = v.split(";", 6)
+            v = ";".join([g[1], g[2], g[3], g[6] if len(g) > 6 else ""])
         f = v.split(";", 3)
         sweeps = dict(p.split("=", 1) for p in f[1].split(",") if p) if len(f) > 1 and f[1] else {}
         return {"state": f[0], "sweeps": sweeps, "note": f[3] if len(f) > 3 else ""}
@@ -550,10 +570,10 @@ def part_payoutevict(variant="quick"):
     n = restart_nodes(FLAG_NODES, "-Dcairnport.test.payoutRebroadcastSkipBlocks=6") if long_ else flow.nodes()
     alice, bob = n["alice"], n["bob"]
     try:
-        o = flow.post_offer(bob, 5.99 if long_ else 5.97)
+        o = flow.post_offer(bob, float(os.environ.get("S15_AMOUNT_BASE", 0)) + (5.99 if long_ else 5.97))
         tid = flow.take_offer(alice, o.id).trade_id
         flow.until(alice, tid, "is_deposits_unlocked", f"{tag}: deposits unlocked", timeout=1800)
-        alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid), timeout=900)
+        confirm_payment_sent(alice, tid)
         flow.until(bob, tid, "is_payment_sent", f"{tag}: seller sees payment sent", timeout=1800, mine_each=0)
         bob.call("trades", "ConfirmPaymentReceived", pb.ConfirmPaymentReceivedRequest(trade_id=tid), timeout=1500)
         t = flow.until(alice, tid, "is_payout_published", f"{tag}: payout published", timeout=2400, mine_each=0)
@@ -713,7 +733,7 @@ def part_approval():
     alice, bob = n["alice"], n["bob"]
 
     # (a) an approved take refused by a fee limit, then an unapproved retry: the retry must not reuse the approval
-    o = flow.post_offer(bob, 6.31)
+    o = flow.post_offer(bob, float(os.environ.get("S15_AMOUNT_BASE", 0)) + 6.31)
     tid, err = take_raw(alice, o.id, 1)
     hv.log(CASE, "approval a: approved take refused by the fee limit (approval 1 atomic unit)", tid is None and "exceeds the limit" in (err or ""), (err or "")[:300])
     hv.log(CASE, "approval a: the refused take's approval was revoked", o.id not in approvals_file("alice"), approvals_file("alice")[:300])
@@ -721,7 +741,7 @@ def part_approval():
     hv.log(CASE, "approval a: unapproved retry refused (needs a new approval)", tid is None and "needs the user's approval" in (err or ""), (err or "")[:300])
 
     # (b) an approved take that fails for another reason (maker offline), then an unapproved retry
-    o2 = flow.post_offer(bob, 6.33)
+    o2 = flow.post_offer(bob, float(os.environ.get("S15_AMOUNT_BASE", 0)) + 6.33)
     hv.wait(lambda: any(x.id == o2.id for x in alice.call("offers", "GetOffers", pb.GetOffersRequest(direction="SELL", currency_code="BTC")).offers),
             "offer visible", timeout=300, every=5)
     ok_approval = flow.default_approval(alice, 6.33)
@@ -740,7 +760,7 @@ def part_approval():
     hv.log(CASE, "approval b: the unapproved request revoked the stored approval", o2.id not in approvals_file("alice"), approvals_file("alice")[:300])
 
     # (c) as (b), with a taker restart between the approved attempt and the unapproved retry; then an approved take works
-    o3 = flow.post_offer(bob, 6.35)
+    o3 = flow.post_offer(bob, float(os.environ.get("S15_AMOUNT_BASE", 0)) + 6.35)
     hv.wait(lambda: any(x.id == o3.id for x in alice.call("offers", "GetOffers", pb.GetOffersRequest(direction="SELL", currency_code="BTC")).offers),
             "offer visible", timeout=300, every=5)
     ok_approval = flow.default_approval(alice, 6.35)

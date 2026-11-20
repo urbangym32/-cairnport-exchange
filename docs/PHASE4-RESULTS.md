@@ -291,6 +291,38 @@ f6b3f44"); agent reviews of the first cut and of the final version: `evidence/ph
 | Record durability, wallet updates | fsync + atomic move + directory fsync; stale memory reloaded; failed wallet updates retried | Save failure before broadcast: not broadcast, reloaded, one spend, wallet update retried, same after restart (PASS) |
 | Final-version review | Code Reviewer and AppSec, read-only | No blocker, no path that loses funds; continue testnet piloting only |
 
+#### Full suite on the final 0033 build (runs `*-final0033`)
+
+Daemon jar `a1b44f87…`, seednode `c15aa335…`, wallet tool at `1bc23a4`. Isolated testnet only.
+
+| Group | Result |
+| --- | --- |
+| setup, s1-s7, s9, s10 a/b, s11, s12, s13, s14 | PASS |
+| s15 load, arbitrator restart, dropped record, approval, payout eviction, quote, one-sided refund (seller 6/6, buyer 6/6) | PASS (some on a second run, see below) |
+| s16 reorg, reorg during confirm, fee limit, payout guard, mixed load | PASS |
+| s17 halt, slow depth, depth failure | PASS |
+| s18 multisig tampering | 11/11 PASS |
+| s19 lost response, delayed visibility, durable record | PASS |
+| Wallet-layer checks (`review_fixes`) | 44/44 PASS |
+| **s8b** payout fee over the cap, then restart | **FAIL, new finding** (below) |
+| s10c 480 VEY trade | FAIL: refused by the 0.05 VEY fee cap; the maker's wallet was fragmented (deposit 49 kB). Fails closed |
+| s15 small 0.1 VEY | expected FAIL (already documented: below the 1 VEY minimum) |
+| s19 restart (final run) | FAIL: harness, the check read the note after the next step overwrote it. Passed in the targeted run |
+| s16 spend | FAIL twice: timing, checked before the spends were 10 deep. Criterion fixed |
+| Reruns of s19 restart and s16 spend | not run to the end: nodes reported "arbitrator not initialised" after the deep-reorg test (infrastructure) |
+
+Harness fixes made during the run (no product change): distinct trade amounts per run, a script that cancels stale offers,
+a script that flushes dead pool transactions after reorg tests, retry of "payment sent" on the account-details race, and
+s15 one-sided expectations updated to the 0030+ behaviour.
+
+**New finding, s8b (not caused by 0033, reproduced 3 of 3).** The seller refuses a payout whose fee is over the cap
+(correct). After a restart with the normal cap, the trade goes to RECOVERY REQUIRED: "guard state does not match the
+external witness (local seq 11, last acknowledged 4, witness seq 5)". It fails closed, so no funds move, but the trade
+needs manual recovery. s8b last passed before the external witness existed. Likely cause: the witness write succeeded
+but the acknowledgement was not saved to disk, so after the reload the copy no longer recognises the witness state.
+Suggested fix: save the acknowledgement in the same write as the state, or accept a witness whose digest matches a
+state this copy produced. Not fixed in this round.
+
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
 Results in `evidence/review-fixes/results.jsonl`, runs r1-r4. Details per

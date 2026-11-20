@@ -647,6 +647,13 @@ Fee review (0022-0027):
 
 ## Remaining limitations
 
+- **s8b witness mismatch (new, full suite on 0033):** after a refused over-cap payout and a restart, the trade
+  stops in RECOVERY REQUIRED because the saved acknowledgement of the external witness lags the witness
+  (local seq 11, acknowledged 4, witness 5). Fails closed; manual recovery needed. Not fixed; see
+  `docs/PHASE4-RESULTS.md` ("Full suite on the final 0033 build").
+- **Fragmented maker wallet (s10c):** a 480 VEY trade was refused because the deposit (49 kB) needed a fee over the
+  0.05 VEY cap. Fails closed; the wallet has to be consolidated first.
+
 - Review of 9507ffa: recovery of a TRAPPED deposit needs the arbitrator and an operator running
   `tools/recover_trapped.py`; reorgs deeper than 100 blocks after `FINAL` are not handled; `UNECONOMIC`
   was not reached in tests; the payout eviction is simulated with `flush_txpool`, not a real 3-day expiry.

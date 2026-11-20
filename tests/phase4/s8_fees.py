@@ -10,6 +10,7 @@
  B. A payout fee above the configured cap is refused rather than taken from the recipients: the
     seller is restarted with a test cap below the actual fee, must refuse to sign, and no payout may
     appear; restarted with the normal cap, the same agreed amounts settle."""
+import os
 import time
 
 import chain
@@ -37,7 +38,7 @@ def part_a():
     time.sleep(330)  # build a backlog before the trade starts
     hv.log(case, "traffic running before trade", None, {"sent": traffic.sent, "blocks": traffic.blocks[-3:]})
     try:
-        tid = flow.take_offer(alice, flow.post_offer(bob, 6.87).id).trade_id  # 6.81 left open by final0019b, 6.85 by final0021 (same-amount trades are refused as ambiguous: final0022 FAIL kept)
+        tid = flow.take_offer(alice, flow.post_offer(bob, float(os.environ.get("S8_AMOUNT_A", "6.87"))).id).trade_id  # 6.81 left open by final0019b, 6.85 by final0021 (same-amount trades are refused as ambiguous: final0022 FAIL kept)
         t = flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked under load", timeout=3600, mine_each=0)
         hv.log(case, "deposits unlocked under load", True, {"buyer_deposit_fee": int(t.buyer_deposit_tx_fee), "seller_deposit_fee": int(t.seller_deposit_tx_fee)})
         alice.call("trades", "ConfirmPaymentSent", pb.ConfirmPaymentSentRequest(trade_id=tid))
@@ -75,7 +76,7 @@ def part_c():
     alice, bob = n["alice"], n["bob"]
     vey.settle(hv.miner_address(), timeout=1800)
     hv.mine(12)  # last 10 blocks empty, so wallet2 starts at its low tier
-    tid = flow.take_offer(alice, flow.post_offer(bob, 6.61).id).trade_id
+    tid = flow.take_offer(alice, flow.post_offer(bob, float(os.environ.get("S8_AMOUNT_C", "6.61"))).id).trade_id
     t = flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked without load", timeout=1800)
     hv.log(case, "trade agreed and funded with an empty pool", True, {"trade": tid, "pool_txs": vey.pool_size(vey.NODE)})
     traffic = chain.Traffic(block_secs=150)
@@ -107,7 +108,7 @@ def part_b(low_cap=1_000_000_000):
     case = "s8b-fee-cap-refusal"
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
-    tid = flow.take_offer(alice, flow.post_offer(bob, 6.71).id).trade_id
+    tid = flow.take_offer(alice, flow.post_offer(bob, float(os.environ.get("S8_AMOUNT_B", "6.71"))).id).trade_id  # distinct amount per run (same-amount takes are refused)
     flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked", timeout=1800)
     hv.node_cmd("stop", "bob")
     time.sleep(20)

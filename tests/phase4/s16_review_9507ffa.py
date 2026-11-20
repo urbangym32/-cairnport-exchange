@@ -139,7 +139,8 @@ def part_recovery(committed="seller", variant="spend", amount=None):
         opts = f"-Dcairnport.test.recoverySpendTo={disp_addr} -Dcairnport.test.recoveryHoldSec=120 -Dcairnport.test.recoveryHoldStep=sweep"
         hv.log(CASE, f"{tag}: disposable wallet created on a separate wallet-rpc", True, {"wallet": wname, "address": disp_addr[:12]})
     elif variant == "feelimit":
-        opts = "-Dcairnport.maxRecoveryFeePct=0.01"
+        # absolute cap below the real fee (0.001 VEY): the 1% cap alone did not bind when the largest input was big (-final0033 FAIL kept)
+        opts = "-Dcairnport.maxRecoveryFeePct=0.01 -Dcairnport.maxRecoveryFee=0.001"
     elif variant == "reorg":
         opts = "-Dcairnport.test.recoveryHoldSec=240 -Dcairnport.test.recoveryHoldStep=sweep"
     elif variant == "reorgconf":
@@ -163,7 +164,12 @@ def part_recovery(committed="seller", variant="spend", amount=None):
             spends = [dict(zip(("key_image", "tx", "amount", "fee"), x.split(">"))) for x in st["test_spends"].split(",") if x]
             hv.log(CASE, f"{tag}: every recovered output (the spend's output and the released inputs) sent to the disposable wallet",
                    len(spends) >= 1, {"spends": spends})
-            hv.mine(12)
+            # wait until every test spend is mined 10+ deep (the second spend can be sent minutes after the first; -final0033
+            # and -final0033b checked after a fixed 12 blocks and missed it, FAIL kept)
+            def _deep():
+                h0 = chain_height()
+                return all(isinstance(chain.tx_where(x["tx"], vey.NODE), int) and h0 - chain.tx_where(x["tx"], vey.NODE) >= 10 for x in spends)
+            hv.wait(_deep, "every test spend mined 10+ deep", timeout=1800, every=8, mine_each=1)
             vey.use("buyer", "disp-" + "".join(c for c in hv.RUN if c.isalnum())[-20:])
             vey.w("buyer", "refresh")
             tr = vey.w("buyer", "get_transfers", {"in": True}).get("in", [])
