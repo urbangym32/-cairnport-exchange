@@ -428,6 +428,88 @@
 | 20261120T105123Z | harness | 1 | 0 | 0 |
 | 20261120T105210Z | harness | 1 | 0 | 0 |
 | p4-s8-final0033d | s8b-fee-cap-refusal | 2 | 0 | 1 |
+| 20261120T122535Z | harness | 1 | 0 | 0 |
+| 20261120T122628Z | harness | 1 | 0 | 0 |
+| p4-setup-repro0033 | setup | 5 | 0 | 0 |
+| p4-setup-repro0033 | binaries | 1 | 0 | 0 |
+| 20261120T122812Z | harness | 1 | 0 | 0 |
+| 20261120T122903Z | harness | 1 | 0 | 0 |
+| p4-s20-unreachable-repro0033 | s20-witness-unreachable-restart | 3 | 1 | 0 |
+| 20261120T123712Z | harness | 1 | 0 | 0 |
+| p4-setup-fix0034 | setup | 5 | 0 | 0 |
+| p4-setup-fix0034 | binaries | 1 | 0 | 0 |
+| p4-s20-unreachable-fix0034 | s20-witness-unreachable-restart | 1 | 0 | 0 |
+| 20261120T125849Z | harness | 1 | 0 | 0 |
+| p4-setup-fix0034b | setup | 5 | 0 | 0 |
+| p4-setup-fix0034b | binaries | 1 | 0 | 0 |
+| 20261120T130828Z | harness | 1 | 0 | 0 |
+| 20261120T130908Z | harness | 1 | 0 | 0 |
+| p4-setup-fix0034c | setup | 5 | 0 | 0 |
+| p4-setup-fix0034c | binaries | 1 | 0 | 0 |
+| p4-s20-unreachable-fix0034c | infra | 0 | 0 | 5 |
+| 20261120T131305Z | harness | 1 | 0 | 0 |
+| 20261120T132342Z | harness | 1 | 0 | 0 |
+| p4-s20-halt-before-put-fix0034c | s20-crash-witness-before-put | 5 | 0 | 0 |
+| 20261120T132936Z | harness | 1 | 0 | 0 |
+| 20261120T133017Z | harness | 1 | 0 | 0 |
+| p4-s20-halt-accepted-fix0034c | s20-crash-witness-accepted | 5 | 0 | 0 |
+| 20261120T133622Z | harness | 1 | 0 | 0 |
+| 20261120T133655Z | harness | 1 | 0 | 0 |
+| p4-s20-halt-ack-saved-fix0034c | s20-crash-ack-saved | 5 | 0 | 0 |
+| 20261120T134303Z | harness | 1 | 0 | 0 |
+| 20261120T134340Z | harness | 1 | 0 | 0 |
+| p4-s20-refused-fix0034c | s20-overcap-refused-then-crash | 6 | 0 | 0 |
+| 20261120T135048Z | harness | 1 | 0 | 0 |
+| 20261120T135124Z | harness | 1 | 0 | 0 |
+| p4-s20-nowitness-fix0034c | s20-restart-without-witness-setting | 5 | 0 | 0 |
+| 20261120T135823Z | harness | 1 | 0 | 0 |
+| 20261120T135900Z | harness | 1 | 0 | 0 |
+| p4-s20-backup-fix0034c | s20-backup-after-crash-stays-blocked | 7 | 0 | 0 |
+| 20261120T140759Z | harness | 1 | 0 | 0 |
+| 20261120T140832Z | harness | 1 | 0 | 0 |
+| p4-s8-fix0034c | s8b-fee-cap-refusal | 4 | 0 | 0 |
+| 20261120T141732Z | harness | 1 | 0 | 0 |
+| 20261120T141808Z | harness | 1 | 0 | 0 |
+| p4-s12-witness-fix0034c | s12-witness-full-rollback | 10 | 0 | 0 |
+| 20261120T142830Z | harness | 1 | 0 | 0 |
+| 20261120T142903Z | harness | 1 | 0 | 0 |
+| p4-s19-restart-fix0034c | s19-review-f6b3f44 | 8 | 0 | 0 |
+| 20261120T145413Z | harness | 1 | 0 | 0 |
+| 20261120T145444Z | harness | 1 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fix0034c | s16-review-9507ffa | 11 | 0 | 0 |
+| 20261120T152100Z | harness | 1 | 0 | 0 |
+| 20261120T152132Z | harness | 1 | 0 | 0 |
+| p4-consolidate-fix0034c | harness | 0 | 1 | 0 |
+| 20261120T152321Z | harness | 1 | 0 | 0 |
+| 20261120T152403Z | harness | 1 | 0 | 0 |
+| 20261120T152759Z | harness | 1 | 0 | 0 |
+| 20261120T152833Z | harness | 1 | 0 | 0 |
+| p4-s19-restart-fix0034cb | s19-review-f6b3f44 | 8 | 0 | 0 |
+| 20261120T153931Z | harness | 1 | 0 | 0 |
+| 20261120T154027Z | harness | 1 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fix0034cb | s16-review-9507ffa | 11 | 0 | 0 |
+| 20261120T155341Z | harness | 1 | 0 | 0 |
+| 20261120T155430Z | harness | 1 | 0 | 0 |
+| p4-s20-unreachable-fix0034cc | s20-witness-unreachable-restart | 6 | 0 | 0 |
+| 20261120T160019Z | harness | 1 | 0 | 0 |
+| 20261120T160054Z | harness | 1 | 0 | 0 |
+| p4-consolidate-fix0034cb | harness | 1 | 0 | 0 |
+| 20261120T160320Z | harness | 1 | 0 | 0 |
+| 20261120T160414Z | harness | 1 | 0 | 0 |
+| 20261120T162347Z | harness | 1 | 0 | 0 |
+| 20261120T162422Z | harness | 1 | 0 | 0 |
+| p4-s8ac-fix0034cb | s8a-sustained-fee-pressure | 0 | 0 | 1 |
+| p4-fund-bob-fix0034c | harness | 1 | 0 | 0 |
+| 20261120T163846Z | harness | 1 | 0 | 0 |
+| 20261120T163940Z | harness | 1 | 0 | 0 |
+| p4-consolidate-fix0034cc | harness | 0 | 1 | 0 |
+| p4-s10c-fix0034cc | s10c-threshold-above-finalization-30 | 3 | 0 | 0 |
+| 20261120T164454Z | harness | 1 | 0 | 0 |
+| 20261120T164527Z | harness | 1 | 0 | 0 |
+| p4-s8ac-fix0034cc | s8a-sustained-fee-pressure | 0 | 0 | 1 |
+| 20261120T165614Z | harness | 1 | 0 | 0 |
+| 20261120T165643Z | harness | 1 | 0 | 0 |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | 5 | 0 | 1 |
 
 FAIL and OBSERVED rows (line number in the file, actual value truncated):
 
@@ -756,6 +838,17 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 2551 | p4-s14-final0033 | OBSERVED | alice guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
 | 2552 | p4-s14-final0033 | OBSERVED | bob guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
 | 2595 | p4-s8-final0033d | OBSERVED | seller confirm after normal cap restored | "Cairnport: cannot confirm payment received for SellerAsMakerTrade fnYvAOkm: recovery required, guard state does not match the external witness (local seq 11, last acknowledged 4, witness seq 5): restored from an old backup, or a copy on another host has moved on" |
+| 2609 | p4-s20-unreachable-repro0033 | FAIL | seller guard after restart: no recovery required | {"seq": 11, "witnessAcked": 4, "recoveryReason": "guard state does not match the external witness (local seq 9, last acknowledged 4, witness seq 5): restored from an old backup, or a copy on another host has moved on", "events": ["2026-11-20T12:33:08.717843474Z external witness unreachable on write: |
+| 2633 | p4-s20-unreachable-fix0034c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 2634 | p4-s20-unreachable-fix0034c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 2635 | p4-s20-unreachable-fix0034c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 2636 | p4-s20-unreachable-fix0034c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 2637 | p4-s20-unreachable-fix0034c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 2726 | p4-consolidate-fix0034c | FAIL | main wallet consolidated into large outputs (bob) | {"node": "bob", "available_outputs_before": 114, "available_outputs_after": 117, "sweep_txs": 1, "balance": 393.70529255, "fees": 0.0024112} |
+| 2767 | p4-s8ac-fix0034cb | OBSERVED | traffic running before trade | {"sent": 518, "blocks": [{"h": 60423, "weight": 597855, "txs": 87, "pool_bytes": 700664, "fee_est": [1100000, 4200000, 17000000, 210000000], "sent": 450, "errors": 0, "last_error": null}]} |
+| 2771 | p4-consolidate-fix0034cc | FAIL | main wallet consolidated into large outputs (bob) | {"node": "bob", "available_outputs_before": 6, "available_outputs_after": 6, "sweep_txs": 1, "balance": 684.65940105, "fees": 0.0046508} |
+| 2777 | p4-s8ac-fix0034cc | OBSERVED | traffic running before trade | {"sent": 512, "blocks": [{"h": 60537, "weight": 597847, "txs": 87, "pool_bytes": 700662, "fee_est": [1100000, 4200000, 17000000, 210000000], "sent": 450, "errors": 0, "last_error": null}]} |
+| 2781 | p4-s8c-fix0034c | OBSERVED | traffic running after the trade was agreed | {"sent": 510, "blocks": [{"h": 60590, "weight": 508569, "txs": 74, "pool_bytes": 20602, "fee_est": [1100000, 4200000, 17000000, 210000000], "sent": 251, "errors": 0, "last_error": null}, {"h": 60595, "weight": 246, "txs": 0, "pool_bytes": 6869, "fee_est": [1100000, 4200000, 17000000, 210000000], "se |
 
 ### evidence/review-fixes/results.jsonl
 

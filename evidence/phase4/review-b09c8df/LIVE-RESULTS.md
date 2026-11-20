@@ -1,6 +1,6 @@
-# Live testnet rows for the review of b09c8df (runs *-repro0033 on 0033, *-fix0034c on 0034c)
+# Live testnet rows for the review of b09c8df (runs *-repro0033 on 0033, *-fix0034c* on 0034c)
 
-Generated from evidence/phase4/results.jsonl. Isolated testnet only.
+Generated from evidence/phase4/results.jsonl. Isolated testnet only. Infra OBSERVED rows (offer retries) left out.
 
 | Run | Case | Check | Result |
 | --- | --- | --- | --- |
@@ -113,3 +113,16 @@ Generated from evidence/phase4/results.jsonl. Isolated testnet only.
 | p4-s20-unreachable-fix0034cc | s20-witness-unreachable-restart | payout recipient amounts = agreed terms minus own share of fee | PASS |
 | p4-s20-unreachable-fix0034cc | s20-witness-unreachable-restart | exactly one payout; seller guard not in recovery | PASS |
 | p4-consolidate-fix0034cb | harness | main wallet consolidated into large outputs (bob) | PASS |
+| p4-s8ac-fix0034cb | s8a-sustained-fee-pressure | traffic running before trade | OBSERVED |
+| p4-fund-bob-fix0034c | harness | seller topped up with 2 large outputs from the test miner (300 VEY) | PASS |
+| p4-consolidate-fix0034cc | harness | main wallet consolidated into large outputs (bob) | FAIL |
+| p4-s10c-fix0034cc | s10c-threshold-above-finalization-30 | stored requirement matches max(10, ceil(2 x escrow / reward)) and exceeds 30 | PASS |
+| p4-s10c-fix0034cc | s10c-threshold-above-finalization-30 | deposits not treated as unlocked before the threshold | PASS |
+| p4-s10c-fix0034cc | s10c-threshold-above-finalization-30 | payout recipient amounts = agreed terms minus own share of fee | PASS |
+| p4-s8ac-fix0034cc | s8a-sustained-fee-pressure | traffic running before trade | OBSERVED |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | trade agreed and funded with an empty pool | PASS |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | traffic running after the trade was agreed | OBSERVED |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | payout fee rose with the chain load (at least 2x the no-load payout fee on this build) | PASS |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | payout recipient amounts = agreed terms minus own share of fee | PASS |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | payout fee within cap | PASS |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | guard allocation equals contract terms (fee rise not folded into agreed amounts) | PASS |

@@ -356,15 +356,18 @@ next section.
 | Live s12 old backup (`p4-s12-witness-fix0034c`) | PASS: blocked, recovery, one payout |
 | Live s20 witness down across a restart (`p4-s20-unreachable-fix0034cc`) | PASS: signing refused while down; after the restart (saved ack 4, witness 5, local 9) no recovery, one payout. On 0033 the same case FAILS (`p4-s20-unreachable-repro0033`) |
 | s19 restart, s16 spend reruns (`p4-s19-restart-fix0034cb`, `p4-s16-recovery-seller-spend-fix0034cb`) | PASS (rc 0, every check). Two earlier runs on 0034c also passed every check but hit "arbitrator not initialised" in the node restart at the end; the restart helpers in s15 and s16 now wait for the old process to exit |
-| s10c with suitable inputs | pending: not yet run to the end (seller wallet consolidated 117 -> 5 inputs, `p4-consolidate-fix0034cb` PASS; top-up blocked by the test miner wallet after the deep-reorg test, then by a full disk) |
-| s8a, s8c (not run on 0033) | pending: not yet run to the end (`p4-s8ac-fix0034c` and `-fix0034cb` stopped before any check: miner wallet busy, then a full disk) |
+| s10c 480 VEY with suitable inputs (`p4-s10c-fix0034cc`), fee cap unchanged | PASS: required confirmations 40 (escrow 624 VEY), not unlocked before 40, payout = agreed terms minus each share of a 0.0012 VEY fee. Seller wallet first consolidated (117 -> 5 inputs, `p4-consolidate-fix0034cb`) and topped up with 2 x 150 VEY from the test miner (it held 385 VEY, less than the trade needs). `p4-consolidate-fix0034cc` FAIL is the harness criterion "fewer outputs after" on an already consolidated wallet (6 -> 6), not a product result |
+| s8a sustained fee pressure (`p4-s8ac-fix0034cc`) | **Expected refusal**: under top-tier load the deposit fee (0.44 VEY) exceeds the 0.05 VEY limit, so the trade stops before any deposit is committed ("re-quote and approve to retry"). s8a predates the 0023 fee limit; the approval path under load is s15 |
+| s8c fee rise mid-trade (`p4-s8c-fix0034c`) | PASS: payout fee rose 3.5x with the load (0.0095 VEY, within the 0.05 cap); recipients = agreed terms minus each share; guard allocation = contract terms |
 
 Runs that did not complete: `p4-s20-unreachable-fix0034c` (offer reused an amount from a stopped run) and `-fix0034cb`
 (offer publish timeout) stopped before any check, so they have no FAIL rows (only OBSERVED infra rows for the first).
 `p4-consolidate-fix0034c` FAIL (harness: `sweep_all` swept one subaddress only, 114 -> 117 outputs); rerun
 `-fix0034cb` PASS (117 -> 5) with `subaddr_indices_all`. s20 runs on the first cut and 0034b were stopped when the
 reviewers' findings changed the build. `p4-s8ac-fix0034c` stopped before any check (the test miner wallet was being
-rescanned after the deep-reorg test).
+rescanned after the deep-reorg test). `p4-s10c-fix0034cb` and `p4-s8ac-fix0034cb` stopped before any check because the
+session disk filled (wallet saves failed; freed by pruning the Docker build cache; the wallets were checked intact and
+the nodes restarted).
 
 **Open after 0034** (agency reviews, `evidence/phase4/review-b09c8df/CODE-REVIEW-FINAL.md`, `APPSEC-REVIEW-FINAL.md`):
 - M2: the "witness required" rule is per trade in local state (see above); mainnet needs a node-level policy.
