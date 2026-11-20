@@ -113,7 +113,7 @@ def part_b(low_cap=1_000_000_000):
     hv.node_cmd("stop", "bob")
     time.sleep(20)
     hv.node_cmd("kill", "bob")
-    hv.hexec(f"CAIRNPORT_JAVA_OPTS=-Dcairnport.maxPayoutFee={low_cap} bash /opt/haveno/haveno-stack.sh start bob daemon 6666 10000 38092")
+    hv.node_cmd("start", "bob", f"-Dcairnport.maxPayoutFee={low_cap}")  # appended: keeps the witness setting (the replaced options dropped it, s8b finding)
     hv.Node("bob").ready(timeout=900)
     bob = hv.Node("bob")
     hv.log(case, "seller restarted with a test fee cap below the payout fee", True, {"cap": low_cap})

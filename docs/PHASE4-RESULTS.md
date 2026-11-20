@@ -295,33 +295,88 @@ f6b3f44"); agent reviews of the first cut and of the final version: `evidence/ph
 
 Daemon jar `a1b44f87…`, seednode `c15aa335…`, wallet tool at `1bc23a4`. Isolated testnet only.
 
-| Group | Result |
+Corrected summary (review of b09c8df). "Suite finished" did not mean "all tests passed": s8 failed, and some cases
+did not run to the end.
+
+| Category | Cases |
 | --- | --- |
-| setup, s1-s7, s9, s10 a/b, s11, s12, s13, s14 | PASS |
-| s15 load, arbitrator restart, dropped record, approval, payout eviction, quote, one-sided refund (seller 6/6, buyer 6/6) | PASS (some on a second run, see below) |
-| s16 reorg, reorg during confirm, fee limit, payout guard, mixed load | PASS |
-| s17 halt, slow depth, depth failure | PASS |
-| s18 multisig tampering | 11/11 PASS |
-| s19 lost response, delayed visibility, durable record | PASS |
-| Wallet-layer checks (`review_fixes`) | 44/44 PASS |
-| **s8b** payout fee over the cap, then restart | **FAIL, new finding** (below) |
-| s10c 480 VEY trade | FAIL: refused by the 0.05 VEY fee cap; the maker's wallet was fragmented (deposit 49 kB). Fails closed |
-| s15 small 0.1 VEY | expected FAIL (already documented: below the 1 VEY minimum) |
-| s19 restart (final run) | FAIL: harness, the check read the note after the next step overwrote it. Passed in the targeted run |
-| s16 spend | FAIL twice: timing, checked before the spends were 10 deep. Criterion fixed |
-| Reruns of s19 restart and s16 spend | not run to the end: nodes reported "arbitrator not initialised" after the deep-reorg test (infrastructure) |
+| **Passed** | setup; s1; s2 buyer and seller; s3; s4; s5a, s5b; s6; s7a-c; s9; s10a, s10b; s11; s12; s13; s14; s15 load, arbitrator restart, dropped record (maker, taker), approval, payout eviction; s15 quote and one-sided refund (seller 6/6, buyer 6/6) on their second runs; s16 reorg, reorg during confirm, fee limit, payout guard, mixed load; s17 halt, slow depth, depth failure; s18 11/11; s19 lost response, delayed visibility, durable record; wallet-layer checks 44/44 |
+| **Failed: product** | **s8b**: after a refused over-cap payout and a restart the seller stopped in RECOVERY REQUIRED (3 of 3 runs). Fixed in Haveno 0034, see "Review of b09c8df" |
+| **Failed: harness** (criterion or harness fixed, kept as FAIL rows) | s15 quote and one-sided refund first runs (stale 0028 expectations); s19 restart (note read after it was overwritten); s16 spend, twice (checked before the spends were 10 deep) |
+| **Expected refusals** (protection working, not a pass of the trade) | s10c 480 VEY: refused by the unchanged 0.05 VEY payout fee cap because the maker wallet was fragmented (49 kB deposit); s15 small 0.1 VEY: below the 1 VEY minimum |
+| **Blocked / not run** | s8a and s8c (the s8 script stopped at s8b, so they never ran on 0033); reruns of s19 restart and s16 spend ("arbitrator not initialised": the harness restarted nodes before the old processes had exited). Both reruns since passed on 0034c, see "Review of b09c8df" |
 
 Harness fixes made during the run (no product change): distinct trade amounts per run, a script that cancels stale offers,
 a script that flushes dead pool transactions after reorg tests, retry of "payment sent" on the account-details race, and
 s15 one-sided expectations updated to the 0030+ behaviour.
 
-**New finding, s8b (not caused by 0033, reproduced 3 of 3).** The seller refuses a payout whose fee is over the cap
-(correct). After a restart with the normal cap, the trade goes to RECOVERY REQUIRED: "guard state does not match the
-external witness (local seq 11, last acknowledged 4, witness seq 5)". It fails closed, so no funds move, but the trade
-needs manual recovery. s8b last passed before the external witness existed. Likely cause: the witness write succeeded
-but the acknowledgement was not saved to disk, so after the reload the copy no longer recognises the witness state.
-Suggested fix: save the acknowledgement in the same write as the state, or accept a witness whose digest matches a
-state this copy produced. Not fixed in this round.
+**Finding s8b (not caused by 0033, reproduced 3 of 3).** The seller refused a payout whose fee was over the cap
+(correct). After a restart with the normal cap the trade went to RECOVERY REQUIRED: "guard state does not match the
+external witness (local seq 11, last acknowledged 4, witness seq 5)". Failed closed, no funds moved. Cause and fix:
+next section.
+
+### Review of b09c8df: s8b fixed (Haveno 0034)
+
+**Cause, confirmed before the fix.** Two parts, both shown in evidence:
+1. The guard saved the witness acknowledgement one save late (accepted write N is recorded as acknowledged only by
+   save N+1). After any save that did not reach the witness, the copy no longer recognised the state the witness held,
+   which was its own, and stopped. Reproduced on 0033 at class level with a plain restart while the witness was
+   unreachable, and with a restart without the witness setting (`tests/phase4/repro_ack_lag.sh`,
+   `evidence/phase4/review-b09c8df/repro-ack-lag-0033.txt`), and live (`p4-s20-unreachable-repro0033`, FAIL kept).
+2. The trigger in s8b: the harness restarted the seller with `CAIRNPORT_JAVA_OPTS` replaced, which dropped
+   `-Dcairnport.witnessUrl`. The witness log shows no request for the trade between 10:54:15 (seq 5 accepted) and
+   11:00:31; the seller saved seq 6-11 locally. s8 and s10b now append options instead.
+
+**Fix (0034, commit 19fb9a6; first cuts 60fbc61 and a7f1add kept in HAVENO-BUILDS).**
+- Every state offered to the witness is recorded (seq and digest) in the same local write, before the PUT. On load,
+  and once after a refused write, the witness is accepted only if it holds exactly one of those states, with
+  seq above the saved acknowledgement and not above the local seq. No counter is reset and the newer record is never
+  adopted; operator recovery is unchanged.
+- The digest covers payouts, seq and a random id per save, so another copy of the same snapshot (old backup, clone)
+  never matches a state the other copy wrote after the snapshot; until one of them writes to the witness both hold
+  the same states, and the first write decides (as on 0033). (Agency reviewers, round 1: with a payouts-only digest, a backup that caught up by local saves
+  signed and locked out the live copy; `guard-checks-0034-firstcut.txt` shows it.) A state written by 0033 keeps the
+  payouts-only digest, so in-flight trades upgrade without recovery (round 2; `upgrade-check-0034b.txt` shows the
+  failure before the fix).
+- A trade the witness has protected is refused for signing while no witness is configured. The rule is kept in local
+  guard state, so a backup from before the first save with the witness configured, or an edit of both guard files,
+  gets past it (open limitation M2, below).
+
+**Tests.**
+
+| Test | Result |
+| --- | --- |
+| Guard checks, 0034c (`guard-checks-0034c.txt`) | 108/108: crash at witness-before-put, witness-accepted, ack-saved (at the load-time save) x restart with witness up, witness down then up, without the witness setting; crash at witness-before-put and witness-accepted while recording the payout (no ack-saved crash after a payout record); witness back while running; fork before any payout; backup caught up by local saves; 0033 trade upgraded; every backup from the crash or before the record blocked |
+| Hook checks, 0034c | 15/15 (new hook `haltArmFile` gated like the others) |
+| Live s20 crash at witness-before-put, witness-accepted, ack-saved (`p4-s20-halt-*-fix0034c`) | PASS 3/3: restart without recovery, exactly one payout |
+| Live s20 over-cap refusal, seller killed, normal restart (`p4-s20-refused-fix0034c`) | PASS: one payout |
+| Live s20 restart without the witness setting (`p4-s20-nowitness-fix0034c`) | PASS: refused to sign; with the setting, one payout |
+| Live s20 backup taken at the crash, restored after the payout (`p4-s20-backup-fix0034c`) | PASS: blocked by the witness, no second payout |
+| Live s8b with the harness fixed (`p4-s8-fix0034c`) | PASS |
+| Live s12 old backup (`p4-s12-witness-fix0034c`) | PASS: blocked, recovery, one payout |
+| Live s20 witness down across a restart (`p4-s20-unreachable-fix0034cc`) | PASS: signing refused while down; after the restart (saved ack 4, witness 5, local 9) no recovery, one payout. On 0033 the same case FAILS (`p4-s20-unreachable-repro0033`) |
+| s19 restart, s16 spend reruns (`p4-s19-restart-fix0034cb`, `p4-s16-recovery-seller-spend-fix0034cb`) | PASS (rc 0, every check). Two earlier runs on 0034c also passed every check but hit "arbitrator not initialised" in the node restart at the end; the restart helpers in s15 and s16 now wait for the old process to exit |
+| s10c with suitable inputs | pending: not yet run to the end (seller wallet consolidated 117 -> 5 inputs, `p4-consolidate-fix0034cb` PASS; top-up blocked by the test miner wallet after the deep-reorg test, then by a full disk) |
+| s8a, s8c (not run on 0033) | pending: not yet run to the end (`p4-s8ac-fix0034c` and `-fix0034cb` stopped before any check: miner wallet busy, then a full disk) |
+
+Runs that did not complete: `p4-s20-unreachable-fix0034c` (offer reused an amount from a stopped run) and `-fix0034cb`
+(offer publish timeout) stopped before any check, so they have no FAIL rows (only OBSERVED infra rows for the first).
+`p4-consolidate-fix0034c` FAIL (harness: `sweep_all` swept one subaddress only, 114 -> 117 outputs); rerun
+`-fix0034cb` PASS (117 -> 5) with `subaddr_indices_all`. s20 runs on the first cut and 0034b were stopped when the
+reviewers' findings changed the build. `p4-s8ac-fix0034c` stopped before any check (the test miner wallet was being
+rescanned after the deep-reorg test).
+
+**Open after 0034** (agency reviews, `evidence/phase4/review-b09c8df/CODE-REVIEW-FINAL.md`, `APPSEC-REVIEW-FINAL.md`):
+- M2: the "witness required" rule is per trade in local state (see above); mainnet needs a node-level policy.
+- M3: the witness URL and identity are not pinned or authenticated to the node; shared-token mode lets nodes write
+  each other's records.
+- L1 / i1: a match on the saved acknowledgement checks no digest (a witness that lost its data while nothing was
+  acknowledged is accepted); the witness does not keep payout records append-only.
+- L2 / m5: a trade stays bound to its witness; while it is down, signing and operator recovery refuse; there is no
+  break-glass or witness-retirement procedure (fail closed, by design).
+- m1: no ack-saved crash right after a payout record at class level; payout-record crashes not combined with the
+  witness-down and no-setting restarts. m4: the 1024-offer cap is untested. m6: no test crashes through the 409 path.
+- The 0033 s8b trade `fnYvAOkm` stays in RECOVERY REQUIRED; 0034 does not heal a trade that already stopped.
 
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 

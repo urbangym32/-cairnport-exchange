@@ -32,7 +32,12 @@ def fix(node):
     port = PORTS[node]
     wdir = f"/home/vey/haveno/{node}/vey_testnet/wallet"
     hv.node_cmd("stop", node)
-    time.sleep(20)
+    try:  # wait for the node to exit (a wallet still open makes open_wallet fail)
+        hv.wait(lambda: not hv.hexec(f"pgrep -f '[a]ppDataDir=/home/vey/haveno/{node} ' || true").strip(), f"{node} stopped", timeout=600, every=3)
+    except TimeoutError:
+        pass
+    hv.node_cmd("kill", node)
+    time.sleep(3)
     stamp = time.strftime("%H%M%S")
     hv.hexec(f"mkdir -p {wdir}/backup-fixspent-{stamp} && cp {wdir}/haveno_XMR {wdir}/haveno_XMR.keys {wdir}/backup-fixspent-{stamp}/")
     hv.hexec(f"nohup /home/vey/haveno/{node}/monero-wallet-rpc --testnet --rpc-bind-ip 127.0.0.1 --rpc-bind-port {port} "

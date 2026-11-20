@@ -647,12 +647,22 @@ Fee review (0022-0027):
 
 ## Remaining limitations
 
-- **s8b witness mismatch (new, full suite on 0033):** after a refused over-cap payout and a restart, the trade
-  stops in RECOVERY REQUIRED because the saved acknowledgement of the external witness lags the witness
-  (local seq 11, acknowledged 4, witness 5). Fails closed; manual recovery needed. Not fixed; see
-  `docs/PHASE4-RESULTS.md` ("Full suite on the final 0033 build").
-- **Fragmented maker wallet (s10c):** a 480 VEY trade was refused because the deposit (49 kB) needed a fee over the
-  0.05 VEY cap. Fails closed; the wallet has to be consolidated first.
+- **s8b witness mismatch:** fixed in Haveno 0034 (`docs/PHASE4-RESULTS.md`, "Review of b09c8df"). Open around the
+  witness after 0034 (agency reviews, `evidence/phase4/review-b09c8df/`):
+  - the "witness required" rule is kept per trade in local state: a backup from before the first save made with the witness configured, or a
+    consistent edit of both guard files, plus dropping the witness setting, gets past it (AppSec M2; mainnet needs a
+    node-level policy);
+  - the witness URL and identity are not pinned or authenticated, and the shared-token mode lets nodes write each
+    other's records (AppSec M3);
+  - a match on the saved acknowledgement checks no digest, and the witness does not keep payout records append-only
+    (AppSec L1; reviewer i1);
+  - a trade stays bound to its witness: while the witness is down, signing and operator recovery both refuse; there is
+    no break-glass path (by design, fail closed; AppSec L2, reviewer m5);
+  - the 1024-offer cap is not tested (reviewer m4);
+  - the in-flight 0033 trade from s8b (`fnYvAOkm`) is still in RECOVERY REQUIRED and needs operator recovery; 0034 does
+    not heal a trade that already stopped.
+- **Fragmented maker wallet (s10c):** an expected refusal, not a pass: a 480 VEY trade is refused when the deposit
+  (49 kB from ~100 small inputs) needs a fee over the unchanged 0.05 VEY cap. Fails closed; consolidate the wallet first.
 
 - Review of 9507ffa: recovery of a TRAPPED deposit needs the arbitrator and an operator running
   `tools/recover_trapped.py`; reorgs deeper than 100 blocks after `FINAL` are not handled; `UNECONOMIC`

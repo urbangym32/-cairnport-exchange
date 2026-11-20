@@ -61,7 +61,7 @@ def part_c():
 def part_b(amount=150, cap=11):
     case = "s10b-offer-refused-above-cap"
     hv.node_cmd("stop", "bob"); time.sleep(20); hv.node_cmd("kill", "bob")
-    hv.hexec(f"CAIRNPORT_JAVA_OPTS=-Dcairnport.maxConfirmations={cap} bash /opt/haveno/haveno-stack.sh start bob daemon 6666 10000 38092")
+    hv.node_cmd("start", "bob", f"-Dcairnport.maxConfirmations={cap}")  # appended: keeps the witness setting
     hv.Node("bob").ready(timeout=900)
     bob = hv.Node("bob")
     hv.wait(lambda: int(bob.balances().available_balance) > 0, "seller wallet synced", timeout=600, every=6)

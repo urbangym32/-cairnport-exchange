@@ -18,7 +18,7 @@ javac -cp "$JAR" -d "$W" tests/phase4/HookChecks.java 2>&1 | grep -v JAVA_TOOL_O
 props=$(grep -oE '"cairnport\.test\.[A-Za-z]+"' tests/phase4/HookChecks.java | sort -u | tr -d '"' | sed 's/$/=true/; s/^/-D/' | tr '\n' ' ')
 props="$props -Dcairnport.test.relayOnlyDeposit=maker -Dcairnport.test.submitFault=permanent:1 -Dcairnport.test.delayDepositRequestSec=5"
 hk() { java $props -cp "$JAR:$W" HookChecks "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -o 'enabled=.*'; }
-OFF="enabled=false values=0/18 relayOnly=null submitFault=none delaySec=0"
+OFF="enabled=false values=0/19 relayOnly=null submitFault=none delaySec=0"
 check "XMR_MAINNET with a testnet daemon: every hook ignored" "$(hk XMR_MAINNET TESTNET)" "$OFF"
 check "XMR_STAGENET with a testnet daemon: every hook ignored" "$(hk XMR_STAGENET TESTNET)" "$OFF"
 check "XMR_LOCAL with a testnet daemon: every hook ignored" "$(hk XMR_LOCAL TESTNET)" "$OFF"
@@ -26,7 +26,7 @@ check "VEY_TESTNET with a MAINNET daemon: every hook ignored" "$(hk VEY_TESTNET 
 check "VEY_TESTNET with a STAGENET daemon: every hook ignored" "$(hk VEY_TESTNET STAGENET)" "$OFF"
 check "VEY_TESTNET, MAINNET daemon then a testnet report: still ignored" "$(hk VEY_TESTNET MAINNET TESTNET)" "$OFF"
 check "VEY_TESTNET before any daemon answered: every hook ignored" "$(hk VEY_TESTNET none)" "$OFF"
-check "VEY_TESTNET with a testnet daemon: hooks work (control)" "$(hk VEY_TESTNET TESTNET)" "enabled=true values=18/18 relayOnly=maker submitFault=thrown delaySec=5"
+check "VEY_TESTNET with a testnet daemon: hooks work (control)" "$(hk VEY_TESTNET TESTNET)" "enabled=true values=19/19 relayOnly=maker submitFault=thrown delaySec=5"
 log=$(java $props -cp "$JAR:$W" HookChecks XMR_MAINNET TESTNET 2>&1 | grep -c 'IGNORED')
 check "ignored hooks are logged" "logged=$log" "logged="
 [[ "$log" -ge 1 ]] || { echo "FAIL     no IGNORED log line"; status=1; }

@@ -16,7 +16,7 @@ import monero.daemon.model.MoneroNetworkType;
  */
 public class HookChecks {
     static final List<String> HOOKS = List.of("cairnport.test.relayOnlyDeposit", "cairnport.test.relayOnlyMakerDeposit",
-            "cairnport.test.dropDepositFeeRecord", "cairnport.test.delayDepositRequestSec", "cairnport.test.haltAt",
+            "cairnport.test.dropDepositFeeRecord", "cairnport.test.delayDepositRequestSec", "cairnport.test.haltAt", "cairnport.test.haltArmFile",
             "cairnport.test.submitFault", "cairnport.test.recoveryHoldSec", "cairnport.test.recoveryHoldStep",
             "cairnport.test.haltAfterRelay", "cairnport.test.recoveryRescanFailures", "cairnport.test.recoverySpendTo",
             "cairnport.test.payoutRebroadcastSkipBlocks", "cairnport.test.forgetPayoutInWallet", "cairnport.test.relayLoseResponse",

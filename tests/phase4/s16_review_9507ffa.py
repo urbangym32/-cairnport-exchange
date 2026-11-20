@@ -67,10 +67,17 @@ def one_sided_refund(tag, committed, amount, loser_opts):
     flag = f"-Dcairnport.test.relayOnlyDeposit={keep}"
     for k in FLAG_NODES:
         hv.node_cmd("stop", k)
-    time.sleep(15)
+    # wait for each node to exit (the arbitrator holds hundreds of trade wallets and can take minutes); a start
+    # while the old process still runs never initialises ("arbitrator not initialised" in the 0033 full suite)
+    for k in FLAG_NODES:
+        try:
+            hv.wait(lambda: not hv.hexec(f"pgrep -f '[a]ppDataDir=/home/vey/haveno/{k} ' || true").strip(), f"{k} stopped", timeout=600, every=3)
+        except TimeoutError:
+            pass
+        hv.node_cmd("kill", k)
     for k in FLAG_NODES:
         hv.node_cmd("start", k, flag + (" " + loser_opts if k == loser and loser_opts else ""))
-        hv.Node(k).ready(timeout=900)
+        hv.Node(k).ready(timeout=1800)
     arb, alice, bob = hv.Node("arbitrator"), hv.Node("alice"), hv.Node("bob")
     winner_node, loser_node = (bob, alice) if committed == "seller" else (alice, bob)
     loser_before = balances(loser_node)

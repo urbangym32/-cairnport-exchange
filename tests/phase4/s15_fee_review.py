@@ -260,10 +260,17 @@ FLAG_NODES = ("arbitrator", "alice", "bob")
 def restart_nodes(names, opts=""):
     for k in names:
         hv.node_cmd("stop", k)
-    time.sleep(15)
+    # wait for each node to exit before starting it again; the arbitrator holds hundreds of trade wallets and a start
+    # while the old process still runs never initialises ("arbitrator not initialised" in the 0033 full suite)
+    for k in names:
+        try:
+            hv.wait(lambda: not hv.hexec(f"pgrep -f '[a]ppDataDir=/home/vey/haveno/{k} ' || true").strip(), f"{k} stopped", timeout=600, every=3)
+        except TimeoutError:
+            pass
+        hv.node_cmd("kill", k)
     for k in names:
         hv.node_cmd("start", k, opts)
-        hv.Node(k).ready(timeout=900)
+        hv.Node(k).ready(timeout=1800)
     return {k: hv.Node(k) for k in ("arbitrator", "alice", "bob")}
 
 

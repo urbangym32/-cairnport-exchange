@@ -15,7 +15,7 @@ def main():
     hv.log(CASE, "seller daemon runs with the external witness", "cairnport.witnessUrl=" in opts, opts.strip())
     n = flow.nodes()
     alice, bob = n["alice"], n["bob"]
-    tid = flow.take_offer(alice, flow.post_offer(bob, 6.59).id).trade_id  # run1 6.53 (aborted: witness could not write), run3 6.57
+    tid = flow.take_offer(alice, flow.post_offer(bob, float(hv.os.environ.get("S12_AMOUNT", "6.59"))).id).trade_id  # run1 6.53 (aborted: witness could not write), run3 6.57
     hv.log(CASE, "trade started", True, {"trade": tid})
     flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked", timeout=1800)
     stop("bob")

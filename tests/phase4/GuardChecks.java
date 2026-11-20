@@ -141,6 +141,29 @@ public class GuardChecks {
                     s.onMultisigExportedAndSaved();
                     s.checkCanCreateOrSign(a[2], CairnportTradeSafety.PayoutKind.NORMAL, null, unspent, true);
                     s.requireFreshNow("sign a payout");
+                    // review m1: -DarmBeforeRecord=<file> arms the halt hook just before the payout record is saved and sent
+                    if (System.getProperty("armBeforeRecord") != null) Files.writeString(Path.of(System.getProperty("armBeforeRecord")), "armed");
+                    s.recordPayout(a[2], CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, List.of());
+                    result = "signed";
+                } catch (IllegalStateException e) {
+                    result = "refused(" + e.getMessage().replaceAll("\\s+", "_").substring(0, Math.min(110, e.getMessage().length())) + ")";
+                }
+                System.out.println("wsign " + a[2] + " -> " + result + " recoveryRequired=" + s.isRecoveryRequired());
+                break;
+            }
+            case "wsignlater": { // 0034: load while the witness is down, wait for a3 to exist (witness back), then sign
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                s.onMultisigExportedAndSaved();
+                while (!Files.exists(Path.of(a[3]))) Thread.sleep(200);
+                CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
+                unspent.known = true;
+                String result;
+                try {
+                    s.onMultisigExportedAndSaved();
+                    s.checkCanCreateOrSign(a[2], CairnportTradeSafety.PayoutKind.NORMAL, null, unspent, true);
+                    s.requireFreshNow("sign a payout");
+                    // review m1: -DarmBeforeRecord=<file> arms the halt hook just before the payout record is saved and sent
+                    if (System.getProperty("armBeforeRecord") != null) Files.writeString(Path.of(System.getProperty("armBeforeRecord")), "armed");
                     s.recordPayout(a[2], CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, List.of());
                     result = "signed";
                 } catch (IllegalStateException e) {
