@@ -19,6 +19,27 @@ public class GuardChecks {
         }
     }
 
+    /** Sign allocation through the same checks as the Haveno signing paths. */
+    static String sign(CairnportTradeSafety s, String allocation, CairnportTradeSafety.EscrowChainState unspent) throws Exception {
+        try {
+            s.onMultisigExportedAndSaved();
+            s.checkCanCreateOrSign(allocation, CairnportTradeSafety.PayoutKind.NORMAL, null, unspent, true);
+            s.requireFreshNow("sign a payout");
+            // review m1: -DarmBeforeRecord=<file> arms the halt hook just before the payout record is saved and sent
+            if (System.getProperty("armBeforeRecord") != null) Files.writeString(Path.of(System.getProperty("armBeforeRecord")), "armed");
+            s.recordPayout(allocation, CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, List.of());
+            // 0035 (T3): -DarmAfterRecord=<file> arms the hook after the record, and the next save (the wallet's fresh export,
+            // as in Haveno after a signature) persists the record's acknowledgement
+            if (System.getProperty("armAfterRecord") != null) {
+                Files.writeString(Path.of(System.getProperty("armAfterRecord")), "armed");
+                s.onMultisigExportedAndSaved();
+            }
+            return "signed";
+        } catch (IllegalStateException e) {
+            return "refused(" + e.getMessage().replaceAll("\\s+", "_").substring(0, Math.min(140, e.getMessage().length())) + ")";
+        }
+    }
+
     public static void main(String[] a) throws Exception {
         String mode = a[0];
         Path dir = Path.of(a[1]);
@@ -136,19 +157,22 @@ public class GuardChecks {
                 CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
                 CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
                 unspent.known = true;
-                String result;
+                System.out.println("wsign " + a[2] + " -> " + sign(s, a[2], unspent) + " recoveryRequired=" + s.isRecoveryRequired());
+                break;
+            }
+            case "wdcheck": { // 0036 review (CR-F1, AS-F1): the conflicting-payout check for an arbitrator ruling (DISPUTE) with an old ruling date; checks only, records nothing
+                CairnportTradeSafety s = CairnportTradeSafety.get("t1", true);
+                CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
+                unspent.known = true;
+                String r;
                 try {
                     s.onMultisigExportedAndSaved();
-                    s.checkCanCreateOrSign(a[2], CairnportTradeSafety.PayoutKind.NORMAL, null, unspent, true);
-                    s.requireFreshNow("sign a payout");
-                    // review m1: -DarmBeforeRecord=<file> arms the halt hook just before the payout record is saved and sent
-                    if (System.getProperty("armBeforeRecord") != null) Files.writeString(Path.of(System.getProperty("armBeforeRecord")), "armed");
-                    s.recordPayout(a[2], CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, List.of());
-                    result = "signed";
+                    s.checkCanCreateOrSign(a[2], CairnportTradeSafety.PayoutKind.DISPUTE, 1L, unspent, true);
+                    r = "allowed";
                 } catch (IllegalStateException e) {
-                    result = "refused(" + e.getMessage().replaceAll("\\s+", "_").substring(0, Math.min(110, e.getMessage().length())) + ")";
+                    r = "refused(" + e.getMessage().replaceAll("\\s+", "_").substring(0, Math.min(60, e.getMessage().length())) + ")";
                 }
-                System.out.println("wsign " + a[2] + " -> " + result + " recoveryRequired=" + s.isRecoveryRequired());
+                System.out.println("wdcheck " + a[2] + " -> " + r);
                 break;
             }
             case "wsignlater": { // 0034: load while the witness is down, wait for a3 to exist (witness back), then sign
@@ -157,19 +181,7 @@ public class GuardChecks {
                 while (!Files.exists(Path.of(a[3]))) Thread.sleep(200);
                 CairnportTradeSafety.EscrowChainState unspent = new CairnportTradeSafety.EscrowChainState();
                 unspent.known = true;
-                String result;
-                try {
-                    s.onMultisigExportedAndSaved();
-                    s.checkCanCreateOrSign(a[2], CairnportTradeSafety.PayoutKind.NORMAL, null, unspent, true);
-                    s.requireFreshNow("sign a payout");
-                    // review m1: -DarmBeforeRecord=<file> arms the halt hook just before the payout record is saved and sent
-                    if (System.getProperty("armBeforeRecord") != null) Files.writeString(Path.of(System.getProperty("armBeforeRecord")), "armed");
-                    s.recordPayout(a[2], CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, List.of());
-                    result = "signed";
-                } catch (IllegalStateException e) {
-                    result = "refused(" + e.getMessage().replaceAll("\\s+", "_").substring(0, Math.min(110, e.getMessage().length())) + ")";
-                }
-                System.out.println("wsign " + a[2] + " -> " + result + " recoveryRequired=" + s.isRecoveryRequired());
+                System.out.println("wsign " + a[2] + " -> " + sign(s, a[2], unspent) + " recoveryRequired=" + s.isRecoveryRequired());
                 break;
             }
             case "wrecover": { // operator recovery with the witness: merges its records, so the old allocation still blocks
@@ -183,6 +195,18 @@ public class GuardChecks {
                 String anchor = Files.readString(CairnportTradeSafety.getAnchorDir().toPath().resolve("t1.json"));
                 System.out.println("wrecover applied=" + applied + " payouts=" + (anchor.split("\"allocation\"").length - 1)
                         + " merged=" + anchor.contains("merged from the external witness"));
+                break;
+            }
+            case "policy": { // 0035 (M2): the node policy checked before an offer or a take
+                String r;
+                try {
+                    // by reflection, so this file still compiles against older jars (upgrade check)
+                    CairnportTradeSafety.class.getMethod("checkWitnessPolicy", String.class).invoke(null, "offer or take a trade");
+                    r = "allowed";
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    r = "refused(" + e.getCause().getMessage().replaceAll("\\s+", "_") + ")";
+                }
+                System.out.println("policy offer -> " + r);
                 break;
             }
             default: throw new IllegalArgumentException(mode);

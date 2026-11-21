@@ -85,7 +85,7 @@ more blocks it passed at height 248 (1,145 outputs). See
 
 ## Phase 4: Haveno on the isolated testnet
 
-Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0034`;
+Pins: Haveno `haveno-dex/haveno` v1.13.0 `6af6f0bd` plus `patches/haveno/0001..0036`;
 VEY core `veylorah-wallet@732625c` with Haveno's wallet patches `haveno-dex/monero` `fb75bdf` and
 `6d241ad` (`f12edee` is a consensus change and is not applied), plus Cairnport `patches/haveno-monero/0003` (non-dumpable wallet-rpc); monero-java `0.8.65-vey2` (`patches/monero-java/0001-0002`)
 (`patches/` and `scripts/build-jitpack-deps.sh`). Expected hashes: `build/*SHA256SUMS`.
@@ -132,7 +132,11 @@ Run (isolated network only; mainnet and stagenet are refused by the daemon, see 
                                                  # s8_fees.py c, s9_mainnet_refused.py,
                                                  # s10_confirmations.py a|b|c, s11_walletrpc_access.py,
                                                  # s12_witness_rollback.py
-    JAR=build/haveno/daemon.jar tests/phase4/guard_checks.sh   # 41 checks, 8 of them with the witness
+    JAR=build/haveno/daemon.jar tests/phase4/guard_checks.sh   # 138 checks on 0036 (OLDJAR/OLDWITNESS add the upgrade check)
+    JAR=build/haveno/daemon.jar tests/phase4/check_test_hooks.sh   # hook gate, jar bytecode scan, recovery record checks
+    python3 tests/test_recover_trapped.py                  # recovery tool policy (mocked wallet)
+    # Phase 4 closure (0035/0036): s13_witness_auth.py, s18_multisig_tamper.py, s20_witness_ack.py <case> (incl. makerpolicy),
+    # s21_closure.py invalid|maxspends|mismatch|uneconomic|backoff AMOUNT, recover_s8b.py
     WALLET_PASSWORD=$(cat .secrets/wallet-password) RUN_ID=<id> python3 -I tests/review_fixes.py [case ...]
     python3 -I tests/summarise_results.py evidence/phase4/results.jsonl evidence/review-fixes/results.jsonl
 
@@ -141,9 +145,24 @@ container `witness`, 172.31.250.50:48100) and passes it to every Haveno node thr
 `CAIRNPORT_JAVA_OPTS` (`-Dcairnport.witnessUrl`, `-Dcairnport.witnessTokenFile`). Each node has its own credential: create
 `.secrets/witness/{arbitrator,alice,bob}.token` (32 random bytes, hex) and
 `.secrets/witness/node-tokens.json` mapping each node name to the SHA-256 of its token;
-the witness gets only that file. To run
-without the witness, set `CAIRNPORT_WITNESS_OPTS=` (empty). In production the witness must run on a
-host the trading node's operator cannot roll back, ideally held by another party.
+the witness gets only that file and uses SHA-256(token) as the node's HMAC key, so `node-tokens.json` is as secret as the tokens themselves (anyone holding it can act as any node towards the witness and as the witness towards the node) (0035: requests and answers are
+authenticated, the token never crosses the network; the shared-token mode is gone). Since 0035 a node without a
+witness and its key refuses to offer, take or sign (node policy; since 0036 also to accept a take as maker, to republish its offers, and, as arbitrator, to sign offers or join trades); `CAIRNPORT_WITNESS_OPTS=` (empty) is only useful
+for the tests that show this refusal. A trade is bound to the witness URL and key it first used: change either only
+between trades. Witness and nodes must be upgraded together (the 0034 bearer protocol is not accepted). In production
+the witness must run on a host the trading node's operator cannot roll back, ideally held by another party.
+
+Recovery tool (`tools/recover_trapped.py`, 0035): there is no default wallet password. Pass `--password-file` (mode
+600, refused if group- or world-readable) or `CAIRNPORT_WALLET_PASSWORD`.
+
+Deposit recovery in OPERATOR_REVIEW (0035: the relayed hash differed from the signed spend, or 3 spends of one input
+were rejected): the inputs stay reserved and nothing is broadcast. After checking the recorded spends
+(`Trades.GetCairnportStatus`), leave the reason in `<appDataDir>/cairnport/recover/<trade id>.resume-recovery`; the
+next step follows every recorded spend again and archives the file. Since 0036 the file must be written after the stop it
+answers: an older file is set aside as `.stale-<time>` and not applied.
+
+Downgrade: not supported. A 0035 recovery state file holds counter keys and a state (OPERATOR_REVIEW) that 0034 and
+earlier cannot read, and 0035 guard files carry fields older builds ignore (a downgraded node loses the witness pin).
 
 Run scenarios one at a time. Anything that mines blocks or partitions the nodes
 (other scenarios, `review_fixes.py`) changes what a running scenario sees.

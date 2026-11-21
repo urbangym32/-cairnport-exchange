@@ -1,0 +1,933 @@
+From 3e008207624822fb3ba537a836514077357a2a5d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Fri, 20 Nov 2026 20:36:23 +0000
+Subject: [PATCH] Cairnport: witness required and authenticated, acknowledged
+ state verified, recovery stops for review, owner-only state files, safety
+ settings only tightened off the testnet
+
+- Node policy: no offer, take, signature or payout record without a configured witness and this node's key.
+- Witness protocol v2: HMAC-SHA256 over requests and answers (key = sha256 of the node token, nonce, time); the
+  token never leaves the node; a trade is bound to its witness URL and key at first use.
+- A witness match also requires every payout record the witness holds to be held locally; the acknowledged
+  digest is persisted and compared; a lost witness record after use is a mismatch.
+- Offer cap: when the witness holds the acknowledged state, unacknowledged offers are dropped (no permanent stop).
+- Recovery: relayed-hash mismatch and the 3-spends limit stop in OPERATOR_REVIEW (resume file); rejection
+  counters persisted; non-invalid refusals back off and escalate; hexes purged with TRAPPED; fee approval under
+  the trade lock.
+- Guard and recovery files 0600, temporary files removed on failure; witness helpers synchronized.
+- CairnportSettings: confirmation, fee and approval settings may be loosened only on VEY_TESTNET.
+- Test hooks (VEY testnet only): allowNoWitness, maxWitnessOffers, recoveryResubmitResult,
+  recoveryRelayHashMismatch, recoveryDryRunError, recoveryBackoffMs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../cairnport/CairnportDepositRecovery.java   | 121 ++++++--
+ .../trade/cairnport/CairnportSettings.java    |  89 ++++++
+ .../trade/cairnport/CairnportTradeSafety.java | 264 ++++++++++++++----
+ .../core/xmr/wallet/CairnportFeePolicy.java   |  12 +-
+ 4 files changed, 410 insertions(+), 76 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index c3a99f9..d7ab5c7 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -2,7 +2,6 @@ package haveno.core.trade.cairnport;
+ 
+ import java.io.File;
+ import java.io.FileInputStream;
+-import java.io.FileOutputStream;
+ import java.nio.file.Files;
+ import java.nio.file.StandardCopyOption;
+ import java.util.ArrayList;
+@@ -57,7 +56,10 @@ import monero.daemon.model.MoneroKeyImage;
+ @Slf4j
+ public final class CairnportDepositRecovery {
+ 
+-    public enum State { PENDING, FEE_APPROVAL_NEEDED, UNECONOMIC, SWEEP_SENT, SWEEP_CONFIRMED, RELEASED, FINAL, TRAPPED }
++    public enum State { PENDING, FEE_APPROVAL_NEEDED, UNECONOMIC, SWEEP_SENT, SWEEP_CONFIRMED, RELEASED, FINAL, TRAPPED,
++        /** 0035: stopped for operator review (relayed hash differs from the signed one, or the spend limit per input was
++         *  reached). Inputs stay reserved; resumed only by recover/&lt;tradeId&gt;.resume-recovery holding a reason. */
++        OPERATOR_REVIEW }
+ 
+     static final class Record {
+         State state = State.PENDING;
+@@ -133,8 +135,13 @@ public final class CairnportDepositRecovery {
+     private static final Map<String, String> TEST_SPENDS = new ConcurrentHashMap<>();  // tradeId -> test spends to a disposable wallet
+     private static final Map<String, Object> LOCKS = new ConcurrentHashMap<>();
+     private static final java.util.Set<String> STARTED_THIS_RUN = ConcurrentHashMap.newKeySet(); // test hook scope
+-    // spend hash -> how many steps in a row the daemon rejected the identical spend as invalid (replacement needs 2)
++    // spend hash -> how many times the daemon rejected the identical spend as invalid (replacement needs 2). 0035 (AppSec
++    // N2): saved with the state, so a restart does not start the count again
+     private static final Map<String, Integer> INVALID_REJECTIONS = new ConcurrentHashMap<>();
++    // 0035 (CR F6): spend hash -> "count:nextAttemptMs" for re-broadcasts the daemon refused for a reason that can change
++    // (fee too low, ...). Retried with a growing delay; from the 5th refusal the record asks for operator attention.
++    private static final Map<String, String> NOT_ACCEPTED = new ConcurrentHashMap<>();
++    static final int NOT_ACCEPTED_ATTENTION = 5;
+     static final int MAX_SPENDS_PER_INPUT = 3; // more replacements stop for operator review (AppSec N2)
+     // trades whose wallet update (re-freeze reserved outputs and save the wallet) failed; retried first on the next step
+     private static final java.util.Set<String> WALLET_UPDATE_PENDING = ConcurrentHashMap.newKeySet();
+@@ -151,6 +158,8 @@ public final class CairnportDepositRecovery {
+         Map<String, Long> fees = new java.util.HashMap<>();
+         Map<String, String> tests = new java.util.HashMap<>();
+         java.util.Set<String> walletPending = new java.util.HashSet<>();
++        Map<String, Integer> invalid = new java.util.HashMap<>();
++        Map<String, String> notAccepted = new java.util.HashMap<>();
+         if (f.exists()) {
+             Properties p = new Properties();
+             try (FileInputStream in = new FileInputStream(f)) {
+@@ -159,6 +168,8 @@ public final class CairnportDepositRecovery {
+                     if (k.startsWith("fee.")) fees.put(k.substring(4), Long.parseLong(p.getProperty(k)));
+                     else if (k.startsWith("testspend.")) tests.put(k.substring(10), p.getProperty(k));
+                     else if (k.startsWith("walletupdate.")) walletPending.add(k.substring(13));
++                    else if (k.startsWith("invalid.")) invalid.put(k.substring(8), Integer.parseInt(p.getProperty(k)));
++                    else if (k.startsWith("notaccepted.")) notAccepted.put(k.substring(12), p.getProperty(k));
+                     else recs.put(k, Record.decode(p.getProperty(k)));
+                 }
+             } catch (Exception e) {
+@@ -174,6 +185,8 @@ public final class CairnportDepositRecovery {
+         TEST_SPENDS.putAll(tests);
+         TEST_SPENDS.keySet().retainAll(tests.keySet());
+         WALLET_UPDATE_PENDING.addAll(walletPending); // in-memory wallet retries are kept even if their save failed
++        invalid.forEach((k, v) -> INVALID_REJECTIONS.merge(k, v, Math::max)); // never lower a count (stricter)
++        NOT_ACCEPTED.putAll(notAccepted);
+         if (reloadNeeded) log.warn("Cairnport recovery: state reloaded from {} after a failed save", f);
+         reloadNeeded = false;
+         file = f;
+@@ -185,12 +198,21 @@ public final class CairnportDepositRecovery {
+         for (Map.Entry<String, Long> e : APPROVED_FEES.entrySet()) p.setProperty("fee." + e.getKey(), Long.toString(e.getValue()));
+         for (Map.Entry<String, String> e : TEST_SPENDS.entrySet()) p.setProperty("testspend." + e.getKey(), e.getValue());
+         for (String id : WALLET_UPDATE_PENDING) p.setProperty("walletupdate." + id, "1");
++        for (Map.Entry<String, Integer> e : INVALID_REJECTIONS.entrySet()) p.setProperty("invalid." + e.getKey(), Integer.toString(e.getValue()));
++        for (Map.Entry<String, String> e : NOT_ACCEPTED.entrySet()) p.setProperty("notaccepted." + e.getKey(), e.getValue());
+         // after a failed save memory may be ahead of disk; nothing is written until the next step has reloaded the file
+         if (reloadNeeded) throw new IllegalStateException("Cairnport recovery: state reload pending after a failed save; retried on the next step");
++        File tmp = new File(file.getPath() + ".tmp");
+         try {
+             testPersistFault(lastNote);
+-            File tmp = new File(file.getPath() + ".tmp");
+-            try (FileOutputStream out = new FileOutputStream(tmp)) { p.store(out, "Cairnport deposit recovery"); out.getFD().sync(); }
++            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
++            p.store(buf, "Cairnport deposit recovery");
++            // 0035 (AppSec F5): owner-only file (it holds signed spends), removed again if the save fails
++            try (java.nio.channels.FileChannel out = CairnportTradeSafety.openPrivate(tmp)) {
++                java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(buf.toByteArray());
++                while (b.hasRemaining()) out.write(b);
++                out.force(true);
++            }
+             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+             // review of f6b3f44: the rename is durable only once the directory entry is on disk
+             try (java.nio.channels.FileChannel dir = java.nio.channels.FileChannel.open(file.getAbsoluteFile().getParentFile().toPath(), java.nio.file.StandardOpenOption.READ)) {
+@@ -198,6 +220,7 @@ public final class CairnportDepositRecovery {
+             }
+         } catch (Exception e) {
+             reloadNeeded = true;
++            try { Files.deleteIfExists(tmp.toPath()); } catch (Exception ignored) { /* best effort */ }
+             throw new IllegalStateException("Cairnport recovery: could not save state: " + e.getMessage(), e);
+         }
+     }
+@@ -272,10 +295,12 @@ public final class CairnportDepositRecovery {
+     public static void approveFee(String tradeId, long maxFee) {
+         ensureLoaded();
+         if (maxFee <= 0) throw new IllegalArgumentException("approved recovery fee must be positive");
+-        APPROVED_FEES.put(tradeId, maxFee);
+-        Record r = RECORDS.get(tradeId);
+-        if (r != null && r.state == State.FEE_APPROVAL_NEEDED) { r.state = State.PENDING; save(tradeId, r, "recovery fee approved up to " + maxFee); }
+-        else persist();
++        synchronized (LOCKS.computeIfAbsent(tradeId, k -> new Object())) { // 0035 (CR i4/N2): never beside a running step
++            APPROVED_FEES.put(tradeId, maxFee);
++            Record r = RECORDS.get(tradeId);
++            if (r != null && r.state == State.FEE_APPROVAL_NEEDED) { r.state = State.PENDING; save(tradeId, r, "recovery fee approved up to " + maxFee); }
++            else persist();
++        }
+         log.warn("Cairnport recovery for {}: trader approved a recovery spend fee up to {}", tradeId, maxFee);
+     }
+ 
+@@ -320,8 +345,8 @@ public final class CairnportDepositRecovery {
+ 
+     /** Automatic fee limit for the recovery spend of an input of {@code amount}. */
+     static long feeLimit(long amount) {
+-        long cap = new java.math.BigDecimal(System.getProperty("cairnport.maxRecoveryFee", "0.05")).movePointRight(12).longValueExact();
+-        double pct = Double.parseDouble(System.getProperty("cairnport.maxRecoveryFeePct", "2"));
++        long cap = CairnportSettings.atMostVey("cairnport.maxRecoveryFee", "0.05"); // 0035 (N5): only tightened outside the testnet
++        double pct = CairnportSettings.atMost("cairnport.maxRecoveryFeePct", 2.0);
+         return Math.min(cap, (long) (amount * pct / 100.0));
+     }
+ 
+@@ -385,12 +410,11 @@ public final class CairnportDepositRecovery {
+             if (Boolean.TRUE.equals(deposit.isConfirmed())) {
+                 State before = r.state;
+                 r.state = State.TRAPPED;
++                r.hexes.clear(); // 0035 (AppSec F5): purged in the same save that sets TRAPPED
+                 save(id, r, "deposit " + depositHash + " was mined at height " + deposit.getHeight()
+                         + " after the escrow was paid out (state before: " + before + "); its funds are in the escrow wallet and are NOT released");
+                 log.error("Cairnport recovery for {}: own deposit {} was mined after the escrow was paid out (height {}, state before {}). Funds are in the escrow "
+                         + "wallet, not released; recover them with the arbitrator (docs/TRAPPED-RECOVERY.md).", trade.getShortId(), depositHash, deposit.getHeight(), before);
+-                r.hexes.clear();
+-                save(id, r, null);
+                 walletUpdate(walletService, id);
+             } else {
+                 if (r.state == State.RELEASED) { r.state = State.SWEEP_SENT; reReserve(walletService, id); }
+@@ -400,6 +424,21 @@ public final class CairnportDepositRecovery {
+             return;
+         }
+ 
++        if (r.state == State.OPERATOR_REVIEW) {
++            // 0035: stays here, inputs reserved, until an operator has looked at the spends and leaves
++            // recover/<tradeId>.resume-recovery with a reason; the watch then follows every recorded spend again
++            File resume = new File(CairnportTradeSafety.getRecoveryDir(), id + ".resume-recovery");
++            String reason = null;
++            try { if (resume.exists()) reason = Files.readString(resume.toPath()).trim(); } catch (Exception e) { reason = null; }
++            if (reason == null || reason.isEmpty()) return;
++            r.state = r.sweeps.isEmpty() ? State.PENDING : State.SWEEP_SENT;
++            for (String ki : keyImages) for (String h : r.candidatesOf(ki)) { INVALID_REJECTIONS.remove(h); NOT_ACCEPTED.remove(h); }
++            save(id, r, "operator review done (" + reason + "); recovery resumed, following every recorded spend");
++            log.warn("Cairnport recovery for {}: operator review done ({}); resumed", trade.getShortId(), reason);
++            try { Files.move(resume.toPath(), new File(resume.getPath() + ".applied-" + System.currentTimeMillis()).toPath()); } catch (Exception e) { log.warn("Cairnport recovery: could not archive {}", resume); }
++            return;
++        }
++
+         List<MoneroKeyImageSpentStatus> statuses = monerod.getKeyImageSpentStatuses(keyImages);
+         long height = monerod.getHeight();
+         long need = requiredConfirmations(trade);
+@@ -534,6 +573,8 @@ public final class CairnportDepositRecovery {
+                 try {
+                     MoneroTxWallet dry;
+                     try {
++                        String dryError = CairnportTestHooks.get("cairnport.test.recoveryDryRunError"); // test: e.g. "not enough money"
++                        if (dryError != null) throw new IllegalStateException("Cairnport TEST: " + dryError);
+                         dry = wallet.sweepOutput(new MoneroTxConfig().setAddress(wallet.getPrimaryAddress()).setKeyImage(best).setRelay(false));
+                     } catch (Exception e) {
+                         if (e.getMessage() != null && (e.getMessage().contains("not enough") || e.getMessage().contains("too small") || e.getMessage().contains("fee"))) {
+@@ -584,6 +625,10 @@ public final class CairnportDepositRecovery {
+                     String hash;
+                     try {
+                         hash = wallet.relayTx(dry);
++                        if (CairnportTestHooks.getBoolean("cairnport.test.recoveryRelayHashMismatch") && STARTED_THIS_RUN.add(id + "#mismatch")) {
++                            log.warn("Cairnport TEST: reporting a different relayed hash for recovery spend {} of {}", hash, id);
++                            hash = CairnportTradeSafety.sha256("test-mismatch-" + hash);
++                        }
+                         if (CairnportTestHooks.getInt("cairnport.test.relayLoseResponse", 0) > TEST_LOST_RESPONSES.getAndIncrement()) {
+                             log.warn("Cairnport TEST: daemon accepted recovery spend {} for {}; dropping the response", hash, id);
+                             throw new IllegalStateException("Cairnport TEST: injected lost response (Request timed out)");
+@@ -595,10 +640,15 @@ public final class CairnportDepositRecovery {
+                         return;
+                     }
+                     if (!planned.equals(hash)) {
+-                        log.error("Cairnport recovery for {}: relayed hash {} differs from the recorded {}; recording the relayed one", trade.getShortId(), hash, planned);
+-                        r.sweeps.put(best, hash);
++                        // 0035 (AppSec N3/F4): the signed hex stays filed under the planned hash only; the relayed hash is
++                        // followed as a candidate (both spend the same key image) and recovery stops for operator review
++                        log.error("Cairnport recovery for {}: relayed hash {} differs from the signed spend {}; stopping for operator review, inputs stay reserved",
++                                trade.getShortId(), hash, planned);
+                         r.addCandidate(best, hash);
+-                        r.hexes.put(hash, hex); // AppSec N3
++                        r.state = State.OPERATOR_REVIEW;
++                        save(id, r, "relayed hash " + hash + " differs from the signed spend " + planned + " of input " + best
++                                + "; OPERATOR REVIEW needed, inputs stay reserved (resume with recover/" + id + ".resume-recovery)");
++                        return;
+                     }
+                     if (CairnportTestHooks.getBoolean("cairnport.test.haltAfterRelay")) {
+                         log.warn("Cairnport TEST: halting the JVM right after relaying recovery spend {} for {}", hash, id);
+@@ -675,11 +725,14 @@ public final class CairnportDepositRecovery {
+     private static void resubmit(Trade trade, MoneroDaemon monerod, Record r, String keyImage, String hash, String hex, long need) {
+         String id = trade.getId();
+         monero.daemon.model.MoneroSubmitTxResult res;
++        String na = NOT_ACCEPTED.get(hash);
++        if (na != null && System.currentTimeMillis() < Long.parseLong(na.split(":")[1])) return; // 0035 (CR F6): backing off
+         try {
+             if (CairnportTestHooks.getInt("cairnport.test.recoveryResubmitFailures", 0) > TEST_RESUBMIT_FAILURES.getAndIncrement()) {
+                 throw new IllegalStateException("Cairnport TEST: injected re-broadcast failure (Request timed out)");
+             }
+-            res = monerod.submitTxHex(hex);
++            res = testResubmitResult();
++            if (res == null) res = monerod.submitTxHex(hex);
+         } catch (RuntimeException ex) {
+             r.state = State.SWEEP_SENT;
+             save(id, r, "spend " + hash + " not seen by the daemon; re-broadcast of the identical spend failed (" + ex.getMessage() + "); retrying, no replacement");
+@@ -687,6 +740,8 @@ public final class CairnportDepositRecovery {
+             return;
+         }
+         if (Boolean.TRUE.equals(res.isGood())) {
++            NOT_ACCEPTED.remove(hash);
++            INVALID_REJECTIONS.remove(hash);
+             r.state = State.SWEEP_SENT;
+             save(id, r, "spend " + hash + " was not seen by the daemon; the identical signed spend was broadcast again; waiting for " + need + " confirmations");
+             log.warn("Cairnport recovery for {}: identical spend {} broadcast again", trade.getShortId(), hash);
+@@ -700,9 +755,10 @@ public final class CairnportDepositRecovery {
+             save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + ") once; retrying it on the next step before any replacement");
+             log.warn("Cairnport recovery for {}: identical spend {} rejected as invalid ({}); retrying once more", trade.getShortId(), hash, res.getReason());
+         } else if (invalid && r.candidatesOf(keyImage).size() >= MAX_SPENDS_PER_INPUT) {
+-            r.state = State.SWEEP_SENT;
++            r.state = State.OPERATOR_REVIEW; // 0035: a real stop, no longer re-broadcast on every step
+             save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + "); " + MAX_SPENDS_PER_INPUT
+-                    + " spends already signed for input " + keyImage + "; no further replacement, operator review needed. Inputs stay reserved");
++                    + " spends already signed for input " + keyImage + "; no further replacement, OPERATOR REVIEW needed (resume with recover/"
++                    + id + ".resume-recovery). Inputs stay reserved");
+             log.error("Cairnport recovery for {}: {} spends of input {} rejected; stopping for operator review", trade.getShortId(), MAX_SPENDS_PER_INPUT, keyImage);
+         } else if (invalid) {
+             INVALID_REJECTIONS.remove(hash);
+@@ -712,9 +768,17 @@ public final class CairnportDepositRecovery {
+             save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + "); a new spend is built, the old one stays recorded");
+             log.error("Cairnport recovery for {}: identical spend {} rejected as invalid ({}); building a new spend", trade.getShortId(), hash, res.getReason());
+         } else {
++            int n = na == null ? 1 : Integer.parseInt(na.split(":")[0]) + 1;
++            long base = CairnportTestHooks.getLong("cairnport.test.recoveryBackoffMs", 60_000L);
++            long delay = Math.min(6L * 3600_000L, base << Math.min(n - 1, 20));
++            NOT_ACCEPTED.put(hash, n + ":" + (System.currentTimeMillis() + delay));
+             r.state = State.SWEEP_SENT;
+-            save(id, r, "spend " + hash + " re-broadcast not accepted (" + res.getReason() + "); retrying the identical spend, no replacement");
+-            log.warn("Cairnport recovery for {}: identical spend {} not accepted ({}); retrying", trade.getShortId(), hash, res.getReason());
++            String attention = n >= NOT_ACCEPTED_ATTENTION ? "OPERATOR ATTENTION: " : "";
++            save(id, r, attention + "spend " + hash + " re-broadcast not accepted " + n + " time(s) (" + res.getReason() + "); retrying the identical spend in "
++                    + delay / 1000 + " s, no replacement");
++            if (n >= NOT_ACCEPTED_ATTENTION) log.error("Cairnport recovery for {}: identical spend {} not accepted {} times ({}); operator attention needed, retrying in {} s",
++                    trade.getShortId(), hash, n, res.getReason(), delay / 1000);
++            else log.warn("Cairnport recovery for {}: identical spend {} not accepted ({}); retrying in {} s", trade.getShortId(), hash, res.getReason(), delay / 1000);
+         }
+     }
+ 
+@@ -778,6 +842,21 @@ public final class CairnportDepositRecovery {
+         }
+     }
+ 
++    /** Test hook cairnport.test.recoveryResubmitResult=invalid:N|notaccepted:N: the first N re-broadcasts get that answer. */
++    private static monero.daemon.model.MoneroSubmitTxResult testResubmitResult() {
++        String h = CairnportTestHooks.get("cairnport.test.recoveryResubmitResult");
++        if (h == null) return null;
++        String[] parts = h.split(":");
++        if (TEST_RESUBMIT_RESULTS.getAndIncrement() >= Integer.parseInt(parts[1])) return null;
++        monero.daemon.model.MoneroSubmitTxResult res = new monero.daemon.model.MoneroSubmitTxResult();
++        res.setIsGood(false);
++        if ("invalid".equals(parts[0])) { res.setHasInvalidInput(true); res.setReason("Cairnport TEST: invalid input"); }
++        else { res.setIsFeeTooLow(true); res.setReason("Cairnport TEST: fee too low"); }
++        log.warn("Cairnport TEST: re-broadcast answered {} ({}/{})", parts[0], TEST_RESUBMIT_RESULTS.get(), parts[1]);
++        return res;
++    }
++
++    private static final java.util.concurrent.atomic.AtomicInteger TEST_RESUBMIT_RESULTS = new java.util.concurrent.atomic.AtomicInteger();
+     private static final java.util.concurrent.atomic.AtomicInteger TEST_RESCAN_FAILURES = new java.util.concurrent.atomic.AtomicInteger();
+     private static final java.util.concurrent.atomic.AtomicInteger TEST_LOST_RESPONSES = new java.util.concurrent.atomic.AtomicInteger();
+     private static final java.util.concurrent.atomic.AtomicInteger TEST_RESUBMIT_FAILURES = new java.util.concurrent.atomic.AtomicInteger();
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+new file mode 100644
+index 0000000..54f682b
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+@@ -0,0 +1,89 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.trade.cairnport;
++
++import haveno.common.config.BaseCurrencyNetwork;
++import haveno.common.config.Config;
++import java.math.BigDecimal;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Cairnport safety settings (0035, AppSec N5). Every -Dcairnport.* setting that bounds a risk (confirmations, fee
++ * caps, approvals) may be loosened only on the isolated VEY testnet. On any other network a value looser than the
++ * default is replaced by the default and logged as an error, so a mistaken or hostile startup flag can only make the
++ * node stricter.
++ */
++@Slf4j
++public final class CairnportSettings {
++
++    private CairnportSettings() {}
++
++    /** True only on the isolated VEY testnet, where the test harness may loosen settings. */
++    public static boolean looseningAllowed() {
++        return Config.baseCurrencyNetwork() == BaseCurrencyNetwork.VEY_TESTNET;
++    }
++
++    private static String raw(String name) {
++        String v = System.getProperty(name);
++        return v == null ? null : v.trim();
++    }
++
++    private static <T> T refuse(String name, String value, T def) {
++        log.error("Cairnport: -D{}={} would loosen a safety limit on {}; using the default {}", name, value, Config.baseCurrencyNetwork(), def);
++        return def;
++    }
++
++    /** A lower bound (e.g. confirmations): values below the default are refused outside the testnet. */
++    public static long atLeast(String name, long def) {
++        String v = raw(name);
++        if (v == null || v.isEmpty()) return def;
++        long n = Long.parseLong(v);
++        return n < def && !looseningAllowed() ? refuse(name, v, def) : n;
++    }
++
++    /** An upper bound (e.g. a fee cap): values above the default are refused outside the testnet. */
++    public static long atMost(String name, long def) {
++        String v = raw(name);
++        if (v == null || v.isEmpty()) return def;
++        long n = Long.parseLong(v);
++        return n > def && !looseningAllowed() ? refuse(name, v, def) : n;
++    }
++
++    public static double atMost(String name, double def) {
++        String v = raw(name);
++        if (v == null || v.isEmpty()) return def;
++        double n = Double.parseDouble(v);
++        return (n > def || Double.isNaN(n)) && !looseningAllowed() ? refuse(name, v, def) : n;
++    }
++
++    /** An upper bound given in VEY (decimal), returned in atomic units. */
++    public static long atMostVey(String name, String defVey) {
++        long def = new BigDecimal(defVey).movePointRight(12).longValueExact();
++        String v = raw(name);
++        if (v == null || v.isEmpty()) return def;
++        long n = new BigDecimal(v).movePointRight(12).longValueExact();
++        return n > def && !looseningAllowed() ? refuse(name, v, def) : n;
++    }
++
++    /** A protection that is on by default: "false" is honoured only on the testnet. */
++    public static boolean onUnlessTestnet(String name) {
++        String v = raw(name);
++        if (!"false".equals(v)) return true;
++        return looseningAllowed() ? false : refuse(name, v, true);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index a0721f4..177f3b1 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -21,7 +21,6 @@ import com.google.gson.Gson;
+ import com.google.gson.GsonBuilder;
+ import haveno.common.config.Config;
+ import java.io.File;
+-import java.io.FileOutputStream;
+ import java.io.IOException;
+ import java.math.BigInteger;
+ import java.net.URI;
+@@ -32,7 +31,14 @@ import java.time.Duration;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.AtomicMoveNotSupportedException;
+ import java.nio.file.Files;
++import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
+ import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.nio.file.attribute.PosixFilePermissions;
++import java.util.EnumSet;
++import javax.crypto.Mac;
++import javax.crypto.spec.SecretKeySpec;
+ import java.security.MessageDigest;
+ import java.time.Instant;
+ import java.util.ArrayList;
+@@ -72,13 +78,13 @@ public final class CairnportTradeSafety {
+     // ------------------------------ operator settings ------------------------------
+ 
+     /** Minimum deposit confirmations (Haveno's default unlock depth). */
+-    public static final int MIN_CONFIRMATIONS = Integer.getInteger("cairnport.minConfirmations", 10);
++    public static final int MIN_CONFIRMATIONS = (int) CairnportSettings.atLeast("cairnport.minConfirmations", 10); // 0035 (N5): only raised outside the testnet
+     /** Rewriting the deposit blocks must forgo at least this multiple of the escrow in block rewards. */
+-    public static final int SECURITY_MULTIPLE = Integer.getInteger("cairnport.securityMultiple", 2);
++    public static final int SECURITY_MULTIPLE = (int) CairnportSettings.atLeast("cairnport.securityMultiple", 2);
+     /** Hard cap (about one day of 2-minute blocks). Larger trades are refused, not waited on. */
+     public static final int MAX_CONFIRMATIONS = Integer.getInteger("cairnport.maxConfirmations", 720);
+     /** Absolute payout fee cap in atomic units (default 0.05 VEY). */
+-    public static final BigInteger MAX_PAYOUT_FEE = BigInteger.valueOf(Long.getLong("cairnport.maxPayoutFee", 50_000_000_000L));
++    public static final BigInteger MAX_PAYOUT_FEE = BigInteger.valueOf(CairnportSettings.atMost("cairnport.maxPayoutFee", 50_000_000_000L));
+ 
+     private static final int MAX_EVENTS = 300;
+     /**
+@@ -167,6 +173,10 @@ public final class CairnportTradeSafety {
+         public String saveId;
+         /** 0034: true once the external witness has accepted a state for this trade */
+         public boolean witnessUsed;
++        /** 0035 (AppSec L1): digest of the state the witness acknowledged at witnessAcked; a match on that seq must have it */
++        public String witnessAckedDigest;
++        /** 0035 (AppSec M3): the witness this trade is bound to (hash of its URL and this node's key), set at first use */
++        public String witnessPin;
+         public boolean recoveryRequired;
+         public String recoveryReason;
+         public SubmitClassification lastSubmit;
+@@ -182,6 +192,34 @@ public final class CairnportTradeSafety {
+ 
+     static final int MAX_WITNESS_OFFERS = 1024;
+ 
++    /** Test hook (VEY testnet only): a lower cap so the cap path can be driven by a test (review m4). */
++    static int maxWitnessOffers() {
++        return Math.min(MAX_WITNESS_OFFERS, Math.max(1, CairnportTestHooks.getInt("cairnport.test.maxWitnessOffers", MAX_WITNESS_OFFERS)));
++    }
++
++    /**
++     * 0035 (AppSec M2): the witness is a node policy, not a per-trade flag. A node without a configured witness and key
++     * does not offer, take, sign or record a payout. Only the testnet hook cairnport.test.allowNoWitness (VEY testnet
++     * with a TESTNET daemon) lifts it, for the guard checks that predate the witness, and never for a trade the witness
++     * has already protected.
++     */
++    static boolean noWitnessAllowed() {
++        return CairnportTestHooks.getBoolean("cairnport.test.allowNoWitness");
++    }
++
++    /** Refuse an action when the node policy is not met (no witness, or a witness without this node's key). */
++    public static void checkWitnessPolicy(String action) {
++        if (WITNESS_URL.isEmpty()) {
++            if (noWitnessAllowed()) return;
++            throw new Refused("no external witness configured (-Dcairnport.witnessUrl); node policy requires one, refusing to " + action);
++        }
++        if (witnessToken().isEmpty()) throw new Refused("the external witness is configured without this node's key (-Dcairnport.witnessTokenFile); refusing to " + action);
++    }
++
++    private static String witnessPinNow() {
++        return sha256(WITNESS_URL + "|" + sha256(witnessToken()));
++    }
++
+     /** Thrown when a rule refuses an action. Contains "stale data" when a fresh multisig sync resolves it,
+      *  so Haveno's existing stale-data handling exports fresh info and asks the peer to rebuild. */
+     public static class Refused extends IllegalStateException {
+@@ -274,18 +312,40 @@ public final class CairnportTradeSafety {
+     // ------------------------------ external rollback witness ------------------------------
+ 
+     /** Result of a witness read: null when no witness is configured, unreachable=true when it could not be read. */
+-    private Witness.Entry witnessGet() {
++    private synchronized Witness.Entry witnessGet() {
+         if (WITNESS_URL.isEmpty()) return null;
++        String pinProblem = pinProblem();
++        if (pinProblem != null) {
++            event(pinProblem);
++            Witness.Entry u = new Witness.Entry();
++            u.unreachable = true;
++            u.problem = pinProblem;
++            return u;
++        }
+         try {
+             return Witness.get(nodeName(), tradeId);
+         } catch (Exception e) {
+             event("external witness unreachable on read: " + e.getMessage());
+             Witness.Entry u = new Witness.Entry();
+             u.unreachable = true;
++            u.problem = "external witness unreachable (" + e.getMessage() + "): current state cannot be established";
+             return u;
+         }
+     }
+ 
++    /** Null when the configured witness and key are the ones this trade is bound to (or it is not bound yet). */
++    private String pinProblem() {
++        try {
++            if (witnessToken().isEmpty()) return "external witness not usable: no key for this node (-Dcairnport.witnessTokenFile)";
++            if (state.witnessPin != null && !state.witnessPin.equals(witnessPinNow())) {
++                return "external witness not usable: the configured witness URL or key is not the one this trade is bound to";
++            }
++            return null;
++        } catch (RuntimeException e) {
++            return "external witness not usable: " + e.getMessage();
++        }
++    }
++
+     private static String nodeName() {
+         return Config.appDataDir().getName();
+     }
+@@ -294,12 +354,14 @@ public final class CairnportTradeSafety {
+      * Bring the witness up to date before a signature, failing closed: refuses while the witness is ahead of local
+      * state (rollback detected, recovery required) or cannot be reached (current state cannot be established).
+      */
+-    private void witnessSyncOrRefuse(String action) {
++    private synchronized void witnessSyncOrRefuse(String action) {
+         if (WITNESS_URL.isEmpty()) {
+             if (witnessedBefore()) throw new Refused("this trade is protected by the external witness but no witness is configured (-Dcairnport.witnessUrl); refusing to " + action);
++            checkWitnessPolicy(action);
+             return;
+         }
+         Witness.Entry w = witnessGet();
++        if (w.unreachable && w.problem != null) throw new Refused(w.problem + "; refusing to " + action);
+         if (w.unreachable) throw new Refused("external witness unreachable: current state cannot be established, refusing to " + action);
+         if (!witnessMatches(w)) {
+             requireRecovery("guard state does not match the external witness (local seq " + state.seq + ", last acknowledged " + state.witnessAcked
+@@ -314,10 +376,20 @@ public final class CairnportTradeSafety {
+      * The witness is consistent with local state when it holds exactly what this copy last had acknowledged, or
+      * already holds this copy's current state (a crash after the write but before the next local save).
+      */
+-    private boolean witnessMatches(Witness.Entry w) {
+-        if (w.seq == state.witnessAcked) return true;
++    private synchronized boolean witnessMatches(Witness.Entry w) {
++        if (!holdsWitnessPayouts(w)) return false;
++        if (w.seq == state.witnessAcked) {
++            // 0035 (AppSec L1, CR i1): the acknowledged state must be the one the witness holds (same digest), and a
++            // witness that has lost the record of a trade it protected (404, seq 0) is a mismatch, not a fresh start
++            if (w.seq == 0) {
++                if (!state.witnessUsed) return true;
++            } else if (state.witnessAckedDigest == null || state.witnessAckedDigest.equals(w.digest)) {
++                return true; // null: acknowledgement saved by 0034 or earlier, matched as before until the next write
++            }
++            return false;
++        }
+         if (w.seq == state.seq && w.digest != null && w.digest.equals(digest())) {
+-            state.witnessAcked = w.seq;
++            acknowledge(w.seq, w.digest);
+             return true;
+         }
+         // 0034 (s8b): the witness holds a state this copy saved after its last persisted acknowledgement. Exact
+@@ -327,7 +399,7 @@ public final class CairnportTradeSafety {
+             for (WitnessOffer o : state.witnessOffered) {
+                 if (o.seq == w.seq && w.digest.equals(o.digest)) {
+                     event("external witness holds guard seq " + w.seq + " saved by this copy (acknowledgement had not been saved, last saved " + state.witnessAcked + "); acknowledged");
+-                    state.witnessAcked = w.seq;
++                    acknowledge(w.seq, o.digest);
+                     return true;
+                 }
+             }
+@@ -335,23 +407,59 @@ public final class CairnportTradeSafety {
+         return false;
+     }
+ 
++    /**
++     * 0035 (AppSec L1): every payout record the witness holds must also be held here (same allocation, kind, role,
++     * ruling date and time). A copy whose records were removed (a consistent edit of anchor and mirror, an older backup)
++     * does not match the witness, whatever its seq, and goes to recovery, which merges the witness's records back.
++     */
++    private synchronized boolean holdsWitnessPayouts(Witness.Entry w) {
++        if (w.payouts == null || w.payouts.isEmpty()) return true;
++        PayoutRecord[] known;
++        try {
++            known = GSON.fromJson(w.payouts, PayoutRecord[].class);
++        } catch (RuntimeException e) {
++            event("external witness payout records unreadable: " + e.getMessage());
++            return false;
++        }
++        for (PayoutRecord k : known == null ? new PayoutRecord[0] : known) {
++            boolean have = state.payouts.stream().anyMatch(r -> java.util.Objects.equals(r.allocation, k.allocation) && r.kind == k.kind && r.role == k.role
++                    && java.util.Objects.equals(r.rulingCloseDate, k.rulingCloseDate) && java.util.Objects.equals(r.at, k.at));
++            if (!have) {
++                event("external witness holds payout record " + k.kind + " " + k.role + " " + k.allocation + " (" + k.at + ") that this copy does not");
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private synchronized void acknowledge(long seq, String digest) {
++        state.witnessAcked = seq;
++        state.witnessAckedDigest = digest;
++        state.witnessUsed = true;
++    }
++
+     /** @return true when the witness holds the current state */
+-    private boolean witnessPut(boolean quiet) {
+-        if (WITNESS_URL.isEmpty()) return !witnessedBefore();
++    private synchronized boolean witnessPut(boolean quiet) {
++        if (WITNESS_URL.isEmpty()) return noWitnessAllowed() && !witnessedBefore();
++        if (pinProblem() != null) return false;
+         if (!offered(state.seq)) {
+             // a state saved without being recorded as offered (cap reached, or saved before 0034): record it first
+             final long ack = state.witnessAcked;
+             state.witnessOffered.removeIf(o -> o.seq < ack);
+-            if (state.witnessOffered.size() >= MAX_WITNESS_OFFERS && System.currentTimeMillis() - lastCapRead > 60_000) {
++            if (state.witnessOffered.size() >= maxWitnessOffers() && System.currentTimeMillis() - lastCapRead > 60_000) {
+                 // review m4: re-read the witness (at most once a minute); a match prunes the list
+                 lastCapRead = System.currentTimeMillis();
+                 Witness.Entry w = witnessGet();
+                 if (w != null && !w.unreachable && witnessMatches(w)) {
+                     final long acked = state.witnessAcked;
+-                    state.witnessOffered.removeIf(o -> o.seq < acked);
++                    // 0035: when the witness holds exactly the acknowledged state, none of the recorded states above it
++                    // reached the witness (this copy's writes are made under this lock), so they can all be dropped.
++                    // Before, nothing was dropped and the guard could never write again once the cap was reached.
++                    if (w.seq == acked) state.witnessOffered.clear();
++                    else state.witnessOffered.removeIf(o -> o.seq <= acked);
+                 }
+             }
+-            if (state.witnessOffered.size() >= MAX_WITNESS_OFFERS) {
++            if (state.witnessOffered.size() >= maxWitnessOffers()) {
+                 String last = state.events.isEmpty() ? "" : state.events.get(state.events.size() - 1);
+                 if (!last.contains("external witness write skipped")) event("external witness write skipped: " + state.witnessOffered.size() + " unacknowledged writes");
+                 return false;
+@@ -363,8 +471,7 @@ public final class CairnportTradeSafety {
+             int code = Witness.put(nodeName(), tradeId, state.witnessAcked, state.seq, digest(), GSON.toJson(state.payouts));
+             if (code == 200) {
+                 if (testHaltHere("witness-accepted")) halt("witness-accepted");
+-                state.witnessAcked = state.seq; // persisted with the next save; until then witnessOffered covers it
+-                state.witnessUsed = true;
++                acknowledge(state.seq, digest()); // persisted with the next save; until then witnessOffered covers it
+                 return true;
+             }
+             if (code == 409 && !state.recoveryRequired) {
+@@ -374,9 +481,8 @@ public final class CairnportTradeSafety {
+                 if (w != null && !w.unreachable && w.seq != state.witnessAcked && witnessMatches(w)) {
+                     code = Witness.put(nodeName(), tradeId, state.witnessAcked, state.seq, digest(), GSON.toJson(state.payouts));
+                     if (code == 200) {
+-                        if (testHaltHere("witness-accepted")) halt("witness-accepted");
+-                        state.witnessAcked = state.seq;
+-                        state.witnessUsed = true;
++                        if (testHaltHere("witness-accepted-retry")) halt("witness-accepted-retry");
++                        acknowledge(state.seq, digest());
+                         return true;
+                     }
+                 }
+@@ -393,18 +499,18 @@ public final class CairnportTradeSafety {
+     }
+ 
+     /** True when this state was recorded in witnessOffered by the save that wrote it (the PUT may then be sent). */
+-    private boolean offered(long seq) {
++    private synchronized boolean offered(long seq) {
+         if (state.witnessOffered == null) state.witnessOffered = new ArrayList<>();
+         for (WitnessOffer o : state.witnessOffered) if (o.seq == seq) return true;
+         return false;
+     }
+ 
+     /** 0034: a trade the witness has protected is never signed for without it (e.g. a restart that dropped -Dcairnport.witnessUrl). */
+-    private boolean witnessedBefore() {
++    private synchronized boolean witnessedBefore() {
+         return state.witnessUsed || state.witnessAcked > 0 || (state.witnessOffered != null && !state.witnessOffered.isEmpty());
+     }
+ 
+-    private String digest() {
++    private synchronized String digest() {
+         try {
+             // 0034: payouts, seq and the id of the save that wrote them (see State.saveId). A state without a save id
+             // was written by 0033 or earlier (saveLocal always sets one), which sent the payouts-only digest: keep that
+@@ -426,19 +532,51 @@ public final class CairnportTradeSafety {
+             String digest;
+             String payouts;
+             transient boolean unreachable;
++            transient String problem;
+         }
+ 
+         private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+ 
+-        private static HttpRequest.Builder req(String node, String trade) {
+-            HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(WITNESS_URL + "/v1/" + node + "/" + trade)).timeout(Duration.ofSeconds(10));
++        private static final java.security.SecureRandom NONCES = new java.security.SecureRandom();
++
++        /**
++         * 0035 (AppSec M3): the node's key never leaves the node. Each request carries an HMAC-SHA256 over the method,
++         * path, time, a random nonce and the body hash, keyed with SHA-256 of this node's token (the witness stores only
++         * that hash). The witness answers with an HMAC over the same nonce, the status and the body, so a response that
++         * did not come from the witness holding this node's key (a fake witness, a replay, a proxy) is rejected and
++         * treated as "witness unreachable": signing stays refused.
++         */
++        static String mac(String message) throws Exception {
+             String token = witnessToken();
+-            if (!token.isEmpty()) b.header("Authorization", "Bearer " + token);
+-            return b;
++            if (token.isEmpty()) throw new IOException("no witness key for this node");
++            Mac m = Mac.getInstance("HmacSHA256");
++            m.init(new SecretKeySpec(HexFormat.of().parseHex(sha256(token)), "HmacSHA256"));
++            return HexFormat.of().formatHex(m.doFinal(message.getBytes(StandardCharsets.UTF_8)));
++        }
++
++        private static HttpResponse<String> send(String method, String node, String trade, String body) throws Exception {
++            String path = "/v1/" + node + "/" + trade;
++            byte[] n = new byte[16];
++            NONCES.nextBytes(n);
++            String nonce = HexFormat.of().formatHex(n);
++            String time = Long.toString(System.currentTimeMillis() / 1000);
++            String bodyHash = sha256(body == null ? "" : body);
++            HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(WITNESS_URL + path)).timeout(Duration.ofSeconds(10))
++                    .header("X-Cairnport-Time", time).header("X-Cairnport-Nonce", nonce)
++                    .header("X-Cairnport-Mac", mac("cairnport-witness-v2|req|" + method + "|" + path + "|" + time + "|" + nonce + "|" + bodyHash));
++            if (body == null) b.GET();
++            else b.header("Content-Type", "application/json").PUT(HttpRequest.BodyPublishers.ofString(body));
++            HttpResponse<String> r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString());
++            String expected = mac("cairnport-witness-v2|resp|" + method + "|" + path + "|" + nonce + "|" + r.statusCode() + "|" + sha256(r.body() == null ? "" : r.body()));
++            String got = r.headers().firstValue("X-Cairnport-Mac").orElse("");
++            if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), got.getBytes(StandardCharsets.UTF_8))) {
++                throw new IOException("witness response not authenticated (HTTP " + r.statusCode() + "): not the witness holding this node's key, or altered");
++            }
++            return r;
+         }
+ 
+         static Entry get(String node, String trade) throws Exception {
+-            HttpResponse<String> r = HTTP.send(req(node, trade).GET().build(), HttpResponse.BodyHandlers.ofString());
++            HttpResponse<String> r = send("GET", node, trade, null);
+             if (r.statusCode() == 404) return new Entry();
+             if (r.statusCode() != 200) throw new IOException("witness HTTP " + r.statusCode());
+             Entry e = new Gson().fromJson(r.body(), Entry.class);
+@@ -452,8 +590,7 @@ public final class CairnportTradeSafety {
+             e.seq = seq;
+             e.digest = digest;
+             e.payouts = payoutsJson;
+-            HttpResponse<String> r = HTTP.send(req(node, trade).header("Content-Type", "application/json")
+-                    .PUT(HttpRequest.BodyPublishers.ofString(new Gson().toJson(e))).build(), HttpResponse.BodyHandlers.ofString());
++            HttpResponse<String> r = send("PUT", node, trade, new Gson().toJson(e));
+             return r.statusCode();
+         }
+     }
+@@ -489,7 +626,8 @@ public final class CairnportTradeSafety {
+         if (state.witnessOffered == null) state.witnessOffered = new ArrayList<>();
+         final long ack = state.witnessAcked;
+         state.witnessOffered.removeIf(o -> o.seq < ack); // the persisted acknowledgement covers these
+-        if (!WITNESS_URL.isEmpty() && state.witnessOffered.size() < MAX_WITNESS_OFFERS) {
++        if (!WITNESS_URL.isEmpty() && state.witnessPin == null && pinProblem() == null) state.witnessPin = witnessPinNow(); // bound at first use
++        if (!WITNESS_URL.isEmpty() && state.witnessOffered.size() < maxWitnessOffers()) {
+             // recorded in the same write as the state, before the PUT that may make the witness hold it
+             WitnessOffer o = new WitnessOffer();
+             o.seq = state.seq;
+@@ -511,24 +649,43 @@ public final class CairnportTradeSafety {
+         File dir = target.getParentFile();
+         if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+         File tmp = new File(dir, target.getName() + ".tmp");
+-        try (FileOutputStream out = new FileOutputStream(tmp)) {
+-            byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+-            if (testHaltHere(which + "-tmp-partial")) {
+-                out.write(bytes, 0, bytes.length / 2);
+-                out.getFD().sync();
+-                halt(which + "-tmp-partial");
++        try {
++            try (FileChannel out = openPrivate(tmp)) {
++                byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
++                if (testHaltHere(which + "-tmp-partial")) {
++                    out.write(ByteBuffer.wrap(bytes, 0, bytes.length / 2));
++                    out.force(true);
++                    halt(which + "-tmp-partial");
++                }
++                ByteBuffer buf = ByteBuffer.wrap(bytes);
++                while (buf.hasRemaining()) out.write(buf);
++                out.force(true);
+             }
+-            out.write(bytes);
+-            out.flush();
+-            out.getFD().sync();
++            if (testHaltHere(which + "-tmp-written")) halt(which + "-tmp-written");
++            try {
++                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++            } catch (AtomicMoveNotSupportedException e) {
++                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
++            }
++        } catch (IOException | RuntimeException e) {
++            Files.deleteIfExists(tmp.toPath()); // 0035 (AppSec F5): no partial state file is left behind
++            throw e;
+         }
+-        if (testHaltHere(which + "-tmp-written")) halt(which + "-tmp-written");
++        if (testHaltHere(which + "-replaced")) halt(which + "-replaced");
++    }
++
++    /**
++     * 0035 (AppSec F5): create a state file readable by its owner only (0600), replacing any leftover. Falls back to the
++     * default mode only where the file system has no POSIX permissions.
++     */
++    static FileChannel openPrivate(File f) throws IOException {
++        Files.deleteIfExists(f.toPath());
++        EnumSet<StandardOpenOption> opts = EnumSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+         try {
+-            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+-        } catch (AtomicMoveNotSupportedException e) {
+-            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
++            return FileChannel.open(f.toPath(), opts, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
++        } catch (UnsupportedOperationException e) {
++            return FileChannel.open(f.toPath(), opts);
+         }
+-        if (testHaltHere(which + "-replaced")) halt(which + "-replaced");
+     }
+ 
+     // ---- review fix 4: crash injection at each save stage (test builds only use it; unset in normal runs) ----
+@@ -559,14 +716,14 @@ public final class CairnportTradeSafety {
+         Runtime.getRuntime().halt(77);
+     }
+ 
+-    private void event(String msg) {
++    private synchronized void event(String msg) {
+         String line = Instant.now() + " " + msg;
+         state.events.add(line);
+         while (state.events.size() > MAX_EVENTS) state.events.remove(0);
+         log.info("Cairnport trade {}: {}", tradeId, msg);
+     }
+ 
+-    private void requireRecovery(String reason) {
++    private synchronized void requireRecovery(String reason) {
+         if (state == null) state = new State();
+         state.recoveryRequired = true;
+         state.recoveryReason = reason;
+@@ -597,10 +754,16 @@ public final class CairnportTradeSafety {
+             save();
+             return false;
+         }
++        if (WITNESS_URL.isEmpty() && (witnessedBefore() || !noWitnessAllowed())) {
++            // 0035: recovery merges the witness's records; without the witness it would forget payouts it holds
++            event("operator recovery refused: no external witness configured");
++            saveLocal();
++            return false;
++        }
+         if (!WITNESS_URL.isEmpty()) {
+             Witness.Entry w = witnessGet();
+             if (w.unreachable) {
+-                event("operator recovery refused: external witness unreachable");
++                event("operator recovery refused: external witness " + (w.problem != null ? w.problem : "unreachable"));
+                 saveLocal();
+                 return false;
+             }
+@@ -609,7 +772,7 @@ public final class CairnportTradeSafety {
+                 PayoutRecord[] known = GSON.fromJson(w.payouts, PayoutRecord[].class);
+                 for (PayoutRecord k : known == null ? new PayoutRecord[0] : known) {
+                     boolean have = state.payouts.stream().anyMatch(r -> r.allocation.equals(k.allocation) && r.kind == k.kind && r.role == k.role
+-                            && java.util.Objects.equals(r.rulingCloseDate, k.rulingCloseDate));
++                            && java.util.Objects.equals(r.rulingCloseDate, k.rulingCloseDate) && java.util.Objects.equals(r.at, k.at)); // 0035: same identity as holdsWitnessPayouts
+                     if (!have) {
+                         k.note = "merged from the external witness during recovery";
+                         state.payouts.add(k);
+@@ -619,6 +782,7 @@ public final class CairnportTradeSafety {
+             }
+             if (w.seq > state.seq) state.seq = w.seq;
+             state.witnessAcked = w.seq;
++            state.witnessAckedDigest = w.digest; // 0035: the adopted witness state is the acknowledged one
+             event("external witness records merged during recovery: " + merged + " payout record(s), witness seq " + w.seq + " adopted");
+         }
+         state.recoveryRequired = false;
+@@ -685,6 +849,7 @@ public final class CairnportTradeSafety {
+      */
+     public synchronized void checkCanCreateOrSign(String allocation, PayoutKind kind, Long rulingCloseDate, EscrowChainState chain, boolean requireFreshNonces) {
+         if (!state.recoveryRequired) witnessSyncOrRefuse("create or sign a payout");
++        checkWitnessPolicy("create or sign a payout"); // 0035 (M2): also while recovery is required
+         if (state.recoveryRequired && !applyRecoveryIfEscrowUnspent(chain)) {
+             throw new Refused("signing stopped, recovery required: " + state.recoveryReason);
+         }
+@@ -868,6 +1033,7 @@ public final class CairnportTradeSafety {
+      * confirmations than the cap at the current block reward. Without a daemon connection the check refuses too.
+      */
+     public static void checkOfferWithinCap(BigInteger amount, BigInteger maxBuyerDeposit, BigInteger maxSellerDeposit) {
++        checkWitnessPolicy("offer or take a trade"); // 0035 (AppSec M2): node policy, checked before any trade starts
+         BigInteger escrow = amount.add(maxBuyerDeposit == null ? BigInteger.ZERO : maxBuyerDeposit).add(maxSellerDeposit == null ? BigInteger.ZERO : maxSellerDeposit);
+         BigInteger reward;
+         try {
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+index a6d9ff7..a8c90da 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+@@ -41,10 +41,10 @@ public class CairnportFeePolicy {
+ 
+     public static final boolean FEE_ON_TOP = !"false".equals(System.getProperty("cairnport.depositFeeOnTop"));
+     public static final boolean COMPETITIVE_TIER = !"false".equals(System.getProperty("cairnport.depositTopTierUnderLoad"));
+-    public static final boolean REQUIRE_APPROVAL = !"false".equals(System.getProperty("cairnport.requireDepositFeeApproval"));
+-    public static final BigInteger MAX_DEPOSIT_FEE = new BigInteger(System.getProperty("cairnport.maxDepositFee", "50000000000")); // 0.05 VEY
+-    public static final double MAX_DEPOSIT_FEE_PCT = Double.parseDouble(System.getProperty("cairnport.maxDepositFeePct", "2.0")); // % of trade amount
+-    public static final long ESTIMATED_DEPOSIT_WEIGHT = Long.parseLong(System.getProperty("cairnport.estimatedDepositWeight", "2200"));
++    public static final boolean REQUIRE_APPROVAL = haveno.core.trade.cairnport.CairnportSettings.onUnlessTestnet("cairnport.requireDepositFeeApproval"); // 0035: N5
++    public static final BigInteger MAX_DEPOSIT_FEE = BigInteger.valueOf(haveno.core.trade.cairnport.CairnportSettings.atMost("cairnport.maxDepositFee", 50_000_000_000L)); // 0.05 VEY
++    public static final double MAX_DEPOSIT_FEE_PCT = haveno.core.trade.cairnport.CairnportSettings.atMost("cairnport.maxDepositFeePct", 2.0); // % of trade amount
++    public static final long ESTIMATED_DEPOSIT_WEIGHT = haveno.core.trade.cairnport.CairnportSettings.atLeast("cairnport.estimatedDepositWeight", 2200);
+ 
+     /** A deposit fee refusal: nothing was committed, so retrying the same request is pointless. */
+     public static class FeeLimitException extends IllegalStateException {
+@@ -78,8 +78,8 @@ public class CairnportFeePolicy {
+     //   committed (relayed; an attempt that fails before that leaves it), and is revoked when the offer is cancelled. A refusal by a fee limit leaves it unchanged (the fee was above
+     //   it, so the consent was not used); after consumption a reopened offer needs a new post.
+     // - Approvals survive a restart with their creation time, so the expiry still applies.
+-    public static final long TAKER_APPROVAL_TTL_SEC = Long.parseLong(System.getProperty("cairnport.takerApprovalTtlSec", "600"));
+-    public static final long MAKER_APPROVAL_TTL_SEC = Long.parseLong(System.getProperty("cairnport.makerApprovalTtlSec", "86400"));
++    public static final long TAKER_APPROVAL_TTL_SEC = haveno.core.trade.cairnport.CairnportSettings.atMost("cairnport.takerApprovalTtlSec", 600);
++    public static final long MAKER_APPROVAL_TTL_SEC = haveno.core.trade.cairnport.CairnportSettings.atMost("cairnport.makerApprovalTtlSec", 86400);
+     private static final Map<String, Approval> APPROVALS = new ConcurrentHashMap<>();
+     private static volatile File approvalsFile;
+ 
+-- 
+2.43.0
+

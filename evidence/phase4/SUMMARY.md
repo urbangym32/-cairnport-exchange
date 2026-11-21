@@ -1,517 +1,657 @@
 ### evidence/phase4/results.jsonl
 
-| Run | Case | PASS | FAIL | OBSERVED |
-| --- | --- | --- | --- | --- |
-| p4-setup1 | setup | 3 | 0 | 0 |
-| p4-setup1 | binaries | 1 | 0 | 0 |
-| p4-setup2 | setup | 5 | 0 | 0 |
-| p4-setup2 | binaries | 1 | 0 | 0 |
-| p4-s1-run2 | infra | 0 | 0 | 3 |
-| p4-s1-run3 | s1-success | 8 | 0 | 3 |
-| p4-s2_dispute-BUYER-run1 | s2-dispute-buyer | 7 | 1 | 0 |
-| p4-s2_dispute-SELLER-run1 | s2-dispute-seller | 8 | 0 | 0 |
-| p4-s3_cancel-run1 | s3-cancel | 5 | 0 | 0 |
-| p4-s4_crash-run1 | s4-crash | 1 | 0 | 0 |
-| 20261117T021931Z | s4-crash | 0 | 0 | 1 |
-| p4-s2_dispute-BUYER-run2 | s2-dispute-buyer | 8 | 0 | 0 |
-| 20261117T022056Z | setup | 0 | 0 | 1 |
-| p4-s5_backup-a-run2 | infra | 0 | 0 | 5 |
-| p4-s9-run1 | s9-mainnet-refused | 3 | 0 | 0 |
-| p4-s5_backup-b-run2 | infra | 0 | 0 | 1 |
-| 20261117T022434Z | s4-crash-run1-resume | 2 | 0 | 0 |
-| p4-s5_backup-b-run2 | s5b-anchor-lost | 5 | 1 | 0 |
-| p4-s4_crash-run3 | s4-crash | 10 | 0 | 0 |
-| p4-s6_reorg-run3 | s6-reorg | 1 | 0 | 0 |
-| p4-s7_delayed-a-run3 | infra | 0 | 0 | 3 |
-| p4-s7_delayed-a-run3 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 |
-| p4-s7_delayed-b-run3 | s7b-payout-unmined | 3 | 1 | 0 |
-| p4-setup3-newjar | setup | 5 | 0 | 0 |
-| p4-setup3-newjar | binaries | 1 | 0 | 0 |
-| p4-s6-run3-leftover | s6-reorg-run3-leftover | 2 | 0 | 0 |
-| p4-s1_success-run4 | s1-success | 9 | 0 | 3 |
-| p4-s5_backup-a-run4 | s5a-restore-old-datadir | 5 | 1 | 3 |
-| p4-s5_backup-b-run4 | s5b-anchor-lost | 6 | 1 | 0 |
-| p4-s6_reorg-run4 | s6-reorg | 8 | 3 | 0 |
-| p4-setup4-fix6jar | setup | 5 | 0 | 0 |
-| p4-setup4-fix6jar | binaries | 1 | 0 | 0 |
-| p4-s5_backup-b-run5 | infra | 0 | 0 | 2 |
-| p4-s5_backup-b-run5 | s5b-anchor-lost | 5 | 1 | 0 |
-| p4-s5_backup-a-run5 | infra | 0 | 0 | 5 |
-| p4-s1_success-run5 | s1-success | 9 | 0 | 3 |
-| p4-setup5-final | setup | 5 | 0 | 0 |
-| p4-setup5-final | binaries | 1 | 0 | 0 |
-| p4-settle-stuck | s5a-run4-stuck-after-restore | 4 | 0 | 1 |
-| p4-settle-stuck | s5b-run4-stuck-after-payoutless-message | 4 | 0 | 2 |
-| p4-s5_backup-b-run6 | s5b-anchor-lost | 6 | 1 | 0 |
-| p4-s5_backup-a-run6 | s5a-restore-old-datadir | 5 | 0 | 0 |
-| p4-s5b-run5-leftover | s5b-run5-leftover-recovery-at-confirm | 0 | 1 | 0 |
-| p4-setup6-final | setup | 5 | 0 | 0 |
-| p4-setup6-final | binaries | 1 | 0 | 0 |
-| p4-leftovers-final | s5b-run5-leftover-after-0009 | 2 | 0 | 0 |
-| p4-leftovers-final | s5b-run6-leftover-after-0009 | 2 | 0 | 0 |
-| p4-settle-stuck | s5a-run6-stuck-after-restore | 4 | 0 | 1 |
-| p4-s5_backup-b-run7 | s5b-anchor-lost | 8 | 0 | 0 |
-| p4-s5_backup-a-run7 | s5a-restore-old-datadir | 6 | 0 | 3 |
-| p4-s1_success-run7 | s1-success | 9 | 0 | 3 |
-| p4-s7_delayed-b-run7 | s7b-payout-unmined | 4 | 0 | 0 |
-| p4-s7_delayed-c-run7 | s7c-submit-timeout-x2 | 3 | 0 | 1 |
-| p4-s7_delayed-ct-run7 | s7c-submit-temporary-x2 | 3 | 0 | 1 |
-| p4-settle-stuck | s5a-run7-stuck-after-restore | 4 | 0 | 1 |
-| p4-s8_fees-b-run7 | s8b-fee-cap-refusal | 2 | 0 | 0 |
-| p4-s10_confirmations-b-run7 | s10b-offer-refused-above-cap | 3 | 0 | 0 |
-| p4-s2_dispute-BUYER-run7 | s2-dispute-buyer | 8 | 0 | 0 |
-| p4-s8_fees-a-run7 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
-| p4-s6_reorg-run7 | s6-reorg | 2 | 1 | 0 |
-| p4-setup7-final0010 | setup | 10 | 0 | 1 |
-| p4-setup7-final0010 | binaries | 2 | 0 | 0 |
-| p4-leftovers-final | s6-run7-leftover | 2 | 0 | 0 |
-| p4-settle-stuck | s8b-run7-stuck-after-payoutless-message | 1 | 0 | 1 |
-| p4-s8_fees-b-run8 | s8b-fee-cap-refusal | 4 | 0 | 0 |
-| p4-s10_confirmations-a-run8 | s10a-threshold-above-10 | 3 | 0 | 0 |
-| p4-s5_backup-b-run8 | s5b-anchor-lost | 8 | 0 | 0 |
-| p4-s1_success-run8 | s1-success | 9 | 0 | 3 |
-| p4-s6_reorg-run8 | s6-reorg | 6 | 3 | 0 |
-| p4-s8_fees-a-run8 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
-| p4-deepreorg-aftermath | deepreorg-aftermath | 1 | 0 | 1 |
-| p4-setup8-final0011 | setup | 5 | 0 | 0 |
-| p4-setup8-final0011 | binaries | 1 | 0 | 0 |
-| p4-s6_reorg-run9 | s6-reorg | 8 | 2 | 1 |
-| p4-setup9-final0012 | setup | 10 | 0 | 1 |
-| p4-setup9-final0012 | binaries | 2 | 0 | 0 |
-| p4-s6_reorg-run10 | s6-reorg | 10 | 0 | 1 |
-| p4-deepreorg-aftermath-r6 | deepreorg-aftermath | 0 | 0 | 2 |
-| p4-setup10-after-r6 | setup | 5 | 0 | 0 |
-| p4-setup10-after-r6 | binaries | 1 | 0 | 0 |
-| p4-leftovers-final0012 | s6-run8-leftover | 2 | 0 | 0 |
-| p4-s9_mainnet_refused-run11 | s9-mainnet-refused | 3 | 0 | 0 |
-| p4-s1_success-run11 | s1-success | 8 | 1 | 4 |
-| p4-s3_cancel-run11 | s3-cancel | 2 | 1 | 0 |
-| p4-s10_confirmations-c-control0012 | s10c-threshold-above-finalization-30 | 2 | 1 | 0 |
-| p4-setup11-final0013 | setup | 10 | 0 | 1 |
-| p4-setup11-final0013 | binaries | 2 | 0 | 0 |
-| p4-s10_confirmations-c-run12 | s10c-threshold-above-finalization-30 | 0 | 1 | 0 |
-| p4-s10_confirmations-a-run12 | s10a-threshold-above-10 | 3 | 0 | 0 |
-| p4-s10_confirmations-b-run12 | s10b-offer-refused-above-cap | 3 | 0 | 0 |
-| p4-s9_mainnet_refused-run12 | s9-mainnet-refused | 3 | 0 | 0 |
-| p4-s1_success-run12 | s1-success | 9 | 0 | 3 |
-| p4-s3_cancel-run12 | s3-cancel | 5 | 0 | 0 |
-| p4-s2_dispute-BUYER-run12 | s2-dispute-buyer | 8 | 0 | 0 |
-| p4-s2_dispute-SELLER-run12 | s2-dispute-seller | 8 | 0 | 0 |
-| p4-s4_crash-run12 | s4-crash | 10 | 0 | 0 |
-| p4-s5_backup-b-run12 | s5b-anchor-lost | 8 | 0 | 0 |
-| p4-s5_backup-a-run12 | s5a-restore-old-datadir | 6 | 0 | 3 |
-| p4-s6_reorg-run12 | s6-reorg | 10 | 0 | 1 |
-| p4-s7_delayed-a-run12 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 |
-| p4-s7_delayed-b-run12 | s7b-payout-unmined | 4 | 0 | 0 |
-| p4-s7_delayed-c-run12 | s7c-submit-timeout-x2 | 3 | 0 | 1 |
-| p4-s7_delayed-ct-run12 | s7c-submit-temporary-x2 | 3 | 0 | 1 |
-| p4-s8_fees-b-run12 | s8b-fee-cap-refusal | 4 | 0 | 0 |
-| p4-s8_fees-a-run12 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
-| p4-s10_confirmations-c-run12b | s10c-threshold-above-finalization-30 | 3 | 0 | 0 |
-| p4-s1_success-run12b | s1-success | 8 | 1 | 4 |
-| p4-settle-stuck-final0013 | s5a-run12-stuck-after-restore | 4 | 0 | 1 |
-| p4-setup12-gapfix | setup | 5 | 0 | 0 |
-| p4-setup12-gapfix | binaries | 1 | 0 | 0 |
-| p4-s8_fees-c-run1 | s8c-fee-rise-mid-trade | 5 | 0 | 1 |
-| p4-s11-run1 | s11-walletrpc-access | 176 | 0 | 2 |
-| p4-setup13-witness | setup | 5 | 0 | 0 |
-| p4-setup13-witness | binaries | 1 | 0 | 0 |
-| p4-s12-witness-run1 | s12-witness-full-rollback | 5 | 1 | 0 |
-| p4-setup14-witness | setup | 5 | 0 | 0 |
-| p4-setup14-witness | binaries | 1 | 0 | 0 |
-| p4-s1_success-witness-run1 | s1-success | 9 | 0 | 3 |
-| p4-s12-witness-run2 | s12-witness-full-rollback | 0 | 1 | 0 |
-| p4-s2_dispute-witness-run1 | s2-dispute-seller | 8 | 0 | 0 |
-| p4-settle-stuck-witness | s12-run1-stuck-after-restore | 4 | 0 | 1 |
-| p4-s12-witness-run3 | s12-witness-full-rollback | 8 | 1 | 0 |
-| p4-settle-stuck-witness-s12run3 | s12-run3-stuck-after-restore | 4 | 0 | 1 |
-| p4-setup15-final0019 | setup | 5 | 0 | 0 |
-| p4-setup15-final0019 | binaries | 0 | 1 | 0 |
-| p4-s11-final0019 | s11-walletrpc-access | 56 | 0 | 2 |
-| p4-s13-final0019 | s13-witness-per-node-auth | 8 | 0 | 0 |
-| p4-s12-witness-final0019 | s12-witness-full-rollback | 10 | 0 | 0 |
-| p4-binaries-final0019 | binaries | 1 | 0 | 0 |
-| p4-s5_backup-a-final0019 | s5a-restore-old-datadir | 9 | 0 | 1 |
-| p4-s8_fees-a-final0019 | s8a-sustained-fee-pressure | 4 | 1 | 1 |
-| p4-s14-final0019 | s14-deep-reorg-auto-rescan | 1 | 2 | 0 |
-| p4-s8_fees-a-final0019b | s8a-sustained-fee-pressure | 0 | 1 | 1 |
-| p4-s14-final0019b | infra | 0 | 0 | 5 |
-| p4-s14-final0019c | s14-deep-reorg-auto-rescan | 5 | 2 | 2 |
-| p4-s8_fees-a-final0019c | s8a-sustained-fee-pressure | 0 | 1 | 2 |
-| p4-s14-final0019d | s14-deep-reorg-auto-rescan | 5 | 2 | 2 |
-| p4-deepreorg-autorescan-final0021 | s14-deep-reorg-auto-rescan | 2 | 0 | 0 |
-| p4-s8_fees-a-final0021 | s8a-sustained-fee-pressure | 1 | 1 | 1 |
-| p4-s14-final0021 | s14-deep-reorg-auto-rescan | 5 | 2 | 2 |
-| p4-s14-final0021-retry | s14-deep-reorg-auto-rescan | 2 | 0 | 0 |
-| p4-setup-final0022 | setup | 5 | 0 | 0 |
-| p4-setup-final0022 | binaries | 1 | 0 | 0 |
-| p4-s8_fees-a-final0022 | s8a-sustained-fee-pressure | 0 | 1 | 1 |
-| p4-s8_fees-a-final0022 | infra | 0 | 0 | 5 |
-| p4-s8_fees-a-final0022b | s8a-sustained-fee-pressure | 4 | 1 | 3 |
-| p4-setup-fee0024 | setup | 5 | 0 | 0 |
-| p4-setup-fee0024 | binaries | 1 | 0 | 0 |
-| p4-s15-quote-fee0024 | s15-fee-review | 10 | 0 | 1 |
-| p4-s15-quote-fee0024 | s15-fee-review no load | 1 | 0 | 0 |
-| p4-s15-oneside-fee0024 | s15-fee-review | 1 | 1 | 0 |
-| p4-s15-small-fee0024 | s15-fee-review | 4 | 3 | 5 |
-| p4-s15-small-fee0024 | s15-fee-review small 1.0 | 1 | 0 | 0 |
-| p4-s15-small-fee0024 | s15-fee-review small 2.0 | 1 | 0 | 0 |
-| p4-s15-load-fee0024 | s15-fee-review | 4 | 1 | 2 |
-| p4-setup-fee0025 | setup | 5 | 0 | 0 |
-| p4-setup-fee0025 | binaries | 1 | 0 | 0 |
-| p4-setup-fee0026 | setup | 5 | 0 | 0 |
-| p4-setup-fee0026 | binaries | 1 | 0 | 0 |
-| p4-s15-oneside-fee0026 | s15-fee-review | 3 | 2 | 0 |
-| p4-s15-small-fee0026 | s15-fee-review | 10 | 1 | 11 |
-| p4-s15-small-fee0026 | s15-fee-review small 0.26 | 1 | 0 | 0 |
-| p4-s15-small-fee0026 | s15-fee-review small 0.51 | 1 | 0 | 0 |
-| p4-s15-small-fee0026 | s15-fee-review small 1.01 | 1 | 0 | 0 |
-| p4-s15-small-fee0026 | s15-fee-review small 2.01 | 1 | 0 | 0 |
-| p4-s15-small-fee0026 | s15-fee-review small 5.01 | 1 | 0 | 0 |
-| p4-s15-load-fee0026 | s15-fee-review | 20 | 0 | 6 |
-| p4-s15-load-fee0026 | s15-fee-review load cooperative | 1 | 0 | 0 |
-| p4-s15-load-fee0026 | s15-fee-review load arbitrated | 1 | 0 | 0 |
-| p4-s15-load-fee0026 | s15-fee-review load restart | 1 | 0 | 0 |
-| p4-setup-fee0027 | setup | 5 | 0 | 0 |
-| p4-setup-fee0027 | binaries | 1 | 0 | 0 |
-| p4-s15-oneside-fee0027 | s15-fee-review | 1 | 0 | 0 |
-| p4-s15-oneside-fee0027b | s15-fee-review | 5 | 1 | 0 |
-| p4-setup-fee0029 | setup | 5 | 0 | 0 |
-| p4-setup-fee0029 | binaries | 1 | 0 | 0 |
-| p4-s15-oneside-seller-fee0029 | s15-fee-review | 7 | 0 | 0 |
-| p4-s15-oneside-buyer-fee0029 | s15-fee-review | 7 | 0 | 0 |
-| p4-s15-arbrestart-fee0029 | s15-fee-review | 4 | 2 | 0 |
-| p4-s15-approval-fee0029 | s15-fee-review | 7 | 6 | 0 |
-| p4-s15-arbrestart-fee0029b | s15-fee-review | 5 | 0 | 1 |
-| p4-s15-approval-fee0029b | s15-fee-review | 7 | 6 | 0 |
-| p4-setup-fee0028b | setup | 5 | 0 | 0 |
-| p4-setup-fee0028b | binaries | 1 | 0 | 0 |
-| p4-s15-droprecord-maker-fee0028b | s15-fee-review | 2 | 0 | 0 |
-| p4-s15-droprecord-taker-fee0028b | s15-fee-review | 2 | 0 | 0 |
-| p4-s15-approval-fee0028b | s15-fee-review | 12 | 1 | 0 |
-| p4-s15-approval-fee0028b | infra | 0 | 0 | 14 |
-| p4-setup-fee0028c | setup | 5 | 0 | 0 |
-| p4-setup-fee0028c | binaries | 1 | 0 | 0 |
-| p4-s15-approval-fee0028c | s15-fee-review | 16 | 0 | 0 |
-| p4-s15-approval-fee0028c | s15-fee-review approval c | 1 | 0 | 0 |
-| p4-s15-oneside-seller-fee0028c | s15-fee-review | 7 | 0 | 0 |
-| p4-s15-oneside-buyer-fee0028c | s15-fee-review | 7 | 0 | 0 |
-| p4-s15-droprecord-maker-fee0028c | s15-fee-review | 2 | 0 | 0 |
-| p4-s15-droprecord-taker-fee0028c | s15-fee-review | 2 | 0 | 0 |
-| p4-setup-fee0029r | setup | 5 | 0 | 0 |
-| p4-setup-fee0029r | binaries | 1 | 0 | 0 |
-| p4-s15-recovery-seller-normal-fee0029r | s15-fee-review | 6 | 1 | 0 |
-| p4-setup-fee0029s | setup | 5 | 0 | 0 |
-| p4-setup-fee0029s | binaries | 1 | 0 | 0 |
-| p4-s15-recovery-seller-normal-fee0029s | s15-fee-review | 10 | 0 | 0 |
-| p4-s15-recovery-buyer-normal-fee0029s | s15-fee-review | 10 | 0 | 0 |
-| p4-s15-payoutevict-fee0029s | s15-fee-review | 3 | 0 | 0 |
-| p4-s15-payoutevict-fee0029s | s15-fee-review payout evicted | 1 | 0 | 0 |
-| p4-s15-payoutevict-long-fee0029s | s15-fee-review | 3 | 1 | 1 |
-| p4-s15-payoutevict-long-fee0029s | s15-fee-review payout evicted for 6 blocks | 1 | 0 | 0 |
-| p4-s15-recovery-seller-race-fee0029s | s15-fee-review | 2 | 1 | 0 |
-| p4-s15-recovery-buyer-outage-fee0029s | s15-fee-review | 5 | 1 | 0 |
-| p4-s15-recovery-seller-restart-fee0029s | s15-fee-review | 10 | 0 | 0 |
-| p4-s15-recovery-seller-race-fee0029t | s15-fee-review | 6 | 0 | 0 |
-| p4-s15-recovery-buyer-outage-fee0029t | s15-fee-review | 9 | 0 | 0 |
-| p4-setup-fee0030 | setup | 5 | 0 | 0 |
-| p4-setup-fee0030 | binaries | 1 | 0 | 0 |
-| p4-s16-recovery-seller-spend-fee0030 | s16-review-9507ffa | 9 | 2 | 0 |
-| p4-s16-recovery-buyer-spend-fee0030 | s16-review-9507ffa | 10 | 1 | 0 |
-| p4-s16-recovery-seller-feelimit-fee0030 | s16-review-9507ffa | 7 | 0 | 0 |
-| p4-s16-recovery-seller-reorg-fee0030 | s16-review-9507ffa | 10 | 1 | 0 |
-| p4-s16-recovery-buyer-reorgconf-fee0030 | s16-review-9507ffa | 5 | 1 | 0 |
-| p4-s16-payoutguard-fee0030 | s16-review-9507ffa | 3 | 1 | 1 |
-| p4-s16-payoutguard-fee0030 | s16-review-9507ffa payout guard | 1 | 0 | 0 |
-| p4-s16-mixedload-fee0030 | s16-review-9507ffa | 0 | 1 | 0 |
-| p4-setup-fee0030b | setup | 5 | 0 | 0 |
-| p4-setup-fee0030b | binaries | 1 | 0 | 0 |
-| p4-s16-recovery-seller-spend-fee0030b | s16-review-9507ffa | 11 | 1 | 0 |
-| p4-s16-recovery-buyer-spend-fee0030b | s16-review-9507ffa | 11 | 1 | 0 |
-| p4-s16-recovery-seller-reorg-fee0030b | s16-review-9507ffa | 11 | 0 | 0 |
-| p4-s16-recovery-buyer-reorgconf-fee0030b | s16-review-9507ffa | 5 | 1 | 0 |
-| p4-s16-payoutguard-fee0030b | s16-review-9507ffa | 0 | 1 | 0 |
-| p4-s16-mixedload-fee0030b | s16-review-9507ffa | 1 | 1 | 0 |
-| p4-s16-recovery-buyer-reorgconf-fee0030c | s16-review-9507ffa | 0 | 1 | 0 |
-| p4-harness-fixspent-fee0030c | harness | 2 | 0 | 0 |
-| p4-s16-payoutguard-fee0030c | s16-review-9507ffa | 0 | 1 | 0 |
-| p4-s16-payoutguard-fee0030d | s16-review-9507ffa | 0 | 1 | 0 |
-| p4-s16-mixedload-fee0030c-stopped | s16-review-9507ffa | 0 | 1 | 0 |
-| p4-s16-payoutguard-fee0030e | s16-review-9507ffa | 4 | 0 | 0 |
-| p4-s16-payoutguard-fee0030e | s16-review-9507ffa payout guard | 1 | 0 | 0 |
-| p4-s16-mixedload-fee0030c | s16-review-9507ffa | 1 | 1 | 2 |
-| p4-s16-recovery-buyer-reorgconf-fee0030d | s16-review-9507ffa | 8 | 0 | 0 |
-| p4-s16-mixedload-fee0030d | s16-review-9507ffa | 4 | 2 | 2 |
-| p4-s16-mixedload-fee0030d | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 |
-| p4-setup-fee0031 | setup | 5 | 0 | 0 |
-| p4-setup-fee0031 | binaries | 1 | 0 | 0 |
-| p4-s16-mixedload-fee0031 | s16-review-9507ffa | 7 | 0 | 1 |
-| p4-s16-mixedload-fee0031 | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 |
-| p4-setup-fee0032 | setup | 6 | 0 | 0 |
-| p4-setup-fee0032 | binaries | 2 | 0 | 0 |
-| p4-setup-fee0032b | setup | 5 | 0 | 0 |
-| p4-setup-fee0032b | binaries | 1 | 0 | 0 |
-| p4-s17-toolauth-fee0032 | s17-review-8972622 | 0 | 1 | 1 |
-| p4-s17-depth-slow-fee0032 | s17-review-8972622 | 9 | 0 | 0 |
-| p4-s17-depth-fail-fee0032 | s17-review-8972622 | 10 | 0 | 0 |
-| p4-s17-halt-fee0032 | s17-review-8972622 | 6 | 0 | 0 |
-| p4-s16-recovery-seller-reorg-fee0032 | s16-review-9507ffa | 11 | 0 | 0 |
-| p4-s17-toolauth-fee0032b | s17-review-8972622 | 1 | 0 | 0 |
-| p4_s18_tamper_a | s18-multisig-tamper | 9 | 1 | 0 |
-| p4_s18_tamper_b | s18-multisig-tamper | 10 | 1 | 0 |
-| p4-setup-fee0033 | setup | 5 | 0 | 0 |
-| p4-setup-fee0033 | binaries | 1 | 0 | 0 |
-| 20261119T201333Z | harness | 1 | 0 | 0 |
-| 20261119T201425Z | harness | 1 | 0 | 0 |
-| p4_s18_tamper_c | s18-multisig-tamper | 2 | 1 | 0 |
-| p4_s18_tamper_d | s18-multisig-tamper | 10 | 1 | 0 |
-| p4-setup-fee0033b | setup | 5 | 0 | 0 |
-| p4-setup-fee0033b | binaries | 1 | 0 | 0 |
-| p4-s19-lost-fee0033b | s19-review-f6b3f44 | 6 | 0 | 0 |
-| p4-s19-restart-fee0033b | s19-review-f6b3f44 | 4 | 1 | 0 |
-| p4-s19-delayed-fee0033b | s19-review-f6b3f44 | 7 | 1 | 0 |
-| p4-s19-durable-fee0033b | s19-review-f6b3f44 | 8 | 0 | 0 |
-| p4-s17-halt-fee0033b | s17-review-8972622 | 6 | 0 | 0 |
-| p4-s17-depth-fail-fee0033b | s17-review-8972622 | 9 | 1 | 0 |
-| p4-s16-recovery-seller-reorg-fee0033b | s16-review-9507ffa | 9 | 1 | 0 |
-| p4-s19-restart-fee0033c | s19-review-f6b3f44 | 8 | 0 | 0 |
-| 20261119T224007Z | harness | 1 | 0 | 0 |
-| 20261119T224100Z | harness | 1 | 0 | 0 |
-| p4_s18_tamper_f | s18-multisig-tamper | 3 | 0 | 0 |
-| p4-s19-delayed-fee0033c | s19-review-f6b3f44 | 8 | 0 | 0 |
-| p4-s16-recovery-seller-reorg-fee0033c | s16-review-9507ffa | 11 | 0 | 0 |
-| 20261119T230518Z | harness | 1 | 0 | 0 |
-| 20261119T230602Z | harness | 1 | 0 | 0 |
-| p4-setup-final0033 | setup | 5 | 0 | 0 |
-| p4-setup-final0033 | binaries | 1 | 0 | 0 |
-| p4-s1-final0033 | s1-success | 10 | 0 | 3 |
-| p4-s2-seller-final0033 | infra | 0 | 0 | 1 |
-| 20261119T231130Z | harness | 1 | 0 | 0 |
-| 20261119T231219Z | harness | 1 | 0 | 0 |
-| p4-setup-final0033b | setup | 5 | 0 | 0 |
-| p4-setup-final0033b | binaries | 1 | 0 | 0 |
-| p4-s17-depth-fail-fee0033d | s17-review-8972622 | 10 | 0 | 0 |
-| p4-s2-buyer-final0033 | s2-dispute-buyer | 8 | 0 | 0 |
-| p4-s2-seller-final0033 | s2-dispute-seller | 8 | 0 | 0 |
-| p4-s3-final0033 | s3-cancel | 5 | 0 | 0 |
-| p4-s4-final0033 | s4-crash | 10 | 0 | 0 |
-| p4-s5-final0033 | s5a-restore-old-datadir | 9 | 0 | 1 |
-| p4-s5-final0033 | s5b-anchor-lost | 8 | 0 | 0 |
-| p4-s6-final0033 | s6-reorg | 10 | 0 | 1 |
-| p4-s7-final0033 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 |
-| p4-s7-final0033 | s7b-payout-unmined | 4 | 0 | 0 |
-| p4-s7-final0033 | s7c-submit-timeout-x2 | 3 | 0 | 1 |
-| p4-s7-final0033 | s7c-submit-temporary-x2 | 3 | 0 | 1 |
-| p4-s8-final0033 | s8b-fee-cap-refusal | 2 | 0 | 1 |
-| p4-setup-final0033c | setup | 5 | 0 | 0 |
-| p4-setup-final0033c | binaries | 1 | 0 | 0 |
-| p4-s8-final0033b | infra | 0 | 0 | 5 |
-| p4-s9-final0033 | s9-mainnet-refused | 3 | 0 | 0 |
-| p4-s10-final0033 | s10b-offer-refused-above-cap | 3 | 0 | 0 |
-| p4-s11-final0033 | s11-walletrpc-access | 155 | 0 | 2 |
-| p4-s12-final0033 | s12-witness-full-rollback | 11 | 0 | 0 |
-| p4-setup-final0033e | setup | 5 | 0 | 0 |
-| p4-setup-final0033e | binaries | 1 | 0 | 0 |
-| p4-s10-final0033b | s10b-offer-refused-above-cap | 3 | 0 | 0 |
-| p4-s10-final0033b | s10a-threshold-above-10 | 3 | 0 | 0 |
-| p4-s11-final0033b | s11-walletrpc-access | 227 | 0 | 2 |
-| p4-s13-final0033 | s13-witness-per-node-auth | 8 | 0 | 0 |
-| p4-s15-quote-final0033 | s15-fee-review | 6 | 1 | 0 |
-| p4-s15-load-final0033 | s15-fee-review | 20 | 0 | 6 |
-| p4-s15-load-final0033 | s15-fee-review load cooperative | 1 | 0 | 0 |
-| p4-s15-load-final0033 | s15-fee-review load arbitrated | 1 | 0 | 0 |
-| p4-s15-load-final0033 | s15-fee-review load restart | 1 | 0 | 0 |
-| p4-s15-oneside-seller-final0033 | s15-fee-review | 4 | 3 | 0 |
-| p4-s15-oneside-buyer-final0033 | s15-fee-review | 4 | 3 | 0 |
-| p4-s15-small-final0033 | s15-fee-review | 10 | 1 | 11 |
-| p4-s15-small-final0033 | s15-fee-review small 0.26 | 1 | 0 | 0 |
-| p4-s15-small-final0033 | s15-fee-review small 0.51 | 1 | 0 | 0 |
-| p4-s15-small-final0033 | s15-fee-review small 1.01 | 1 | 0 | 0 |
-| p4-s15-small-final0033 | s15-fee-review small 2.01 | 1 | 0 | 0 |
-| p4-s15-small-final0033 | s15-fee-review small 5.01 | 1 | 0 | 0 |
-| p4-s15-arbrestart-final0033 | s15-fee-review | 4 | 0 | 0 |
-| p4-s15-droprecord-maker-final0033 | s15-fee-review | 2 | 0 | 0 |
-| p4-s15-droprecord-taker-final0033 | s15-fee-review | 2 | 0 | 0 |
-| p4-s15-approval-final0033 | s15-fee-review | 13 | 0 | 0 |
-| p4-leftover-approval-c-final0033 | leftover | 2 | 0 | 0 |
-| p4-s16-recovery-seller-spend-final0033 | s16-review-9507ffa | 10 | 1 | 0 |
-| p4-s16-recovery-seller-feelimit-final0033 | s16-review-9507ffa | 3 | 0 | 0 |
-| 20261120T041640Z | harness | 1 | 0 | 0 |
-| 20261120T041729Z | harness | 1 | 0 | 0 |
-| p4-s16-recovery-seller-reorg-final0033 | s16-review-9507ffa | 11 | 0 | 0 |
-| 20261120T043229Z | harness | 1 | 0 | 0 |
-| 20261120T043318Z | harness | 1 | 0 | 0 |
-| p4-s16-recovery-buyer-reorgconf-final0033 | s16-review-9507ffa | 8 | 0 | 0 |
-| 20261120T050009Z | harness | 1 | 0 | 0 |
-| 20261120T050058Z | harness | 1 | 0 | 0 |
-| 20261120T050222Z | harness | 1 | 0 | 0 |
-| 20261120T050309Z | harness | 1 | 0 | 0 |
-| p4-setup-final0033g | setup | 5 | 0 | 0 |
-| p4-setup-final0033g | binaries | 1 | 0 | 0 |
-| 20261120T050427Z | harness | 1 | 0 | 0 |
-| 20261120T050514Z | harness | 1 | 0 | 0 |
-| 20261120T051450Z | harness | 1 | 0 | 0 |
-| 20261120T051549Z | harness | 1 | 0 | 0 |
-| p4-setup-final0033h | setup | 5 | 0 | 0 |
-| p4-setup-final0033h | binaries | 1 | 0 | 0 |
-| 20261120T051739Z | harness | 1 | 0 | 0 |
-| 20261120T051825Z | harness | 1 | 0 | 0 |
-| p4-s16-mixedload-final0033c | s16-review-9507ffa | 7 | 0 | 1 |
-| p4-s16-mixedload-final0033c | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 |
-| 20261120T053637Z | harness | 1 | 0 | 0 |
-| 20261120T053725Z | harness | 1 | 0 | 0 |
-| p4-s17-halt-final0033 | s17-review-8972622 | 6 | 0 | 0 |
-| 20261120T054626Z | harness | 1 | 0 | 0 |
-| 20261120T054714Z | harness | 1 | 0 | 0 |
-| p4-s17-depth-slow-final0033 | s17-review-8972622 | 9 | 0 | 0 |
-| 20261120T061835Z | harness | 1 | 0 | 0 |
-| 20261120T061922Z | harness | 1 | 0 | 0 |
-| p4-s17-depth-fail-final0033 | s17-review-8972622 | 10 | 0 | 0 |
-| 20261120T065118Z | harness | 1 | 0 | 0 |
-| 20261120T065209Z | harness | 1 | 0 | 0 |
-| p4_s18_tamper_final0033 | s18-multisig-tamper | 11 | 0 | 0 |
-| 20261120T065418Z | harness | 1 | 0 | 0 |
-| 20261120T065504Z | harness | 1 | 0 | 0 |
-| p4-s19-lost-final0033 | s19-review-f6b3f44 | 6 | 0 | 0 |
-| 20261120T070300Z | harness | 1 | 0 | 0 |
-| 20261120T070348Z | harness | 1 | 0 | 0 |
-| p4-s19-restart-final0033 | s19-review-f6b3f44 | 7 | 1 | 0 |
-| 20261120T071336Z | harness | 1 | 0 | 0 |
-| 20261120T071424Z | harness | 1 | 0 | 0 |
-| p4-s19-delayed-final0033 | s19-review-f6b3f44 | 8 | 0 | 0 |
-| 20261120T072427Z | harness | 1 | 0 | 0 |
-| 20261120T072515Z | harness | 1 | 0 | 0 |
-| p4-s19-durable-final0033 | s19-review-f6b3f44 | 8 | 0 | 0 |
-| 20261120T073605Z | harness | 1 | 0 | 0 |
-| 20261120T073648Z | harness | 1 | 0 | 0 |
-| p4-s15-quote-final0033b | s15-fee-review | 10 | 0 | 1 |
-| p4-s15-quote-final0033b | s15-fee-review no load | 1 | 0 | 0 |
-| 20261120T074148Z | harness | 1 | 0 | 0 |
-| 20261120T074235Z | harness | 1 | 0 | 0 |
-| p4-s15-oneside-seller-final0033b | s15-fee-review | 6 | 0 | 0 |
-| 20261120T074942Z | harness | 1 | 0 | 0 |
-| 20261120T075037Z | harness | 1 | 0 | 0 |
-| p4-s15-oneside-buyer-final0033b | s15-fee-review | 6 | 0 | 0 |
-| 20261120T075710Z | harness | 1 | 0 | 0 |
-| 20261120T075758Z | harness | 1 | 0 | 0 |
-| p4-s16-recovery-seller-spend-final0033b | s16-review-9507ffa | 10 | 1 | 0 |
-| 20261120T080943Z | harness | 1 | 0 | 0 |
-| 20261120T081042Z | harness | 1 | 0 | 0 |
-| p4-s16-recovery-seller-feelimit-final0033b | s16-review-9507ffa | 7 | 0 | 0 |
-| 20261120T082031Z | harness | 1 | 0 | 0 |
-| 20261120T082120Z | harness | 1 | 0 | 0 |
-| p4-s16-payoutguard-final0033b | s16-review-9507ffa | 4 | 0 | 0 |
-| p4-s16-payoutguard-final0033b | s16-review-9507ffa payout guard | 1 | 0 | 0 |
-| 20261120T083059Z | harness | 1 | 0 | 0 |
-| 20261120T083149Z | harness | 1 | 0 | 0 |
-| p4-s8-final0033c | s8b-fee-cap-refusal | 2 | 0 | 1 |
-| 20261120T090503Z | harness | 1 | 0 | 0 |
-| 20261120T090551Z | harness | 1 | 0 | 0 |
-| p4-s14-final0033 | s14-deep-reorg-auto-rescan | 7 | 0 | 2 |
-| 20261120T095147Z | harness | 1 | 0 | 0 |
-| 20261120T095235Z | harness | 1 | 0 | 0 |
-| p4-setup-final0033i | setup | 5 | 0 | 0 |
-| p4-setup-final0033i | binaries | 1 | 0 | 0 |
-| 20261120T095353Z | harness | 1 | 0 | 0 |
-| 20261120T095444Z | harness | 1 | 0 | 0 |
-| 20261120T101210Z | harness | 1 | 0 | 0 |
-| 20261120T101302Z | harness | 1 | 0 | 0 |
-| p4-s16-recovery-seller-spend-final0033c | s16-review-9507ffa | 1 | 0 | 0 |
-| 20261120T103041Z | harness | 1 | 0 | 0 |
-| 20261120T103130Z | harness | 1 | 0 | 0 |
-| p4-s15-approval-final0033b | s15-fee-review | 16 | 0 | 0 |
-| p4-s15-approval-final0033b | s15-fee-review approval c | 1 | 0 | 0 |
-| 20261120T104729Z | harness | 1 | 0 | 0 |
-| 20261120T104820Z | harness | 1 | 0 | 0 |
-| p4-s15-payoutevict-final0033b | s15-fee-review | 3 | 0 | 0 |
-| p4-s15-payoutevict-final0033b | s15-fee-review payout evicted | 1 | 0 | 0 |
-| 20261120T105123Z | harness | 1 | 0 | 0 |
-| 20261120T105210Z | harness | 1 | 0 | 0 |
-| p4-s8-final0033d | s8b-fee-cap-refusal | 2 | 0 | 1 |
-| 20261120T122535Z | harness | 1 | 0 | 0 |
-| 20261120T122628Z | harness | 1 | 0 | 0 |
-| p4-setup-repro0033 | setup | 5 | 0 | 0 |
-| p4-setup-repro0033 | binaries | 1 | 0 | 0 |
-| 20261120T122812Z | harness | 1 | 0 | 0 |
-| 20261120T122903Z | harness | 1 | 0 | 0 |
-| p4-s20-unreachable-repro0033 | s20-witness-unreachable-restart | 3 | 1 | 0 |
-| 20261120T123712Z | harness | 1 | 0 | 0 |
-| p4-setup-fix0034 | setup | 5 | 0 | 0 |
-| p4-setup-fix0034 | binaries | 1 | 0 | 0 |
-| p4-s20-unreachable-fix0034 | s20-witness-unreachable-restart | 1 | 0 | 0 |
-| 20261120T125849Z | harness | 1 | 0 | 0 |
-| p4-setup-fix0034b | setup | 5 | 0 | 0 |
-| p4-setup-fix0034b | binaries | 1 | 0 | 0 |
-| 20261120T130828Z | harness | 1 | 0 | 0 |
-| 20261120T130908Z | harness | 1 | 0 | 0 |
-| p4-setup-fix0034c | setup | 5 | 0 | 0 |
-| p4-setup-fix0034c | binaries | 1 | 0 | 0 |
-| p4-s20-unreachable-fix0034c | infra | 0 | 0 | 5 |
-| 20261120T131305Z | harness | 1 | 0 | 0 |
-| 20261120T132342Z | harness | 1 | 0 | 0 |
-| p4-s20-halt-before-put-fix0034c | s20-crash-witness-before-put | 5 | 0 | 0 |
-| 20261120T132936Z | harness | 1 | 0 | 0 |
-| 20261120T133017Z | harness | 1 | 0 | 0 |
-| p4-s20-halt-accepted-fix0034c | s20-crash-witness-accepted | 5 | 0 | 0 |
-| 20261120T133622Z | harness | 1 | 0 | 0 |
-| 20261120T133655Z | harness | 1 | 0 | 0 |
-| p4-s20-halt-ack-saved-fix0034c | s20-crash-ack-saved | 5 | 0 | 0 |
-| 20261120T134303Z | harness | 1 | 0 | 0 |
-| 20261120T134340Z | harness | 1 | 0 | 0 |
-| p4-s20-refused-fix0034c | s20-overcap-refused-then-crash | 6 | 0 | 0 |
-| 20261120T135048Z | harness | 1 | 0 | 0 |
-| 20261120T135124Z | harness | 1 | 0 | 0 |
-| p4-s20-nowitness-fix0034c | s20-restart-without-witness-setting | 5 | 0 | 0 |
-| 20261120T135823Z | harness | 1 | 0 | 0 |
-| 20261120T135900Z | harness | 1 | 0 | 0 |
-| p4-s20-backup-fix0034c | s20-backup-after-crash-stays-blocked | 7 | 0 | 0 |
-| 20261120T140759Z | harness | 1 | 0 | 0 |
-| 20261120T140832Z | harness | 1 | 0 | 0 |
-| p4-s8-fix0034c | s8b-fee-cap-refusal | 4 | 0 | 0 |
-| 20261120T141732Z | harness | 1 | 0 | 0 |
-| 20261120T141808Z | harness | 1 | 0 | 0 |
-| p4-s12-witness-fix0034c | s12-witness-full-rollback | 10 | 0 | 0 |
-| 20261120T142830Z | harness | 1 | 0 | 0 |
-| 20261120T142903Z | harness | 1 | 0 | 0 |
-| p4-s19-restart-fix0034c | s19-review-f6b3f44 | 8 | 0 | 0 |
-| 20261120T145413Z | harness | 1 | 0 | 0 |
-| 20261120T145444Z | harness | 1 | 0 | 0 |
-| p4-s16-recovery-seller-spend-fix0034c | s16-review-9507ffa | 11 | 0 | 0 |
-| 20261120T152100Z | harness | 1 | 0 | 0 |
-| 20261120T152132Z | harness | 1 | 0 | 0 |
-| p4-consolidate-fix0034c | harness | 0 | 1 | 0 |
-| 20261120T152321Z | harness | 1 | 0 | 0 |
-| 20261120T152403Z | harness | 1 | 0 | 0 |
-| 20261120T152759Z | harness | 1 | 0 | 0 |
-| 20261120T152833Z | harness | 1 | 0 | 0 |
-| p4-s19-restart-fix0034cb | s19-review-f6b3f44 | 8 | 0 | 0 |
-| 20261120T153931Z | harness | 1 | 0 | 0 |
-| 20261120T154027Z | harness | 1 | 0 | 0 |
-| p4-s16-recovery-seller-spend-fix0034cb | s16-review-9507ffa | 11 | 0 | 0 |
-| 20261120T155341Z | harness | 1 | 0 | 0 |
-| 20261120T155430Z | harness | 1 | 0 | 0 |
-| p4-s20-unreachable-fix0034cc | s20-witness-unreachable-restart | 6 | 0 | 0 |
-| 20261120T160019Z | harness | 1 | 0 | 0 |
-| 20261120T160054Z | harness | 1 | 0 | 0 |
-| p4-consolidate-fix0034cb | harness | 1 | 0 | 0 |
-| 20261120T160320Z | harness | 1 | 0 | 0 |
-| 20261120T160414Z | harness | 1 | 0 | 0 |
-| 20261120T162347Z | harness | 1 | 0 | 0 |
-| 20261120T162422Z | harness | 1 | 0 | 0 |
-| p4-s8ac-fix0034cb | s8a-sustained-fee-pressure | 0 | 0 | 1 |
-| p4-fund-bob-fix0034c | harness | 1 | 0 | 0 |
-| 20261120T163846Z | harness | 1 | 0 | 0 |
-| 20261120T163940Z | harness | 1 | 0 | 0 |
-| p4-consolidate-fix0034cc | harness | 0 | 1 | 0 |
-| p4-s10c-fix0034cc | s10c-threshold-above-finalization-30 | 3 | 0 | 0 |
-| 20261120T164454Z | harness | 1 | 0 | 0 |
-| 20261120T164527Z | harness | 1 | 0 | 0 |
-| p4-s8ac-fix0034cc | s8a-sustained-fee-pressure | 0 | 0 | 1 |
-| 20261120T165614Z | harness | 1 | 0 | 0 |
-| 20261120T165643Z | harness | 1 | 0 | 0 |
-| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | 5 | 0 | 1 |
+| Run | Case | PASS | FAIL | OBSERVED | EXPECTED_REFUSAL |
+| --- | --- | --- | --- | --- | --- |
+| p4-setup1 | setup | 3 | 0 | 0 | 0 |
+| p4-setup1 | binaries | 1 | 0 | 0 | 0 |
+| p4-setup2 | setup | 5 | 0 | 0 | 0 |
+| p4-setup2 | binaries | 1 | 0 | 0 | 0 |
+| p4-s1-run2 | infra | 0 | 0 | 3 | 0 |
+| p4-s1-run3 | s1-success | 8 | 0 | 3 | 0 |
+| p4-s2_dispute-BUYER-run1 | s2-dispute-buyer | 7 | 1 | 0 | 0 |
+| p4-s2_dispute-SELLER-run1 | s2-dispute-seller | 8 | 0 | 0 | 0 |
+| p4-s3_cancel-run1 | s3-cancel | 5 | 0 | 0 | 0 |
+| p4-s4_crash-run1 | s4-crash | 1 | 0 | 0 | 0 |
+| 20261117T021931Z | s4-crash | 0 | 0 | 1 | 0 |
+| p4-s2_dispute-BUYER-run2 | s2-dispute-buyer | 8 | 0 | 0 | 0 |
+| 20261117T022056Z | setup | 0 | 0 | 1 | 0 |
+| p4-s5_backup-a-run2 | infra | 0 | 0 | 5 | 0 |
+| p4-s9-run1 | s9-mainnet-refused | 3 | 0 | 0 | 0 |
+| p4-s5_backup-b-run2 | infra | 0 | 0 | 1 | 0 |
+| 20261117T022434Z | s4-crash-run1-resume | 2 | 0 | 0 | 0 |
+| p4-s5_backup-b-run2 | s5b-anchor-lost | 5 | 1 | 0 | 0 |
+| p4-s4_crash-run3 | s4-crash | 10 | 0 | 0 | 0 |
+| p4-s6_reorg-run3 | s6-reorg | 1 | 0 | 0 | 0 |
+| p4-s7_delayed-a-run3 | infra | 0 | 0 | 3 | 0 |
+| p4-s7_delayed-a-run3 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 | 0 |
+| p4-s7_delayed-b-run3 | s7b-payout-unmined | 3 | 1 | 0 | 0 |
+| p4-setup3-newjar | setup | 5 | 0 | 0 | 0 |
+| p4-setup3-newjar | binaries | 1 | 0 | 0 | 0 |
+| p4-s6-run3-leftover | s6-reorg-run3-leftover | 2 | 0 | 0 | 0 |
+| p4-s1_success-run4 | s1-success | 9 | 0 | 3 | 0 |
+| p4-s5_backup-a-run4 | s5a-restore-old-datadir | 5 | 1 | 3 | 0 |
+| p4-s5_backup-b-run4 | s5b-anchor-lost | 6 | 1 | 0 | 0 |
+| p4-s6_reorg-run4 | s6-reorg | 8 | 3 | 0 | 0 |
+| p4-setup4-fix6jar | setup | 5 | 0 | 0 | 0 |
+| p4-setup4-fix6jar | binaries | 1 | 0 | 0 | 0 |
+| p4-s5_backup-b-run5 | infra | 0 | 0 | 2 | 0 |
+| p4-s5_backup-b-run5 | s5b-anchor-lost | 5 | 1 | 0 | 0 |
+| p4-s5_backup-a-run5 | infra | 0 | 0 | 5 | 0 |
+| p4-s1_success-run5 | s1-success | 9 | 0 | 3 | 0 |
+| p4-setup5-final | setup | 5 | 0 | 0 | 0 |
+| p4-setup5-final | binaries | 1 | 0 | 0 | 0 |
+| p4-settle-stuck | s5a-run4-stuck-after-restore | 4 | 0 | 1 | 0 |
+| p4-settle-stuck | s5b-run4-stuck-after-payoutless-message | 4 | 0 | 2 | 0 |
+| p4-s5_backup-b-run6 | s5b-anchor-lost | 6 | 1 | 0 | 0 |
+| p4-s5_backup-a-run6 | s5a-restore-old-datadir | 5 | 0 | 0 | 0 |
+| p4-s5b-run5-leftover | s5b-run5-leftover-recovery-at-confirm | 0 | 1 | 0 | 0 |
+| p4-setup6-final | setup | 5 | 0 | 0 | 0 |
+| p4-setup6-final | binaries | 1 | 0 | 0 | 0 |
+| p4-leftovers-final | s5b-run5-leftover-after-0009 | 2 | 0 | 0 | 0 |
+| p4-leftovers-final | s5b-run6-leftover-after-0009 | 2 | 0 | 0 | 0 |
+| p4-settle-stuck | s5a-run6-stuck-after-restore | 4 | 0 | 1 | 0 |
+| p4-s5_backup-b-run7 | s5b-anchor-lost | 8 | 0 | 0 | 0 |
+| p4-s5_backup-a-run7 | s5a-restore-old-datadir | 6 | 0 | 3 | 0 |
+| p4-s1_success-run7 | s1-success | 9 | 0 | 3 | 0 |
+| p4-s7_delayed-b-run7 | s7b-payout-unmined | 4 | 0 | 0 | 0 |
+| p4-s7_delayed-c-run7 | s7c-submit-timeout-x2 | 3 | 0 | 1 | 0 |
+| p4-s7_delayed-ct-run7 | s7c-submit-temporary-x2 | 3 | 0 | 1 | 0 |
+| p4-settle-stuck | s5a-run7-stuck-after-restore | 4 | 0 | 1 | 0 |
+| p4-s8_fees-b-run7 | s8b-fee-cap-refusal | 2 | 0 | 0 | 0 |
+| p4-s10_confirmations-b-run7 | s10b-offer-refused-above-cap | 3 | 0 | 0 | 0 |
+| p4-s2_dispute-BUYER-run7 | s2-dispute-buyer | 8 | 0 | 0 | 0 |
+| p4-s8_fees-a-run7 | s8a-sustained-fee-pressure | 4 | 1 | 1 | 0 |
+| p4-s6_reorg-run7 | s6-reorg | 2 | 1 | 0 | 0 |
+| p4-setup7-final0010 | setup | 10 | 0 | 1 | 0 |
+| p4-setup7-final0010 | binaries | 2 | 0 | 0 | 0 |
+| p4-leftovers-final | s6-run7-leftover | 2 | 0 | 0 | 0 |
+| p4-settle-stuck | s8b-run7-stuck-after-payoutless-message | 1 | 0 | 1 | 0 |
+| p4-s8_fees-b-run8 | s8b-fee-cap-refusal | 4 | 0 | 0 | 0 |
+| p4-s10_confirmations-a-run8 | s10a-threshold-above-10 | 3 | 0 | 0 | 0 |
+| p4-s5_backup-b-run8 | s5b-anchor-lost | 8 | 0 | 0 | 0 |
+| p4-s1_success-run8 | s1-success | 9 | 0 | 3 | 0 |
+| p4-s6_reorg-run8 | s6-reorg | 6 | 3 | 0 | 0 |
+| p4-s8_fees-a-run8 | s8a-sustained-fee-pressure | 4 | 1 | 1 | 0 |
+| p4-deepreorg-aftermath | deepreorg-aftermath | 1 | 0 | 1 | 0 |
+| p4-setup8-final0011 | setup | 5 | 0 | 0 | 0 |
+| p4-setup8-final0011 | binaries | 1 | 0 | 0 | 0 |
+| p4-s6_reorg-run9 | s6-reorg | 8 | 2 | 1 | 0 |
+| p4-setup9-final0012 | setup | 10 | 0 | 1 | 0 |
+| p4-setup9-final0012 | binaries | 2 | 0 | 0 | 0 |
+| p4-s6_reorg-run10 | s6-reorg | 10 | 0 | 1 | 0 |
+| p4-deepreorg-aftermath-r6 | deepreorg-aftermath | 0 | 0 | 2 | 0 |
+| p4-setup10-after-r6 | setup | 5 | 0 | 0 | 0 |
+| p4-setup10-after-r6 | binaries | 1 | 0 | 0 | 0 |
+| p4-leftovers-final0012 | s6-run8-leftover | 2 | 0 | 0 | 0 |
+| p4-s9_mainnet_refused-run11 | s9-mainnet-refused | 3 | 0 | 0 | 0 |
+| p4-s1_success-run11 | s1-success | 8 | 1 | 4 | 0 |
+| p4-s3_cancel-run11 | s3-cancel | 2 | 1 | 0 | 0 |
+| p4-s10_confirmations-c-control0012 | s10c-threshold-above-finalization-30 | 2 | 1 | 0 | 0 |
+| p4-setup11-final0013 | setup | 10 | 0 | 1 | 0 |
+| p4-setup11-final0013 | binaries | 2 | 0 | 0 | 0 |
+| p4-s10_confirmations-c-run12 | s10c-threshold-above-finalization-30 | 0 | 1 | 0 | 0 |
+| p4-s10_confirmations-a-run12 | s10a-threshold-above-10 | 3 | 0 | 0 | 0 |
+| p4-s10_confirmations-b-run12 | s10b-offer-refused-above-cap | 3 | 0 | 0 | 0 |
+| p4-s9_mainnet_refused-run12 | s9-mainnet-refused | 3 | 0 | 0 | 0 |
+| p4-s1_success-run12 | s1-success | 9 | 0 | 3 | 0 |
+| p4-s3_cancel-run12 | s3-cancel | 5 | 0 | 0 | 0 |
+| p4-s2_dispute-BUYER-run12 | s2-dispute-buyer | 8 | 0 | 0 | 0 |
+| p4-s2_dispute-SELLER-run12 | s2-dispute-seller | 8 | 0 | 0 | 0 |
+| p4-s4_crash-run12 | s4-crash | 10 | 0 | 0 | 0 |
+| p4-s5_backup-b-run12 | s5b-anchor-lost | 8 | 0 | 0 | 0 |
+| p4-s5_backup-a-run12 | s5a-restore-old-datadir | 6 | 0 | 3 | 0 |
+| p4-s6_reorg-run12 | s6-reorg | 10 | 0 | 1 | 0 |
+| p4-s7_delayed-a-run12 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 | 0 |
+| p4-s7_delayed-b-run12 | s7b-payout-unmined | 4 | 0 | 0 | 0 |
+| p4-s7_delayed-c-run12 | s7c-submit-timeout-x2 | 3 | 0 | 1 | 0 |
+| p4-s7_delayed-ct-run12 | s7c-submit-temporary-x2 | 3 | 0 | 1 | 0 |
+| p4-s8_fees-b-run12 | s8b-fee-cap-refusal | 4 | 0 | 0 | 0 |
+| p4-s8_fees-a-run12 | s8a-sustained-fee-pressure | 4 | 1 | 1 | 0 |
+| p4-s10_confirmations-c-run12b | s10c-threshold-above-finalization-30 | 3 | 0 | 0 | 0 |
+| p4-s1_success-run12b | s1-success | 8 | 1 | 4 | 0 |
+| p4-settle-stuck-final0013 | s5a-run12-stuck-after-restore | 4 | 0 | 1 | 0 |
+| p4-setup12-gapfix | setup | 5 | 0 | 0 | 0 |
+| p4-setup12-gapfix | binaries | 1 | 0 | 0 | 0 |
+| p4-s8_fees-c-run1 | s8c-fee-rise-mid-trade | 5 | 0 | 1 | 0 |
+| p4-s11-run1 | s11-walletrpc-access | 176 | 0 | 2 | 0 |
+| p4-setup13-witness | setup | 5 | 0 | 0 | 0 |
+| p4-setup13-witness | binaries | 1 | 0 | 0 | 0 |
+| p4-s12-witness-run1 | s12-witness-full-rollback | 5 | 1 | 0 | 0 |
+| p4-setup14-witness | setup | 5 | 0 | 0 | 0 |
+| p4-setup14-witness | binaries | 1 | 0 | 0 | 0 |
+| p4-s1_success-witness-run1 | s1-success | 9 | 0 | 3 | 0 |
+| p4-s12-witness-run2 | s12-witness-full-rollback | 0 | 1 | 0 | 0 |
+| p4-s2_dispute-witness-run1 | s2-dispute-seller | 8 | 0 | 0 | 0 |
+| p4-settle-stuck-witness | s12-run1-stuck-after-restore | 4 | 0 | 1 | 0 |
+| p4-s12-witness-run3 | s12-witness-full-rollback | 8 | 1 | 0 | 0 |
+| p4-settle-stuck-witness-s12run3 | s12-run3-stuck-after-restore | 4 | 0 | 1 | 0 |
+| p4-setup15-final0019 | setup | 5 | 0 | 0 | 0 |
+| p4-setup15-final0019 | binaries | 0 | 1 | 0 | 0 |
+| p4-s11-final0019 | s11-walletrpc-access | 56 | 0 | 2 | 0 |
+| p4-s13-final0019 | s13-witness-per-node-auth | 8 | 0 | 0 | 0 |
+| p4-s12-witness-final0019 | s12-witness-full-rollback | 10 | 0 | 0 | 0 |
+| p4-binaries-final0019 | binaries | 1 | 0 | 0 | 0 |
+| p4-s5_backup-a-final0019 | s5a-restore-old-datadir | 9 | 0 | 1 | 0 |
+| p4-s8_fees-a-final0019 | s8a-sustained-fee-pressure | 4 | 1 | 1 | 0 |
+| p4-s14-final0019 | s14-deep-reorg-auto-rescan | 1 | 2 | 0 | 0 |
+| p4-s8_fees-a-final0019b | s8a-sustained-fee-pressure | 0 | 1 | 1 | 0 |
+| p4-s14-final0019b | infra | 0 | 0 | 5 | 0 |
+| p4-s14-final0019c | s14-deep-reorg-auto-rescan | 5 | 2 | 2 | 0 |
+| p4-s8_fees-a-final0019c | s8a-sustained-fee-pressure | 0 | 1 | 2 | 0 |
+| p4-s14-final0019d | s14-deep-reorg-auto-rescan | 5 | 2 | 2 | 0 |
+| p4-deepreorg-autorescan-final0021 | s14-deep-reorg-auto-rescan | 2 | 0 | 0 | 0 |
+| p4-s8_fees-a-final0021 | s8a-sustained-fee-pressure | 1 | 1 | 1 | 0 |
+| p4-s14-final0021 | s14-deep-reorg-auto-rescan | 5 | 2 | 2 | 0 |
+| p4-s14-final0021-retry | s14-deep-reorg-auto-rescan | 2 | 0 | 0 | 0 |
+| p4-setup-final0022 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0022 | binaries | 1 | 0 | 0 | 0 |
+| p4-s8_fees-a-final0022 | s8a-sustained-fee-pressure | 0 | 1 | 1 | 0 |
+| p4-s8_fees-a-final0022 | infra | 0 | 0 | 5 | 0 |
+| p4-s8_fees-a-final0022b | s8a-sustained-fee-pressure | 4 | 1 | 3 | 0 |
+| p4-setup-fee0024 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0024 | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-quote-fee0024 | s15-fee-review | 10 | 0 | 1 | 0 |
+| p4-s15-quote-fee0024 | s15-fee-review no load | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-fee0024 | s15-fee-review | 1 | 1 | 0 | 0 |
+| p4-s15-small-fee0024 | s15-fee-review | 4 | 3 | 5 | 0 |
+| p4-s15-small-fee0024 | s15-fee-review small 1.0 | 1 | 0 | 0 | 0 |
+| p4-s15-small-fee0024 | s15-fee-review small 2.0 | 1 | 0 | 0 | 0 |
+| p4-s15-load-fee0024 | s15-fee-review | 4 | 1 | 2 | 0 |
+| p4-setup-fee0025 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0025 | binaries | 1 | 0 | 0 | 0 |
+| p4-setup-fee0026 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0026 | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-fee0026 | s15-fee-review | 3 | 2 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review | 10 | 1 | 11 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 0.26 | 1 | 0 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 0.51 | 1 | 0 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 1.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 2.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-fee0026 | s15-fee-review small 5.01 | 1 | 0 | 0 | 0 |
+| p4-s15-load-fee0026 | s15-fee-review | 20 | 0 | 6 | 0 |
+| p4-s15-load-fee0026 | s15-fee-review load cooperative | 1 | 0 | 0 | 0 |
+| p4-s15-load-fee0026 | s15-fee-review load arbitrated | 1 | 0 | 0 | 0 |
+| p4-s15-load-fee0026 | s15-fee-review load restart | 1 | 0 | 0 | 0 |
+| p4-setup-fee0027 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0027 | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-fee0027 | s15-fee-review | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-fee0027b | s15-fee-review | 5 | 1 | 0 | 0 |
+| p4-setup-fee0029 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0029 | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-seller-fee0029 | s15-fee-review | 7 | 0 | 0 | 0 |
+| p4-s15-oneside-buyer-fee0029 | s15-fee-review | 7 | 0 | 0 | 0 |
+| p4-s15-arbrestart-fee0029 | s15-fee-review | 4 | 2 | 0 | 0 |
+| p4-s15-approval-fee0029 | s15-fee-review | 7 | 6 | 0 | 0 |
+| p4-s15-arbrestart-fee0029b | s15-fee-review | 5 | 0 | 1 | 0 |
+| p4-s15-approval-fee0029b | s15-fee-review | 7 | 6 | 0 | 0 |
+| p4-setup-fee0028b | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0028b | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-droprecord-maker-fee0028b | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-s15-droprecord-taker-fee0028b | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-s15-approval-fee0028b | s15-fee-review | 12 | 1 | 0 | 0 |
+| p4-s15-approval-fee0028b | infra | 0 | 0 | 14 | 0 |
+| p4-setup-fee0028c | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0028c | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-approval-fee0028c | s15-fee-review | 16 | 0 | 0 | 0 |
+| p4-s15-approval-fee0028c | s15-fee-review approval c | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-seller-fee0028c | s15-fee-review | 7 | 0 | 0 | 0 |
+| p4-s15-oneside-buyer-fee0028c | s15-fee-review | 7 | 0 | 0 | 0 |
+| p4-s15-droprecord-maker-fee0028c | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-s15-droprecord-taker-fee0028c | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-setup-fee0029r | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0029r | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-recovery-seller-normal-fee0029r | s15-fee-review | 6 | 1 | 0 | 0 |
+| p4-setup-fee0029s | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0029s | binaries | 1 | 0 | 0 | 0 |
+| p4-s15-recovery-seller-normal-fee0029s | s15-fee-review | 10 | 0 | 0 | 0 |
+| p4-s15-recovery-buyer-normal-fee0029s | s15-fee-review | 10 | 0 | 0 | 0 |
+| p4-s15-payoutevict-fee0029s | s15-fee-review | 3 | 0 | 0 | 0 |
+| p4-s15-payoutevict-fee0029s | s15-fee-review payout evicted | 1 | 0 | 0 | 0 |
+| p4-s15-payoutevict-long-fee0029s | s15-fee-review | 3 | 1 | 1 | 0 |
+| p4-s15-payoutevict-long-fee0029s | s15-fee-review payout evicted for 6 blocks | 1 | 0 | 0 | 0 |
+| p4-s15-recovery-seller-race-fee0029s | s15-fee-review | 2 | 1 | 0 | 0 |
+| p4-s15-recovery-buyer-outage-fee0029s | s15-fee-review | 5 | 1 | 0 | 0 |
+| p4-s15-recovery-seller-restart-fee0029s | s15-fee-review | 10 | 0 | 0 | 0 |
+| p4-s15-recovery-seller-race-fee0029t | s15-fee-review | 6 | 0 | 0 | 0 |
+| p4-s15-recovery-buyer-outage-fee0029t | s15-fee-review | 9 | 0 | 0 | 0 |
+| p4-setup-fee0030 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0030 | binaries | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fee0030 | s16-review-9507ffa | 9 | 2 | 0 | 0 |
+| p4-s16-recovery-buyer-spend-fee0030 | s16-review-9507ffa | 10 | 1 | 0 | 0 |
+| p4-s16-recovery-seller-feelimit-fee0030 | s16-review-9507ffa | 7 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-fee0030 | s16-review-9507ffa | 10 | 1 | 0 | 0 |
+| p4-s16-recovery-buyer-reorgconf-fee0030 | s16-review-9507ffa | 5 | 1 | 0 | 0 |
+| p4-s16-payoutguard-fee0030 | s16-review-9507ffa | 3 | 1 | 1 | 0 |
+| p4-s16-payoutguard-fee0030 | s16-review-9507ffa payout guard | 1 | 0 | 0 | 0 |
+| p4-s16-mixedload-fee0030 | s16-review-9507ffa | 0 | 1 | 0 | 0 |
+| p4-setup-fee0030b | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0030b | binaries | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fee0030b | s16-review-9507ffa | 11 | 1 | 0 | 0 |
+| p4-s16-recovery-buyer-spend-fee0030b | s16-review-9507ffa | 11 | 1 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-fee0030b | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| p4-s16-recovery-buyer-reorgconf-fee0030b | s16-review-9507ffa | 5 | 1 | 0 | 0 |
+| p4-s16-payoutguard-fee0030b | s16-review-9507ffa | 0 | 1 | 0 | 0 |
+| p4-s16-mixedload-fee0030b | s16-review-9507ffa | 1 | 1 | 0 | 0 |
+| p4-s16-recovery-buyer-reorgconf-fee0030c | s16-review-9507ffa | 0 | 1 | 0 | 0 |
+| p4-harness-fixspent-fee0030c | harness | 2 | 0 | 0 | 0 |
+| p4-s16-payoutguard-fee0030c | s16-review-9507ffa | 0 | 1 | 0 | 0 |
+| p4-s16-payoutguard-fee0030d | s16-review-9507ffa | 0 | 1 | 0 | 0 |
+| p4-s16-mixedload-fee0030c-stopped | s16-review-9507ffa | 0 | 1 | 0 | 0 |
+| p4-s16-payoutguard-fee0030e | s16-review-9507ffa | 4 | 0 | 0 | 0 |
+| p4-s16-payoutguard-fee0030e | s16-review-9507ffa payout guard | 1 | 0 | 0 | 0 |
+| p4-s16-mixedload-fee0030c | s16-review-9507ffa | 1 | 1 | 2 | 0 |
+| p4-s16-recovery-buyer-reorgconf-fee0030d | s16-review-9507ffa | 8 | 0 | 0 | 0 |
+| p4-s16-mixedload-fee0030d | s16-review-9507ffa | 4 | 2 | 2 | 0 |
+| p4-s16-mixedload-fee0030d | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 | 0 |
+| p4-setup-fee0031 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0031 | binaries | 1 | 0 | 0 | 0 |
+| p4-s16-mixedload-fee0031 | s16-review-9507ffa | 7 | 0 | 1 | 0 |
+| p4-s16-mixedload-fee0031 | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 | 0 |
+| p4-setup-fee0032 | setup | 6 | 0 | 0 | 0 |
+| p4-setup-fee0032 | binaries | 2 | 0 | 0 | 0 |
+| p4-setup-fee0032b | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0032b | binaries | 1 | 0 | 0 | 0 |
+| p4-s17-toolauth-fee0032 | s17-review-8972622 | 0 | 1 | 1 | 0 |
+| p4-s17-depth-slow-fee0032 | s17-review-8972622 | 9 | 0 | 0 | 0 |
+| p4-s17-depth-fail-fee0032 | s17-review-8972622 | 10 | 0 | 0 | 0 |
+| p4-s17-halt-fee0032 | s17-review-8972622 | 6 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-fee0032 | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| p4-s17-toolauth-fee0032b | s17-review-8972622 | 1 | 0 | 0 | 0 |
+| p4_s18_tamper_a | s18-multisig-tamper | 9 | 1 | 0 | 0 |
+| p4_s18_tamper_b | s18-multisig-tamper | 10 | 1 | 0 | 0 |
+| p4-setup-fee0033 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0033 | binaries | 1 | 0 | 0 | 0 |
+| 20261119T201333Z | harness | 1 | 0 | 0 | 0 |
+| 20261119T201425Z | harness | 1 | 0 | 0 | 0 |
+| p4_s18_tamper_c | s18-multisig-tamper | 2 | 1 | 0 | 0 |
+| p4_s18_tamper_d | s18-multisig-tamper | 10 | 1 | 0 | 0 |
+| p4-setup-fee0033b | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fee0033b | binaries | 1 | 0 | 0 | 0 |
+| p4-s19-lost-fee0033b | s19-review-f6b3f44 | 6 | 0 | 0 | 0 |
+| p4-s19-restart-fee0033b | s19-review-f6b3f44 | 4 | 1 | 0 | 0 |
+| p4-s19-delayed-fee0033b | s19-review-f6b3f44 | 7 | 1 | 0 | 0 |
+| p4-s19-durable-fee0033b | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| p4-s17-halt-fee0033b | s17-review-8972622 | 6 | 0 | 0 | 0 |
+| p4-s17-depth-fail-fee0033b | s17-review-8972622 | 9 | 1 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-fee0033b | s16-review-9507ffa | 9 | 1 | 0 | 0 |
+| p4-s19-restart-fee0033c | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| 20261119T224007Z | harness | 1 | 0 | 0 | 0 |
+| 20261119T224100Z | harness | 1 | 0 | 0 | 0 |
+| p4_s18_tamper_f | s18-multisig-tamper | 3 | 0 | 0 | 0 |
+| p4-s19-delayed-fee0033c | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-fee0033c | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| 20261119T230518Z | harness | 1 | 0 | 0 | 0 |
+| 20261119T230602Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-final0033 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0033 | binaries | 1 | 0 | 0 | 0 |
+| p4-s1-final0033 | s1-success | 10 | 0 | 3 | 0 |
+| p4-s2-seller-final0033 | infra | 0 | 0 | 1 | 0 |
+| 20261119T231130Z | harness | 1 | 0 | 0 | 0 |
+| 20261119T231219Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-final0033b | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0033b | binaries | 1 | 0 | 0 | 0 |
+| p4-s17-depth-fail-fee0033d | s17-review-8972622 | 10 | 0 | 0 | 0 |
+| p4-s2-buyer-final0033 | s2-dispute-buyer | 8 | 0 | 0 | 0 |
+| p4-s2-seller-final0033 | s2-dispute-seller | 8 | 0 | 0 | 0 |
+| p4-s3-final0033 | s3-cancel | 5 | 0 | 0 | 0 |
+| p4-s4-final0033 | s4-crash | 10 | 0 | 0 | 0 |
+| p4-s5-final0033 | s5a-restore-old-datadir | 9 | 0 | 1 | 0 |
+| p4-s5-final0033 | s5b-anchor-lost | 8 | 0 | 0 | 0 |
+| p4-s6-final0033 | s6-reorg | 10 | 0 | 1 | 0 |
+| p4-s7-final0033 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 | 0 |
+| p4-s7-final0033 | s7b-payout-unmined | 4 | 0 | 0 | 0 |
+| p4-s7-final0033 | s7c-submit-timeout-x2 | 3 | 0 | 1 | 0 |
+| p4-s7-final0033 | s7c-submit-temporary-x2 | 3 | 0 | 1 | 0 |
+| p4-s8-final0033 | s8b-fee-cap-refusal | 2 | 0 | 1 | 0 |
+| p4-setup-final0033c | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0033c | binaries | 1 | 0 | 0 | 0 |
+| p4-s8-final0033b | infra | 0 | 0 | 5 | 0 |
+| p4-s9-final0033 | s9-mainnet-refused | 3 | 0 | 0 | 0 |
+| p4-s10-final0033 | s10b-offer-refused-above-cap | 3 | 0 | 0 | 0 |
+| p4-s11-final0033 | s11-walletrpc-access | 155 | 0 | 2 | 0 |
+| p4-s12-final0033 | s12-witness-full-rollback | 11 | 0 | 0 | 0 |
+| p4-setup-final0033e | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0033e | binaries | 1 | 0 | 0 | 0 |
+| p4-s10-final0033b | s10b-offer-refused-above-cap | 3 | 0 | 0 | 0 |
+| p4-s10-final0033b | s10a-threshold-above-10 | 3 | 0 | 0 | 0 |
+| p4-s11-final0033b | s11-walletrpc-access | 227 | 0 | 2 | 0 |
+| p4-s13-final0033 | s13-witness-per-node-auth | 8 | 0 | 0 | 0 |
+| p4-s15-quote-final0033 | s15-fee-review | 6 | 1 | 0 | 0 |
+| p4-s15-load-final0033 | s15-fee-review | 20 | 0 | 6 | 0 |
+| p4-s15-load-final0033 | s15-fee-review load cooperative | 1 | 0 | 0 | 0 |
+| p4-s15-load-final0033 | s15-fee-review load arbitrated | 1 | 0 | 0 | 0 |
+| p4-s15-load-final0033 | s15-fee-review load restart | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-seller-final0033 | s15-fee-review | 4 | 3 | 0 | 0 |
+| p4-s15-oneside-buyer-final0033 | s15-fee-review | 4 | 3 | 0 | 0 |
+| p4-s15-small-final0033 | s15-fee-review | 10 | 1 | 11 | 0 |
+| p4-s15-small-final0033 | s15-fee-review small 0.26 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0033 | s15-fee-review small 0.51 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0033 | s15-fee-review small 1.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0033 | s15-fee-review small 2.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0033 | s15-fee-review small 5.01 | 1 | 0 | 0 | 0 |
+| p4-s15-arbrestart-final0033 | s15-fee-review | 4 | 0 | 0 | 0 |
+| p4-s15-droprecord-maker-final0033 | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-s15-droprecord-taker-final0033 | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-s15-approval-final0033 | s15-fee-review | 13 | 0 | 0 | 0 |
+| p4-leftover-approval-c-final0033 | leftover | 2 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-spend-final0033 | s16-review-9507ffa | 10 | 1 | 0 | 0 |
+| p4-s16-recovery-seller-feelimit-final0033 | s16-review-9507ffa | 3 | 0 | 0 | 0 |
+| 20261120T041640Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T041729Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-final0033 | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| 20261120T043229Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T043318Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-buyer-reorgconf-final0033 | s16-review-9507ffa | 8 | 0 | 0 | 0 |
+| 20261120T050009Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T050058Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T050222Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T050309Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-final0033g | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0033g | binaries | 1 | 0 | 0 | 0 |
+| 20261120T050427Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T050514Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T051450Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T051549Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-final0033h | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0033h | binaries | 1 | 0 | 0 | 0 |
+| 20261120T051739Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T051825Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-mixedload-final0033c | s16-review-9507ffa | 7 | 0 | 1 | 0 |
+| p4-s16-mixedload-final0033c | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 | 0 |
+| 20261120T053637Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T053725Z | harness | 1 | 0 | 0 | 0 |
+| p4-s17-halt-final0033 | s17-review-8972622 | 6 | 0 | 0 | 0 |
+| 20261120T054626Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T054714Z | harness | 1 | 0 | 0 | 0 |
+| p4-s17-depth-slow-final0033 | s17-review-8972622 | 9 | 0 | 0 | 0 |
+| 20261120T061835Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T061922Z | harness | 1 | 0 | 0 | 0 |
+| p4-s17-depth-fail-final0033 | s17-review-8972622 | 10 | 0 | 0 | 0 |
+| 20261120T065118Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T065209Z | harness | 1 | 0 | 0 | 0 |
+| p4_s18_tamper_final0033 | s18-multisig-tamper | 11 | 0 | 0 | 0 |
+| 20261120T065418Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T065504Z | harness | 1 | 0 | 0 | 0 |
+| p4-s19-lost-final0033 | s19-review-f6b3f44 | 6 | 0 | 0 | 0 |
+| 20261120T070300Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T070348Z | harness | 1 | 0 | 0 | 0 |
+| p4-s19-restart-final0033 | s19-review-f6b3f44 | 7 | 1 | 0 | 0 |
+| 20261120T071336Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T071424Z | harness | 1 | 0 | 0 | 0 |
+| p4-s19-delayed-final0033 | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| 20261120T072427Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T072515Z | harness | 1 | 0 | 0 | 0 |
+| p4-s19-durable-final0033 | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| 20261120T073605Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T073648Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-quote-final0033b | s15-fee-review | 10 | 0 | 1 | 0 |
+| p4-s15-quote-final0033b | s15-fee-review no load | 1 | 0 | 0 | 0 |
+| 20261120T074148Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T074235Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-seller-final0033b | s15-fee-review | 6 | 0 | 0 | 0 |
+| 20261120T074942Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T075037Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-buyer-final0033b | s15-fee-review | 6 | 0 | 0 | 0 |
+| 20261120T075710Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T075758Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-spend-final0033b | s16-review-9507ffa | 10 | 1 | 0 | 0 |
+| 20261120T080943Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T081042Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-feelimit-final0033b | s16-review-9507ffa | 7 | 0 | 0 | 0 |
+| 20261120T082031Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T082120Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-payoutguard-final0033b | s16-review-9507ffa | 4 | 0 | 0 | 0 |
+| p4-s16-payoutguard-final0033b | s16-review-9507ffa payout guard | 1 | 0 | 0 | 0 |
+| 20261120T083059Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T083149Z | harness | 1 | 0 | 0 | 0 |
+| p4-s8-final0033c | s8b-fee-cap-refusal | 2 | 0 | 1 | 0 |
+| 20261120T090503Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T090551Z | harness | 1 | 0 | 0 | 0 |
+| p4-s14-final0033 | s14-deep-reorg-auto-rescan | 7 | 0 | 2 | 0 |
+| 20261120T095147Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T095235Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-final0033i | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0033i | binaries | 1 | 0 | 0 | 0 |
+| 20261120T095353Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T095444Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T101210Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T101302Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-spend-final0033c | s16-review-9507ffa | 1 | 0 | 0 | 0 |
+| 20261120T103041Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T103130Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-approval-final0033b | s15-fee-review | 16 | 0 | 0 | 0 |
+| p4-s15-approval-final0033b | s15-fee-review approval c | 1 | 0 | 0 | 0 |
+| 20261120T104729Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T104820Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-payoutevict-final0033b | s15-fee-review | 3 | 0 | 0 | 0 |
+| p4-s15-payoutevict-final0033b | s15-fee-review payout evicted | 1 | 0 | 0 | 0 |
+| 20261120T105123Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T105210Z | harness | 1 | 0 | 0 | 0 |
+| p4-s8-final0033d | s8b-fee-cap-refusal | 2 | 0 | 1 | 0 |
+| 20261120T122535Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T122628Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-repro0033 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-repro0033 | binaries | 1 | 0 | 0 | 0 |
+| 20261120T122812Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T122903Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-unreachable-repro0033 | s20-witness-unreachable-restart | 3 | 1 | 0 | 0 |
+| 20261120T123712Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-fix0034 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fix0034 | binaries | 1 | 0 | 0 | 0 |
+| p4-s20-unreachable-fix0034 | s20-witness-unreachable-restart | 1 | 0 | 0 | 0 |
+| 20261120T125849Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-fix0034b | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fix0034b | binaries | 1 | 0 | 0 | 0 |
+| 20261120T130828Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T130908Z | harness | 1 | 0 | 0 | 0 |
+| p4-setup-fix0034c | setup | 5 | 0 | 0 | 0 |
+| p4-setup-fix0034c | binaries | 1 | 0 | 0 | 0 |
+| p4-s20-unreachable-fix0034c | infra | 0 | 0 | 5 | 0 |
+| 20261120T131305Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T132342Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-halt-before-put-fix0034c | s20-crash-witness-before-put | 5 | 0 | 0 | 0 |
+| 20261120T132936Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T133017Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-halt-accepted-fix0034c | s20-crash-witness-accepted | 5 | 0 | 0 | 0 |
+| 20261120T133622Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T133655Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-halt-ack-saved-fix0034c | s20-crash-ack-saved | 5 | 0 | 0 | 0 |
+| 20261120T134303Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T134340Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-refused-fix0034c | s20-overcap-refused-then-crash | 6 | 0 | 0 | 0 |
+| 20261120T135048Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T135124Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-nowitness-fix0034c | s20-restart-without-witness-setting | 5 | 0 | 0 | 0 |
+| 20261120T135823Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T135900Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-backup-fix0034c | s20-backup-after-crash-stays-blocked | 7 | 0 | 0 | 0 |
+| 20261120T140759Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T140832Z | harness | 1 | 0 | 0 | 0 |
+| p4-s8-fix0034c | s8b-fee-cap-refusal | 4 | 0 | 0 | 0 |
+| 20261120T141732Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T141808Z | harness | 1 | 0 | 0 | 0 |
+| p4-s12-witness-fix0034c | s12-witness-full-rollback | 10 | 0 | 0 | 0 |
+| 20261120T142830Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T142903Z | harness | 1 | 0 | 0 | 0 |
+| p4-s19-restart-fix0034c | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| 20261120T145413Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T145444Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fix0034c | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| 20261120T152100Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T152132Z | harness | 1 | 0 | 0 | 0 |
+| p4-consolidate-fix0034c | harness | 0 | 1 | 0 | 0 |
+| 20261120T152321Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T152403Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T152759Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T152833Z | harness | 1 | 0 | 0 | 0 |
+| p4-s19-restart-fix0034cb | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| 20261120T153931Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T154027Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-spend-fix0034cb | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| 20261120T155341Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T155430Z | harness | 1 | 0 | 0 | 0 |
+| p4-s20-unreachable-fix0034cc | s20-witness-unreachable-restart | 6 | 0 | 0 | 0 |
+| 20261120T160019Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T160054Z | harness | 1 | 0 | 0 | 0 |
+| p4-consolidate-fix0034cb | harness | 1 | 0 | 0 | 0 |
+| 20261120T160320Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T160414Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T162347Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T162422Z | harness | 1 | 0 | 0 | 0 |
+| p4-s8ac-fix0034cb | s8a-sustained-fee-pressure | 0 | 0 | 1 | 0 |
+| p4-fund-bob-fix0034c | harness | 1 | 0 | 0 | 0 |
+| 20261120T163846Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T163940Z | harness | 1 | 0 | 0 | 0 |
+| p4-consolidate-fix0034cc | harness | 0 | 1 | 0 | 0 |
+| p4-s10c-fix0034cc | s10c-threshold-above-finalization-30 | 3 | 0 | 0 | 0 |
+| 20261120T164454Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T164527Z | harness | 1 | 0 | 0 | 0 |
+| p4-s8ac-fix0034cc | s8a-sustained-fee-pressure | 0 | 0 | 1 | 0 |
+| 20261120T165614Z | harness | 1 | 0 | 0 | 0 |
+| 20261120T165643Z | harness | 1 | 0 | 0 | 0 |
+| p4-s8c-fix0034c | s8c-fee-rise-mid-trade | 5 | 0 | 1 | 0 |
+| p4-o1-recover-s8b-0035 | o1-recover-s8b-fnYvAOkm | 2 | 0 | 0 | 0 |
+| p4-o1-recover-s8b-0035b | o1-recover-s8b-fnYvAOkm | 7 | 0 | 0 | 0 |
+| p4-s13-t0035 | s13-witness-auth-0035 | 11 | 3 | 0 | 0 |
+| p4_s18_tamper_t0035 | s18-multisig-tamper | 11 | 1 | 0 | 0 |
+| p4-s13-t0035b | s13-witness-auth-0035 | 14 | 0 | 0 | 0 |
+| p4-s21-invalid-t0035 | s21-closure-0035 | 4 | 0 | 0 | 0 |
+| p4-s21-mismatch-t0035 | s21-closure-0035 | 7 | 0 | 0 | 0 |
+| p4-setup-final0036 | setup | 5 | 0 | 0 | 0 |
+| p4-setup-final0036 | binaries | 1 | 0 | 0 | 0 |
+| p4-s1-final0036 | s1-success | 9 | 0 | 3 | 0 |
+| p4-s2-buyer-final0036 | s2-dispute-buyer | 8 | 0 | 0 | 0 |
+| p4-s2-seller-final0036 | s2-dispute-seller | 8 | 0 | 0 | 0 |
+| p4-s3-final0036 | s3-cancel | 5 | 0 | 0 | 0 |
+| p4-s4-final0036 | s4-crash | 10 | 0 | 0 | 0 |
+| p4-s5-final0036 | s5a-restore-old-datadir | 9 | 0 | 1 | 0 |
+| p4-s5-final0036 | s5b-anchor-lost | 8 | 0 | 0 | 0 |
+| p4-s6-final0036 | s6-reorg | 10 | 0 | 1 | 0 |
+| p4-s7-final0036 | s7a-daemon-unresponsive-at-submit | 4 | 0 | 3 | 0 |
+| p4-s7-final0036 | s7b-payout-unmined | 4 | 0 | 0 | 0 |
+| p4-s7-final0036 | s7c-submit-timeout-x2 | 3 | 0 | 1 | 0 |
+| p4-s7-final0036 | s7c-submit-temporary-x2 | 3 | 0 | 1 | 0 |
+| p4-s8-final0036 | s8b-fee-cap-refusal | 4 | 0 | 0 | 0 |
+| p4-s8-final0036 | s8a-sustained-fee-pressure | 0 | 0 | 1 | 0 |
+| p4-s9-final0036 | s9-mainnet-refused | 3 | 0 | 0 | 0 |
+| p4-s10ab-final0036 | s10b-offer-refused-above-cap | 6 | 0 | 0 | 0 |
+| p4-s11-final0036 | s11-walletrpc-access | 572 | 0 | 2 | 0 |
+| p4-s10ab-final0036 | s10a-threshold-above-10 | 3 | 0 | 0 | 0 |
+| p4-s12-final0036 | s12-witness-full-rollback | 10 | 0 | 0 | 0 |
+| p4-s13-final0036 | s13-witness-auth-0035 | 14 | 0 | 0 | 0 |
+| p4-s15-quote-final0036 | s15-fee-review | 10 | 0 | 1 | 0 |
+| p4-s15-quote-final0036 | s15-fee-review no load | 1 | 0 | 0 | 0 |
+| p4-s15-load-final0036 | s15-fee-review | 20 | 0 | 6 | 0 |
+| p4-s15-load-final0036 | s15-fee-review load cooperative | 1 | 0 | 0 | 0 |
+| p4-s15-load-final0036 | s15-fee-review load arbitrated | 1 | 0 | 0 | 0 |
+| p4-s15-load-final0036 | s15-fee-review load restart | 1 | 0 | 0 | 0 |
+| p4-s15-oneside-seller-final0036 | s15-fee-review | 6 | 0 | 0 | 0 |
+| p4-s15-oneside-buyer-final0036 | s15-fee-review | 6 | 0 | 0 | 0 |
+| p4-s15-small-final0036 | s15-fee-review | 10 | 1 | 11 | 0 |
+| p4-s15-small-final0036 | s15-fee-review small 0.26 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036 | s15-fee-review small 0.51 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036 | s15-fee-review small 1.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036 | s15-fee-review small 2.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036 | s15-fee-review small 5.01 | 1 | 0 | 0 | 0 |
+| p4-s15-arbrestart-final0036 | s15-fee-review | 4 | 0 | 0 | 0 |
+| p4-s15-droprecord-maker-final0036 | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-s15-droprecord-taker-final0036 | s15-fee-review | 2 | 0 | 0 | 0 |
+| p4-s15-approval-final0036 | s15-fee-review | 16 | 0 | 0 | 0 |
+| p4-s15-approval-final0036 | infra | 0 | 0 | 7 | 0 |
+| p4-s15-approval-final0036 | s15-fee-review approval c | 1 | 0 | 0 | 0 |
+| p4-s15-payoutevict-final0036 | infra | 0 | 0 | 5 | 0 |
+| p4-s16-recovery-seller-spend-final0036 | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| 20261121T023256Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T023339Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-feelimit-final0036 | s16-review-9507ffa | 7 | 0 | 0 | 0 |
+| p4-s16-recovery-seller-reorg-final0036 | s16-review-9507ffa | 11 | 0 | 0 | 0 |
+| 20261121T025903Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T025946Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-recovery-buyer-reorgconf-final0036 | s16-review-9507ffa | 8 | 0 | 0 | 0 |
+| p4-s16-mixedload-final0036 | s16-review-9507ffa | 1 | 0 | 2 | 0 |
+| 20261121T033745Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T033817Z | harness | 1 | 0 | 0 | 0 |
+| p4-s17-halt-final0036 | infra | 0 | 0 | 1 | 0 |
+| p4-s17-halt-final0036 | s17-review-8972622 | 6 | 0 | 0 | 0 |
+| p4-s17-depth-slow-final0036 | s17-review-8972622 | 9 | 0 | 0 | 0 |
+| p4-s17-depth-fail-final0036 | s17-review-8972622 | 10 | 0 | 0 | 0 |
+| p4_s18_tamper_final0036 | s18-multisig-tamper | 12 | 0 | 0 | 0 |
+| p4-s19-lost-final0036 | s19-review-f6b3f44 | 6 | 0 | 0 | 0 |
+| p4-s19-restart-final0036 | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| p4-s19-delayed-final0036 | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| p4-s19-durable-final0036 | s19-review-f6b3f44 | 8 | 0 | 0 | 0 |
+| p4-s20-unreachable-final0036 | s20-witness-unreachable-restart | 6 | 0 | 0 | 0 |
+| p4-s20-halt-before-put-final0036 | s20-crash-witness-before-put | 5 | 0 | 0 | 0 |
+| p4-s20-halt-accepted-final0036 | s20-crash-witness-accepted | 5 | 0 | 0 | 0 |
+| p4-s20-halt-ack-saved-final0036 | s20-crash-ack-saved | 5 | 0 | 0 | 0 |
+| p4-s20-refused-final0036 | s20-overcap-refused-then-crash | 6 | 0 | 0 | 0 |
+| p4-s20-nowitness-final0036 | s20-restart-without-witness-setting | 5 | 0 | 0 | 0 |
+| p4-s20-makerpolicy-final0036 | s20-maker-without-witness-setting | 2 | 1 | 0 | 0 |
+| p4-s20-backup-final0036 | s20-backup-after-crash-stays-blocked | 7 | 0 | 0 | 0 |
+| p4-s21-invalid-final0036 | s21-closure-0035 | 4 | 0 | 0 | 0 |
+| p4-s21-mismatch-final0036 | s21-closure-0035 | 7 | 0 | 0 | 0 |
+| p4-s21-uneconomic-final0036 | s21-closure-0035 | 7 | 0 | 0 | 0 |
+| p4-s21-backoff-final0036 | s21-closure-0035 | 7 | 0 | 0 | 0 |
+| p4-s21-maxspends-final0036 | s21-closure-0035 | 3 | 0 | 0 | 0 |
+| p4-s15-small-final0036b | s15-fee-review | 0 | 0 | 0 | 1 |
+| 20261121T091943Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T092019Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T092252Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T092329Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036c | s15-fee-review | 8 | 1 | 9 | 1 |
+| p4-s15-small-final0036c | infra | 0 | 0 | 5 | 0 |
+| p4-s15-small-final0036c | s15-fee-review small 0.51 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036c | s15-fee-review small 1.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036c | s15-fee-review small 2.01 | 1 | 0 | 0 | 0 |
+| p4-s15-small-final0036c | s15-fee-review small 5.01 | 1 | 0 | 0 | 0 |
+| 20261121T093611Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T093640Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-payoutevict-final0036b | infra | 0 | 0 | 5 | 0 |
+| 20261121T093957Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T094030Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-payoutguard-final0036b | s16-review-9507ffa | 4 | 0 | 0 | 0 |
+| p4-s16-payoutguard-final0036b | s16-review-9507ffa payout guard | 1 | 0 | 0 | 0 |
+| 20261121T095042Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T095123Z | harness | 1 | 0 | 0 | 0 |
+| p4-s16-mixedload-final0036b | s16-review-9507ffa | 7 | 0 | 1 | 0 |
+| p4-s16-mixedload-final0036b | s16-review-9507ffa mixed-rate load | 1 | 0 | 0 | 0 |
+| 20261121T101141Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T101214Z | harness | 1 | 0 | 0 | 0 |
+| p4-s21-invalid-final0036b | s21-closure-0035 | 8 | 0 | 0 | 0 |
+| 20261121T103240Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T103329Z | harness | 1 | 0 | 0 | 0 |
+| p4-s21-maxspends-final0036b | s21-closure-0035 | 7 | 1 | 0 | 0 |
+| 20261121T110636Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T110712Z | harness | 1 | 0 | 0 | 0 |
+| p4-s8ac-final0036 | s8a-sustained-fee-pressure | 0 | 0 | 1 | 1 |
+| p4-s8ac-final0036 | s8c-fee-rise-mid-trade | 5 | 0 | 1 | 0 |
+| 20261121T112311Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T112345Z | harness | 1 | 0 | 0 | 0 |
+| p4-consolidate-final0036 | harness | 1 | 0 | 0 | 0 |
+| 20261121T112611Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T112647Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T112726Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T112806Z | harness | 1 | 0 | 0 | 0 |
+| p4-s14-final0036 | s14-deep-reorg-auto-rescan | 7 | 0 | 2 | 0 |
+| 20261121T121423Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T121754Z | harness | 1 | 0 | 0 | 0 |
+| p4-s21-maxspends-final0036c | s21-closure-0035 | 8 | 0 | 0 | 0 |
+| 20261121T130141Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T130234Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T134416Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T134455Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T134535Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T134624Z | harness | 1 | 0 | 0 | 0 |
+| p4-leftovers-final0036 | leftover-settle | 6 | 0 | 3 | 0 |
+| 20261121T142529Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T142604Z | harness | 1 | 0 | 0 | 0 |
+| p4-s10c-final0036d | s10c-threshold-above-finalization-30 | 3 | 0 | 0 | 0 |
+| 20261121T143051Z | harness | 1 | 0 | 0 | 0 |
+| 20261121T143126Z | harness | 1 | 0 | 0 | 0 |
+| p4-s15-payoutevict-final0036e | s15-fee-review | 3 | 0 | 0 | 0 |
+| p4-s15-payoutevict-final0036e | s15-fee-review payout evicted | 1 | 0 | 0 | 0 |
 
-FAIL and OBSERVED rows (line number in the file, actual value truncated):
+FAIL, OBSERVED and EXPECTED_REFUSAL rows (line number in the file, actual value truncated):
 
 | Line | Run | Result | Check | Actual |
 | --- | --- | --- | --- | --- |
@@ -849,44 +989,137 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 2771 | p4-consolidate-fix0034cc | FAIL | main wallet consolidated into large outputs (bob) | {"node": "bob", "available_outputs_before": 6, "available_outputs_after": 6, "sweep_txs": 1, "balance": 684.65940105, "fees": 0.0046508} |
 | 2777 | p4-s8ac-fix0034cc | OBSERVED | traffic running before trade | {"sent": 512, "blocks": [{"h": 60537, "weight": 597847, "txs": 87, "pool_bytes": 700662, "fee_est": [1100000, 4200000, 17000000, 210000000], "sent": 450, "errors": 0, "last_error": null}]} |
 | 2781 | p4-s8c-fix0034c | OBSERVED | traffic running after the trade was agreed | {"sent": 510, "blocks": [{"h": 60590, "weight": 508569, "txs": 74, "pool_bytes": 20602, "fee_est": [1100000, 4200000, 17000000, 210000000], "sent": 251, "errors": 0, "last_error": null}, {"h": 60595, "weight": 246, "txs": 0, "pool_bytes": 6869, "fee_est": [1100000, 4200000, 17000000, 210000000], "se |
+| 2799 | p4-s13-t0035 | FAIL | alice reads her own (missing) record; the 404 answer is authenticated | {"status": "404", "mac_ok": false} |
+| 2800 | p4-s13-t0035 | FAIL | alice writes her own record; answer authenticated | {"status": "200", "mac_ok": false} |
+| 2806 | p4-s13-t0035 | FAIL | a write that drops a payout record is refused (append-only) | ["409", ""] |
+| 2833 | p4_s18_tamper_t0035 | FAIL | cd-sources: tampered construction data: not signed | {"describe_before": {"recipients": [["MKZ75UhZLL9W", 1000000000000]], "fee": 1677500000, "unlock_time": 0, "change": 8998322500000, "payment_id": "", "extra": "01bada48ebdd9a1f8683a18c9b102295185d0ac199e9c7389f9d1ef797fb0890b60209010000000000000000"}, "describe_tampered": {"error": "describe_transfe |
+| 2859 | p4-s1-final0036 | OBSERVED | alice guard record | {"payouts": [{"allocation": "buyer=McUhjizEHadZgTHcvaWms7eug8Q1JCgwDWdaRHkUCH9LXTKnAMven6Z3eoF6CLS1WuWoktWr9J2R2YaeScVjvNo2JZaa9HR:11500000000000;seller=MhSYKnNAY4nUZQDESZE1hyUNLtvyoAaCn54zkkGSWc6iUK1MqUR9rZZLZjiqwUvzKMfA5mVzTnrqKT5qL3BRsPoTKC3j9gh:1500000000000", "kind": "NORMAL", "role": "CREATED" |
+| 2860 | p4-s1-final0036 | OBSERVED | bob guard record | {"payouts": [{"allocation": "buyer=McUhjizEHadZgTHcvaWms7eug8Q1JCgwDWdaRHkUCH9LXTKnAMven6Z3eoF6CLS1WuWoktWr9J2R2YaeScVjvNo2JZaa9HR:11500000000000;seller=MhSYKnNAY4nUZQDESZE1hyUNLtvyoAaCn54zkkGSWc6iUK1MqUR9rZZLZjiqwUvzKMfA5mVzTnrqKT5qL3BRsPoTKC3j9gh:1500000000000", "kind": "NORMAL", "role": "SIGNED", |
+| 2861 | p4-s1-final0036 | OBSERVED | arbitrator guard record | {"payouts": [], "recoveryRequired": false, "settlementSuspended": false, "requiredConfirmations": 10} |
+| 2904 | p4-s5-final0036 | OBSERVED | seller guard after restore | {"seq": 16, "nonceFresh": false, "nonceReason": "used to create a payout", "recoveryRequired": false, "recoveryReason": null, "events": ["2026-11-20T23:07:50.449934714Z initialised", "2026-11-20T23:08:04.504532380Z required deposit confirmations 10 = max(10, ceil(2 x 8099000000000 / 31316309986122)) |
+| 2919 | p4-s6-final0036 | OBSERVED | trade phase after the reorg (Haveno phases are monotonic; guard blocks settlement) | {"state": "DEPOSIT_TXS_UNLOCKED_IN_BLOCKCHAIN", "phase": "DEPOSITS_UNLOCKED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": true, "is_payout_published": false, "amount": 6.45, "buyer_payout": 0.0, "seller_payout": 0.0} |
+| 2925 | p4-s7-final0036 | OBSERVED | guard state while the daemon was unresponsive | {"bob": {"lastSubmit": null, "lastSubmitDetail": null, "payouts": [], "events": ["2026-11-20T23:25:01.696614249Z initialised", "2026-11-20T23:25:14.748978280Z required deposit confirmations 10 = max(10, ceil(2 x 8450000000000 / 31291889460861))"]}} |
+| 2926 | p4-s7-final0036 | OBSERVED | seller confirm call result | {"rpc": "ok"} |
+| 2930 | p4-s7-final0036 | OBSERVED | seller guard after settlement | {"lastSubmit": null, "lastSubmitDetail": null, "payouts": [{"kind": "NORMAL", "role": "CREATED", "status": "LIVE", "txHash": null}, {"kind": "NORMAL", "role": "CREATED", "status": "LIVE", "txHash": null}], "events": ["2026-11-20T23:25:01.696614249Z initialised", "2026-11-20T23:25:14.748978280Z requi |
+| 2935 | p4-s7-final0036 | OBSERVED | seller confirm call result | "ok" |
+| 2939 | p4-s7-final0036 | OBSERVED | seller confirm call result | "ok" |
+| 2947 | p4-s8-final0036 | OBSERVED | traffic running before trade | {"sent": 559, "blocks": [{"h": 62295, "weight": 597879, "txs": 87, "pool_bytes": 103042, "fee_est": [1100000, 4200000, 17000000, 210000000], "sent": 450, "errors": 0, "last_error": null}]} |
+| 3532 | p4-s11-final0036 | OBSERVED | listening sockets in the Haveno container not bound to loopback (Haveno P2P/API only) | ["0.0.0.0:5555", "0.0.0.0:4444", "0.0.0.0:6666", "0.0.0.0:9998", "0.0.0.0:9999", "0.0.0.0:10000", "0.0.0.0:2002", "127.0.0.11:45171"] |
+| 3533 | p4-s11-final0036 | OBSERVED | residual risk: the Haveno daemon holds each login in its own JVM memory, and its uid can read the wallet files; host root is unrestricted | null |
+| 3566 | p4-s15-quote-final0036 | OBSERVED | no load: fee breakdown | {"trade_amount_vey": 6.91, "buyer_security_deposit_agreed_vey": 1.0365, "buyer_security_deposit_in_escrow_vey": 1.0365, "seller_security_deposit_agreed_vey": 1.0365, "seller_security_deposit_in_escrow_vey": 1.0365, "maker_fee_vey": 0.010365, "taker_fee_vey": 0.03455, "deposit_tier": 1, "tier_rate_at |
+| 3570 | p4-s15-load-final0036 | OBSERVED | load: quote under load | {"tier": 4, "rate_per_byte": 210000000, "clearing_rate": 210000000, "pool_weight": 467110, "block_weight": 300000, "estimated_weight": 2118, "estimated_fee": 444780000000, "from_wallet_dry_run": true, "security_deposit": 1081500000000, "deposit_amount": 1081500000000, "configured_limit": 50000000000 |
+| 3579 | p4-s15-load-final0036 | OBSERVED | load cooperative: fee breakdown | {"trade_amount_vey": 7.23, "buyer_security_deposit_agreed_vey": 1.0845, "buyer_security_deposit_in_escrow_vey": 1.0845, "seller_security_deposit_agreed_vey": 1.0845, "seller_security_deposit_in_escrow_vey": 1.0845, "maker_fee_vey": 0.010845, "taker_fee_vey": 0.03615, "deposit_tier": 4, "tier_rate_at |
+| 3582 | p4-s15-load-final0036 | OBSERVED | load arbitrated: fee breakdown | {"trade_amount_vey": 7.27, "buyer_security_deposit_agreed_vey": 1.0905, "buyer_security_deposit_in_escrow_vey": 1.0905, "seller_security_deposit_agreed_vey": 1.0905, "seller_security_deposit_in_escrow_vey": 1.0905, "maker_fee_vey": 0.010905, "taker_fee_vey": 0.03635, "deposit_tier": 4, "tier_rate_at |
+| 3585 | p4-s15-load-final0036 | OBSERVED | load restart: fee breakdown | {"trade_amount_vey": 7.29, "buyer_security_deposit_agreed_vey": 1.0935, "buyer_security_deposit_in_escrow_vey": 1.0935, "seller_security_deposit_agreed_vey": 1.0935, "seller_security_deposit_in_escrow_vey": 1.0935, "maker_fee_vey": 0.010935, "taker_fee_vey": 0.03645, "deposit_tier": 4, "tier_rate_at |
+| 3594 | p4-s15-load-final0036 | OBSERVED | load: payouts confirmed while the top-tier load continued (15 min observed) | {"confirmed": {"cooperative": false, "arbitrated": false, "restart": false}, "payout_fee_vey": {"cooperative": 0.0095046, "arbitrated": 0.009492, "restart": 0.0094878}, "generator_restarts": 0} |
+| 3595 | p4-s15-load-final0036 | OBSERVED | load: blocks loaded during the run | {"blocks": 15, "loaded": 15, "sent": 2050, "errors": 0, "generator_restarts": 0} |
+| 3611 | p4-s15-small-final0036 | FAIL | small 0.1: trade taken | "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 2328700000 (weight 2117) exceeds the limit 2000000000 (approval 2000000000, max 50000000000, 2.0% of trade amount 100000000000). The trade was stopped before any deposit was committed; re-quote and ap |
+| 3612 | p4-s15-small-final0036 | OBSERVED | small 0.26: fee breakdown | {"trade_amount_vey": 0.26, "buyer_security_deposit_agreed_vey": 0.1, "buyer_security_deposit_in_escrow_vey": 0.1, "seller_security_deposit_agreed_vey": 0.1, "seller_security_deposit_in_escrow_vey": 0.1, "maker_fee_vey": 0.00039, "taker_fee_vey": 0.0013, "deposit_tier": 1, "tier_rate_atomic_per_byte" |
+| 3616 | p4-s15-small-final0036 | OBSERVED | small 0.26: measured costs | {"amount_vey": 0.26, "maker_fee": 0.00039, "taker_fee": 0.0013, "buyer_deposit_fee": 0.0023287, "seller_deposit_fee": 0.0023287, "payout_fee": 0.0024893, "miner_fees_vey": 0.0071467, "miner_fees_pct": 2.749, "all_fees_pct": 3.399, "security_deposits_vey": [0.1, 0.1]} |
+| 3617 | p4-s15-small-final0036 | OBSERVED | small 0.51: fee breakdown | {"trade_amount_vey": 0.51, "buyer_security_deposit_agreed_vey": 0.1, "buyer_security_deposit_in_escrow_vey": 0.1, "seller_security_deposit_agreed_vey": 0.1, "seller_security_deposit_in_escrow_vey": 0.1, "maker_fee_vey": 0.000765, "taker_fee_vey": 0.00255, "deposit_tier": 1, "tier_rate_atomic_per_byt |
+| 3621 | p4-s15-small-final0036 | OBSERVED | small 0.51: measured costs | {"amount_vey": 0.51, "maker_fee": 0.000765, "taker_fee": 0.00255, "buyer_deposit_fee": 0.0023265, "seller_deposit_fee": 0.0023254, "payout_fee": 0.0024838, "miner_fees_vey": 0.0071357, "miner_fees_pct": 1.399, "all_fees_pct": 2.049, "security_deposits_vey": [0.1, 0.1]} |
+| 3622 | p4-s15-small-final0036 | OBSERVED | small 1.01: fee breakdown | {"trade_amount_vey": 1.01, "buyer_security_deposit_agreed_vey": 0.1515, "buyer_security_deposit_in_escrow_vey": 0.1515, "seller_security_deposit_agreed_vey": 0.1515, "seller_security_deposit_in_escrow_vey": 0.1515, "maker_fee_vey": 0.001515, "taker_fee_vey": 0.00505, "deposit_tier": 1, "tier_rate_at |
+| 3626 | p4-s15-small-final0036 | OBSERVED | small 1.01: measured costs | {"amount_vey": 1.01, "maker_fee": 0.001515, "taker_fee": 0.00505, "buyer_deposit_fee": 0.0023287, "seller_deposit_fee": 0.0023276, "payout_fee": 0.0024915, "miner_fees_vey": 0.0071478, "miner_fees_pct": 0.708, "all_fees_pct": 1.358, "security_deposits_vey": [0.1515, 0.1515]} |
+| 3627 | p4-s15-small-final0036 | OBSERVED | small 2.01: fee breakdown | {"trade_amount_vey": 2.01, "buyer_security_deposit_agreed_vey": 0.3015, "buyer_security_deposit_in_escrow_vey": 0.3015, "seller_security_deposit_agreed_vey": 0.3015, "seller_security_deposit_in_escrow_vey": 0.3015, "maker_fee_vey": 0.003015, "taker_fee_vey": 0.01005, "deposit_tier": 1, "tier_rate_at |
+| 3631 | p4-s15-small-final0036 | OBSERVED | small 2.01: measured costs | {"amount_vey": 2.01, "maker_fee": 0.003015, "taker_fee": 0.01005, "buyer_deposit_fee": 0.0023287, "seller_deposit_fee": 0.0030734, "payout_fee": 0.0024882, "miner_fees_vey": 0.0078903, "miner_fees_pct": 0.393, "all_fees_pct": 1.043, "security_deposits_vey": [0.3015, 0.3015]} |
+| 3632 | p4-s15-small-final0036 | OBSERVED | small 5.01: fee breakdown | {"trade_amount_vey": 5.01, "buyer_security_deposit_agreed_vey": 0.7515, "buyer_security_deposit_in_escrow_vey": 0.7515, "seller_security_deposit_agreed_vey": 0.7515, "seller_security_deposit_in_escrow_vey": 0.7515, "maker_fee_vey": 0.007515, "taker_fee_vey": 0.02505, "deposit_tier": 1, "tier_rate_at |
+| 3636 | p4-s15-small-final0036 | OBSERVED | small 5.01: measured costs | {"amount_vey": 5.01, "maker_fee": 0.007515, "taker_fee": 0.02505, "buyer_deposit_fee": 0.0023265, "seller_deposit_fee": 0.0030679, "payout_fee": 0.002486, "miner_fees_vey": 0.0078804, "miner_fees_pct": 0.157, "all_fees_pct": 0.807, "security_deposits_vey": [0.7515, 0.7515]} |
+| 3637 | p4-s15-small-final0036 | OBSERVED | small: cost table | [{"amount_vey": 0.26, "maker_fee": 0.00039, "taker_fee": 0.0013, "buyer_deposit_fee": 0.0023287, "seller_deposit_fee": 0.0023287, "payout_fee": 0.0024893, "miner_fees_vey": 0.0071467, "miner_fees_pct": 2.749, "all_fees_pct": 3.399, "security_deposits_vey": [0.1, 0.1]}, {"amount_vey": 0.51, "maker_fe |
+| 3656 | p4-s15-approval-final0036 | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 3657 | p4-s15-approval-final0036 | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 3658 | p4-s15-approval-final0036 | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 3659 | p4-s15-approval-final0036 | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 3660 | p4-s15-approval-final0036 | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 3661 | p4-s15-approval-final0036 | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 3662 | p4-s15-approval-final0036 | OBSERVED | approval test: take retried after a transient answer | "offer taken" |
+| 3670 | p4-s15-payoutevict-final0036 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3671 | p4-s15-payoutevict-final0036 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3672 | p4-s15-payoutevict-final0036 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3673 | p4-s15-payoutevict-final0036 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3674 | p4-s15-payoutevict-final0036 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3717 | p4-s16-mixedload-final0036 | OBSERVED | mixed-rate load: quotes (tier chosen by the clearing rate) | {"seller": {"tier": 2, "rate_per_byte": 4200000, "clearing_rate": 1100000, "pool_weight": 590666, "block_weight": 300000, "estimated_weight": 2114, "estimated_fee": 8878800000, "from_wallet_dry_run": true, "security_deposit": 1540500000000, "deposit_amount": 11810500000000, "configured_limit": 50000 |
+| 3718 | p4-s16-mixedload-final0036 | OBSERVED | mixed-rate load: trade under default limits | {"refused": "Your peer had a problem processing your message. Please ensure you and your peer are running the latest version and try again.\n\nError details:\nAn error occurred at task: ArbitratorProcessReserveTx\nException message: Error processing reserve tx from taker localhost:5555, offerId=jCAC |
+| 3721 | p4-s17-halt-final0036 | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3822 | p4-s20-makerpolicy-final0036 | FAIL | maker without the witness setting: offer not republished, take refused, no trade on the maker | {"witness_opt": "", "log": "", "take_error": "offer with id '1bYlo2-ca23fa03-8707-41a5-872e-d20227dfe4a4-1130' not found", "taken_trade": null, "maker_has_trade": false} |
+| 3859 | p4-s15-small-final0036b | EXPECTED_REFUSAL | small 0.1: deposit fee over the 2% limit: refused before any deposit (minimum trade size) | "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 2325400000 (weight 2114) exceeds the limit 2000000000 (approval 2000000000, max 50000000000, 2.0% of trade amount 100000000000). The trade was stopped before any deposit was committed; re-quote and ap |
+| 3864 | p4-s15-small-final0036c | EXPECTED_REFUSAL | small 0.1: deposit fee over the 2% limit: refused before any deposit (minimum trade size) | "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 2329800000 (weight 2118) exceeds the limit 2000000000 (approval 2000000000, max 50000000000, 2.0% of trade amount 100000000000). The trade was stopped before any deposit was committed; re-quote and ap |
+| 3865 | p4-s15-small-final0036c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3866 | p4-s15-small-final0036c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3867 | p4-s15-small-final0036c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3868 | p4-s15-small-final0036c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3869 | p4-s15-small-final0036c | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3870 | p4-s15-small-final0036c | FAIL | small 0.26: trade taken | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3871 | p4-s15-small-final0036c | OBSERVED | small 0.51: fee breakdown | {"trade_amount_vey": 0.51, "buyer_security_deposit_agreed_vey": 0.1, "buyer_security_deposit_in_escrow_vey": 0.1, "seller_security_deposit_agreed_vey": 0.1, "seller_security_deposit_in_escrow_vey": 0.1, "maker_fee_vey": 0.000765, "taker_fee_vey": 0.00255, "deposit_tier": 1, "tier_rate_atomic_per_byt |
+| 3875 | p4-s15-small-final0036c | OBSERVED | small 0.51: measured costs | {"amount_vey": 0.51, "maker_fee": 0.000765, "taker_fee": 0.00255, "buyer_deposit_fee": 0.0023298, "seller_deposit_fee": 0.0023254, "payout_fee": 0.0024827, "miner_fees_vey": 0.0071379, "miner_fees_pct": 1.4, "all_fees_pct": 2.05, "security_deposits_vey": [0.1, 0.1]} |
+| 3876 | p4-s15-small-final0036c | OBSERVED | small 1.01: fee breakdown | {"trade_amount_vey": 1.01, "buyer_security_deposit_agreed_vey": 0.1515, "buyer_security_deposit_in_escrow_vey": 0.1515, "seller_security_deposit_agreed_vey": 0.1515, "seller_security_deposit_in_escrow_vey": 0.1515, "maker_fee_vey": 0.001515, "taker_fee_vey": 0.00505, "deposit_tier": 1, "tier_rate_at |
+| 3880 | p4-s15-small-final0036c | OBSERVED | small 1.01: measured costs | {"amount_vey": 1.01, "maker_fee": 0.001515, "taker_fee": 0.00505, "buyer_deposit_fee": 0.0023254, "seller_deposit_fee": 0.0023265, "payout_fee": 0.0024838, "miner_fees_vey": 0.0071357, "miner_fees_pct": 0.707, "all_fees_pct": 1.357, "security_deposits_vey": [0.1515, 0.1515]} |
+| 3881 | p4-s15-small-final0036c | OBSERVED | small 2.01: fee breakdown | {"trade_amount_vey": 2.01, "buyer_security_deposit_agreed_vey": 0.3015, "buyer_security_deposit_in_escrow_vey": 0.3015, "seller_security_deposit_agreed_vey": 0.3015, "seller_security_deposit_in_escrow_vey": 0.3015, "maker_fee_vey": 0.003015, "taker_fee_vey": 0.01005, "deposit_tier": 1, "tier_rate_at |
+| 3885 | p4-s15-small-final0036c | OBSERVED | small 2.01: measured costs | {"amount_vey": 2.01, "maker_fee": 0.003015, "taker_fee": 0.01005, "buyer_deposit_fee": 0.0023265, "seller_deposit_fee": 0.0023254, "payout_fee": 0.002486, "miner_fees_vey": 0.0071379, "miner_fees_pct": 0.355, "all_fees_pct": 1.005, "security_deposits_vey": [0.3015, 0.3015]} |
+| 3886 | p4-s15-small-final0036c | OBSERVED | small 5.01: fee breakdown | {"trade_amount_vey": 5.01, "buyer_security_deposit_agreed_vey": 0.7515, "buyer_security_deposit_in_escrow_vey": 0.7515, "seller_security_deposit_agreed_vey": 0.7515, "seller_security_deposit_in_escrow_vey": 0.7515, "maker_fee_vey": 0.007515, "taker_fee_vey": 0.02505, "deposit_tier": 1, "tier_rate_at |
+| 3890 | p4-s15-small-final0036c | OBSERVED | small 5.01: measured costs | {"amount_vey": 5.01, "maker_fee": 0.007515, "taker_fee": 0.02505, "buyer_deposit_fee": 0.0023287, "seller_deposit_fee": 0.0023309, "payout_fee": 0.002486, "miner_fees_vey": 0.0071456, "miner_fees_pct": 0.143, "all_fees_pct": 0.793, "security_deposits_vey": [0.7515, 0.7515]} |
+| 3891 | p4-s15-small-final0036c | OBSERVED | small: cost table | [{"amount_vey": 0.51, "maker_fee": 0.000765, "taker_fee": 0.00255, "buyer_deposit_fee": 0.0023298, "seller_deposit_fee": 0.0023254, "payout_fee": 0.0024827, "miner_fees_vey": 0.0071379, "miner_fees_pct": 1.4, "all_fees_pct": 2.05, "security_deposits_vey": [0.1, 0.1]}, {"amount_vey": 1.01, "maker_fee |
+| 3894 | p4-s15-payoutevict-final0036b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3895 | p4-s15-payoutevict-final0036b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3896 | p4-s15-payoutevict-final0036b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3897 | p4-s15-payoutevict-final0036b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3898 | p4-s15-payoutevict-final0036b | OBSERVED | take offer retried: maker reported offer temporarily unavailable | "This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later." |
+| 3909 | p4-s16-mixedload-final0036b | OBSERVED | mixed-rate load: quotes (tier chosen by the clearing rate) | {"seller": {"tier": 2, "rate_per_byte": 4100000, "clearing_rate": 1100000, "pool_weight": 535718, "block_weight": 300000, "estimated_weight": 2795, "estimated_fee": 11459500000, "from_wallet_dry_run": true, "security_deposit": 1630500000000, "deposit_amount": 12500500000000, "configured_limit": 5000 |
+| 3934 | p4-s21-maxspends-final0036b | FAIL | every spend rejected as invalid: stop at 3 spends for operator review: a resume file older than the stop is set aside, not applied (review R6) | {"stale_files": "0", "state": "OPERATOR_REVIEW"} |
+| 3939 | p4-s8ac-final0036 | OBSERVED | traffic running before trade | {"sent": 497, "blocks": [{"h": 73146, "weight": 597882, "txs": 87, "pool_bytes": 700726, "fee_est": [1100000, 4100000, 17000000, 210000000], "sent": 450, "errors": 0, "last_error": null}]} |
+| 3940 | p4-s8ac-final0036 | EXPECTED_REFUSAL | deposit fee over the limit under load: trade stopped before any deposit (fee limit unchanged) | {"error": "An error occurred at task: MaybeSendSignContractRequest\nException message: Cairnport: deposit fee 444150000000 (weight 2115) exceeds the limit 50000000000 (approval 50000000000, max 50000000000, 2.0% of trade amount 10790000000000). The trade was stopped before any deposit was committed; |
+| 3942 | p4-s8ac-final0036 | OBSERVED | traffic running after the trade was agreed | {"sent": 481, "blocks": [{"h": 73234, "weight": 453667, "txs": 66, "pool_bytes": 0, "fee_est": [1100000, 4100000, 17000000, 210000000], "sent": 240, "errors": 0, "last_error": null}, {"h": 73242, "weight": 246, "txs": 0, "pool_bytes": 0, "fee_est": [1100000, 4100000, 17000000, 210000000], "sent": 21 |
+| 3961 | p4-s14-final0036 | OBSERVED | alice guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 3962 | p4-s14-final0036 | OBSERVED | bob guard after the reorg | {"suspended": false, "recovery": false, "events": []} |
+| 3979 | p4-leftovers-final0036 | OBSERVED | leftover 44782-14 before settling | {"state": "DEPOSIT_TXS_SEEN_IN_NETWORK", "phase": "DEPOSITS_PUBLISHED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": false, "is_payout_published": false, "amount": 12.97, "buyer_payout": 0.0, "seller_payout": 0.0, "maker_deposit_present": true, "taker_ |
+| 3982 | p4-leftovers-final0036 | OBSERVED | leftover 71372-9f before settling | {"state": "ARBITRATOR_PUBLISHED_DEPOSIT_TXS", "phase": "DEPOSITS_PUBLISHED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": false, "is_payout_published": false, "amount": 0.26, "buyer_payout": 0.0, "seller_payout": 0.0, "maker_deposit_present": false, "t |
+| 3985 | p4-leftovers-final0036 | OBSERVED | leftover ugwui-55 before settling | {"state": "ARBITRATOR_PUBLISHED_DEPOSIT_TXS", "phase": "DEPOSITS_PUBLISHED", "payout_state": "PAYOUT_UNPUBLISHED", "dispute_state": "NO_DISPUTE", "is_deposits_unlocked": false, "is_payout_published": false, "amount": 10.97, "buyer_payout": 0.0, "seller_payout": 0.0, "maker_deposit_present": false, " |
 
 ### evidence/review-fixes/results.jsonl
 
-| Run | Case | PASS | FAIL | OBSERVED |
-| --- | --- | --- | --- | --- |
-| r1 | fix4-guard-save-crash | 3 | 0 | 0 |
-| r1 | fix2-switch-away-and-back | 5 | 0 | 0 |
-| r1 | fix6-proposal-needs-fresh | 3 | 0 | 0 |
-| r1 | propose | 0 | 1 | 0 |
-| r1 | fix3-guard-missing | 8 | 0 | 0 |
-| r1 | fix3-guard-corrupt | 5 | 0 | 0 |
-| r1 | fix3-concurrent-copy | 5 | 0 | 1 |
-| r1 | fix3-rollback-wallet-and-guard | 3 | 0 | 1 |
-| r2 | fix2-switch-away-and-back | 4 | 1 | 0 |
-| r2 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 |
-| r2 | fix6-proposal-needs-fresh | 5 | 0 | 0 |
-| r3 | fix2-switch-away-and-back | 5 | 0 | 0 |
-| r3 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 |
-| r4 | fix1-deep-reorg-300-detached | 2 | 0 | 0 |
-| r4 | deepreorg | 0 | 1 | 0 |
-| r5 | fix1-deep-reorg-300-detached | 4 | 1 | 0 |
-| r5 | deepreorg | 0 | 1 | 0 |
-| r6 | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
-| s14p4s14final0019c | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
-| s14p4s14final0019d | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
-| s14p4s14final0021 | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
-| final0033 | fix2-switch-away-and-back | 5 | 0 | 0 |
-| final0033 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 |
-| final0033 | fix6-proposal-needs-fresh | 5 | 0 | 0 |
-| final0033 | fix3-guard-missing | 8 | 0 | 0 |
-| final0033 | fix3-guard-corrupt | 5 | 0 | 0 |
-| final0033 | fix3-rollback-wallet-and-guard | 3 | 0 | 1 |
-| final0033 | fix3-concurrent-copy | 5 | 0 | 1 |
-| final0033 | fix4-guard-save-crash | 3 | 0 | 0 |
-| final0033 | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
-| s14p4s14final0033 | fix1-deep-reorg-300-detached | 6 | 0 | 0 |
+| Run | Case | PASS | FAIL | OBSERVED | EXPECTED_REFUSAL |
+| --- | --- | --- | --- | --- | --- |
+| r1 | fix4-guard-save-crash | 3 | 0 | 0 | 0 |
+| r1 | fix2-switch-away-and-back | 5 | 0 | 0 | 0 |
+| r1 | fix6-proposal-needs-fresh | 3 | 0 | 0 | 0 |
+| r1 | propose | 0 | 1 | 0 | 0 |
+| r1 | fix3-guard-missing | 8 | 0 | 0 | 0 |
+| r1 | fix3-guard-corrupt | 5 | 0 | 0 | 0 |
+| r1 | fix3-concurrent-copy | 5 | 0 | 1 | 0 |
+| r1 | fix3-rollback-wallet-and-guard | 3 | 0 | 1 | 0 |
+| r2 | fix2-switch-away-and-back | 4 | 1 | 0 | 0 |
+| r2 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 | 0 |
+| r2 | fix6-proposal-needs-fresh | 5 | 0 | 0 | 0 |
+| r3 | fix2-switch-away-and-back | 5 | 0 | 0 | 0 |
+| r3 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 | 0 |
+| r4 | fix1-deep-reorg-300-detached | 2 | 0 | 0 | 0 |
+| r4 | deepreorg | 0 | 1 | 0 | 0 |
+| r5 | fix1-deep-reorg-300-detached | 4 | 1 | 0 | 0 |
+| r5 | deepreorg | 0 | 1 | 0 | 0 |
+| r6 | fix1-deep-reorg-300-detached | 6 | 0 | 0 | 0 |
+| s14p4s14final0019c | fix1-deep-reorg-300-detached | 6 | 0 | 0 | 0 |
+| s14p4s14final0019d | fix1-deep-reorg-300-detached | 6 | 0 | 0 | 0 |
+| s14p4s14final0021 | fix1-deep-reorg-300-detached | 6 | 0 | 0 | 0 |
+| final0033 | fix2-switch-away-and-back | 5 | 0 | 0 | 0 |
+| final0033 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 | 0 |
+| final0033 | fix6-proposal-needs-fresh | 5 | 0 | 0 | 0 |
+| final0033 | fix3-guard-missing | 8 | 0 | 0 | 0 |
+| final0033 | fix3-guard-corrupt | 5 | 0 | 0 | 0 |
+| final0033 | fix3-rollback-wallet-and-guard | 3 | 0 | 1 | 0 |
+| final0033 | fix3-concurrent-copy | 5 | 0 | 1 | 0 |
+| final0033 | fix4-guard-save-crash | 3 | 0 | 0 | 0 |
+| final0033 | fix1-deep-reorg-300-detached | 6 | 0 | 0 | 0 |
+| s14p4s14final0033 | fix1-deep-reorg-300-detached | 6 | 0 | 0 | 0 |
+| final0036 | fix2-switch-away-and-back | 5 | 0 | 0 | 0 |
+| final0036 | fix2-switch-away-and-back-pr1-control | 2 | 0 | 0 | 0 |
+| final0036 | fix6-proposal-needs-fresh | 5 | 0 | 0 | 0 |
+| final0036 | fix3-guard-missing | 8 | 0 | 0 | 0 |
+| final0036 | fix3-guard-corrupt | 5 | 0 | 0 | 0 |
+| final0036 | fix3-rollback-wallet-and-guard | 3 | 0 | 1 | 0 |
+| final0036 | fix3-concurrent-copy | 5 | 0 | 1 | 0 |
+| final0036 | fix4-guard-save-crash | 3 | 0 | 0 | 0 |
+| final0036 | fix1-deep-reorg-300-detached | 6 | 0 | 0 | 0 |
 
-FAIL and OBSERVED rows (line number in the file, actual value truncated):
+FAIL, OBSERVED and EXPECTED_REFUSAL rows (line number in the file, actual value truncated):
 
 | Line | Run | Result | Check | Actual |
 | --- | --- | --- | --- | --- |
@@ -899,4 +1132,6 @@ FAIL and OBSERVED rows (line number in the file, actual value truncated):
 | 63 | r5 | FAIL | deepreorg: harness error | "RpcError: export_multisig_info: -31 This wallet is multisig, but not yet finalized" |
 | 115 | final0033 | OBSERVED | fix3-rollback-wallet-and-guard: payout A signed, not broadcast; wallet+guard rolled back; sign conflicting B | "SIGNED (conflicting payout B now exists alongside A)" |
 | 122 | final0033 | OBSERVED | fix3-concurrent-copy: copies on another host with their own guard file | "not detectable by a local guard" |
+| 165 | final0036 | OBSERVED | fix3-rollback-wallet-and-guard: payout A signed, not broadcast; wallet+guard rolled back; sign conflicting B | "SIGNED (conflicting payout B now exists alongside A)" |
+| 172 | final0036 | OBSERVED | fix3-concurrent-copy: copies on another host with their own guard file | "not detectable by a local guard" |
 

@@ -87,7 +87,9 @@ class Node:
 
 
 def log(case, check, ok, actual=None, expected=None, note=None):
-    row = {"run": RUN, "case": case, "check": check, "result": "PASS" if ok else ("OBSERVED" if ok is None else "FAIL"),
+    # ok="refusal": a safety limit refused the action as designed (not a successful trade, not a failure)
+    res = "EXPECTED_REFUSAL" if ok == "refusal" else "PASS" if ok else ("OBSERVED" if ok is None else "FAIL")
+    row = {"run": RUN, "case": case, "check": check, "result": res,
            "actual": actual, "expected": expected, "note": note, "at": time.strftime("%FT%TZ", time.gmtime())}
     os.makedirs(os.path.dirname(RESULTS), exist_ok=True)
     with open(RESULTS, "a") as f:
@@ -102,6 +104,13 @@ def sh(cmd, check=True):
 
 def hexec(cmd, user="vey"):
     return sh(f"docker exec -u {user} {CONTAINER} bash -c {shlex.quote(cmd)}")
+
+
+def tool_pw_env():
+    """0035: tools/recover_trapped.py has no default password. On this testnet the Haveno wallets use Haveno's default
+    password; it is kept in a 0600 file in the container and handed to the tool through its environment variable."""
+    hexec("f=/home/vey/haveno/tools/.wallet-pw; [ -f $f ] || (umask 077; printf password > $f); chmod 600 $f")
+    return 'CAIRNPORT_WALLET_PASSWORD="$(cat /home/vey/haveno/tools/.wallet-pw)"'
 
 
 def safety_state(node, trade_id):

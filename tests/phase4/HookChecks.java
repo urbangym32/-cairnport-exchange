@@ -21,7 +21,10 @@ public class HookChecks {
             "cairnport.test.haltAfterRelay", "cairnport.test.recoveryRescanFailures", "cairnport.test.recoverySpendTo",
             "cairnport.test.payoutRebroadcastSkipBlocks", "cairnport.test.forgetPayoutInWallet", "cairnport.test.relayLoseResponse",
             "cairnport.test.recoveryResubmitFailures", "cairnport.test.recoveryPersistFail", "cairnport.test.recoveryPersistFailCount",
-            "cairnport.test.recoveryWalletSaveFailures");
+            "cairnport.test.recoveryWalletSaveFailures",
+            // 0035
+            "cairnport.test.allowNoWitness", "cairnport.test.maxWitnessOffers", "cairnport.test.recoveryResubmitResult",
+            "cairnport.test.recoveryRelayHashMismatch", "cairnport.test.recoveryDryRunError", "cairnport.test.recoveryBackoffMs");
 
     public static void main(String[] a) throws Exception {
         Field f = Config.class.getDeclaredField("BASE_CURRENCY_NETWORK_VALUE"); // Haveno itself refuses to start on mainnet (s9)

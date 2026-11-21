@@ -85,6 +85,10 @@ int main(int argc, char **argv) {
     tx_destination_entry e(delta, other.address, other.is_subaddress);
     cd.splitted_dsts.push_back(e);
   }
+  else if (mode == "cd-sources") {  // 0035 (CR F8): an input that is not an escrow output (its real ring member replaced)
+    auto &src = cd.sources.at(0);
+    src.outputs.at(src.real_output).second.dest = rct::pkGen();
+  }
   else { std::cerr << "unknown mode " << mode << std::endl; return 2; }
   std::ofstream(argv[5]) << epee::string_tools::buff_to_hex_nodelimer(raw_save(w, s));
   std::cout << "{\"tampered\":\"" << mode << "\"}" << std::endl;

@@ -61,6 +61,16 @@ TRAPPED recovery with the final tool `p4-s16-recovery-seller-reorg-fee0033c` PAS
 - Everything listed under "Remaining limitations" below still applies (settlement under congestion, TRAPPED needs
   the arbitrator and an operator, reorgs deeper than 100 blocks after `FINAL`, `UNECONOMIC` untested).
 
+**Status after the Phase 4 closure (Haveno 0035-0036).** Each item above is now fixed or in the backlog. The details are in `evidence/phase4/closure/FINDINGS-CHECKLIST.md` and `BACKLOG.md`.
+- **Settings and hooks.** Settings can only be tightened off VEY_TESTNET, and never before Config exists (B8). Hooks are scanned in the jar bytecode and constant pool (B10). Compiling the hooks out is K4, before mainnet.
+- **Recovery tool.** There is no default password, and the password file must be 0600 (B9). A same-uid listener is K7.
+- **Invalid rejections.** The replacement after two invalid rejections and the 3-spends stop are tested live (T1). A non-invalid rejection now backs off from 60 s to 6 h, and the attention note starts at the 5th rejection (B5).
+- **Relayed hash.** The planned hex stays under the planned hash, and recovery stops for operator review (B6). Counters are persisted (B5).
+- **Files.** Files are 0600, and the `.tmp` file is deleted when a save fails (B4).
+- **No downgrade.** This is documented in TESTNET.md (D6).
+- **s18 and the policy.** s18 now tampers with sources (T2). The policy requires `ring_size == 16` and `dummy_outputs <= 1` (B9).
+- **Remaining.** `UNECONOMIC` is tested (T11). Settlement under congestion, TRAPPED and deep reorgs are K10, K9 and K11.
+
 ## Review of 8972622: findings and status (Haveno 0032 = `d8db85e`, `tools/recover_trapped.py`)
 
 Targeted regression tests only (as asked): case `s17-review-8972622` (`tests/phase4/s17_review_8972622.py`), the mocked

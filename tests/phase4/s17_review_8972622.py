@@ -167,7 +167,7 @@ def part_halt(amount):
 def part_toolauth():
     wallet = hv.hexec("ls /home/vey/haveno/arbitrator/vey_testnet/wallet/ | grep '^xmr_trade_' | grep -v '\\.' | head -1").strip()
     hv.sh("docker cp tool_auth_check.py cairnport-vey-testnet-haveno-1:/home/vey/haveno/tools/tool_auth_check.py")
-    out = hv.hexec(f"cd /tmp && python3 /home/vey/haveno/tools/tool_auth_check.py {TOOL} /home/vey/haveno/arbitrator/vey_testnet/wallet/{wallet} 2>&1 | tail -1")
+    out = hv.hexec(f"cd /tmp && {hv.tool_pw_env()} python3 /home/vey/haveno/tools/tool_auth_check.py {TOOL} /home/vey/haveno/arbitrator/vey_testnet/wallet/{wallet} 2>&1 | tail -1")
     try:
         res = json.loads(out)
     except Exception:

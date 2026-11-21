@@ -23,8 +23,8 @@ between them. Nothing here prints keys, seeds or passwords.
 The private wallet-rpc requires a login: a random user and password are made for each run, handed to wallet-rpc in a
 0600 config file that is deleted once it has started, and used with HTTP digest authentication.
 
-Options shared by all commands: --password-file (wallet password; default: the env var CAIRNPORT_WALLET_PASSWORD, else
-Haveno's default "password"), --daemon (default http://172.31.250.10:48081), --rpc-bin (default: monero-wallet-rpc next
+Options shared by all commands: --password-file (wallet password; a file readable by its owner only, else the env var
+CAIRNPORT_WALLET_PASSWORD; there is no default password), --daemon (default http://172.31.250.10:48081), --rpc-bin (default: monero-wallet-rpc next
 to the wallet directory's node), --testnet (default on).
 """
 import argparse
@@ -104,6 +104,7 @@ def free_port():
 
 
 MAX_FEE_CAP = 5 * 10 ** 10  # 0.05 VEY: the tool never signs a larger fee, whatever --max-fee says
+RING_SIZE = 16  # VEY: HF_VERSION_MIN_MIXIN_15 (mixin 15)
 MIN_DEPOSIT_CONFIRMATIONS = 10
 
 
@@ -289,9 +290,16 @@ class Wallet:
 
 
 def password(a):
+    """0035 (AppSec I3/F5): no default password; a password file must not be readable by group or others."""
     if a.password_file:
+        mode = os.stat(a.password_file).st_mode
+        if mode & 0o077:
+            raise SystemExit(f"refusing: password file {a.password_file} is readable by group or others (mode {oct(mode & 0o777)}); chmod 600 it")
         return open(a.password_file).read().strip()
-    return os.environ.get("CAIRNPORT_WALLET_PASSWORD", "password")
+    pw = os.environ.get("CAIRNPORT_WALLET_PASSWORD")
+    if not pw:
+        raise SystemExit("refusing: no wallet password (give --password-file, mode 600, or CAIRNPORT_WALLET_PASSWORD); there is no default")
+    return pw
 
 
 def cmd_export(a):
@@ -417,9 +425,14 @@ def check_policy(desc, a, escrow_unlocked, deposit_in, deposit_keys=None):
     if len(desc) != 1:
         raise SystemExit(f"refusing to sign: the set holds {len(desc)} transactions, expected exactly 1")
     t = desc[0]
-    for k in ("recipients", "fee", "unlock_time", "change_amount"):
+    for k in ("recipients", "fee", "unlock_time", "change_amount", "ring_size", "dummy_outputs"):
         if k not in t:
             raise SystemExit(f"refusing to sign: the description has no {k}")
+    # 0035 (AppSec F3): the network's ring size exactly, and at most the one dummy output a 1-destination tx gets
+    if int(t["ring_size"]) != RING_SIZE:
+        raise SystemExit(f"refusing to sign: ring size {t['ring_size']} is not {RING_SIZE}")
+    if int(t["dummy_outputs"]) > 1:
+        raise SystemExit(f"refusing to sign: {t['dummy_outputs']} dummy outputs (at most 1)")
     dests = [(d.get("address"), int(d.get("amount", 0))) for d in t["recipients"]]
     if not dests or any(addr != a.expect_to for addr, _ in dests):
         raise SystemExit(f"refusing to sign: destinations {dests} are not all {a.expect_to}")

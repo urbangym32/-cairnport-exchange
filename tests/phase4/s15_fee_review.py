@@ -823,7 +823,16 @@ def part_small():
         try:
             tid = flow.take_offer(alice, o.id).trade_id
         except Exception as e:
-            hv.log(CASE, f"small {amt}: trade taken", False, (getattr(e, "details", lambda: str(e))() or str(e))[:300])
+            msg = (getattr(e, "details", lambda: str(e))() or str(e))
+            # final0036: below the minimum trade size the deposit fee exceeds the 2% limit; the trade stops before any
+            # deposit. That is the limit working (earlier runs logged it as FAIL; those rows are kept)
+            refused = "exceeds the limit" in msg and "before any deposit" in msg
+            hv.log(CASE, f"small {amt}: " + ("deposit fee over the 2% limit: refused before any deposit (minimum trade size)" if refused else "trade taken"),
+                   "refusal" if refused else False, msg[:300])
+            try:
+                bob.call("offers", "CancelOffer", pb.CancelOfferRequest(id=o.id), timeout=300)
+            except Exception:
+                pass
             continue
         flow.until(alice, tid, "is_deposits_unlocked", f"small {amt}: deposits unlocked", timeout=1800)
         b = breakdown(f"small {amt}", alice, bob, tid, o, q)

@@ -97,8 +97,9 @@ def restart_bob(opts=""):
     hv.node_cmd("stop", "bob")
     time.sleep(20)
     hv.node_cmd("kill", "bob")
-    env = f"CAIRNPORT_JAVA_OPTS='{opts}' " if opts else ""
-    hv.hexec(f"{env}bash /opt/haveno/haveno-stack.sh start bob daemon 6666 10000 38092")
+    # final0036 FAIL kept: replacing CAIRNPORT_JAVA_OPTS dropped the witness setting, and since 0035 such a node refuses
+    # to offer (node policy). node_cmd appends to the container's options instead.
+    hv.node_cmd("start", "bob", opts)
     hv.Node("bob").ready(timeout=900)
     return hv.Node("bob")
 

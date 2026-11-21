@@ -27,7 +27,7 @@ EXTRA = "01" + "ab" * 32 + "020901" + "00" * 8
 
 def good_desc():
     return [{"recipients": [{"address": TO, "amount": BAL - FEE}], "fee": FEE, "unlock_time": 0, "change_amount": 0,
-             "payment_id": "", "extra": EXTRA, "sources": [{"amount": BAL, "pubkey": KEY + "cd" * 32, "global_index": 1}]}]
+             "payment_id": "", "extra": EXTRA, "ring_size": 16, "dummy_outputs": 1, "sources": [{"amount": BAL, "pubkey": KEY + "cd" * 32, "global_index": 1}]}]
 
 
 class FakeWallet:
@@ -133,7 +133,7 @@ class SignPolicy(unittest.TestCase):
         self.refused(self.args(min_amount=1), "minus --max-fee")
 
     def test_missing_fields_refused(self):
-        for k in ("unlock_time", "change_amount", "fee"):
+        for k in ("unlock_time", "change_amount", "fee", "ring_size", "dummy_outputs"):
             FakeWallet.desc = good_desc()
             del FakeWallet.desc[0][k]
             self.refused(self.args(), f"no {k}")
@@ -184,11 +184,98 @@ class SignPolicy(unittest.TestCase):
         FakeWallet.desc[0]["sources"] = []
         self.refused(self.args(), "not outputs of the late deposit")
 
+    def test_ring_size_not_16(self):  # 0035 (AppSec F3)
+        FakeWallet.desc[0]["ring_size"] = 11
+        self.refused(self.args(), "ring size 11 is not 16")
+
+    def test_extra_dummy_outputs(self):  # 0035 (AppSec F3)
+        FakeWallet.desc[0]["dummy_outputs"] = 3
+        self.refused(self.args(), "3 dummy outputs")
+
+    def test_no_default_password(self):  # 0035 (AppSec I3/F5)
+        old = os.environ.pop("CAIRNPORT_WALLET_PASSWORD", None)
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                rt.password(self.args())
+            self.assertIn("no default", str(cm.exception))
+        finally:
+            if old is not None:
+                os.environ["CAIRNPORT_WALLET_PASSWORD"] = old
+
+    def test_password_file_mode(self):  # 0035 (AppSec F5)
+        f = os.path.join(self.tmp, "pw")
+        open(f, "w").write("secret-for-test\n")
+        os.chmod(f, 0o644)
+        with self.assertRaises(SystemExit) as cm:
+            rt.password(self.args(password_file=f))
+        self.assertIn("readable by group or others", str(cm.exception))
+        os.chmod(f, 0o600)
+        self.assertEqual(rt.password(self.args(password_file=f)), "secret-for-test")
+
     def test_limits_are_required_arguments(self):
         sys.argv = ["recover_trapped.py", "sign-submit", "--wallet", "w", "--workdir", self.tmp, "--import", self.info,
                     "--txset", self.txset, "--expect-to", TO, "--expect-deposit", DEP]
         with self.assertRaises(SystemExit):
             rt.main()
+
+
+class ListenerIPv6(unittest.TestCase):
+    """0035 (CR F11): the kernel of the test environment has no IPv6 (socket(AF_INET6) fails with EAFNOSUPPORT), so no IPv6
+    listener can exist there and the live IPv6 case cannot run. The IPv6 branch of listeners() is checked here on
+    synthetic /proc/net/tcp6 content: a dual-stack "::" listener, a v4-mapped 127.0.0.1 listener and a v4-mapped
+    0.0.0.0 listener on the port are counted; "::1" (cannot accept 127.0.0.1), another port and non-LISTEN states are not."""
+    PORT = 0x9C40
+    HEAD = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+    def fake(self, tcp4, tcp6):
+        files = {"/proc/net/tcp": tcp4, "/proc/net/tcp6": tcp6}
+        real = open
+
+        def op(path, *a, **k):
+            if path in files:
+                if files[path] is None:
+                    raise OSError("absent")
+                import io
+                return io.StringIO(files[path])
+            return real(path, *a, **k)
+        rt.open = op
+        self.addCleanup(lambda: delattr(rt, "open"))
+
+    def row(self, addr, port, st, uid, inode):
+        return f"   0: {addr}:{port:04X} {'0' * len(addr)}:0000 {st} 00000000:00000000 00:00000000 00000000 {uid:5d}        0 {inode} 1 0\n"
+
+    def test_ipv6_listeners_counted(self):
+        p = self.PORT
+        tcp6 = self.HEAD + "".join([
+            self.row("00000000000000000000000000000000", p, "0A", 1000, 11),   # "::" dual stack: accepts 127.0.0.1
+            self.row("0000000000000000FFFF00000100007F", p, "0A", 1001, 12),   # ::ffff:127.0.0.1
+            self.row("0000000000000000FFFF000000000000", p, "0A", 1002, 13),   # ::ffff:0.0.0.0
+            self.row("00000000000000000000000001000000", p, "0A", 1003, 14),   # ::1: cannot accept 127.0.0.1
+            self.row("00000000000000000000000000000000", p + 1, "0A", 1004, 15),  # another port
+            self.row("00000000000000000000000000000000", p, "01", 1005, 16),   # ESTABLISHED, not LISTEN
+        ])
+        self.fake(self.HEAD + self.row("0100007F", p, "0A", 999, 10), tcp6)
+        self.assertEqual(sorted(rt.listeners(p)), [(999, 10), (1000, 11), (1001, 12), (1002, 13)])
+
+    def test_ipv6_listener_alone_is_refused_as_second_socket(self):
+        p = self.PORT
+        self.fake(self.HEAD + self.row("0100007F", p, "0A", os.geteuid(), 10),
+                  self.HEAD + self.row("00000000000000000000000000000000", p, "0A", os.geteuid(), 11))
+
+        class Alive:
+            pid = os.getpid()
+
+            def poll(self):
+                return None
+        log = os.path.join(tempfile.mkdtemp(), "log")
+        open(log, "w").write("Starting wallet RPC server\n")
+        with self.assertRaises(SystemExit) as cm:
+            rt.check_listener(p, Alive(), log)
+        self.assertIn("2 listening sockets", str(cm.exception))
+
+    def test_no_tcp6_file(self):
+        self.fake(self.HEAD + self.row("0100007F", self.PORT, "0A", 5, 10), None)
+        self.assertEqual(rt.listeners(self.PORT), [(5, 10)])
 
 
 if __name__ == "__main__":

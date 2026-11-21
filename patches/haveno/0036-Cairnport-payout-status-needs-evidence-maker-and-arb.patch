@@ -1,0 +1,278 @@
+From 1911e50ca453f33eb62cfeea4b6e2deb0e3ceb6c Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@anthropic.com>
+Date: Fri, 20 Nov 2026 21:31:19 +0000
+Subject: [PATCH] Cairnport: payout status needs evidence, maker and arbitrator
+ follow the witness policy, review resume bound to its stop, settings fail
+ closed before Config
+
+Review of 0035 (Code Reviewer R1-R9, AppSec P1-P9):
+- R1/P1: a non-LIVE payout record frees the escrow for another allocation only with
+  evidence (escrow spent on-chain, a recorded superseding ruling, or a ruling after a
+  permanent rejection)
+- R2/P2: the maker accepting a take, the arbitrator joining a trade or signing an offer,
+  and offer republishing all require the witness policy
+- R5/P5: CairnportSettings never loosens before Config is constructed
+- R6: a resume-recovery file older than the current OPERATOR_REVIEW stop is set aside
+- R7: dead branch removed; R9: rejection counters dropped at FINAL and TRAPPED
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../haveno/core/offer/OpenOfferManager.java   | 19 +++++++++++
+ .../java/haveno/core/trade/TradeManager.java  |  9 +++++
+ .../cairnport/CairnportDepositRecovery.java   | 34 +++++++++++++++++--
+ .../trade/cairnport/CairnportSettings.java    |  7 ++++
+ .../trade/cairnport/CairnportTradeSafety.java | 29 ++++++++++++++--
+ 5 files changed, 94 insertions(+), 4 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index 83d2647..fc2bd89 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -1921,6 +1921,16 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+               return;
+             }
+ 
++            // 0035 (AppSec P2): an arbitrator that could not sign a payout does not sign offers
++            try {
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkWitnessPolicy("sign an offer as arbitrator");
++            } catch (Exception e) {
++                errorMessage = e.getMessage();
++                log.warn(errorMessage);
++                sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), false, errorMessage);
++                return;
++            }
++
+             // verify arbitrator is signer of offer payload
+             if (!thisAddress.equals(request.getOfferPayload().getArbitratorSigner())) {
+                 errorMessage = "Cannot sign offer because offer payload is for a different arbitrator";
+@@ -2685,8 +2695,17 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+         }, THREAD_ID + "-maybeRepublishOffer"); // run on different thread to avoid getting backed up
+     }
+ 
++    private static volatile boolean cairnportPolicyLogged;
++
+     private boolean preventedFromPublishing(OpenOffer openOffer, boolean checkSignature) {
+         if (!Boolean.TRUE.equals(xmrConnectionService.isConnected())) return true;
++        // 0036 (Code Reviewer R2, AppSec P2): a node that could not sign a payout does not republish its open offers
++        try {
++            haveno.core.trade.cairnport.CairnportTradeSafety.checkWitnessPolicy("republish an offer");
++        } catch (Exception e) {
++            if (!cairnportPolicyLogged) { cairnportPolicyLogged = true; log.error("Cairnport: open offers not published: {}", e.getMessage()); }
++            return true;
++        }
+         return openOffer.isDeactivated() ||
+                 openOffer.isCanceled() ||
+                 (checkSignature && openOffer.getOffer().getOfferPayload().getArbitratorSigner() == null) ||
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index add0880..5e100f6 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -863,6 +863,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+ 
+             // validate the amount and price before they can block another trade's payment
+             try {
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkWitnessPolicy("accept a take of this offer"); // 0035 (AppSec P2): maker side of a take
+                 checkArgument(request.getTradeAmount() > 0, "Trade amount must be positive");
+                 checkArgument(BigInteger.valueOf(request.getTradeAmount()).compareTo(offer.getMinAmount()) >= 0, "Trade amount is less than minimum offer amount");
+                 checkArgument(BigInteger.valueOf(request.getTradeAmount()).compareTo(offer.getAmount()) <= 0, "Trade amount exceeds offer amount");
+@@ -962,6 +963,14 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                 return;
+             }
+ 
++            // 0035 (AppSec P2): the arbitrator does not join a trade it could not sign a payout for
++            try {
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkWitnessPolicy("arbitrate a new trade");
++            } catch (Exception e) {
++                log.warn("Rejecting InitTradeRequest to arbitrator, tradeId={}, error={}", request.getOfferId(), e.getMessage());
++                return;
++            }
++
+             // get offer associated with trade
+             Offer offer = null;
+             for (Offer anOffer : offerBookService.getOffers()) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index d7ab5c7..7632e2f 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -141,6 +141,21 @@ public final class CairnportDepositRecovery {
+     // 0035 (CR F6): spend hash -> "count:nextAttemptMs" for re-broadcasts the daemon refused for a reason that can change
+     // (fee too low, ...). Retried with a growing delay; from the 5th refusal the record asks for operator attention.
+     private static final Map<String, String> NOT_ACCEPTED = new ConcurrentHashMap<>();
++    // 0036 (Code Reviewer R6): when each trade's current OPERATOR_REVIEW stop began; a resume file older than the stop
++    // answers an earlier review and does not lift this one (persisted as review.<tradeId>)
++    private static final Map<String, Long> REVIEW_SINCE = new ConcurrentHashMap<>();
++
++    private static void enterReview(String tradeId, Record r) {
++        r.state = State.OPERATOR_REVIEW;
++        REVIEW_SINCE.put(tradeId, System.currentTimeMillis());
++    }
++
++    /** 0036 (Code Reviewer R9): the rejection counters of every spend of a record are dropped once it is FINAL or TRAPPED. */
++    private static void dropCounters(Record r) {
++        java.util.Set<String> hs = new java.util.HashSet<>(r.sweeps.values());
++        r.candidates.values().forEach(hs::addAll);
++        for (String h : hs) { INVALID_REJECTIONS.remove(h); NOT_ACCEPTED.remove(h); }
++    }
+     static final int NOT_ACCEPTED_ATTENTION = 5;
+     static final int MAX_SPENDS_PER_INPUT = 3; // more replacements stop for operator review (AppSec N2)
+     // trades whose wallet update (re-freeze reserved outputs and save the wallet) failed; retried first on the next step
+@@ -160,6 +175,7 @@ public final class CairnportDepositRecovery {
+         java.util.Set<String> walletPending = new java.util.HashSet<>();
+         Map<String, Integer> invalid = new java.util.HashMap<>();
+         Map<String, String> notAccepted = new java.util.HashMap<>();
++        Map<String, Long> reviewSince = new java.util.HashMap<>();
+         if (f.exists()) {
+             Properties p = new Properties();
+             try (FileInputStream in = new FileInputStream(f)) {
+@@ -170,6 +186,7 @@ public final class CairnportDepositRecovery {
+                     else if (k.startsWith("walletupdate.")) walletPending.add(k.substring(13));
+                     else if (k.startsWith("invalid.")) invalid.put(k.substring(8), Integer.parseInt(p.getProperty(k)));
+                     else if (k.startsWith("notaccepted.")) notAccepted.put(k.substring(12), p.getProperty(k));
++                    else if (k.startsWith("review.")) reviewSince.put(k.substring(7), Long.parseLong(p.getProperty(k)));
+                     else recs.put(k, Record.decode(p.getProperty(k)));
+                 }
+             } catch (Exception e) {
+@@ -187,6 +204,7 @@ public final class CairnportDepositRecovery {
+         WALLET_UPDATE_PENDING.addAll(walletPending); // in-memory wallet retries are kept even if their save failed
+         invalid.forEach((k, v) -> INVALID_REJECTIONS.merge(k, v, Math::max)); // never lower a count (stricter)
+         NOT_ACCEPTED.putAll(notAccepted);
++        reviewSince.forEach((k, v) -> REVIEW_SINCE.merge(k, v, Math::max)); // a later stop is never replaced by an earlier one
+         if (reloadNeeded) log.warn("Cairnport recovery: state reloaded from {} after a failed save", f);
+         reloadNeeded = false;
+         file = f;
+@@ -200,6 +218,7 @@ public final class CairnportDepositRecovery {
+         for (String id : WALLET_UPDATE_PENDING) p.setProperty("walletupdate." + id, "1");
+         for (Map.Entry<String, Integer> e : INVALID_REJECTIONS.entrySet()) p.setProperty("invalid." + e.getKey(), Integer.toString(e.getValue()));
+         for (Map.Entry<String, String> e : NOT_ACCEPTED.entrySet()) p.setProperty("notaccepted." + e.getKey(), e.getValue());
++        for (Map.Entry<String, Long> e : REVIEW_SINCE.entrySet()) p.setProperty("review." + e.getKey(), Long.toString(e.getValue()));
+         // after a failed save memory may be ahead of disk; nothing is written until the next step has reloaded the file
+         if (reloadNeeded) throw new IllegalStateException("Cairnport recovery: state reload pending after a failed save; retried on the next step");
+         File tmp = new File(file.getPath() + ".tmp");
+@@ -411,6 +430,7 @@ public final class CairnportDepositRecovery {
+                 State before = r.state;
+                 r.state = State.TRAPPED;
+                 r.hexes.clear(); // 0035 (AppSec F5): purged in the same save that sets TRAPPED
++                dropCounters(r);
+                 save(id, r, "deposit " + depositHash + " was mined at height " + deposit.getHeight()
+                         + " after the escrow was paid out (state before: " + before + "); its funds are in the escrow wallet and are NOT released");
+                 log.error("Cairnport recovery for {}: own deposit {} was mined after the escrow was paid out (height {}, state before {}). Funds are in the escrow "
+@@ -431,7 +451,16 @@ public final class CairnportDepositRecovery {
+             String reason = null;
+             try { if (resume.exists()) reason = Files.readString(resume.toPath()).trim(); } catch (Exception e) { reason = null; }
+             if (reason == null || reason.isEmpty()) return;
++            long since = REVIEW_SINCE.getOrDefault(id, r.updatedMs);
++            if (resume.lastModified() < since) {
++                // 0036 (Code Reviewer R6): written before this stop (an earlier review, or a file that could not be archived)
++                log.error("Cairnport recovery for {}: {} is older than the current operator review (stopped at {}); not applied, set aside",
++                        trade.getShortId(), resume, java.time.Instant.ofEpochMilli(since));
++                try { Files.move(resume.toPath(), new File(resume.getPath() + ".stale-" + System.currentTimeMillis()).toPath()); } catch (Exception e) { log.warn("Cairnport recovery: could not set aside {}", resume); }
++                return;
++            }
+             r.state = r.sweeps.isEmpty() ? State.PENDING : State.SWEEP_SENT;
++            REVIEW_SINCE.remove(id);
+             for (String ki : keyImages) for (String h : r.candidatesOf(ki)) { INVALID_REJECTIONS.remove(h); NOT_ACCEPTED.remove(h); }
+             save(id, r, "operator review done (" + reason + "); recovery resumed, following every recorded spend");
+             log.warn("Cairnport recovery for {}: operator review done ({}); resumed", trade.getShortId(), reason);
+@@ -520,6 +549,7 @@ public final class CairnportDepositRecovery {
+                 if (minDepth >= fin) {
+                     r.state = State.FINAL;
+                     r.hexes.clear(); // no longer needed
++                    dropCounters(r);
+                     save(id, r, "spend buried " + minDepth + " blocks (final depth " + fin + "); no longer watched");
+                     log.info("Cairnport recovery for {}: FINAL (spend buried {} blocks)", trade.getShortId(), minDepth);
+                 }
+@@ -645,7 +675,7 @@ public final class CairnportDepositRecovery {
+                         log.error("Cairnport recovery for {}: relayed hash {} differs from the signed spend {}; stopping for operator review, inputs stay reserved",
+                                 trade.getShortId(), hash, planned);
+                         r.addCandidate(best, hash);
+-                        r.state = State.OPERATOR_REVIEW;
++                        enterReview(id, r);
+                         save(id, r, "relayed hash " + hash + " differs from the signed spend " + planned + " of input " + best
+                                 + "; OPERATOR REVIEW needed, inputs stay reserved (resume with recover/" + id + ".resume-recovery)");
+                         return;
+@@ -755,7 +785,7 @@ public final class CairnportDepositRecovery {
+             save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + ") once; retrying it on the next step before any replacement");
+             log.warn("Cairnport recovery for {}: identical spend {} rejected as invalid ({}); retrying once more", trade.getShortId(), hash, res.getReason());
+         } else if (invalid && r.candidatesOf(keyImage).size() >= MAX_SPENDS_PER_INPUT) {
+-            r.state = State.OPERATOR_REVIEW; // 0035: a real stop, no longer re-broadcast on every step
++            enterReview(id, r); // 0035: a real stop, no longer re-broadcast on every step
+             save(id, r, "identical spend " + hash + " rejected as invalid (" + res.getReason() + "); " + MAX_SPENDS_PER_INPUT
+                     + " spends already signed for input " + keyImage + "; no further replacement, OPERATOR REVIEW needed (resume with recover/"
+                     + id + ".resume-recovery). Inputs stay reserved");
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+index 54f682b..78e61f0 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+@@ -35,6 +35,13 @@ public final class CairnportSettings {
+ 
+     /** True only on the isolated VEY testnet, where the test harness may loosen settings. */
+     public static boolean looseningAllowed() {
++        // 0036 (Code Reviewer R5, AppSec P5): before Config is constructed the static network is only a default, so a
++        // setting read that early is never loosened (fail closed)
++        try {
++            Config.appDataDir();
++        } catch (NullPointerException notYetConfigured) {
++            return false;
++        }
+         return Config.baseCurrencyNetwork() == BaseCurrencyNetwork.VEY_TESTNET;
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 177f3b1..f2de15f 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -455,8 +455,8 @@ public final class CairnportTradeSafety {
+                     // 0035: when the witness holds exactly the acknowledged state, none of the recorded states above it
+                     // reached the witness (this copy's writes are made under this lock), so they can all be dropped.
+                     // Before, nothing was dropped and the guard could never write again once the cap was reached.
++                    // (witnessMatches leaves acked == w.seq, so this always clears; review R7)
+                     if (w.seq == acked) state.witnessOffered.clear();
+-                    else state.witnessOffered.removeIf(o -> o.seq <= acked);
+                 }
+             }
+             if (state.witnessOffered.size() >= maxWitnessOffers()) {
+@@ -859,7 +859,7 @@ public final class CairnportTradeSafety {
+             throw new Refused("stale data: no fresh multisig export since the wallet was " + state.nonceReason + " (rule 1, a restored wallet may reuse signing nonces)");
+         }
+         for (PayoutRecord r : state.payouts) {
+-            if (r.status != PayoutStatus.LIVE) continue;
++            if (r.status != PayoutStatus.LIVE && resolvedWithEvidence(r, kind, chain)) continue;
+             if (r.allocation.equals(allocation)) continue; // same agreed amounts: at most one can confirm, both pay the same
+             boolean newerRuling = kind == PayoutKind.DISPUTE && rulingCloseDate != null
+                     && (r.kind == PayoutKind.NORMAL ? r.role == PayoutRole.CREATED : r.rulingCloseDate != null && rulingCloseDate > r.rulingCloseDate);
+@@ -869,6 +869,31 @@ public final class CairnportTradeSafety {
+         }
+     }
+ 
++    /**
++     * 0036 (Code Reviewer R1, AppSec P1): a record's status is local data, and a consistent edit of both guard files can
++     * change it without removing the record (which the witness would notice). So a record that is no longer LIVE frees
++     * the escrow for a different allocation only when the reason can be checked here:
++     * <ul>
++     *   <li>SETTLED_ON_CHAIN: the escrow is spent on-chain now (otherwise, e.g. after a reorg, it counts as live);</li>
++     *   <li>SUPERSEDED_BY_RULING: a recorded arbitrator ruling that supersedes it exists;</li>
++     *   <li>REJECTED_PERMANENTLY: only for an arbitrator ruling (DISPUTE). A normal payout has one allocation per trade,
++     *       so a rejected normal payout is only ever rebuilt with the same allocation, which needs no exception.</li>
++     * </ul>
++     */
++    private boolean resolvedWithEvidence(PayoutRecord r, PayoutKind kind, EscrowChainState chain) {
++        switch (r.status) {
++            case SETTLED_ON_CHAIN:
++                return chain != null && chain.known && chain.anySpentOnChain;
++            case SUPERSEDED_BY_RULING:
++                return state.payouts.stream().anyMatch(d -> d != r && d.kind == PayoutKind.DISPUTE && d.rulingCloseDate != null
++                        && (r.kind == PayoutKind.NORMAL ? r.role == PayoutRole.CREATED : r.rulingCloseDate != null && d.rulingCloseDate > r.rulingCloseDate));
++            case REJECTED_PERMANENTLY:
++                return kind == PayoutKind.DISPUTE;
++            default:
++                return false;
++        }
++    }
++
+     /**
+      * Review fix 2: call with the trade wallet already open and the payout already validated, under the trade's
+      * wallet lock, immediately before the wallet call that uses multisig nonces (sign or create). Opening the wallet
+-- 
+2.43.0
+

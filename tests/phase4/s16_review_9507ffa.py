@@ -344,7 +344,8 @@ def trapped_recovery(tag, tid, n, dropped_hash):
     before = balances(L)
     wd = f"/tmp/rt-{short}"
     hv.hexec(f"rm -rf {wd} && mkdir -p {wd}")
-    run = lambda party, args: hv.hexec(f"cd /tmp && python3 {TOOL} {args} 2>&1 | tail -6")
+    pw = hv.tool_pw_env()  # 0035: the tool has no default password
+    run = lambda party, args: hv.hexec(f"cd /tmp && {pw} python3 {TOOL} {args} 2>&1 | tail -6")
     lwp = f"/home/vey/haveno/{loser}/vey_testnet/wallet/{lw}"
     awp = f"/home/vey/haveno/arbitrator/vey_testnet/wallet/{aw}"
     out = {}

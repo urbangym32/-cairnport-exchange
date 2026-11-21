@@ -369,7 +369,7 @@ rescanned after the deep-reorg test). `p4-s10c-fix0034cb` and `p4-s8ac-fix0034cb
 session disk filled (wallet saves failed; freed by pruning the Docker build cache; the wallets were checked intact and
 the nodes restarted).
 
-**Open after 0034** (agency reviews, `evidence/phase4/review-b09c8df/CODE-REVIEW-FINAL.md`, `APPSEC-REVIEW-FINAL.md`):
+**Open after 0034** (all addressed in 0035-0036; see "Phase 4 closure" below) (agency reviews, `evidence/phase4/review-b09c8df/CODE-REVIEW-FINAL.md`, `APPSEC-REVIEW-FINAL.md`):
 - M2: the "witness required" rule is per trade in local state (see above); mainnet needs a node-level policy.
 - M3: the witness URL and identity are not pinned or authenticated to the node; shared-token mode lets nodes write
   each other's records.
@@ -380,6 +380,92 @@ the nodes restarted).
 - m1: no ack-saved crash right after a payout record at class level; payout-record crashes not combined with the
   witness-down and no-setting restarts. m4: the 1024-offer cap is untested. m6: no test crashes through the 409 path.
 - The 0033 s8b trade `fnYvAOkm` stays in RECOVERY REQUIRED; 0034 does not heal a trade that already stopped.
+
+## Phase 4 closure (Haveno 0035-0036)
+
+The closure work is in `evidence/phase4/closure/`:
+- `FINDINGS-CHECKLIST.md` lists every finding from the earlier rounds and the 0035 reviews, merged into bugs (B1-B10), missing tests (T1-T14), documentation corrections (D1-D8) and operations (O1), each with its fix and evidence.
+- `BACKLOG.md` lists the architectural limitations (K1-K16), with their impact and the phase that must address them.
+- `REVIEW-0035.md` lists the findings of the reviews of 0035 and what was done about each one.
+
+**Final build.** Haveno `1911e50` (patches 0001-0036):
+- daemon.jar `a82f5dac…059b69f`
+- seednode.jar `5795644e…552eb3`
+
+The container printed the same hashes at the start of the suite. The fee limits are unchanged. The checks against conflicting payouts and old backups were tightened, and none was relaxed.
+
+**What 0035 and 0036 change.** These are the "Open after 0034" items above:
+- **Node witness policy.** A node refuses to offer, take, sign, record or recover without a witness and its own key. Since 0036 this also covers the maker accepting a take, the arbitrator joining a trade or signing an offer, and the republishing of open offers. This closes M2.
+- **Witness v2.** Requests and answers carry per-node HMAC keys, a nonce and a time, and a replay cache stops reuse. Bearer and shared-token modes are removed. The URL and key fingerprint are pinned per trade. Payout records are append-only. This closes M3, L1 and i1. The witness still proves itself with the node's own key; that is backlog K1.
+- **Acknowledgement integrity.** The acknowledged digest is persisted and compared, and a 404 after use counts as a mismatch. Every witness payout record must also be held locally. Since 0036, a record marked settled or superseded frees the escrow only with evidence: settled requires the escrow spent on-chain, and superseded requires a newer recorded ruling. A rejected status cannot be checked locally, so it is only limited to arbitrator-ruling payouts, whatever the ruling's date (backlog K2; final reviews CR-F1, AS-F1).
+- **Recovery persistence.** Files are 0600, and a failed save leaves no `.tmp` behind. Rejection counters are persisted, and the back-off runs from 60 s to 6 h with an attention note from the 5th rejection. A relayed hash that differs from the planned one stops recovery for operator review. So does the 3-spends limit. A resume file must be newer than the stop it answers.
+- **Settings and hooks.** Safety settings can only be tightened off VEY_TESTNET, and never before Config exists. The hooks are checked by a bytecode and constant-pool scan of the jar under test.
+- **Recovery tool.** There is no default password, the password file must be 0600, `ring_size` must be 16, and `dummy_outputs` must be at most 1.
+- **O1.** The 0033 s8b trade `fnYvAOkm` was recovered by operator recovery, with the escrow proven unspent. Its payout `ec6590b4…` was mined at block 60617, and the amounts equal the agreed terms.
+
+**Unit and tool checks on 1911e50:**
+- guard checks 138/138, including the upgrade of an in-flight 0034c trade (`guard-checks-0036.txt`). After the final reviews, `guard-checks-0036b.txt` gives 140/140 on the same jar. It adds the REJECTED-status case for a ruling payout, which documents K2, and its LIVE baseline. A first attempt at that rerun had no old-era witness set for the upgrade check, so its 3 upgrade checks failed. That output was overwritten, and the rerun with the setting passed;
+- hook checks 24/24;
+- `recover_trapped.py` unit tests 29/29;
+- listener identity as the vey user 8/8 and as root 3/3;
+- the auth check passed.
+
+Two runs are kept although they are not product results: `guard-checks-0036-wrong-oldjar-path.txt` (the harness pointed at a jar that did not exist) and `hook-checks-0036-spacing-fail.txt` (the harness compared counts with different spacing).
+
+**Full suite on 1911e50 (runs `*-final0036`, reruns with suffix b/c/d).** Result categories:
+- **PASS:** the check behaved as required.
+- **EXPECTED_REFUSAL:** the build correctly refused, for example a fee over the limit before any deposit. It is not a completed trade.
+- **OBSERVED:** a measurement or an infrastructure note.
+- **FAIL:** the check did not hold. Every FAIL row is kept.
+
+| Scenario | Result | Notes |
+| --- | --- | --- |
+| setup | 6 PASS | |
+| s1 success | 9 PASS, 3 OBSERVED | guard records |
+| s2 BUYER, SELLER | 8 PASS each | |
+| s3 cancel | 5 PASS | |
+| s4 crash | 10 PASS | |
+| s5 backup (a, b) | 17 PASS, 1 OBSERVED | |
+| s6 reorg | 10 PASS, 1 OBSERVED | |
+| s7 delayed (a, b, c, ct) | 14 PASS, 5 OBSERVED | The first s7c attempt stopped before any check (rc 1). The harness restarted bob with replaced Java options, which dropped the witness setting, so the node policy correctly refused to offer. The harness was fixed and c and ct were rerun under the same run id. |
+| s8 fees (b, a, c) | s8b 4 PASS, 1 OBSERVED; s8a+c (`p4-s8ac-final0036`) 5 PASS, 1 EXPECTED_REFUSAL, 2 OBSERVED | The first s8 attempt stopped before any check, for the same reason as s7. s8a under top-tier load: the deposit fee (0.44 VEY) is over the 0.05 VEY limit, so the trade is refused before any deposit. It is an expected refusal, not a trade. |
+| s9 mainnet refused | 3 PASS | |
+| s10 a, b | 9 PASS | The first attempt stopped before any check: bob was short of funds. |
+| s10c 480 VEY | `-final0036d`: 3 PASS | Required confirmations 41 (escrow 624 VEY), not unlocked at 35, unlocked at 44, payout equals the agreed terms minus each share of the fee. Earlier attempts stopped before any check, for two reasons: bob was short of funds, and the test miner wallet hung in a transfer after its post-reorg rescan. Bob was then funded from alice's Haveno wallet. |
+| s11 wallet-rpc access | 572 PASS, 2 OBSERVED | |
+| s12 witness rollback | 10 PASS | |
+| s13 witness auth | 14 PASS | |
+| s14 deep reorg in Haveno | 7 PASS, 2 OBSERVED | |
+| s15 quote, load, oneside x2, arbrestart, droprecord x2, approval | all PASS (6 OBSERVED fee rows in load, 7 take retries in approval) | |
+| s15 small | `final0036`: 0.26-5.01 PASS, **0.1 FAIL**; reruns: 0.1 EXPECTED_REFUSAL | At 0.1 VEY the deposit fee (0.0023 VEY) is over the 2% limit (0.0002 VEY), and the take is refused before any deposit. The first run logged this as a FAIL. The test now records it as an EXPECTED_REFUSAL. The 0.26 FAIL in `-final0036c` was a same-amount collision with trade `71372` (0.26 VEY), which an earlier stopped run left open. 0.26 passed in `-final0036`. |
+| s15 payoutevict | `-final0036e`: 4 PASS | The evicted payout came back as the identical signed tx. There was no replacement and no revert, and the amounts equal the agreed terms. Runs `-final0036` and `-b` logged only OBSERVED take retries ("temporarily unavailable", a same-amount collision with leftover trades); `-c` and `-d` stopped before any check. |
+| s16 recovery spend, feelimit, reorg, reorgconf | 11, 7, 11, 8 PASS | |
+| s16 payoutguard, mixedload | `final0036`: payoutguard stopped before any check, and mixedload stopped after 1 PASS (a reserve tx was a double spend after a pool flush left wallet spent flags stale). Reruns `-final0036b`: 5 PASS; 8 PASS, 1 OBSERVED. | The harness now runs `fix_spent_flags.py` before every scenario. |
+| s17 halt, depth slow, depth fail | 6 PASS + 1 OBSERVED, 9, 10 PASS | |
+| s18 multisig tamper | 12 PASS | Every tampered set is refused, including the sources case ("global index mismatch"). |
+| s19 lost, restart, delayed, durable | 6, 8, 8, 8 PASS | |
+| s20 unreachable, halt x3, refused, nowitness, backup | 6, 5, 5, 5, 6, 5, 7 PASS | |
+| s20 makerpolicy | 2 PASS, **1 FAIL kept** | See T14 below. |
+| s21 mismatch, uneconomic, backoff | 7 PASS each | backoff: delays 5, 10, 20, 40, 80, 160 s (test base), attention note from the 5th, no replacement |
+| s21 invalid | `final0036`: 4 PASS, then it stopped (no recovery step without new blocks). `-final0036b`: 8 PASS | The test now mines one block once no spend is in the pool. |
+| s21 maxspends | `final0036`: 3 PASS, stopped (same cause). `-final0036b`: 7 PASS, **1 FAIL** (no stale resume file set aside, because no recovery step ran during the review). `-final0036c`: 8 PASS | The test now mines during the review and writes the resume file while the node is stopped. |
+| review_fixes (wallet layer, run `final0036`) | 44 PASS | |
+
+**Trades left open by stopped runs** (final review CR-F3). These were settled with `tests/phase4/settle_leftovers.py`, run `p4-leftovers-final0036`, 7 PASS:
+- **`71372` (0.26 VEY) and `ugwui` (10.97 VEY).** The maker's deposit was never relayed, because a stopped s21 run had left the arbitrator's `relayOnlyDeposit` test hook set. The buyer opened a dispute, and the arbitrator refunded its whole deposit minus the payout fee: 0.0983192 of 0.1 VEY, and 1.6438203 of 1.6455 VEY. The seller received nothing from escrow.
+- **`44782` (12.97 VEY).** An earlier payoutevict attempt stopped when the test miner wallet hung. The trade was finished normally, and the payout equals the agreed terms minus each party's share of the fee.
+
+The miner wallet had hung in a `transfer` call for over an hour after its rescan, at 100% CPU. It was restarted. Since then the bob top-up for s10c comes from alice's Haveno wallet (`topup.py bob 700 200 alice`).
+
+**T14 (s20 makerpolicy, FAIL kept).** The check expected a refusal line from the republish path. That path is never reached on this testnet. Haveno republishes open offers only after it gets a price from an external feed, and the isolated network has none (bob's log: "Exhausted price provider list"). The restarted maker's offer therefore left the book. The take failed with "offer not found", and no trade was created on the maker. Nothing was signed, but the check did not exercise the new code. A bytecode check of the jar shows that the three new call sites call the policy. Both reviewers reviewed them.
+
+**Harness changes made during the suite.** None of these weakens a product check:
+- witness options are kept on restarts (s7);
+- expected fee refusals are logged as EXPECTED_REFUSAL (s8a, s15 small);
+- `fix_spent_flags.py` runs before each scenario;
+- s21 mines one block when its spends have left the pool;
+- `rescan_wallet.py` rescans the test miner wallet after the deep reorg;
+- `topup.py` funds bob from the test miner.
 
 ## Wallet-layer review tests (`tests/review_fixes.py`)
 
@@ -422,6 +508,12 @@ because a row says PASS.
   detected only with the external witness, and only if the witness is not under
   the restoring party's control (per-node credentials since 0017, s13). A crash
   between signing and the witness write leaves it behind (the nonce rule still applies).
+  Since 0035 every node requires the witness (node policy), and requests and answers
+  are authenticated with per-node HMAC keys. The witness still proves itself with
+  the node's own key, and a fabricated arbitrator ruling in the local guard files
+  is not detected (`evidence/phase4/closure/BACKLOG.md` K1, K2).
+- **Architectural backlog.** The limitations that remain after the closure, with their
+  impact and the phase that must address each one, are in `evidence/phase4/closure/BACKLOG.md`.
 - **Direct wallet-rpc access** is refused to other uids, other processes of the
   Haveno uid and container root (s11). The Haveno daemon itself and host root can
   still bypass the guard.

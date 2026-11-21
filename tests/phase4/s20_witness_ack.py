@@ -14,6 +14,9 @@ Cases (python3 s20_witness_ack.py <case> <amount>):
   refused              over-cap payout refused (witness kept), seller killed, restarted with the normal cap
   nowitness            seller restarted WITHOUT the witness setting on a witnessed trade: must refuse to sign;
                        restarted with it: resumes
+  makerpolicy          0036 (review R2/P2): the maker (bob) has an open offer and is restarted WITHOUT the witness
+                       setting: its offer is not republished and a take is refused before any deposit; restarted
+                       with it: the offer is cancelled cleanly
   backup               crash at witness-accepted, data directory + anchor backed up, trade completes, then the
                        backup is restored: must stay blocked (no second payout)
 """
@@ -269,12 +272,46 @@ def case_backup(amount):
     start("bob")
 
 
+def case_makerpolicy(amount):
+    case = "s20-maker-without-witness-setting"
+    n = flow.nodes()
+    alice = n["alice"]
+    oid = flow.post_offer(n["bob"], amount).id
+    hv.log(case, "offer posted by bob with the witness configured", True, {"offer": oid, "amount": amount})
+    stop("bob")
+    hv.hexec(f"CAIRNPORT_JAVA_OPTS=-Dcairnport.paymentSentNudgeMinutes=2 bash /opt/haveno/haveno-stack.sh start {BOB_SPEC}")
+    hv.Node("bob").ready(timeout=900)
+    opts = hv.hexec("pgrep -af '[a]ppDataDir=/home/vey/haveno/bob ' | grep -o 'cairnport.witnessUrl=[^ ]*' || true")
+    hv.time.sleep(60)
+    log = hv.hexec("grep -h 'open offers not published' /home/vey/haveno/bob.out | tail -1 | cut -c1-300 || true")
+    err, tid = None, None
+    try:
+        r = alice.call("trades", "TakeOffer", pb.TakeOfferRequest(offer_id=oid, payment_account_id=flow.accounts()["alice"],
+                       approved_max_deposit_fee=flow.default_approval(alice, amount)), timeout=600, retries=1)
+        tid = r.trade.trade_id if r.HasField("trade") else None
+        err = r.failure_reason.description if r.HasField("failure_reason") else None
+    except hv.grpc.RpcError as e:
+        err = e.details()
+    bob_trades = [t.trade_id for t in hv.Node("bob").call("trades", "GetTrades", pb.GetTradesRequest()).trades]
+    hv.log(case, "maker without the witness setting: offer not republished, take refused, no trade on the maker",
+           not opts.strip() and "open offers not published" in log and oid not in bob_trades and (tid is None or err),
+           {"witness_opt": opts.strip(), "log": log.strip(), "take_error": (err or "")[:300], "taken_trade": tid, "maker_has_trade": oid in bob_trades})
+    stop("bob")
+    start("bob")
+    try:
+        hv.Node("bob").call("offers", "CancelOffer", pb.CancelOfferRequest(id=oid), timeout=300)
+        cancelled = True
+    except hv.grpc.RpcError as e:
+        cancelled = e.details()
+    hv.log(case, "restarted with the witness: the offer is cancelled cleanly", cancelled is True, {"cancel": cancelled})
+
+
 def main():
     case, rest = sys.argv[1], sys.argv[2:]
     if case == "halt":
         case_halt(rest[0], float(rest[1]))
     else:
-        {"unreachable": case_unreachable, "refused": case_refused, "nowitness": case_nowitness, "backup": case_backup}[case](float(rest[0]))
+        {"unreachable": case_unreachable, "refused": case_refused, "nowitness": case_nowitness, "makerpolicy": case_makerpolicy, "backup": case_backup}[case](float(rest[0]))
 
 
 if __name__ == "__main__":

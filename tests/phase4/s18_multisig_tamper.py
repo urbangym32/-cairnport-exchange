@@ -39,7 +39,7 @@ spec = importlib.util.spec_from_file_location("recover_trapped", os.path.join(HE
 rt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rt)
 AMOUNT = vey.ATOMIC
-MODES = os.environ.get("S18_MODES", "").split(",") if os.environ.get("S18_MODES") else ["control", "tx-vout", "tx-fee", "tx-unlock", "tx-extra", "cd-dest", "cd-amount", "cd-unlock", "cd-extra", "cd-change"]
+MODES = os.environ.get("S18_MODES", "").split(",") if os.environ.get("S18_MODES") else ["control", "tx-vout", "tx-fee", "tx-unlock", "tx-extra", "cd-dest", "cd-amount", "cd-unlock", "cd-extra", "cd-change", "cd-sources"]
 
 
 def tamper(work, wallet, mode, txset_hex, other_addr=""):
@@ -65,10 +65,10 @@ def desc_summary(d):
             "extra": x.get("extra", "")}
 
 
-def policy(desc, to, escrow_unlocked):
+def policy(desc, to, escrow_unlocked, keys=None):
     a = types.SimpleNamespace(expect_to=to, max_fee=10 ** 10, min_amount=1)
     try:
-        rt.check_policy(desc, a, escrow_unlocked, escrow_unlocked)
+        rt.check_policy(desc, a, escrow_unlocked, escrow_unlocked, keys)
         return "accepted"
     except SystemExit as e:
         return "refused: " + str(e)[:120]
@@ -111,7 +111,8 @@ def main():
             try:
                 d = vey.w("seller", "describe_transfer", {"multisig_txset": bad})["desc"]
                 dsum = desc_summary(d)
-                pol = policy(d, to, escrow_unlocked)
+                # 0035: the escrow's own outputs are the inputs of the untampered proposal
+                pol = policy(d, to, escrow_unlocked, {(x.get("pubkey") or "")[:64] for x in d_orig[0].get("sources", [])})
             except vey.RpcError as e:
                 d, dsum, pol = None, {"error": str(e)[:160]}, "n/a"
             try:
@@ -125,6 +126,12 @@ def main():
                 ok = s is not None and same_as_orig and d_orig == d
             elif mode.startswith("tx-"):
                 ok = (s is None) or (same_as_orig and desc_summary(d_orig) == dsum)
+            elif mode == "cd-sources":
+                # 0035 (CR F8): an input replaced in the construction data. Either the wallet refuses the set outright
+                # (describe and sign both fail: wallet2's sanity check ties sources to the tx), or the tool's policy refuses
+                # the description (inputs are not the escrow's outputs) and nothing but the untampered tx is signed.
+                # (The first live run expected only the second; the wallet does the first: kept as FAIL, -t0035)
+                ok = (d is None and s is None) or (pol.startswith("refused") and "not outputs" in pol and (s is None or same_as_orig))
             elif mode == "cd-extra":
                 # a second nonce added to the construction data: signing rebuilds extra keeping only the first nonce
                 # (set_tx_extra), so the signed tx must be the untampered one; the tool's policy must refuse the description
