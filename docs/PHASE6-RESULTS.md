@@ -60,9 +60,39 @@ Screenshots on the VEY testnet: `evidence/phase6/desktop-screens/` (welcome, mar
 - Run the desktop with the start script (`desktop/build/app/bin/haveno-desktop`), not `java -jar` on the fat jar,
   which breaks JFoenix reflection on the Funds screen.
 
-Still to do: a few hard-coded English error messages still say "Haveno"; the support text points to Haveno's own
-Matrix and Keybase channels, which the operator should replace with Cairnport's support channel; the wallet screen
-wording (balance parts, wallet versus escrow) to match the preview.
+### Review 7 and Haveno 0046: no "Haveno" on screen
+
+Review 7 (`evidence/phase6/REVIEW-7-0045.md`) rejected 0045: the display code reached every new offer (the offer's
+base currency became "VEY", so offers counted as inverted and market-price offers had no price). 0046 fixes it:
+`Res.getBaseCurrencyCode()` is the internal code (XMR) again and `getBaseCurrencyDisplayCode()` is used only for text.
+`ResBrandTest` checks the internal code. The other findings (branding skipped in sentences ending "Haveno.", brand
+applied before the currency, brand name not validated, order-dependent test) are fixed too.
+
+Dave's decision (7 Dec 2026): no "Haveno" anywhere users see it. 0046 does this when a brand is set (the default):
+
+- Every interface text names the brand. A test reads every string in the bundle and fails on any "Haveno".
+- Links to Haveno's sites become the operator's: `--brandSupportUrl` (support chat or page; was Haveno's Matrix room,
+  Keybase and GitHub issues) and `--brandWebUrl` (web page, downloads, guides). Without them the link is left out.
+- Popup texts, error messages from the core included, name the brand; data in them (addresses, ids) is not touched.
+- Support texts, the "blocked by the developers" warnings and the legal "Network roles" section have brand versions
+  (the legal text no longer says the project runs no trading network). **The legal terms need the operator's lawyer.**
+- About page: the operator's description, web and support links, and "Licence and credits".
+- Default data folder `Cairnport`; installer name, icons, copyright line and default network (VEY_TESTNET) for
+  Windows, macOS, Linux deb and AppImage (`brandAppName`, `brandMaintainer` Gradle properties). Not built here
+  (needs each platform's tools). The Flatpak manifest still uses Haveno's ids.
+
+What has to keep Haveno's name, and why: the AGPL v3 requires the copyright notices and, in an interactive program,
+"Appropriate Legal Notices" (copyright notice, no warranty, how to read the licence; section 5(d)). That is the
+About page's "Licence and credits" group and the installer's copyright line. The licence also requires offering the
+source code of the build to everyone who gets the app (section 6), so `--brandSourceUrl` must be set before the app
+is distributed. Haveno also stays in places users do not normally see: Java package and class names, file names inside
+the data folder (`haveno_XMR` wallet, `haveno.log`; renaming would break existing wallets and the recovery tools),
+log lines, and the HTTP user agent.
+
+Screens: `evidence/phase6/desktop-screens/about.png`, `support.png`. Tests: `ResBrandTest` 8/8, `CoinUtilTest` 7/7,
+`DisplayUtilsTest` 19/19.
+
+Still to do: the wallet screen wording (balance parts, wallet versus escrow) to match the preview.
 
 ## Reproduce
 

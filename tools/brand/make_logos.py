@@ -1,6 +1,6 @@
 """Draw the Cairnport desktop logos for the 'veylorah' brand theme (Veylorah wallet colours).
 Writes PNGs with the same pixel sizes as Haveno's dark-mode logos, so layouts stay as they are.
-Usage: python3 make_logos.py OUT_DIR [BRAND_WORD] [TAGLINE]"""
+Usage: python3 make_logos.py OUT_DIR [BRAND_WORD] [TAGLINE] [INSTALLER_ICON_DIR]"""
 import os
 import sys
 
@@ -80,3 +80,28 @@ def coin(path, px=512):
 
 
 coin(os.path.join(OUT, "xmr_logo.png"))
+
+
+def app_icon(px):
+    """Application icon: navy rounded square with the teal cairn."""
+    im = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([0, 0, px - 1, px - 1], radius=px * 0.22, fill=(7, 19, 33, 255))
+    h = px * 0.62
+    cairn(d, (px - h * 1.05) / 2, px * 0.81, h)
+    return im
+
+
+# window and task bar icons inside the app (same names as Haveno's, under images/brand/<theme>/)
+for name, px in [("window_icon.png", 16), ("window_icon@2x.png", 32), ("task_bar_icon_linux.png", 70), ("task_bar_icon_windows.png", 128)]:
+    app_icon(px * 4).resize((px, px), Image.LANCZOS).save(os.path.join(OUT, name))
+
+# installer icons, when a fourth argument gives the folder: icon.png (Linux), Cairnport.ico (Windows), Cairnport.icns (macOS)
+if len(sys.argv) > 4:
+    PKG = sys.argv[4]
+    os.makedirs(PKG, exist_ok=True)
+    big = app_icon(1024)
+    big.resize((128, 128), Image.LANCZOS).save(os.path.join(PKG, "icon.png"))
+    big.save(os.path.join(PKG, WORD + ".ico"), sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    big.save(os.path.join(PKG, WORD + ".icns"))
+    print("wrote", PKG)
