@@ -1,0 +1,1648 @@
+From e0438a825815ec3e19bc8672ca09796eb48c453c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 00:29:37 +0000
+Subject: [PATCH] Cairnport phase 5: FCMP++ three-message payout (seller
+ proposes, buyer or arbitrator co-signs, seller completes; arbitrator proposes
+ dispute payouts)
+
+- PayoutPartialSignatureMessage (message 2 of 3) and its handling; buyer sends no payout with PaymentSentMessage on FCMP++
+- proposer tracks the proposal it can complete (per proposal hash, cleared on wallet open/close and before completing),
+  renews it after a restart, a used nonce or near the 720-block expiry; a held complete payout is resubmitted
+- arbitrator completion re-checks the co-signed set against the ruling like a co-signer does
+- make_multisig with the node's own info; FCMP++ (Carrot) wallet binaries pinned; monero-java 0.8.65-vey4
+- reviews: phase5 CODE-REVIEW-1, CODE-APPSEC-REVIEW-1 (fixes included)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ build.gradle                                  |  10 +-
+ .../network/CoreNetworkProtoResolver.java     |   3 +
+ .../core/support/dispute/DisputeManager.java  |   3 +-
+ .../arbitration/ArbitrationManager.java       |  26 +
+ .../main/java/haveno/core/trade/Trade.java    | 522 ++++++++++++++++--
+ .../java/haveno/core/trade/TradeManager.java  |   3 +-
+ .../core/trade/cairnport/CairnportFcmp.java   |  89 +++
+ .../trade/cairnport/CairnportTradeSafety.java |  25 +-
+ .../PayoutPartialSignatureMessage.java        |  80 +++
+ .../trade/protocol/ArbitratorProtocol.java    |  26 +
+ .../core/trade/protocol/ProcessModel.java     |  13 +
+ .../core/trade/protocol/SellerProtocol.java   |  81 +++
+ .../core/trade/protocol/TradeProtocol.java    |  68 +++
+ .../tasks/BuyerPreparePaymentSentMessage.java |   4 +-
+ .../tasks/ProcessInitMultisigRequest.java     |   3 +-
+ .../tasks/ProcessPaymentReceivedMessage.java  |  17 +-
+ .../SellerPreparePaymentReceivedMessage.java  |  16 +-
+ .../SellerSendPaymentReceivedMessage.java     |   2 +
+ .../trade/cairnport/CairnportFcmpTest.java    |  58 ++
+ gradle/libs.versions.toml                     |   2 +-
+ gradle/verification-metadata.xml              |   6 +-
+ proto/src/main/proto/pb.proto                 |  14 +
+ 22 files changed, 1010 insertions(+), 61 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+ create mode 100644 core/src/main/java/haveno/core/trade/messages/PayoutPartialSignatureMessage.java
+ create mode 100644 core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+
+diff --git a/build.gradle b/build.gradle
+index a38b71f..8a8a6ae 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -633,12 +633,12 @@ configure(project(':core')) {
+ 
+     task havenoDeps {
+         doLast {
+-            // Cairnport Exchange: Haveno runs Veylorah (VEY) wallet binaries, not Monero's. The archive is
+-            // built by scripts/build-wallet-bins.sh in the Cairnport repository from the Veylorah core at
+-            // 732625caf955a0d833de0c3273f1e5477e254baf plus haveno-dex/monero release20 patches fb75bdf and
+-            // 6d241ad and Cairnport 0003 (wallet-rpc non-dumpable), and holds veylorahd and veylorah-wallet-rpc renamed to monerod and monero-wallet-rpc.
++            // Cairnport Exchange: Haveno runs Veylorah (VEY) wallet binaries, not Monero's. Phase 5 (FCMP++, isolated
++            // testnet only): the archive holds veylorahd and veylorah-wallet-rpc renamed to monerod and monero-wallet-rpc,
++            // built from Veylorahlab/veylorah 806e8a8 (FCMP++) plus the ported haveno-dex/monero patches fb75bdf and
++            // 6d241ad and Cairnport 0003 (branch cairnport-haveno-fcmp 5e06f1a), with QA testnet heights 60/120/140.
+             // It is never downloaded: the build fails unless the local archive matches the pinned hash.
+-            String cairnportBinsSHA256 = 'ac1bb84b05f3884f949d870d79f7a389f8ac71383c6e52ce069e981b768569f8' // with haveno-monero 0003 (non-dumpable wallet-rpc)
++            String cairnportBinsSHA256 = '818e2e2c9aa9c4902423028e175ec9367e2a63e1fa57b9ad2fdbe30c3f67700c' // phase 5 FCMP++ (phase 4 CLSAG: ac1bb84b...569f8)
+             if (Os.isFamily(Os.FAMILY_WINDOWS) || Os.isFamily(Os.FAMILY_MAC) || System.getProperty("os.arch").toLowerCase().contains('aarch64')) {
+                 throw new GradleException('Cairnport Phase 4 builds Veylorah wallet binaries for linux-x86_64 only')
+             }
+diff --git a/core/src/main/java/haveno/core/proto/network/CoreNetworkProtoResolver.java b/core/src/main/java/haveno/core/proto/network/CoreNetworkProtoResolver.java
+index 2585a15..df4752a 100644
+--- a/core/src/main/java/haveno/core/proto/network/CoreNetworkProtoResolver.java
++++ b/core/src/main/java/haveno/core/proto/network/CoreNetworkProtoResolver.java
+@@ -49,6 +49,7 @@ import haveno.core.trade.messages.InitTradeRequest;
+ import haveno.core.trade.messages.MediatedPayoutTxPublishedMessage;
+ import haveno.core.trade.messages.MediatedPayoutTxSignatureMessage;
+ import haveno.core.trade.messages.PaymentReceivedMessage;
++import haveno.core.trade.messages.PayoutPartialSignatureMessage;
+ import haveno.core.trade.messages.PaymentSentMessage;
+ import haveno.core.trade.messages.SignContractRequest;
+ import haveno.core.trade.messages.SignContractResponse;
+@@ -147,6 +148,8 @@ public class CoreNetworkProtoResolver extends CoreProtoResolver implements Netwo
+                     return PaymentSentMessage.fromProto(proto.getPaymentSentMessage(), messageVersion);
+                 case PAYMENT_RECEIVED_MESSAGE:
+                     return PaymentReceivedMessage.fromProto(proto.getPaymentReceivedMessage(), messageVersion);
++                case PAYOUT_PARTIAL_SIGNATURE_MESSAGE:
++                    return PayoutPartialSignatureMessage.fromProto(proto.getPayoutPartialSignatureMessage(), messageVersion);
+ 
+                 case MEDIATED_PAYOUT_TX_SIGNATURE_MESSAGE:
+                     return MediatedPayoutTxSignatureMessage.fromProto(proto.getMediatedPayoutTxSignatureMessage(), messageVersion);
+diff --git a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+index ac0a60d..bcb618d 100644
+--- a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+@@ -67,6 +67,7 @@ import haveno.core.trade.Contract;
+ import haveno.core.trade.HavenoUtils;
+ import haveno.core.trade.SellerTrade;
+ import haveno.core.trade.Trade;
++import haveno.core.trade.cairnport.CairnportFcmp;
+ import haveno.core.trade.Trade.DisputeState;
+ import haveno.core.trade.TradeManager;
+ import haveno.core.trade.protocol.ArbitratorProtocol;
+@@ -1050,7 +1051,7 @@ public abstract class DisputeManager<T extends DisputeList<Dispute>> extends Sup
+             // tx; send the tx validated or created here, since a concurrent close for another ruling can replace the stored one
+             TradePeer receiver = trade.getTradePeer(dispute.getTraderPubKeyRing());
+             String unsignedPayoutTxHex = receiver.getUnsignedPayoutTxHex();
+-            if (!trade.isPayoutPublished() && receiver.getUpdatedMultisigHex() != null && (unsignedPayoutTxHex == null || !trade.isDisputePayoutTxFor(unsignedPayoutTxHex, disputeResult))) {
++            if (!trade.isPayoutPublished() && receiver.getUpdatedMultisigHex() != null && (unsignedPayoutTxHex == null || !trade.isDisputePayoutTxFor(unsignedPayoutTxHex, disputeResult) || (CairnportFcmp.isFcmpSet(unsignedPayoutTxHex) && !trade.isFcmpProposalLive()))) { // cairnport phase 5: an FCMP++ proposal whose nonce this process does not hold is renewed
+                 unsignedPayoutTxHex = trade.createDisputePayoutTx(dispute.getContract(), disputeResult, true).getTxSet().getMultisigTxHex();
+             }
+ 
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+index ceb1061..5aa03cb 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+@@ -656,6 +656,32 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+         }, trade.getId());
+     }
+ 
++    /**
++     * Cairnport phase 5: the arbitrator's FCMP++ dispute payout proposal can no longer be completed (its nonce was lost
++     * on a restart or wallet reopen): make a new proposal for the current ruling and resend it to the traders. Called on
++     * the trade thread with the trade lock held. Bounded per trade.
++     */
++    public void reproposeFcmpDisputePayout(Trade trade, String why) {
++        if (!trade.isArbitrator() || trade.isPayoutPublished()) return;
++        int count = fcmpDisputeReproposals.merge(trade.getId(), 1, Integer::sum);
++        if (count > TradeProtocol.MAX_ATTEMPTS) {
++            log.warn("Cairnport: not renewing the FCMP++ dispute payout proposal for trade {} again after {} renewals ({})", trade.getId(), count - 1, why);
++            return;
++        }
++        trade.getBuyer().setUnsignedPayoutTxHex(null);
++        trade.getSeller().setUnsignedPayoutTxHex(null);
++        requestPersistence(trade);
++        for (Dispute dispute : trade.getDisputes()) {
++            DisputeResult disputeResult = dispute.getDisputeResultProperty().get();
++            if (!dispute.isClosed() || disputeResult == null || disputeResult.getChatMessage() == null) continue;
++            log.info("Cairnport: renewing the FCMP++ dispute payout proposal for trade {} ({})", trade.getId(), why);
++            closeDisputeTicket(disputeResult, dispute, disputeResult.getChatMessage().getMessage(), () -> {},
++                    (errMessage, err) -> log.warn("Failed to resend DisputeClosedMessage with a renewed FCMP++ proposal for trade {}: {}", trade.getId(), errMessage));
++        }
++    }
++
++    private final Map<String, Integer> fcmpDisputeReproposals = new java.util.concurrent.ConcurrentHashMap<>();
++
+     public void maybeReprocessDisputeClosedMessage(Trade trade, boolean reprocessOnError) {
+         if (trade.isShutDownStarted()) return;
+         ThreadUtils.execute(() -> {
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 7bc5f82..adf8625 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -69,6 +69,9 @@ import haveno.core.trade.protocol.ProcessModelServiceProvider;
+ import haveno.core.trade.protocol.SellerProtocol;
+ import haveno.core.trade.protocol.TradeListener;
+ import haveno.core.trade.protocol.TradePeer;
++import haveno.core.trade.messages.PayoutPartialSignatureMessage;
++import haveno.network.p2p.SendMailboxMessageListener;
++import java.util.UUID;
+ import haveno.core.trade.protocol.TradeProtocol;
+ import haveno.core.util.PriceUtil;
+ import haveno.core.util.VolumeUtil;
+@@ -99,6 +102,7 @@ import javafx.collections.ObservableList;
+ import lombok.Getter;
+ import lombok.Setter;
+ import lombok.extern.slf4j.Slf4j;
++import haveno.core.trade.cairnport.CairnportFcmp;
+ import haveno.core.trade.cairnport.CairnportTradeSafety;
+ import monero.common.MoneroError;
+ import monero.common.MoneroRpcConnection;
+@@ -1025,7 +1029,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             wallet = xmrWalletService.openWallet(getWalletName(), isProxyApplied(), TRUST_DAEMON);
+ 
+             // cairnport: every open may be a restored backup, so fresh nonces are needed before the next payout signature
+-            getCairnportSafety().onWalletOpened();
++            getCairnportSafety().onWalletOpened(); clearFcmpProposal(); // cairnport phase 5: an open wipes the wallet's FCMP++ nonces
+ 
+             // backup wallet on successful open
+             maybeBackupWallet();
+@@ -1045,7 +1049,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     private void maybeBackupWallet() {
+         if (isArbitrator()) return; // arbitrator does not create backup of trade wallets
+         synchronized (walletLock) {
+-            if (Utilities.isWindows() && isWalletOpen()) {
++            if (Utilities.isWindows() && isWalletOpen() && !(isFcmpProposalLive() && !isPayoutPublished())) { // cairnport phase 5: no close while a proposal is live
+                 boolean logInfoLevel = logWalletFunctionsAtInfoLevel();
+                 if (logInfoLevel) log.info("Closing wallet for {} {} to create a backup on Windows", getClass().getSimpleName(), getShortId());
+                 closeWallet();
+@@ -1053,7 +1057,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 if (isShutDownStarted) throw new IllegalStateException("Cannot reopen wallet for " + getClass().getSimpleName() + " " + getId() + " after backup because shut down is started");
+                 if (logInfoLevel) log.info("Reopening wallet for {} {} after backup on Windows", getClass().getSimpleName(), getShortId());
+                 wallet = xmrWalletService.openWallet(getWalletName(), isProxyApplied(), TRUST_DAEMON);
+-                getCairnportSafety().onWalletOpened();
++                getCairnportSafety().onWalletOpened(); clearFcmpProposal(); // cairnport phase 5: an open wipes the wallet's FCMP++ nonces
+             } else {
+                 doBackupWallet();
+             }
+@@ -1097,6 +1101,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+     public boolean isIdling() {
+         if (pollNormalStartTimeMs != null) return false;
++        if (isFcmpProposalLive() && !isPayoutPublished()) return false; // cairnport phase 5: closing the wallet wipes the proposal's nonce
+         if (!walletExistsNoSync()) return false;
+         if (isPayoutUnlocked()) return true;
+         if (isPayoutPublished()) return false;
+@@ -1201,6 +1206,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             if (logInfoLevel) log.info(closeLogMsg);
+             else log.debug(closeLogMsg);
+             MoneroWallet walletRef = wallet;
++            clearFcmpProposal(); // cairnport phase 5: closing the wallet process wipes its FCMP++ nonces
+             wallet = null; // nullify wallet before closing so state is updated for error handling
+             xmrWalletService.closeWallet(walletRef, true);
+         }
+@@ -1564,6 +1570,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+                 // update trade state
+                 if (updateState) {
++                    if (CairnportFcmp.isFcmpSet(payoutTx.getTxSet().getMultisigTxHex())) markFcmpProposalMade(payoutTx.getTxSet().getMultisigTxHex()); // phase 5: the arbitrator proposes and completes dispute payouts
+                     getProcessModel().setUnsignedPayoutTx(payoutTx);
+                     setPayoutTx(payoutTx);
+                     if (getBuyer().getUpdatedMultisigHex() != null) getBuyer().setUnsignedPayoutTxHex(payoutTx.getTxSet().getMultisigTxHex());
+@@ -1654,29 +1661,17 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         BigInteger buyerDepositAmount = hasBuyerAsTakerWithoutDeposit() ? BigInteger.ZERO : getBuyer().getDepositTx().getIncomingAmount();
+         BigInteger tradeAmount = getAmount();
+ 
+-        // describe payout tx
+-        MoneroTxSet describedTxSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(payoutTxHex));
+-        if (describedTxSet.getTxs() == null || describedTxSet.getTxs().size() != 1) throw new IllegalArgumentException("Bad payout tx"); // TODO (woodser): test nack
+-        MoneroTxWallet payoutTx = describedTxSet.getTxs().get(0);
+-        if (payoutTxId == null) setPayoutTx(payoutTx); // update payout tx if id currently unknown
+-
+-        // verify payout tx has exactly 2 destinations
+-        if (payoutTx.getOutgoingTransfer() == null || payoutTx.getOutgoingTransfer().getDestinations() == null || payoutTx.getOutgoingTransfer().getDestinations().size() != 2) throw new IllegalArgumentException("Payout tx does not have exactly two destinations");
+-
+-        // get buyer and seller destinations (order not preserved)
+-        boolean buyerFirst = payoutTx.getOutgoingTransfer().getDestinations().get(0).getAddress().equals(contract.getBuyerPayoutAddressString());
+-        MoneroDestination buyerPayoutDestination = payoutTx.getOutgoingTransfer().getDestinations().get(buyerFirst ? 0 : 1);
+-        MoneroDestination sellerPayoutDestination = payoutTx.getOutgoingTransfer().getDestinations().get(buyerFirst ? 1 : 0);
+-
+-        // verify payout addresses
+-        if (!buyerPayoutDestination.getAddress().equals(contract.getBuyerPayoutAddressString())) throw new IllegalArgumentException("Buyer payout address does not match contract");
+-        if (!sellerPayoutDestination.getAddress().equals(contract.getSellerPayoutAddressString())) throw new IllegalArgumentException("Seller payout address does not match contract");
++        // describe and verify payout tx
++        MoneroTxWallet payoutTx = describeAndVerifyNormalPayout(payoutTxHex);
++        boolean fcmp = CairnportFcmp.isFcmpSet(payoutTxHex);
+ 
+-        // each trader receives their deposit amount +/- trade amount, less half the tx fee
+-        BigInteger txFeeSplit = payoutTx.getFee().divide(BigInteger.valueOf(2));
+-        BigInteger expectedBuyerPayout = buyerDepositAmount.add(tradeAmount).subtract(txFeeSplit);
+-        BigInteger expectedSellerPayout = sellerDepositAmount.subtract(tradeAmount).subtract(txFeeSplit);
+-        verifyPayoutTx(payoutTx, buyerPayoutDestination.getAmount(), sellerPayoutDestination.getAmount(), expectedBuyerPayout, expectedSellerPayout);
++        // cairnport phase 5: an FCMP++ proposal this node already co-signed is answered with the kept co-signature
++        if (fcmp && sign && getPayoutTxHex() == null && CairnportFcmp.proposalHash(payoutTxHex).equals(processModel.getFcmpPartialProposalHash()) && processModel.getFcmpPartialPayoutTxHex() != null) {
++            if (isArbitrator() && getDisputeState().isDisputed()) throw new IllegalStateException("Arbitrator does not resend a normal FCMP++ co-signature while a dispute is open for " + getClass().getSimpleName() + " " + getId());
++            getCairnportSafety().requireNotStoppedNow("resend an FCMP++ co-signature"); // review L1: same stops as signing
++            log.info("Cairnport: already co-signed this FCMP++ payout proposal for {} {}; the kept co-signature is resent", getClass().getSimpleName(), getShortId());
++            return;
++        }
+ 
+         // update payout tx
+         setPayoutTx(payoutTx);
+@@ -1690,25 +1685,41 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         String allocation = CairnportTradeSafety.allocation(contract.getBuyerPayoutAddressString(), buyerDepositAmount.add(tradeAmount), contract.getSellerPayoutAddressString(), sellerDepositAmount.subtract(tradeAmount));
+         if (doSign) {
+ 
+-            // cairnport: fee cap, one allocation per escrow, fresh nonces
++            // cairnport: fee cap, one allocation per escrow, fresh nonces (CLSAG only; FCMP++ nonces are the wallet's)
+             CairnportTradeSafety.checkPayoutFee(payoutTx.getFee());
+-            checkCairnportCanSign(allocation, CairnportTradeSafety.PayoutKind.NORMAL, null);
++            if (fcmp && isArbitrator() && getDisputeState().isDisputed()) throw new IllegalStateException("Arbitrator does not co-sign a normal FCMP++ payout while a dispute is open for " + getClass().getSimpleName() + " " + getId());
++            if (fcmp) {
++                // phase 5: a proposal must not already be complete (describe_transfer does not verify complete sets),
++                // and its fee is checked before signing, without building an estimate payout (it changes trade state)
++                if (payoutTx.getHash() != null) throw new IllegalArgumentException("FCMP++ payout proposal is already complete; refusing to co-sign it");
++                verifyFcmpPayoutFee(payoutTx);
++            }
++            checkCairnportCanSign(allocation, CairnportTradeSafety.PayoutKind.NORMAL, null, fcmp);
+ 
+             // sign tx
+             String signedPayoutTxHex;
++            boolean fcmpPartial;
+             try {
+                 MoneroMultisigSignResult result = signMultisigWithGuard(payoutTxHex);
+                 if (result.getSignedMultisigTxHex() == null) throw new IllegalArgumentException("Error signing payout tx, signed multisig hex is null");
+                 signedPayoutTxHex = result.getSignedMultisigTxHex();
++                fcmpPartial = fcmp && (result.getTxHashes() == null || result.getTxHashes().isEmpty());
+             } catch (Exception e) {
+                 throw new IllegalStateException(e);
+             }
+ 
+             // cairnport: record the signature before anything else can use the wallet's nonces (e.g. the fee estimate tx)
+-            getCairnportSafety().recordPayout(allocation, CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, null, getEscrowKeyImagesFromWallet());
++            getCairnportSafety().recordPayout(allocation, CairnportTradeSafety.PayoutKind.NORMAL, fcmpPartial ? CairnportTradeSafety.PayoutRole.COSIGNED : CairnportTradeSafety.PayoutRole.SIGNED, null, null, getEscrowKeyImagesFromWallet());
+ 
+-            // verify miner fee is within tolerance unless outdated offer version
+-            if (getOffer().getOfferPayload().getProtocolVersion() >= 2) {
++            // cairnport phase 5: an FCMP++ co-signature is message 2 of 3; keep it before anything else so it can be resent
++            if (fcmpPartial) {
++                processModel.setFcmpPartialPayoutTxHex(signedPayoutTxHex);
++                processModel.setFcmpPartialProposalHash(CairnportFcmp.proposalHash(payoutTxHex));
++                requestPersistence();
++            }
++
++            // verify miner fee is within tolerance unless outdated offer version (FCMP++: checked above, before signing)
++            if (!fcmp && getOffer().getOfferPayload().getProtocolVersion() >= 2) {
+ 
+                 // verify fee is within tolerance of estimate from tx weight, else recreate payout tx to estimate fee
+                 if (payoutTx.getWeight() != null) {
+@@ -1722,17 +1733,25 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 log.info("Payout tx fee is within tolerance for {} {}", getClass().getSimpleName(), getShortId());
+             }
+ 
++            // cairnport phase 5: only the proposer can complete an FCMP++ payout; the caller sends the co-signature to it
++            if (fcmpPartial) {
++                log.info("Cairnport: co-signed FCMP++ payout proposal for {} {}; the proposer completes and publishes it", getClass().getSimpleName(), getShortId());
++                saveWallet();
++                requestPersistence();
++                return;
++            }
++
+             // set signed payout tx hex
+             setPayoutTxHex(signedPayoutTxHex);
+ 
+             // describe result
+-            describedTxSet = wallet.describeMultisigTxSet(getPayoutTxHex());
++            MoneroTxSet describedTxSet = wallet.describeMultisigTxSet(getPayoutTxHex());
+             payoutTx = describedTxSet.getTxs().get(0);
+             setPayoutTx(payoutTx);
+         } else if (!sign) {
++            if (fcmp && !isFcmpComplete(payoutTxHex)) throw new IllegalArgumentException("FCMP++ payout set is not complete; it cannot be published");
+             setPayoutTxHex(payoutTxHex); // record verified signed payout tx hex before publishing
+         }
+-
+         // save trade state
+         saveWallet();
+         requestPersistence();
+@@ -1761,6 +1780,365 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         }
+     }
+ 
++    /**
++     * Describe a normal (non-dispute) payout set with the trade wallet and verify it pays the contract: exactly two
++     * destinations, the contract's addresses, and each trader's deposit +/- the trade amount less half the fee.
++     */
++    private MoneroTxWallet describeAndVerifyNormalPayout(String payoutTxHex) {
++        Contract contract = getContract();
++        BigInteger sellerDepositAmount = getSeller().getDepositTx().getIncomingAmount();
++        BigInteger buyerDepositAmount = hasBuyerAsTakerWithoutDeposit() ? BigInteger.ZERO : getBuyer().getDepositTx().getIncomingAmount();
++        BigInteger tradeAmount = getAmount();
++
++        // describe payout tx (for an FCMP++ set the wallet also checks inputs, key images, outputs rebuilt with its own
++        // view key, the balance and the signable hash, and refuses a set that does not match)
++        MoneroTxSet describedTxSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(payoutTxHex));
++        if (describedTxSet.getTxs() == null || describedTxSet.getTxs().size() != 1) throw new IllegalArgumentException("Bad payout tx"); // TODO (woodser): test nack
++        MoneroTxWallet payoutTx = describedTxSet.getTxs().get(0);
++
++        // verify payout tx has exactly 2 destinations
++        if (payoutTx.getOutgoingTransfer() == null || payoutTx.getOutgoingTransfer().getDestinations() == null || payoutTx.getOutgoingTransfer().getDestinations().size() != 2) throw new IllegalArgumentException("Payout tx does not have exactly two destinations");
++
++        // get buyer and seller destinations (order not preserved)
++        boolean buyerFirst = payoutTx.getOutgoingTransfer().getDestinations().get(0).getAddress().equals(contract.getBuyerPayoutAddressString());
++        MoneroDestination buyerPayoutDestination = payoutTx.getOutgoingTransfer().getDestinations().get(buyerFirst ? 0 : 1);
++        MoneroDestination sellerPayoutDestination = payoutTx.getOutgoingTransfer().getDestinations().get(buyerFirst ? 1 : 0);
++
++        // verify payout addresses
++        if (!buyerPayoutDestination.getAddress().equals(contract.getBuyerPayoutAddressString())) throw new IllegalArgumentException("Buyer payout address does not match contract");
++        if (!sellerPayoutDestination.getAddress().equals(contract.getSellerPayoutAddressString())) throw new IllegalArgumentException("Seller payout address does not match contract");
++
++        // each trader receives their deposit amount +/- trade amount, less half the tx fee
++        BigInteger txFeeSplit = payoutTx.getFee().divide(BigInteger.valueOf(2));
++        BigInteger expectedBuyerPayout = buyerDepositAmount.add(tradeAmount).subtract(txFeeSplit);
++        BigInteger expectedSellerPayout = sellerDepositAmount.subtract(tradeAmount).subtract(txFeeSplit);
++        verifyPayoutTx(payoutTx, buyerPayoutDestination.getAmount(), sellerPayoutDestination.getAmount(), expectedBuyerPayout, expectedSellerPayout);
++        return payoutTx;
++    }
++
++    /**
++     * Cairnport phase 5: an FCMP++ proposal's fee must be at least the daemon's current estimate for a one-input,
++     * three-output FCMP++ transaction's weight bound, and at most the payout fee cap (checked by the caller).
++     * Incomplete sets report no weight, so the fee cannot be compared with an exact estimate.
++     */
++    private void verifyFcmpPayoutFee(MoneroTxWallet proposal) {
++        if (proposal.getFee() == null || proposal.getFee().signum() <= 0) throw new IllegalArgumentException("FCMP++ payout proposal has no fee");
++        BigInteger lowerBound = xmrWalletService.getFeeEstimate(FCMP_PAYOUT_MIN_WEIGHT);
++        if (proposal.getFee().compareTo(lowerBound.divide(BigInteger.TWO)) < 0) {
++            throw new IllegalArgumentException("FCMP++ payout proposal fee " + proposal.getFee() + " is below half the estimate " + lowerBound + " for weight " + FCMP_PAYOUT_MIN_WEIGHT);
++        }
++    }
++
++    /** Weight of the smallest FCMP++ payout (1 input, 2 destinations + 1 dummy output), observed on the testnet. */
++    private static final long FCMP_PAYOUT_MIN_WEIGHT = 3000;
++
++    /** True if an FCMP++ set is complete (the wallet reports its transaction hash). */
++    private boolean isFcmpComplete(String multisigTxHex) {
++        MoneroTxSet txSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(multisigTxHex));
++        return txSet.getTxs() != null && txSet.getTxs().size() == 1 && txSet.getTxs().get(0).getHash() != null;
++    }
++
++    /**
++     * Cairnport phase 5: complete an FCMP++ normal payout this seller proposed, with a co-signer's partial signature
++     * (message 2 of 3), then publish it. Only the seller's own wallet process holds the nonce for its proposal.
++     *
++     * @throws CairnportFcmp proposer-nonce errors (see {@link CairnportFcmp#isProposerNonceLost}) when the proposal must be renewed
++     */
++    public void completeFcmpPayout(String partialPayoutTxHex, String proposalHash) {
++        synchronized (walletLock) {
++            synchronized (HavenoUtils.getWalletFunctionLock()) {
++                try {
++                    if (isPayoutPublished()) {
++                        log.info("Cairnport: payout already published for {} {}; ignoring co-signature", getClass().getSimpleName(), getShortId());
++                        return;
++                    }
++                    if (!isSeller()) throw new IllegalArgumentException("Only the seller completes a normal FCMP++ payout");
++
++                    // a complete payout already held (its submit failed earlier) is resubmitted, never signed again
++                    if (hasUnpublishedCompleteFcmpPayout()) {
++                        log.warn("Cairnport: resubmitting the held complete FCMP++ payout for {} {}", getClass().getSimpleName(), getShortId());
++                        processPayoutTx(getPayoutTxHex(), false, true);
++                        return;
++                    }
++                    String proposal = getSelf().getUnsignedPayoutTxHex();
++                    if (proposal == null || !CairnportFcmp.isFcmpSet(proposal)) throw new IllegalStateException("No FCMP++ payout proposal is outstanding for " + getClass().getSimpleName() + " " + getId());
++                    if (!CairnportFcmp.proposalHash(proposal).equals(proposalHash)) throw new IllegalArgumentException("Co-signature is for a different payout proposal than the outstanding one for " + getClass().getSimpleName() + " " + getId());
++                    if (!CairnportFcmp.isFcmpSet(partialPayoutTxHex)) throw new IllegalArgumentException("Co-signature is not an FCMP++ multisig set");
++                    recoverIfMissingWalletData();
++                    getWallet();
++                    verifyDaemonConnection();
++
++                    // re-verify the co-signed set against the contract with this wallet; it must not already be complete
++                    MoneroTxWallet payoutTx = describeAndVerifyNormalPayout(partialPayoutTxHex);
++                    if (payoutTx.getHash() != null) throw new IllegalArgumentException("Co-signature is already a complete transaction; refusing it");
++                    CairnportTradeSafety.checkPayoutFee(payoutTx.getFee());
++                    if (!isFcmpProposalLive(proposal)) throw new IllegalStateException("FCMP++ proposal nonce is not available: the proposal was not made by this wallet session, was already used or is near expiry");
++                    Contract contract = getContract();
++                    BigInteger sellerDepositAmount = getSeller().getDepositTx().getIncomingAmount();
++                    BigInteger buyerDepositAmount = hasBuyerAsTakerWithoutDeposit() ? BigInteger.ZERO : getBuyer().getDepositTx().getIncomingAmount();
++                    String allocation = CairnportTradeSafety.allocation(contract.getBuyerPayoutAddressString(), buyerDepositAmount.add(getAmount()), contract.getSellerPayoutAddressString(), sellerDepositAmount.subtract(getAmount()));
++                    checkCairnportCanSign(allocation, CairnportTradeSafety.PayoutKind.NORMAL, null, true);
++
++                    // message 3: complete. The nonce counts as used from here, whatever the outcome (spec: any retry
++                    // needs a new proposal), so a failure below leads to a renewal instead of a stuck proposal
++                    MoneroMultisigSignResult result = completeFcmpSignature(partialPayoutTxHex);
++                    if (result.getSignedMultisigTxHex() == null || result.getTxHashes() == null || result.getTxHashes().isEmpty()) {
++                        throw new IllegalStateException("Completing the FCMP++ payout did not produce a complete transaction for " + getClass().getSimpleName() + " " + getId());
++                    }
++                    getCairnportSafety().recordPayout(allocation, CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.SIGNED, null, result.getTxHashes().get(0), getEscrowKeyImagesFromWallet());
++                    log.info("Cairnport: completed FCMP++ payout {} for {} {}", result.getTxHashes().get(0), getClass().getSimpleName(), getShortId());
++
++                    // keep the complete set first (so a failed submit is retried, not re-signed), then verify and publish it
++                    setPayoutTxHex(result.getSignedMultisigTxHex());
++                    persistNow(null);
++                    processPayoutTx(result.getSignedMultisigTxHex(), false, true);
++                } finally {
++                    saveWallet();
++                    persistNow(null);
++                }
++            }
++        }
++    }
++
++    /**
++     * Cairnport phase 5: complete an FCMP++ dispute payout this arbitrator proposed, with a trader's co-signature
++     * (message 2 of 3), then publish it. The co-signed set is re-verified against the ruling it pays.
++     */
++    public void completeFcmpDisputePayout(String partialPayoutTxHex, String proposalHash) {
++        synchronized (walletLock) {
++            synchronized (HavenoUtils.getWalletFunctionLock()) {
++                try {
++                    if (isPayoutPublished()) {
++                        log.info("Cairnport: payout already published for {} {}; ignoring dispute co-signature", getClass().getSimpleName(), getShortId());
++                        return;
++                    }
++                    if (!isArbitrator()) throw new IllegalArgumentException("Only the arbitrator completes an FCMP++ dispute payout");
++                    recoverIfMissingWalletData();
++                    getWallet();
++                    verifyDaemonConnection();
++
++                    // a complete payout already held (its submit failed earlier) is resubmitted, never signed again
++                    if (hasUnpublishedCompleteFcmpPayout()) {
++                        log.warn("Cairnport: resubmitting the held complete FCMP++ dispute payout for {} {}", getClass().getSimpleName(), getShortId());
++                        submitFcmpDisputePayout(getPayoutTxHex());
++                        return;
++                    }
++                    if (!CairnportFcmp.isFcmpSet(partialPayoutTxHex)) throw new IllegalArgumentException("Co-signature is not an FCMP++ multisig set");
++
++                    // the co-signature must answer the arbitrator's outstanding proposal
++                    String proposal = null;
++                    for (TradePeer peer : new TradePeer[] { getBuyer(), getSeller() }) {
++                        String candidate = peer.getUnsignedPayoutTxHex();
++                        if (candidate != null && CairnportFcmp.isFcmpSet(candidate) && CairnportFcmp.proposalHash(candidate).equals(proposalHash)) proposal = candidate;
++                    }
++                    if (proposal == null) throw new IllegalArgumentException("Co-signature is for a different dispute payout proposal than the outstanding one for " + getClass().getSimpleName() + " " + getId());
++
++                    // find the ruling the proposal pays (latest wins)
++                    Contract contract = getContract();
++                    DisputeResult ruling = null;
++                    for (Dispute dispute : getDisputes()) {
++                        DisputeResult result = dispute.getDisputeResultProperty().get();
++                        if (result != null && contract.equals(dispute.getContract()) && isDisputePayoutTxFor(proposal, result)) {
++                            if (ruling == null || (result.getCloseDate() != null && ruling.getCloseDate() != null && result.getCloseDate().after(ruling.getCloseDate()))) ruling = result;
++                        }
++                    }
++                    if (ruling == null) throw new IllegalArgumentException("FCMP++ dispute proposal does not pay a ruling of this trade for " + getClass().getSimpleName() + " " + getId());
++
++                    // full check of the co-signed set against the ruling, as a co-signer does (review M1): one or two
++                    // destinations at the contract addresses, ruling amounts less fee shares, no time lock, change to escrow
++                    MoneroTxSet partialSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(partialPayoutTxHex));
++                    if (partialSet.getTxs() == null || partialSet.getTxs().size() != 1) throw new IllegalArgumentException("Bad FCMP++ dispute co-signature");
++                    MoneroTxWallet partialTx = partialSet.getTxs().get(0);
++                    if (partialTx.getHash() != null) throw new IllegalArgumentException("Dispute co-signature is already a complete transaction; refusing it");
++                    verifyDisputePayoutTx(partialTx, contract, ruling);
++                    CairnportTradeSafety.checkPayoutFee(partialTx.getFee());
++                    if (!isFcmpProposalLive(proposal)) throw new IllegalStateException("FCMP++ proposal nonce is not available: the proposal was not made by this wallet session, was already used or is near expiry");
++                    String allocation = CairnportTradeSafety.allocation(contract.getBuyerPayoutAddressString(), ruling.getBuyerPayoutAmountBeforeCost(), contract.getSellerPayoutAddressString(), ruling.getSellerPayoutAmountBeforeCost());
++                    Long rulingCloseDate = ruling.getCloseDate() == null ? null : ruling.getCloseDate().getTime();
++                    checkCairnportCanSign(allocation, CairnportTradeSafety.PayoutKind.DISPUTE, rulingCloseDate, true);
++
++                    // message 3: complete. The nonce counts as used from here, whatever the outcome.
++                    MoneroMultisigSignResult result = completeFcmpSignature(partialPayoutTxHex);
++                    if (result.getSignedMultisigTxHex() == null || result.getTxHashes() == null || result.getTxHashes().isEmpty()) {
++                        throw new IllegalStateException("Completing the FCMP++ dispute payout did not produce a complete transaction for " + getClass().getSimpleName() + " " + getId());
++                    }
++                    String txHash = result.getTxHashes().get(0);
++                    getCairnportSafety().recordPayout(allocation, CairnportTradeSafety.PayoutKind.DISPUTE, CairnportTradeSafety.PayoutRole.SIGNED, rulingCloseDate, txHash, getEscrowKeyImagesFromWallet());
++                    setPayoutTxHex(result.getSignedMultisigTxHex());
++                    persistNow(null);
++                    log.info("Cairnport: completed FCMP++ dispute payout {} for {} {}", txHash, getClass().getSimpleName(), getShortId());
++                    submitFcmpDisputePayout(result.getSignedMultisigTxHex());
++                } finally {
++                    saveWallet();
++                    persistNow(null);
++                }
++            }
++        }
++    }
++
++    /** Verify a dispute payout tx against a ruling (shared by the trader's co-sign and the arbitrator's completion). */
++    private void verifyDisputePayoutTx(MoneroTxWallet payoutTx, Contract contract, DisputeResult ruling) {
++        int numDestinations = payoutTx.getOutgoingTransfer() == null || payoutTx.getOutgoingTransfer().getDestinations() == null ? 0 : payoutTx.getOutgoingTransfer().getDestinations().size();
++        if (numDestinations != 1 && numDestinations != 2) throw new IllegalArgumentException("Dispute payout tx does not have 1 or 2 destinations");
++        List<MoneroDestination> destinations = payoutTx.getOutgoingTransfer().getDestinations();
++        boolean buyerFirst = destinations.get(0).getAddress().equals(contract.getBuyerPayoutAddressString());
++        MoneroDestination buyerDestination = buyerFirst ? destinations.get(0) : numDestinations == 2 ? destinations.get(1) : null;
++        MoneroDestination sellerDestination = buyerFirst ? (numDestinations == 2 ? destinations.get(1) : null) : destinations.get(0);
++        if (buyerDestination != null && !buyerDestination.getAddress().equals(contract.getBuyerPayoutAddressString())) throw new IllegalArgumentException("Buyer payout address does not match contract");
++        if (sellerDestination != null && !sellerDestination.getAddress().equals(contract.getSellerPayoutAddressString())) throw new IllegalArgumentException("Seller payout address does not match contract");
++        BigInteger actualBuyerAmount = buyerDestination == null ? BigInteger.ZERO : buyerDestination.getAmount();
++        BigInteger actualSellerAmount = sellerDestination == null ? BigInteger.ZERO : sellerDestination.getAmount();
++        BigInteger[] fees = getBuyerSellerPayoutTxFee(ruling, payoutTx.getFee());
++        verifyPayoutTx(payoutTx, actualBuyerAmount, actualSellerAmount, ruling.getBuyerPayoutAmountBeforeCost().subtract(fees[0]), ruling.getSellerPayoutAmountBeforeCost().subtract(fees[1]));
++    }
++
++    /** Submit a complete FCMP++ dispute payout (retrying temporary failures) and record it as published. */
++    private void submitFcmpDisputePayout(String completeHex) {
++        MoneroTxSet completeSet = wallet.describeMultisigTxSet(completeHex);
++        if (completeSet.getTxs() == null || completeSet.getTxs().size() != 1) throw new IllegalStateException("Bad complete FCMP++ dispute payout for " + getClass().getSimpleName() + " " + getId());
++        MoneroTxWallet payoutTx = completeSet.getTxs().get(0);
++        String txHash = null;
++        for (int i = 0; i < TradeProtocol.MAX_ATTEMPTS; i++) {
++            MoneroRpcConnection sourceConnection = xmrConnectionService.getConnection();
++            try {
++                CairnportTradeSafety.testSubmitFault();
++                List<String> txHashes = wallet.submitMultisigTxHex(completeHex);
++                txHash = txHashes.get(0);
++                getCairnportSafety().onSubmitAccepted(txHash);
++                break;
++            } catch (Exception e) {
++                if (isPayoutPublished()) return;
++                CairnportTradeSafety.SubmitClassification classification = getCairnportSafety().onSubmitFailure(e, getEscrowChainState(), payoutTx.getHash());
++                if (classification == CairnportTradeSafety.SubmitClassification.PERMANENTLY_REJECTED) {
++                    setPayoutTxHex(null); // review m7: a dead complete set is not kept as the payout; the arbitrator proposes again
++                    persistNow(null);
++                    throw new IllegalArgumentException(e);
++                }
++                log.warn("Failed to submit FCMP++ dispute payout tx, tradeId={}, attempt={}/{}, error={}", getShortId(), i + 1, TradeProtocol.MAX_ATTEMPTS, e.getMessage());
++                if (i == TradeProtocol.MAX_ATTEMPTS - 1) throw new RuntimeException("Failed to submit FCMP++ dispute payout (kept for resubmission): " + e.getMessage(), e);
++                if (getXmrConnectionService().isConnected()) requestConnectionSwitchSynchronous(sourceConnection);
++                HavenoUtils.waitFor(TradeProtocol.REPROCESS_DELAY_MS);
++            }
++        }
++        if (payoutTx.getHash() == null) payoutTx.setHash(txHash);
++        setPayoutTx(payoutTx);
++        setPayoutState(Trade.PayoutState.PAYOUT_PUBLISHED);
++        for (Dispute dispute : getDisputes()) dispute.setDisputePayoutTxId(payoutTx.getHash());
++        HavenoUtils.arbitrationManager.requestPersistence(this);
++    }
++
++    /** Cairnport phase 5: send this node's kept FCMP++ co-signature (message 2 of 3) to the proposer. */
++    public void sendFcmpCoSignature(TradePeer proposer, String proposalHash, boolean dispute) {
++        String partial = processModel.getFcmpPartialPayoutTxHex();
++        if (partial == null || !proposalHash.equals(processModel.getFcmpPartialProposalHash())) {
++            throw new IllegalStateException("No kept co-signature of FCMP++ proposal " + proposalHash.substring(0, 16) + " for " + getClass().getSimpleName() + " " + getId());
++        }
++        PayoutPartialSignatureMessage message = new PayoutPartialSignatureMessage(getId(), processModel.getMyNodeAddress(), UUID.randomUUID().toString(), partial, proposalHash, dispute);
++        log.info("Cairnport: sending FCMP++ co-signature of proposal {} to {} for {} {}", proposalHash.substring(0, 16), proposer == getArbitrator() ? "the arbitrator" : "the seller", getClass().getSimpleName(), getId());
++        processModel.getP2PService().getMailboxMessageService().sendEncryptedMailboxMessage(
++                proposer.getNodeAddress(),
++                proposer.getPubKeyRing(),
++                message,
++                new SendMailboxMessageListener() {
++                    @Override
++                    public void onArrived() {
++                        log.info("Cairnport: FCMP++ co-signature arrived for {} {}", getClass().getSimpleName(), getId());
++                    }
++
++                    @Override
++                    public void onStoredInMailbox() {
++                        log.info("Cairnport: FCMP++ co-signature stored in mailbox for {} {}", getClass().getSimpleName(), getId());
++                    }
++
++                    @Override
++                    public void onFault(String errorMessage) {
++                        log.warn("Cairnport: sending FCMP++ co-signature failed for {} {}: {}", getClass().getSimpleName(), getId(), errorMessage);
++                    }
++                });
++    }
++
++    /**
++     * Cairnport phase 5: the FCMP++ proposal this wallet process made and has not yet tried to complete (only then does
++     * the wallet hold its nonce), with the chain height it was made at. Cleared when the wallet is opened or closed and
++     * before the completing signature is attempted.
++     */
++    private transient volatile String fcmpLiveProposalHash;
++    private transient volatile long fcmpLiveProposalHeight;
++
++    /** The wallet drops a proposer nonce after 720 blocks; a proposal is renewed well before that. */
++    public static final long FCMP_PROPOSAL_MAX_AGE_BLOCKS = 600;
++
++    public void markFcmpProposalMade(String proposalHex) {
++        if (!CairnportFcmp.isFcmpSet(proposalHex)) {
++            clearFcmpProposal();
++            return;
++        }
++        long height = 0;
++        try {
++            Long h = xmrConnectionService.getTargetHeight();
++            height = h == null ? 0 : h;
++        } catch (Exception e) {
++            log.warn("Cairnport: could not read the chain height for the FCMP++ proposal of {} {}: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
++        }
++        fcmpLiveProposalHeight = height;
++        fcmpLiveProposalHash = CairnportFcmp.proposalHash(proposalHex);
++    }
++
++    /**
++     * Message 3 with the proposer's nonce marked used first. A co-signature the wallet cannot even parse is refused
++     * before the nonce is touched (checked on the isolated testnet, nonce-check C), so the proposal stays live then.
++     */
++    private MoneroMultisigSignResult completeFcmpSignature(String partialPayoutTxHex) {
++        String hash = fcmpLiveProposalHash;
++        long height = fcmpLiveProposalHeight;
++        clearFcmpProposal();
++        try {
++            return signMultisigWithGuard(partialPayoutTxHex);
++        } catch (RuntimeException e) {
++            if (e.getMessage() != null && e.getMessage().contains("Failed to parse multisig tx data") && hash != null) {
++                fcmpLiveProposalHash = hash;
++                fcmpLiveProposalHeight = height;
++            }
++            throw e;
++        }
++    }
++
++    public void clearFcmpProposal() {
++        fcmpLiveProposalHash = null;
++        fcmpLiveProposalHeight = 0;
++    }
++
++    /** True while this process can still complete the given proposal (made here, not yet used, not near expiry). */
++    public boolean isFcmpProposalLive(String proposalHex) {
++        String hash = fcmpLiveProposalHash;
++        if (hash == null || proposalHex == null || !CairnportFcmp.isFcmpSet(proposalHex)) return false;
++        if (!hash.equals(CairnportFcmp.proposalHash(proposalHex))) return false;
++        return !isFcmpProposalNearExpiry();
++    }
++
++    /** True while this process can still complete the outstanding proposal of its role (seller: its own; arbitrator: the dispute payout). */
++    public boolean isFcmpProposalLive() {
++        if (isArbitrator()) return isFcmpProposalLive(getBuyer().getUnsignedPayoutTxHex()) || isFcmpProposalLive(getSeller().getUnsignedPayoutTxHex());
++        return isFcmpProposalLive(getSelf().getUnsignedPayoutTxHex());
++    }
++
++    public boolean isFcmpProposalNearExpiry() {
++        if (fcmpLiveProposalHash == null || fcmpLiveProposalHeight <= 0) return false;
++        try {
++            Long h = xmrConnectionService.getTargetHeight();
++            long height = h == null ? 0 : h;
++            return height > 0 && height - fcmpLiveProposalHeight >= FCMP_PROPOSAL_MAX_AGE_BLOCKS;
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    /** True when this node holds a complete FCMP++ payout it has not seen published (it is resubmitted, never signed again). */
++    public boolean hasUnpublishedCompleteFcmpPayout() {
++        String hex = getPayoutTxHex();
++        return hex != null && CairnportFcmp.isFcmpSet(hex) && !isPayoutPublished() && isFcmpComplete(hex);
++    }
++
+     public void processDisputePayoutTx() {
+         synchronized (walletLock) {
+             synchronized (HavenoUtils.getWalletFunctionLock()) {
+@@ -1842,26 +2220,59 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         // sign arbitrator-signed payout tx
+         String disputeAllocation = CairnportTradeSafety.allocation(contract.getBuyerPayoutAddressString(), disputeResult.getBuyerPayoutAmountBeforeCost(), contract.getSellerPayoutAddressString(), disputeResult.getSellerPayoutAmountBeforeCost());
+         Long rulingCloseDate = disputeResult.getCloseDate() == null ? null : disputeResult.getCloseDate().getTime();
++        boolean fcmp = CairnportFcmp.isFcmpSet(unsignedPayoutTxHex);
++
++        // cairnport phase 5: an FCMP++ dispute proposal this node already co-signed is answered with the kept co-signature
++        if (fcmp && getPayoutTxHex() == null && CairnportFcmp.proposalHash(unsignedPayoutTxHex).equals(processModel.getFcmpPartialProposalHash()) && processModel.getFcmpPartialPayoutTxHex() != null) {
++            getCairnportSafety().requireNotStoppedNow("resend an FCMP++ co-signature"); // review L1: same stops as signing
++            log.info("Cairnport: already co-signed this FCMP++ dispute payout proposal for {} {}; resending the kept co-signature", getClass().getSimpleName(), getShortId());
++            sendFcmpCoSignature(getArbitrator(), CairnportFcmp.proposalHash(unsignedPayoutTxHex), true);
++            return null;
++        }
++
+         if (getPayoutTxHex() == null) {
+ 
+-            // cairnport: fee cap, one allocation per escrow (a newer ruling supersedes), fresh nonces
++            // cairnport: fee cap, one allocation per escrow (a newer ruling supersedes), fresh nonces (CLSAG only)
+             CairnportTradeSafety.checkPayoutFee(arbitratorSignedPayoutTx.getFee());
+-            checkCairnportCanSign(disputeAllocation, CairnportTradeSafety.PayoutKind.DISPUTE, rulingCloseDate);
++            if (fcmp) {
++                // phase 5: the arbitrator's proposal must not already be complete (describe_transfer does not verify
++                // complete sets) and its fee is checked before signing, without building an estimate payout
++                if (arbitratorSignedPayoutTx.getHash() != null) throw new IllegalArgumentException("FCMP++ dispute payout proposal is already complete; refusing to co-sign it");
++                verifyFcmpPayoutFee(arbitratorSignedPayoutTx);
++            }
++            checkCairnportCanSign(disputeAllocation, CairnportTradeSafety.PayoutKind.DISPUTE, rulingCloseDate, fcmp);
++            boolean fcmpPartial;
++            String signedMultisigTxHex;
+             try {
+                 log.info("Signing dispute payout tx for {} {}", getClass().getSimpleName(), getShortId());
+                 MoneroMultisigSignResult result = signMultisigWithGuard(unsignedPayoutTxHex);
+                 if (result.getSignedMultisigTxHex() == null) throw new RuntimeException("Error signing arbitrator-signed payout tx");
+-                String signedMultisigTxHex = result.getSignedMultisigTxHex();
+-                getCairnportSafety().recordPayout(disputeAllocation, CairnportTradeSafety.PayoutKind.DISPUTE, CairnportTradeSafety.PayoutRole.SIGNED, rulingCloseDate, null, getEscrowKeyImagesFromWallet()); // before the signed tx is kept or sent
+-                disputeTxSet.setMultisigTxHex(signedMultisigTxHex);
+-                setPayoutTxHex(signedMultisigTxHex);
+-                HavenoUtils.arbitrationManager.requestPersistence(this); // TODO: no need to update disputes so far?
++                signedMultisigTxHex = result.getSignedMultisigTxHex();
++                fcmpPartial = fcmp && (result.getTxHashes() == null || result.getTxHashes().isEmpty());
++                getCairnportSafety().recordPayout(disputeAllocation, CairnportTradeSafety.PayoutKind.DISPUTE, fcmpPartial ? CairnportTradeSafety.PayoutRole.COSIGNED : CairnportTradeSafety.PayoutRole.SIGNED, rulingCloseDate, null, getEscrowKeyImagesFromWallet()); // before the signed tx is kept or sent
+             } catch (Exception e) {
+                 throw new IllegalStateException(e.getMessage());
+             }
+ 
++            // cairnport phase 5: an FCMP++ co-signature is message 2 of 3; only the arbitrator (proposer) can complete it
++            if (fcmpPartial) {
++                String proposalHash = CairnportFcmp.proposalHash(unsignedPayoutTxHex);
++                processModel.setFcmpPartialPayoutTxHex(signedMultisigTxHex);
++                processModel.setFcmpPartialProposalHash(proposalHash);
++                requestPersistence();
++                HavenoUtils.arbitrationManager.requestPersistence(this);
++                log.info("Cairnport: co-signed FCMP++ dispute payout proposal for {} {}; the arbitrator completes and publishes it", getClass().getSimpleName(), getShortId());
++                sendFcmpCoSignature(getArbitrator(), proposalHash, true);
++                return null;
++            }
++            disputeTxSet.setMultisigTxHex(signedMultisigTxHex);
++            setPayoutTxHex(signedMultisigTxHex);
++            HavenoUtils.arbitrationManager.requestPersistence(this); // TODO: no need to update disputes so far?
++
+             // verify miner fee is within tolerance of estimate from tx weight, else recreate payout tx to estimate fee
+-            if (arbitratorSignedPayoutTx.getWeight() != null) {
++            if (fcmp) {
++                // phase 5: checked before signing
++            } else if (arbitratorSignedPayoutTx.getWeight() != null) {
+                 HavenoUtils.verifyMinerFee(xmrWalletService.getFeeEstimate(arbitratorSignedPayoutTx.getWeight()), arbitratorSignedPayoutTx.getFee());
+                 log.info("Dispute payout tx fee is within tolerance for {} {}", getClass().getSimpleName(), getShortId());
+             } else {
+@@ -1880,6 +2291,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             }
+         } else {
+             log.warn("Payout tx already signed for {} {}, skipping signing", getClass().getSimpleName(), getShortId());
++            if (CairnportFcmp.isFcmpSet(getPayoutTxHex()) && !isFcmpComplete(getPayoutTxHex())) throw new IllegalStateException("Kept FCMP++ dispute payout is not complete for " + getClass().getSimpleName() + " " + getId());
+             disputeTxSet.setMultisigTxHex(getPayoutTxHex());
+         }
+ 
+@@ -3654,6 +4066,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             if (pollInProgress) return;
+             pollInProgress = true;
+         }
++        if (!isPayoutPublished()) maybeRenewExpiringFcmpProposal();
+         if (!isPayoutPublished()) checkCairnportDepositsOnDaemon(); // cairnport: daemon-only reorg check on every poll
+         else {
+             maybeRebroadcastCairnportPayout();
+@@ -3669,6 +4082,19 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         }
+     }
+ 
++    // cairnport phase 5 (review M3): renew a proposal before the wallet's 720-block nonce expiry
++    private void maybeRenewExpiringFcmpProposal() {
++        if (fcmpLiveProposalHash == null || !isFcmpProposalNearExpiry() || isShutDownStarted) return;
++        log.warn("Cairnport: FCMP++ proposal for {} {} is {} blocks old; renewing it before the nonce expires", getClass().getSimpleName(), getShortId(), FCMP_PROPOSAL_MAX_AGE_BLOCKS);
++        clearFcmpProposal();
++        ThreadUtils.execute(() -> {
++            synchronized (getLock()) {
++                if (isShutDownStarted || isPayoutPublished() || getProtocol() == null) return;
++                getProtocol().onFcmpProposalExpiring();
++            }
++        }, getId());
++    }
++
+     private void maybeCloseIdlingWallet() {
+         if (isShutDownStarted || !isArbitrator() || isPayoutFinalized()) return;
+         MoneroWallet sourceWallet = wallet;
+@@ -4255,7 +4681,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     private MoneroMultisigSignResult signMultisigWithGuard(String txHex) {
+         synchronized (walletLock) {
+             MoneroWallet w = getWallet();
+-            getCairnportSafety().requireFreshNow("sign a payout");
++            if (CairnportFcmp.isFcmpSet(txHex)) getCairnportSafety().requireNotStoppedNow("sign an FCMP++ payout"); // nonces are the wallet's
++            else getCairnportSafety().requireFreshNow("sign a payout");
+             try {
+                 return w.signMultisigTxHex(txHex);
+             } catch (RuntimeException e) {
+@@ -4269,7 +4696,20 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     private void checkCairnportCanSign(String allocation, CairnportTradeSafety.PayoutKind kind, Long rulingCloseDate) {
++        checkCairnportCanSign(allocation, kind, rulingCloseDate, false);
++    }
++
++    /**
++     * @param fcmp true for an FCMP++ multisig set: the wallet keeps its own single-use nonces (journal and daemon
++     *             check), so the CLSAG rule "fresh multisig export before every signature" is not applied. Every other
++     *             check (witness, recovery, suspension, escrow not spent, one allocation per escrow) is.
++     */
++    private void checkCairnportCanSign(String allocation, CairnportTradeSafety.PayoutKind kind, Long rulingCloseDate, boolean fcmp) {
+         CairnportTradeSafety safety = getCairnportSafety();
++        if (fcmp) {
++            safety.checkCanCreateOrSign(allocation, kind, rulingCloseDate, getEscrowChainState(), false);
++            return;
++        }
+         if (!safety.isNonceFresh() && !safety.isRecoveryRequired() && !safety.isSettlementSuspended()) {
+             log.warn("Cairnport: refusing to sign payout for {} {} with possibly used nonces; exporting fresh multisig info", getClass().getSimpleName(), getShortId());
+             exportMultisigHex();
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index 5e100f6..3507dc1 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -207,7 +207,8 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+             PaymentReceivedMessage.class,
+             DisputeOpenedMessage.class,
+             ChatMessage.class,
+-            DisputeClosedMessage.class);
++            DisputeClosedMessage.class,
++            haveno.core.trade.messages.PayoutPartialSignatureMessage.class); // cairnport phase 5: after the proposals it answers
+ 
+         @Override
+         public int compare(MailboxMessage m1, MailboxMessage m2) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+new file mode 100644
+index 0000000..53ab53f
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+@@ -0,0 +1,89 @@
++package haveno.core.trade.cairnport;
++
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.HexFormat;
++import java.util.Locale;
++
++/**
++ * Cairnport phase 5: payouts from Veylorah FCMP++ multisig escrows.
++ *
++ * <p>The Veylorah FCMP++ wallet (Veylorahlab/veylorah, docs/veylorah/MULTISIG-CAIRNPORT-SPEC.md) signs a 2-of-n payout
++ * in three messages: the proposer P calls {@code transfer} (proposal plus P's nonce commitment, no hash yet), the
++ * co-signer Q calls {@code sign_multisig} (Q's commitment and share, still no hash), and P calls {@code sign_multisig}
++ * again to complete the transaction, then submits it. P's nonce exists only in P's wallet process, so only P can
++ * complete, and only until its wallet is closed or reopened. Cairnport's roles: the seller proposes normal payouts and
++ * the buyer or the arbitrator co-signs; the arbitrator proposes dispute payouts and either trader co-signs.
++ *
++ * <p>Nonce safety for these sets is the wallet's (a single-use nonce, an append-only journal and a daemon spent/pool
++ * check), so Cairnport's CLSAG-era "fresh multisig export before every signature" rule does not apply to them.
++ */
++public final class CairnportFcmp {
++
++    /** "Veylorah FCMP++ multisig tx set" in hex: the start of every FCMP++ multisig set. */
++    public static final String SET_MAGIC_HEX = HexFormat.of().formatHex("Veylorah FCMP++ multisig tx set".getBytes(StandardCharsets.US_ASCII));
++
++    /**
++     * True on a Veylorah FCMP++ network (the phase 5 build): escrows sign with the three-message flow, so the buyer does
++     * not propose a payout with its PaymentSentMessage and the seller proposes when it confirms payment.
++     */
++    public static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("cairnport.fcmp", "true"));
++
++    private CairnportFcmp() {}
++
++    /** True for an FCMP++ multisig tx set (proposal, partial or complete). */
++    public static boolean isFcmpSet(String multisigTxHex) {
++        return multisigTxHex != null && multisigTxHex.toLowerCase(Locale.ROOT).startsWith(SET_MAGIC_HEX);
++    }
++
++    /** sha256 (hex) of a proposal, binding a co-signature to the proposal it answers. */
++    public static String proposalHash(String multisigTxHex) {
++        try {
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            return HexFormat.of().formatHex(md.digest(multisigTxHex.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII)));
++        } catch (Exception e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    /** The proposer no longer holds the nonce for this proposal: make a new proposal (spec section 5). */
++    public static boolean isProposerNonceLost(Throwable t) {
++        String m = message(t);
++        return m.contains("nonce this signer committed to for this transaction is not available")
++                || m.contains("already used according to the nonce journal")
++                || m.contains("nonce") && m.contains("not available");
++    }
++
++    /** An escrow input is already being spent: the payout (or another) is on its way, so stop and watch. */
++    public static boolean isAlreadySpending(Throwable t) {
++        String m = message(t);
++        return m.contains("already pending in the transaction pool") || m.contains("already spent on chain") || m.contains("spends an already spent output");
++    }
++
++    /** A tampered or inconsistent set, or an invalid share: abort, never retry the same set. */
++    public static boolean isMisbehaviour(Throwable t) {
++        String m = message(t);
++        return m.contains("misbehaving signer") || m.contains("signable transaction hash does not match")
++                || m.contains("does not match the local view") || m.contains("do not balance")
++                || m.contains("Failed to parse multisig tx data");
++    }
++
++    /** This signer already co-signed this proposal (the wallet refuses a second signature). */
++    public static boolean isAlreadySignedBySelf(Throwable t) {
++        return message(t).contains("already signed by this signer");
++    }
++
++    /** Another co-signer already answered this copy of the proposal. */
++    public static boolean isEnoughCommitments(Throwable t) {
++        return message(t).contains("already has commitments from enough signers");
++    }
++
++    private static String message(Throwable t) {
++        StringBuilder sb = new StringBuilder();
++        for (Throwable c = t; c != null; c = c.getCause()) {
++            if (c.getMessage() != null) sb.append(c.getMessage()).append(' ');
++            if (c.getCause() == c) break;
++        }
++        return sb.toString();
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index f2de15f..105ff21 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -119,7 +119,12 @@ public final class CairnportTradeSafety {
+     // ------------------------------ persisted state ------------------------------
+ 
+     public enum PayoutKind { NORMAL, DISPUTE }
+-    public enum PayoutRole { CREATED, SIGNED }
++    /**
++     * CREATED: this node proposed or built the payout. SIGNED: this node's signature completed it (CLSAG co-signer, or
++     * the FCMP++ proposer completing). COSIGNED (phase 5): this node gave an FCMP++ partial signature that only the
++     * proposer can complete; like CREATED, a newer arbitrator ruling supersedes it.
++     */
++    public enum PayoutRole { CREATED, SIGNED, COSIGNED }
+     public enum PayoutStatus { LIVE, SETTLED_ON_CHAIN, REJECTED_PERMANENTLY, SUPERSEDED_BY_RULING }
+     public enum SubmitClassification { ACCEPTED, PERMANENTLY_REJECTED, TEMPORARILY_REJECTED, UNCERTAIN }
+ 
+@@ -862,7 +867,7 @@ public final class CairnportTradeSafety {
+             if (r.status != PayoutStatus.LIVE && resolvedWithEvidence(r, kind, chain)) continue;
+             if (r.allocation.equals(allocation)) continue; // same agreed amounts: at most one can confirm, both pay the same
+             boolean newerRuling = kind == PayoutKind.DISPUTE && rulingCloseDate != null
+-                    && (r.kind == PayoutKind.NORMAL ? r.role == PayoutRole.CREATED : r.rulingCloseDate != null && rulingCloseDate > r.rulingCloseDate);
++                    && (r.kind == PayoutKind.NORMAL ? (r.role == PayoutRole.CREATED || r.role == PayoutRole.COSIGNED) : r.rulingCloseDate != null && rulingCloseDate > r.rulingCloseDate);
+             if (newerRuling) continue; // superseded when recorded (see recordPayout)
+             throw new Refused("a different payout (" + r.kind + " " + r.role + ", " + r.allocation + ") is still live for this escrow; refusing a conflicting allocation "
+                     + allocation + ". It must settle, fail on-chain, or be abandoned by a newer arbitrator ruling or operator recovery");
+@@ -886,7 +891,7 @@ public final class CairnportTradeSafety {
+                 return chain != null && chain.known && chain.anySpentOnChain;
+             case SUPERSEDED_BY_RULING:
+                 return state.payouts.stream().anyMatch(d -> d != r && d.kind == PayoutKind.DISPUTE && d.rulingCloseDate != null
+-                        && (r.kind == PayoutKind.NORMAL ? r.role == PayoutRole.CREATED : r.rulingCloseDate != null && d.rulingCloseDate > r.rulingCloseDate));
++                        && (r.kind == PayoutKind.NORMAL ? (r.role == PayoutRole.CREATED || r.role == PayoutRole.COSIGNED) : r.rulingCloseDate != null && d.rulingCloseDate > r.rulingCloseDate));
+             case REJECTED_PERMANENTLY:
+                 return kind == PayoutKind.DISPUTE;
+             default:
+@@ -906,11 +911,21 @@ public final class CairnportTradeSafety {
+         witnessSyncOrRefuse(action);
+     }
+ 
++    /**
++     * Cairnport phase 5: {@link #requireFreshNow} without the nonce-freshness rule, for FCMP++ multisig sets whose
++     * nonces the wallet itself keeps single use. Recovery, suspension and the witness are still required.
++     */
++    public synchronized void requireNotStoppedNow(String action) {
++        if (state.recoveryRequired) throw new Refused("signing stopped, recovery required: " + state.recoveryReason);
++        if (state.settlementSuspended) throw new Refused("settlement suspended: " + state.suspendReason);
++        witnessSyncOrRefuse(action);
++    }
++
+     public synchronized void recordPayout(String allocation, PayoutKind kind, PayoutRole role, Long rulingCloseDate, String txHash, List<String> escrowKeyImages) {
+         if (kind == PayoutKind.DISPUTE && rulingCloseDate != null) {
+             for (PayoutRecord r : state.payouts) {
+                 if (r.status != PayoutStatus.LIVE || r.allocation.equals(allocation)) continue;
+-                boolean supersede = r.kind == PayoutKind.NORMAL ? r.role == PayoutRole.CREATED : r.rulingCloseDate != null && rulingCloseDate > r.rulingCloseDate;
++                boolean supersede = r.kind == PayoutKind.NORMAL ? (r.role == PayoutRole.CREATED || r.role == PayoutRole.COSIGNED) : r.rulingCloseDate != null && rulingCloseDate > r.rulingCloseDate;
+                 if (supersede) {
+                     r.status = PayoutStatus.SUPERSEDED_BY_RULING;
+                     r.note = "superseded by arbitrator ruling closeDate=" + rulingCloseDate;
+@@ -928,7 +943,7 @@ public final class CairnportTradeSafety {
+         state.payouts.add(rec);
+         if (escrowKeyImages != null && !escrowKeyImages.isEmpty()) state.escrowKeyImages = new ArrayList<>(escrowKeyImages);
+         state.nonceFresh = false;
+-        state.nonceReason = (role == PayoutRole.CREATED ? "used to create" : "used to sign") + " a payout";
++        state.nonceReason = (role == PayoutRole.CREATED ? "used to create" : role == PayoutRole.COSIGNED ? "used to co-sign" : "used to sign") + " a payout";
+         event(role + " " + kind + " payout " + allocation + (rec.txHash == null ? "" : " tx " + rec.txHash));
+         saveLocal();
+         // the witness must hold the record before the signature or proposal leaves this node
+diff --git a/core/src/main/java/haveno/core/trade/messages/PayoutPartialSignatureMessage.java b/core/src/main/java/haveno/core/trade/messages/PayoutPartialSignatureMessage.java
+new file mode 100644
+index 0000000..7ac197e
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/messages/PayoutPartialSignatureMessage.java
+@@ -0,0 +1,80 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.trade.messages;
++
++import haveno.common.app.Version;
++import haveno.network.p2p.NodeAddress;
++import lombok.EqualsAndHashCode;
++import lombok.Value;
++
++/**
++ * Cairnport phase 5: a co-signer's partial signature of an FCMP++ multisig payout proposal (message 2 of 3).
++ * Sent to the proposer, which alone can complete it: the seller for a normal payout, the arbitrator for a dispute.
++ */
++@EqualsAndHashCode(callSuper = true)
++@Value
++public final class PayoutPartialSignatureMessage extends TradeMailboxMessage {
++    private final NodeAddress senderNodeAddress;
++    private final String partialPayoutTxHex;
++    private final String proposalHash;
++    private final boolean dispute;
++
++    public PayoutPartialSignatureMessage(String tradeId,
++                                         NodeAddress senderNodeAddress,
++                                         String uid,
++                                         String partialPayoutTxHex,
++                                         String proposalHash,
++                                         boolean dispute) {
++        super(Version.getP2PMessageVersion(), tradeId, uid);
++        this.senderNodeAddress = senderNodeAddress;
++        this.partialPayoutTxHex = partialPayoutTxHex;
++        this.proposalHash = proposalHash;
++        this.dispute = dispute;
++    }
++
++    @Override
++    public protobuf.NetworkEnvelope toProtoNetworkEnvelope() {
++        protobuf.PayoutPartialSignatureMessage.Builder builder = protobuf.PayoutPartialSignatureMessage.newBuilder()
++                .setTradeId(offerId)
++                .setSenderNodeAddress(senderNodeAddress.toProtoMessage())
++                .setUid(uid)
++                .setPartialPayoutTxHex(partialPayoutTxHex)
++                .setProposalHash(proposalHash)
++                .setDispute(dispute);
++        return getNetworkEnvelopeBuilder().setPayoutPartialSignatureMessage(builder).build();
++    }
++
++    public static PayoutPartialSignatureMessage fromProto(protobuf.PayoutPartialSignatureMessage proto, String messageVersion) {
++        return new PayoutPartialSignatureMessage(proto.getTradeId(),
++                NodeAddress.fromProto(proto.getSenderNodeAddress()),
++                proto.getUid(),
++                proto.getPartialPayoutTxHex(),
++                proto.getProposalHash(),
++                proto.getDispute());
++    }
++
++    @Override
++    public String toString() {
++        return "PayoutPartialSignatureMessage {" +
++                "\n     senderNodeAddress=" + senderNodeAddress +
++                ",\n     proposalHash=" + proposalHash +
++                ",\n     dispute=" + dispute +
++                ",\n     partialPayoutTxHex.length=" + (partialPayoutTxHex == null ? 0 : partialPayoutTxHex.length()) +
++                "\n} " + super.toString();
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java b/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java
+index ef30b92..902d6c0 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java
+@@ -3,6 +3,8 @@ package haveno.core.trade.protocol;
+ import haveno.common.ThreadUtils;
+ import haveno.common.handlers.ErrorMessageHandler;
+ import haveno.core.trade.ArbitratorTrade;
++import haveno.core.trade.HavenoUtils;
++import haveno.core.trade.cairnport.CairnportFcmp;
+ import haveno.core.trade.Trade;
+ import haveno.core.trade.messages.DepositRequest;
+ import haveno.core.trade.messages.DepositResponse;
+@@ -31,6 +33,30 @@ public class ArbitratorProtocol extends DisputeProtocol {
+         super(trade);
+     }
+ 
++    /** Cairnport phase 5 (review M4): a dispute proposal made before this start cannot be completed; renew it. */
++    @Override
++    protected void onInitializeAfterMailboxMessages() {
++        super.onInitializeAfterMailboxMessages();
++        if (!CairnportFcmp.ENABLED || trade.isPayoutPublished() || trade.isFcmpProposalLive()) return;
++        if (!CairnportFcmp.isFcmpSet(trade.getBuyer().getUnsignedPayoutTxHex()) && !CairnportFcmp.isFcmpSet(trade.getSeller().getUnsignedPayoutTxHex())) return;
++        ThreadUtils.execute(() -> {
++            synchronized (trade.getLock()) {
++                if (trade.isShutDownStarted() || trade.isPayoutPublished() || trade.isFcmpProposalLive()) return;
++                HavenoUtils.arbitrationManager.reproposeFcmpDisputePayout(trade, "the dispute payout proposal was made before this start");
++            }
++        }, trade.getId());
++    }
++
++    /** Cairnport phase 5: the arbitrator renews its FCMP++ dispute payout proposal when its nonce was lost. */
++    @Override
++    protected void onFcmpProposalLost(boolean dispute, String why) {
++        if (!dispute) {
++            super.onFcmpProposalLost(dispute, why);
++            return;
++        }
++        HavenoUtils.arbitrationManager.reproposeFcmpDisputePayout(trade, why);
++    }
++
+     @Override
+     protected void onTradeMessage(TradeMessage message, NodeAddress peer) {
+         super.onTradeMessage(message, peer);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java b/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java
+index 0466e25..998950b 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java
++++ b/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java
+@@ -170,6 +170,15 @@ public class ProcessModel implements Model, PersistablePayload {
+     @Getter
+     @Setter
+     private boolean paymentSentPayoutTxStale;
++    // cairnport phase 5: this node's co-signature of an FCMP++ payout proposal, kept so a re-processed message resends it
++    @Getter
++    @Setter
++    @Nullable
++    private String fcmpPartialPayoutTxHex;
++    @Getter
++    @Setter
++    @Nullable
++    private String fcmpPartialProposalHash;
+     private ObjectProperty<Boolean> paymentAccountDecryptedProperty = new SimpleObjectProperty<>(false);
+     @Deprecated
+     private ObjectProperty<MessageState> paymentSentMessageStatePropertySeller = new SimpleObjectProperty<>(MessageState.UNDEFINED);
+@@ -252,6 +261,8 @@ public class ProcessModel implements Model, PersistablePayload {
+         Optional.ofNullable(makerSignature).ifPresent(e -> builder.setMakerSignature(ByteString.copyFrom(e)));
+         Optional.ofNullable(tradeFeeAddress).ifPresent(e -> builder.setTradeFeeAddress(tradeFeeAddress));
+         Optional.ofNullable(multisigAddress).ifPresent(e -> builder.setMultisigAddress(multisigAddress));
++        Optional.ofNullable(fcmpPartialPayoutTxHex).ifPresent(e -> builder.setFcmpPartialPayoutTxHex(e));
++        Optional.ofNullable(fcmpPartialProposalHash).ifPresent(e -> builder.setFcmpPartialProposalHash(e));
+         return builder.build();
+     }
+ 
+@@ -268,6 +279,8 @@ public class ProcessModel implements Model, PersistablePayload {
+         processModel.setTradeProtocolErrorHeight(proto.getTradeProtocolErrorHeight());
+         processModel.setImportMultisigHexScheduled(proto.getImportMultisigHexScheduled());
+         processModel.setPaymentSentPayoutTxStale(proto.getPaymentSentPayoutTxStale());
++        processModel.setFcmpPartialPayoutTxHex(ProtoUtil.stringOrNullFromProto(proto.getFcmpPartialPayoutTxHex()));
++        processModel.setFcmpPartialProposalHash(ProtoUtil.stringOrNullFromProto(proto.getFcmpPartialProposalHash()));
+ 
+         // nullable
+         processModel.setPayoutTxSignature(ProtoUtil.byteArrayOrNullFromProto(proto.getPayoutTxSignature()));
+diff --git a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+index 874d4d1..114af8c 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+@@ -35,10 +35,12 @@
+ package haveno.core.trade.protocol;
+ 
+ import haveno.common.ThreadUtils;
++import haveno.common.UserThread;
+ import haveno.common.handlers.ErrorMessageHandler;
+ import haveno.common.handlers.ResultHandler;
+ import haveno.core.trade.SellerTrade;
+ import haveno.core.trade.Trade;
++import haveno.core.trade.cairnport.CairnportFcmp;
+ import haveno.core.trade.protocol.tasks.ApplyFilter;
+ import haveno.core.trade.protocol.tasks.SellerPreparePaymentReceivedMessage;
+ import haveno.core.trade.protocol.tasks.SellerSendPaymentReceivedMessageToArbitrator;
+@@ -65,9 +67,88 @@ public class SellerProtocol extends DisputeProtocol {
+     @Override
+     protected void onInitializeAfterMailboxMessages() {
+         super.onInitializeAfterMailboxMessages();
++
++        // cairnport phase 5: a held complete payout is resubmitted (review m2); a proposal made before this start
++        // cannot be completed (the wallet's nonce for it is gone), so it is renewed
++        if (CairnportFcmp.ENABLED && !trade.isPayoutPublished() && trade.hasUnpublishedCompleteFcmpPayout()) {
++            maybeResendPaymentReceivedMessage(); // Prepare re-verifies and resubmits the held complete payout
++            return;
++        }
++        if (CairnportFcmp.ENABLED && !trade.isFcmpProposalLive() && !trade.isPayoutPublished() && CairnportFcmp.isFcmpSet(trade.getSelf().getUnsignedPayoutTxHex())) {
++            renewFcmpPayoutProposal("the proposal was made before this start");
++            return;
++        }
+         maybeResendPaymentReceivedMessage();
+     }
+ 
++    @Override
++    protected void onFcmpProposalLost(boolean dispute, String why) {
++        if (dispute) {
++            super.onFcmpProposalLost(dispute, why);
++            return;
++        }
++        renewFcmpPayoutProposal(why);
++    }
++
++    /**
++     * Cairnport phase 5: make a new FCMP++ payout proposal and send it in a new PaymentReceivedMessage to the buyer
++     * and the arbitrator. Used when the outstanding proposal can no longer be completed by this wallet process.
++     * The old proposal is kept until the new one exists (review M4: a failed renewal is retried, not left empty);
++     * one renewal at a time (review m1), and a bounded number per process.
++     */
++    public void renewFcmpPayoutProposal(String why) {
++        if (!fcmpRenewing.compareAndSet(false, true)) {
++            log.info("Cairnport: an FCMP++ proposal renewal is already running for {} {}", trade.getClass().getSimpleName(), trade.getShortId());
++            return;
++        }
++        ThreadUtils.execute(() -> {
++            boolean retry = false;
++            try {
++                synchronized (trade.getLock()) {
++                    if (trade.isShutDownStarted() || trade.isPayoutPublished()) return;
++                    if (trade.getState().ordinal() < Trade.State.SELLER_CONFIRMED_PAYMENT_RECEIPT.ordinal()) return;
++                    if (trade.isFcmpProposalLive()) return; // another path already made a live proposal
++                    if (trade.hasUnpublishedCompleteFcmpPayout()) return; // resubmitted, not replaced
++                    if (++fcmpRenewals > MAX_FCMP_RENEWALS) {
++                        log.error("Cairnport: not renewing the FCMP++ payout proposal for {} {} again after {} renewals ({}); the buyer can open a dispute", trade.getClass().getSimpleName(), trade.getShortId(), MAX_FCMP_RENEWALS, why);
++                        return;
++                    }
++                    log.warn("Cairnport: renewing the FCMP++ payout proposal for {} {} ({}/{}): {}", trade.getClass().getSimpleName(), trade.getShortId(), fcmpRenewals, MAX_FCMP_RENEWALS, why);
++                    boolean[] ok = { false };
++                    latchTrade();
++                    given(anyPhase(Trade.Phase.PAYMENT_RECEIVED)
++                        .with(SellerEvent.STARTUP))
++                        .setup(tasks(
++                            SellerPreparePaymentReceivedMessage.class,
++                                SellerSendPaymentReceivedMessageToBuyer.class,
++                                SellerSendPaymentReceivedMessageToArbitrator.class)
++                        .using(new TradeTaskRunner(trade,
++                                () -> {
++                                    ok[0] = true;
++                                    unlatchTrade();
++                                },
++                                (errorMessage) -> {
++                                    log.warn("Cairnport: error sending the renewed FCMP++ payout proposal: " + errorMessage);
++                                    unlatchTrade();
++                                })))
++                        .executeTasks();
++                    awaitTradeLatch();
++                    retry = !ok[0] || !trade.isFcmpProposalLive();
++                }
++            } finally {
++                fcmpRenewing.set(false);
++            }
++            if (retry && !trade.isShutDownStarted() && !trade.isPayoutPublished()) {
++                UserThread.runAfter(() -> renewFcmpPayoutProposal("retry after a failed renewal"), FCMP_RENEWAL_RETRY_SECONDS);
++            }
++        }, trade.getId());
++    }
++
++    private final java.util.concurrent.atomic.AtomicBoolean fcmpRenewing = new java.util.concurrent.atomic.AtomicBoolean();
++    private int fcmpRenewals;
++    private static final int MAX_FCMP_RENEWALS = 10;
++    private static final long FCMP_RENEWAL_RETRY_SECONDS = 120;
++
+     private void maybeResendPaymentReceivedMessage() {
+ 
+         // re-send payment received message if not acked
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index b31b19e..caf7e6f 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -58,6 +58,8 @@ import haveno.core.trade.messages.DepositsConfirmedMessage;
+ import haveno.core.trade.messages.InitMultisigRequest;
+ import haveno.core.trade.messages.InitTradeRequest;
+ import haveno.core.trade.messages.PaymentReceivedMessage;
++import haveno.core.trade.cairnport.CairnportFcmp;
++import haveno.core.trade.messages.PayoutPartialSignatureMessage;
+ import haveno.core.trade.messages.PaymentSentMessage;
+ import haveno.core.trade.messages.SignContractRequest;
+ import haveno.core.trade.messages.SignContractResponse;
+@@ -160,9 +162,75 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+             handle((PaymentSentMessage) message, peerNodeAddress);
+         } else if (message instanceof PaymentReceivedMessage) {
+             handle((PaymentReceivedMessage) message, peerNodeAddress);
++        } else if (message instanceof PayoutPartialSignatureMessage) {
++            handle((PayoutPartialSignatureMessage) message, peerNodeAddress);
+         }
+     }
+ 
++    /**
++     * Cairnport phase 5: a co-signature of this node's FCMP++ payout proposal (message 2 of 3). The proposer completes
++     * and publishes the payout; if its wallet no longer holds the proposal's nonce it makes a new proposal.
++     */
++    protected void handle(PayoutPartialSignatureMessage message, NodeAddress peer) {
++        log.info(LOG_HIGHLIGHT + "handle(PayoutPartialSignatureMessage) for " + trade.getClass().getSimpleName() + " " + trade.getShortId() + " from " + peer);
++        TradePeer sender = trade.getTradePeer(peer);
++        boolean expectedSender = message.isDispute()
++                ? trade.isArbitrator() && (sender == trade.getBuyer() || sender == trade.getSeller())
++                : trade.isSeller() && (sender == trade.getBuyer() || sender == trade.getArbitrator());
++        if (!expectedSender) {
++            log.warn("Ignoring PayoutPartialSignatureMessage for {} {} from {}: not a co-signer of a payout this node proposes", trade.getClass().getSimpleName(), trade.getId(), peer);
++            return;
++        }
++        ThreadUtils.execute(() -> {
++            synchronized (trade.getLock()) {
++                if (!trade.isInitialized() || trade.isShutDownStarted()) return;
++                try {
++                    if (message.isDispute()) trade.completeFcmpDisputePayout(message.getPartialPayoutTxHex(), message.getProposalHash());
++                    else trade.completeFcmpPayout(message.getPartialPayoutTxHex(), message.getProposalHash());
++                    sendAckMessage(peer, message, true, null);
++                    removeMailboxMessageAfterProcessing(message);
++                } catch (Throwable t) {
++                    String error = t.getMessage();
++                    log.warn("Cairnport: could not complete FCMP++ payout with the co-signature for {} {}: {}", trade.getClass().getSimpleName(), trade.getId(), error);
++                    if (CairnportFcmp.isMisbehaviour(t)) {
++                        log.error("Cairnport: FCMP++ co-signature from {} for {} {} was refused as tampered or invalid: {}", peer, trade.getClass().getSimpleName(), trade.getId(), error);
++                    }
++
++                    // review M3: a temporary failure before the wallet was asked to complete (daemon, connection) keeps the
++                    // proposal live and the co-signature in the mailbox, and is retried a few times
++                    boolean temporary = !HavenoUtils.isIllegal(t) && !CairnportFcmp.isProposerNonceLost(t) && !CairnportFcmp.isMisbehaviour(t)
++                            && trade.isFcmpProposalLive() && !trade.isPayoutPublished();
++                    int attempt = fcmpPartialAttempts.merge(message.getUid(), 1, Integer::sum);
++                    if (temporary && attempt < MAX_ATTEMPTS) {
++                        log.warn("Cairnport: retrying the FCMP++ co-signature for {} {} in {} ms (attempt {}/{})", trade.getClass().getSimpleName(), trade.getId(), REPROCESS_DELAY_MS, attempt, MAX_ATTEMPTS);
++                        UserThread.runAfter(() -> handle(message, peer), REPROCESS_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
++                        return;
++                    }
++
++                    // review H1: once this process cannot complete its outstanding proposal (nonce lost, used by a
++                    // failed completion, or expired) it makes a new one; a held complete payout is resubmitted instead
++                    if (!trade.isPayoutPublished() && !trade.isFcmpProposalLive() && !trade.hasUnpublishedCompleteFcmpPayout()) {
++                        onFcmpProposalLost(message.isDispute(), error);
++                    }
++                    sendAckMessage(peer, message, false, error);
++                    removeMailboxMessageAfterProcessing(message);
++                }
++            }
++        }, trade.getId());
++    }
++
++    private final java.util.Map<String, Integer> fcmpPartialAttempts = new java.util.concurrent.ConcurrentHashMap<>();
++
++    /** Cairnport phase 5: the proposer's FCMP++ proposal is near the wallet's nonce expiry; renew it (review M3). Trade lock held. */
++    public void onFcmpProposalExpiring() {
++        onFcmpProposalLost(trade.isArbitrator(), "the proposal is near the wallet's nonce expiry");
++    }
++
++    /** Cairnport phase 5: this node's FCMP++ proposal can no longer be completed (nonce lost or superseded). */
++    protected void onFcmpProposalLost(boolean dispute, String why) {
++        log.warn("Cairnport: FCMP++ payout proposal for {} {} cannot be completed ({}); no new proposal from this role", trade.getClass().getSimpleName(), trade.getId(), why);
++    }
++
+     @Override
+     public void onDirectMessage(DecryptedMessageWithPubKey decryptedMessageWithPubKey, NodeAddress sender) {
+         NetworkEnvelope networkEnvelope = decryptedMessageWithPubKey.getNetworkEnvelope();
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/BuyerPreparePaymentSentMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/BuyerPreparePaymentSentMessage.java
+index 6f514ae..8581547 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/BuyerPreparePaymentSentMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/BuyerPreparePaymentSentMessage.java
+@@ -38,6 +38,7 @@ import com.google.common.base.Preconditions;
+ import haveno.common.taskrunner.TaskRunner;
+ import haveno.core.trade.HavenoUtils;
+ import haveno.core.trade.Trade;
++import haveno.core.trade.cairnport.CairnportFcmp;
+ import haveno.core.xmr.exceptions.WalletUnavailableException;
+ import lombok.extern.slf4j.Slf4j;
+ import monero.wallet.MoneroWallet;
+@@ -87,7 +88,8 @@ public class BuyerPreparePaymentSentMessage extends TradeTask {
+                 checkNotNull(trade.getOffer(), "offer must not be null");
+ 
+                 // create payout tx if we have seller's updated multisig hex
+-                if (trade.getSeller().getUpdatedMultisigHex() != null) {
++                // cairnport phase 5: not on FCMP++, where the seller proposes when it confirms payment (CairnportFcmp)
++                if (!CairnportFcmp.ENABLED && trade.getSeller().getUpdatedMultisigHex() != null) {
+ 
+                     // synchronize on lock for wallet operations
+                     synchronized (HavenoUtils.getWalletFunctionLock()) {
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitMultisigRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitMultisigRequest.java
+index ebaa85a..8717333 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitMultisigRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitMultisigRequest.java
+@@ -115,7 +115,8 @@ public class ProcessInitMultisigRequest extends TradeTask {
+             TradePeer[] peers = getMultisigPeers();
+             if (trade.getSelf().getMadeMultisigHex() == null && peers[0].getPreparedMultisigHex() != null && peers[1].getPreparedMultisigHex() != null) {
+               log.info("Making multisig wallet for {} {}", trade.getClass().getSimpleName(), trade.getId());
+-              String multisigHex = multisigWallet.makeMultisig(Arrays.asList(peers[0].getPreparedMultisigHex(), peers[1].getPreparedMultisigHex()), 2, walletPassword); // TODO (woodser): xmrWalletService.makeMultisig(tradeId, multisigHexes, threshold)?
++              // cairnport phase 5: the Veylorah FCMP++ wallet's make_multisig needs the caller's own prepared info as well
++              String multisigHex = multisigWallet.makeMultisig(Arrays.asList(trade.getSelf().getPreparedMultisigHex(), peers[0].getPreparedMultisigHex(), peers[1].getPreparedMultisigHex()), 2, walletPassword); // TODO (woodser): xmrWalletService.makeMultisig(tradeId, multisigHexes, threshold)?
+               trade.getSelf().setMadeMultisigHex(multisigHex);
+               trade.setStateIfValidTransitionTo(Trade.State.MULTISIG_MADE);
+               updateParticipants = true;
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
+index 8630f6f..da4235e 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
+@@ -34,6 +34,7 @@
+ 
+ package haveno.core.trade.protocol.tasks;
+ 
++import haveno.core.trade.cairnport.CairnportFcmp;
+ import haveno.common.taskrunner.TaskRunner;
+ import haveno.core.account.sign.SignedWitness;
+ import haveno.core.support.dispute.Dispute;
+@@ -96,8 +97,16 @@ public class ProcessPaymentReceivedMessage extends TradeTask {
+             }
+             trade.requestPersistence();
+ 
++            // cairnport phase 5: during a dispute the arbitrator leaves a normal FCMP++ proposal to the buyer (it does not
++            // co-sign it, and does not nack it either, which would make the seller replace a proposal the buyer can sign)
++            boolean skipFcmpCoSign = trade.isArbitrator() && trade.getDisputeState().isDisputed() && CairnportFcmp.isFcmpSet(message.getUnsignedPayoutTxHex()) && message.getSignedPayoutTxHex() == null;
++            if (skipFcmpCoSign) log.info("Cairnport: arbitrator does not co-sign the seller's FCMP++ proposal while a dispute is open for {} {}", trade.getClass().getSimpleName(), trade.getId());
++
+             // process payout tx if not confirmed
+-            if (!trade.isPayoutConfirmed()) processPayoutTx(message);
++            if (!trade.isPayoutConfirmed() && !skipFcmpCoSign) processPayoutTx(message);
++
++            // cairnport phase 5: send this node's FCMP++ co-signature to the seller, which completes and publishes
++            if (!trade.isPayoutPublished() && !skipFcmpCoSign) sendFcmpPartialSignature(message);
+ 
+             // close open disputes
+             if (trade.isPayoutPublished() && trade.getDisputeState().isDisputed()) {
+@@ -191,4 +200,10 @@ public class ProcessPaymentReceivedMessage extends TradeTask {
+             }
+         }
+     }
++
++    private void sendFcmpPartialSignature(PaymentReceivedMessage message) {
++        String proposal = message.getUnsignedPayoutTxHex();
++        if (proposal == null || !CairnportFcmp.isFcmpSet(proposal)) return;
++        trade.sendFcmpCoSignature(trade.getSeller(), CairnportFcmp.proposalHash(proposal), false);
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java
+index 7c497c9..35b9eac 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java
+@@ -21,6 +21,9 @@ import haveno.common.taskrunner.TaskRunner;
+ import haveno.core.support.dispute.Dispute;
+ import haveno.core.trade.HavenoUtils;
+ import haveno.core.trade.Trade;
++import haveno.core.trade.cairnport.CairnportFcmp;
++import haveno.core.network.MessageState;
++import haveno.core.trade.protocol.TradePeer;
+ import lombok.extern.slf4j.Slf4j;
+ import monero.wallet.model.MoneroTxWallet;
+ 
+@@ -72,7 +75,8 @@ public class SellerPreparePaymentReceivedMessage extends TradeTask {
+                         }
+                         
+                         // otherwise create unsigned payout tx
+-                        else if (trade.getSelf().getUnsignedPayoutTxHex() == null) {
++                        else if (trade.getSelf().getUnsignedPayoutTxHex() == null
++                                || (CairnportFcmp.isFcmpSet(trade.getSelf().getUnsignedPayoutTxHex()) && !trade.isFcmpProposalLive())) { // phase 5: a proposal this process cannot complete is replaced
+                             createUnsignedPayoutTx();
+                         }
+                     }
+@@ -135,6 +139,16 @@ public class SellerPreparePaymentReceivedMessage extends TradeTask {
+             MoneroTxWallet payoutTx = trade.createPayoutTx();
+             trade.setPayoutTx(payoutTx);
+             trade.getSelf().setUnsignedPayoutTxHex(payoutTx.getTxSet().getMultisigTxHex());
++            trade.markFcmpProposalMade(payoutTx.getTxSet().getMultisigTxHex()); // cairnport phase 5
++            if (CairnportFcmp.isFcmpSet(payoutTx.getTxSet().getMultisigTxHex())) {
++                // review B1/M1: a new proposal is a new PaymentReceivedMessage for both co-signers; earlier acks or nacks
++                // were for the replaced proposal and must not stop the new one from being sent
++                for (TradePeer peer : new TradePeer[] { trade.getBuyer(), trade.getArbitrator() }) {
++                    peer.setPaymentReceivedMessage(null);
++                    peer.setPaymentReceivedMessageState(MessageState.UNDEFINED);
++                }
++                trade.requestPersistence();
++            }
+         } catch (Exception e) {
+             if (trade.isPayoutPublished()) log.info("Payout tx already published for {} {}", trade.getClass().getName(), trade.getId());
+             else throw e;
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/SellerSendPaymentReceivedMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/SellerSendPaymentReceivedMessage.java
+index eb1a429..4ded18f 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/SellerSendPaymentReceivedMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/SellerSendPaymentReceivedMessage.java
+@@ -34,6 +34,7 @@
+ 
+ package haveno.core.trade.protocol.tasks;
+ 
++import haveno.core.trade.cairnport.CairnportFcmp;
+ import com.google.common.base.Charsets;
+ 
+ import haveno.common.Timer;
+@@ -130,6 +131,7 @@ public abstract class SellerSendPaymentReceivedMessage extends SendMailboxMessag
+             String deterministicId = HavenoUtils.getDeterministicId(trade, PaymentReceivedMessage.class, getReceiverNodeAddress());
+             boolean deferPublishPayout = getReceiver() == trade.getArbitrator() && (trade.isPayoutPublished() || trade.getOtherPeer(getReceiver()).isPaymentReceivedMessageArrived()); // informs receiver to expect payout so delay processing
+             unsignedPayoutTxHex = trade.getPayoutTxHex() == null ? trade.getSelf().getUnsignedPayoutTxHex() : null; // signed
++            if (CairnportFcmp.isFcmpSet(unsignedPayoutTxHex)) deterministicId = deterministicId + "_" + CairnportFcmp.proposalHash(unsignedPayoutTxHex).substring(0, 16); // cairnport phase 5: a renewed proposal is a new message
+             signedPayoutTxHex = trade.getPayoutTxHex();
+             updatedMultisigHex = trade.getSelf().getUpdatedMultisigHex();
+             message = new PaymentReceivedMessage(
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+new file mode 100644
+index 0000000..292679d
+--- /dev/null
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -0,0 +1,58 @@
++package haveno.core.trade.cairnport;
++
++import org.junit.jupiter.api.Test;
++
++import java.nio.charset.StandardCharsets;
++import java.util.HexFormat;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Cairnport phase 5: FCMP++ multisig set detection, proposal binding and wallet error classification. */
++public class CairnportFcmpTest {
++
++    private static final String SET = HexFormat.of().formatHex("Veylorah FCMP++ multisig tx set\u0001".getBytes(StandardCharsets.US_ASCII)) + "00ff";
++
++    @Test
++    public void detectsFcmpSetsOnly() {
++        assertTrue(CairnportFcmp.isFcmpSet(SET));
++        assertTrue(CairnportFcmp.isFcmpSet(SET.toUpperCase()));
++        assertFalse(CairnportFcmp.isFcmpSet(null));
++        assertFalse(CairnportFcmp.isFcmpSet(""));
++        assertFalse(CairnportFcmp.isFcmpSet(HexFormat.of().formatHex("Monero multisig unsigned tx set".getBytes(StandardCharsets.US_ASCII))));
++    }
++
++    @Test
++    public void proposalHashIsStableAndCaseInsensitive() {
++        assertEquals(64, CairnportFcmp.proposalHash(SET).length());
++        assertEquals(CairnportFcmp.proposalHash(SET), CairnportFcmp.proposalHash(SET.toUpperCase()));
++        assertNotEquals(CairnportFcmp.proposalHash(SET), CairnportFcmp.proposalHash(SET + "00"));
++    }
++
++    @Test
++    public void classifiesWalletErrorsThroughCauses() {
++        Exception nonce = new RuntimeException("wrapped", new IllegalStateException("the nonce this signer committed to for this transaction is not available"));
++        assertTrue(CairnportFcmp.isProposerNonceLost(nonce));
++        assertTrue(CairnportFcmp.isProposerNonceLost(new RuntimeException("nonce already used according to the nonce journal")));
++        assertFalse(CairnportFcmp.isProposerNonceLost(new RuntimeException("misbehaving signer 2")));
++
++        assertTrue(CairnportFcmp.isAlreadySpending(new RuntimeException("input already pending in the transaction pool")));
++        assertTrue(CairnportFcmp.isAlreadySpending(new RuntimeException("input already spent on chain")));
++        assertTrue(CairnportFcmp.isAlreadySpending(new RuntimeException("Failed to sign multisig tx: FCMP++ multisig tx spends an already spent output")));
++
++        assertTrue(CairnportFcmp.isMisbehaviour(new RuntimeException("misbehaving signer 1")));
++        assertTrue(CairnportFcmp.isMisbehaviour(new RuntimeException("signable transaction hash does not match")));
++        assertTrue(CairnportFcmp.isMisbehaviour(new RuntimeException("outputs do not balance")));
++        assertFalse(CairnportFcmp.isMisbehaviour(new RuntimeException("daemon busy")));
++
++        assertTrue(CairnportFcmp.isAlreadySignedBySelf(new RuntimeException("already signed by this signer")));
++        assertTrue(CairnportFcmp.isEnoughCommitments(new RuntimeException("already has commitments from enough signers")));
++    }
++
++    @Test
++    public void selfCausedExceptionDoesNotLoop() {
++        assertFalse(CairnportFcmp.isMisbehaviour(new RuntimeException((String) null)));
++    }
++}
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index d51ae2b..edb815c 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -14,7 +14,7 @@ grpc = "1.81.0"
+ gson = "2.14.0"
+ guava = "33.6.0-jre"
+ guice = "7.0.0"
+-monero-java = "0.8.65-vey2"
++monero-java = "0.8.65-vey4"
+ httpclient5 = "5.6.4"
+ httpcore5 = "5.4.3"
+ hamcrest = "3.0"
+diff --git a/gradle/verification-metadata.xml b/gradle/verification-metadata.xml
+index 889a8d4..438b0c5 100644
+--- a/gradle/verification-metadata.xml
++++ b/gradle/verification-metadata.xml
+@@ -589,9 +589,9 @@
+             <sha256 value="084b7158f36fe8533de4fe7df19c09c343727bc944ac608d4fd9124937c579d6" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
+-      <component group="io.github.woodser" name="monero-java" version="0.8.65-vey2">
+-         <artifact name="monero-java-0.8.65-vey2.jar">
+-            <sha256 value="64fab9dcfa849055381f0f6e6eabeefa565437a9ac7d892d98abf12567c49c1c" origin="Cairnport: monero-java v0.8.65 (6cdb4efd) + patches/monero-java/0001-0002, built with outputTimestamp 2026-11-17T00:00:00Z"/>
++      <component group="io.github.woodser" name="monero-java" version="0.8.65-vey4">
++         <artifact name="monero-java-0.8.65-vey4.jar">
++            <sha256 value="8ba543a69bf5875666a993b5e2d8cadc667e769319b402da33f11b657bd9512b" origin="Cairnport: monero-java v0.8.65 (6cdb4efd) + patches/monero-java/0001-0004, built with outputTimestamp 2026-11-17T00:00:00Z"/>
+          </artifact>
+       </component>
+       <component group="io.grpc" name="grpc-alts" version="1.76.3">
+diff --git a/proto/src/main/proto/pb.proto b/proto/src/main/proto/pb.proto
+index 19affa2..7286b8c 100644
+--- a/proto/src/main/proto/pb.proto
++++ b/proto/src/main/proto/pb.proto
+@@ -66,6 +66,8 @@ message NetworkEnvelope {
+         MediatedPayoutTxPublishedMessage mediated_payout_tx_published_message = 38;
+ 
+         FileTransferPart file_transfer_part = 39 [deprecated = true]; // handling removed; kept to reserve the wire format
++
++        PayoutPartialSignatureMessage payout_partial_signature_message = 40; // cairnport phase 5: FCMP++ multisig co-signature
+     }
+ }
+ 
+@@ -327,6 +329,16 @@ message PaymentSentMessage {
+     bytes buyer_signature = 10;
+ }
+ 
++// cairnport phase 5: a co-signer's partial FCMP++ multisig payout (message 2 of 3), sent to the proposer that completes it
++message PayoutPartialSignatureMessage {
++    string trade_id = 1;
++    NodeAddress sender_node_address = 2;
++    string uid = 3;
++    string partial_payout_tx_hex = 4;
++    string proposal_hash = 5; // sha256 (hex) of the proposal (message 1) this co-signs
++    bool dispute = 6;
++}
++
+ message PaymentReceivedMessage {
+     string trade_id = 1;
+     NodeAddress sender_node_address = 2;
+@@ -1770,6 +1782,8 @@ message ProcessModel {
+     string trade_fee_address = 19;
+     bool import_multisig_hex_scheduled = 20;
+     bool payment_sent_payout_tx_stale = 21;
++    string fcmp_partial_payout_tx_hex = 23; // cairnport phase 5: this co-signer's partial signature of the proposal below
++    string fcmp_partial_proposal_hash = 24;
+     bool error_on_payment_received_msg = 22 [deprecated = true]; // used during debugging across clients (can be repurposed)
+ }
+ 
+-- 
+2.43.0
+
