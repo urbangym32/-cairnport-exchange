@@ -92,6 +92,14 @@ log lines, and the HTTP user agent.
 Screens: `evidence/phase6/desktop-screens/about.png`, `support.png`. Tests: `ResBrandTest` 8/8, `CoinUtilTest` 7/7,
 `DisplayUtilsTest` 19/19.
 
+Review 8 (`evidence/phase6/REVIEW-8-0046.md`) approved 0046 with fixes; Haveno 0047 makes them: operator links are
+never rewritten (only Haveno's own hosts are mapped), popup texts change only the word "Haveno" (paths, file names,
+addresses and plain links stay as they are), dropped links leave readable sentences, other languages keep their own
+translations with the brand name, links without an operator target are hidden, update alerts never open Haveno's
+downloader, brand URLs are length and host checked, and the installer ships the licence file and skips Flatpak (its
+manifest is Haveno's). `ResBrandTest` 11/11. Not changed: the Tails install scripts and the Flatpak manifest still
+use Haveno's names; "XMR buyer/seller" in the API's trade role text; the mobile-notifications download button.
+
 Still to do: the wallet screen wording (balance parts, wallet versus escrow) to match the preview.
 
 ## Reproduce
