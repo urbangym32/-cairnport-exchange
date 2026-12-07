@@ -86,9 +86,12 @@ From SEC-A4:
 
 ## What is left, and why
 
-- **Payout fee cap is close to real fees (re-review N9).** Honest FCMP++ payouts on the test network cost 0.036 to
-  0.044 VEY. The safety cap is 0.05 VEY. If network fees rise by about 15%, honest payouts would be refused, with no
-  funds lost. Raising the cap changes a safety limit, so it is Dave's call before mainnet.
+- **Payout fee limit (re-review N9): done, Dave chose 15%.** The old fixed 0.05 VEY cap sat just above honest
+  FCMP++ payout fees (0.036 to 0.044 VEY), so a fee rise of about 15% would have blocked honest payouts. The rule now
+  is: a payout fee may be at most **15% above the expected fee** for that payout. The expected fee is the network's
+  current fee rate times the payout's size, which is fixed by the transaction's number of inputs and outputs. A fixed
+  **backstop of 0.2 VEY** still applies on top, so no payout can ever pay more than 0.2 VEY in fees. If network fees
+  rise, honest payouts follow them up to that backstop. See "Payout fee rule" below.
 - **Re-review N3, low.** If a fake share announcement arrives before the honest one, the honest trader's deposit
   request is the one that fails. The trade still stops before any deposit is sent, so no funds are at risk.
 - **Re-review N4, low.** In a rare case, an honest co-signer could be wrongly ignored if the proposer's own wallet
@@ -104,10 +107,42 @@ From SEC-A4:
 - **Not run.** The docker variants (witness container limits, image checksum check) were not run here: this machine
   has no docker.
 
+## Payout fee rule (Haveno 0050)
+
+| Item | Value |
+|---|---|
+| Limit | fee at most 15% above the expected fee (`-Dcairnport.maxPayoutFeeOverPct`, can only be lowered) |
+| Expected fee | daemon fee per weight unit x consensus weight of the payout's shape (inputs, outputs) |
+| Backstop | 0.2 VEY absolute cap for FCMP++ payouts (`-Dcairnport.maxFcmpPayoutFee`, can only be lowered); older (CLSAG) escrows keep 0.05 VEY |
+| Fee tier | every payout is built at the lowest fee tier, and co-signers check against that same tier |
+| Input count | taken from the proposal itself, so coins sent to the escrow by others cannot raise the limit |
+| Lower bound | at least half the smallest payout's expected fee (otherwise the network would not relay it) |
+| Honest payouts on the test network | 1 input/2 outputs: 0.035955 VEY; 2 inputs/3 outputs: 0.0437805 VEY; both exactly 1.00x the expected fee |
+
+Independent review 10 (`/mnt/project-files/phase6/security/REVIEW-10-PAYOUT-FEE.md`) confirmed the weight formula
+matches the consensus code for every shape (1-16 inputs, 2-16 outputs). It found:
+- **High, fixed:** each wallet picked its own fee tier (they can differ by 4x when the network is busy), so honest
+  payouts could be refused. Payouts now use one fixed tier on both sides. Trade-off: in a long backlog, payouts at the
+  lowest tier may wait longer to confirm.
+- **Medium, fixed:** the limit counted coins in the escrow, so dust sent to the escrow could raise it about 3.5x
+  (still under 0.2 VEY). It now uses the proposal's own input count.
+- **Low, fixed:** the 0.2 VEY backstop no longer applies to older CLSAG escrows (they keep 0.05 VEY), and the fee
+  estimate is read once per check.
+- **Low, open:** the daemon's estimate ignores the wallet's 1000-block grace window. No effect on the test network
+  today; on a busy mainnet it would use up part of the 15% margin.
+
+Tests on the final 0050 build: security-pass unit tests 8/8 (new: weight matches real payouts, 15% limit, backstop,
+CLSAG cap, fee rounding). FCMP++ trades 8 (normal), 5 (dispute, buyer wins), 9 (arbitrator co-signs) and 48
+(one-sided refund) all pass. Every co-signer logged the proposal's fee at exactly 1.000x the expected fee, with the
+input count read from the proposal (2 inputs for normal payouts, 1 for the refund).
+
+Not changed: the deposit fee limit and the deposit recovery fee limit (both 0.05 VEY or 2%), and the recovery tool's
+0.05 VEY ceiling. These are separate limits; tell us if they should follow the same rule.
+
 ## Builds
 
 | Component | Version |
 |---|---|
-| Haveno fork | patches `0048` (security fixes) and `0049` (re-review fixes) on top of 0047 |
+| Haveno fork | patches `0048` (security fixes), `0049` (re-review fixes) and `0050` (payout fee rule) on top of 0047 |
 | Wallet | `patches/veylorah-fcmp/0010` (veylorah 29ed003) |
 | Wallet binaries archive | sha256 `abacab42…` (wallet-rpc `88701f68…`; monerod `e4c65279…`, unchanged) |

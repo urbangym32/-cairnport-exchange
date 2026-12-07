@@ -1,0 +1,364 @@
+From c1771e774a1b5e9168453f586db633bc00058553 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 19:32:54 +0000
+Subject: [PATCH] Cairnport phase 6: payout fee at most 15% over the expected
+ FCMP++ fee, 0.2 VEY backstop (review 10 fixes: fixed payout fee tier,
+ proposal's own input count, CLSAG cap kept at 0.05 VEY)
+
+---
+ .../main/java/haveno/core/trade/Trade.java    |  66 +++++++-----
+ .../trade/cairnport/CairnportPayoutFee.java   | 102 ++++++++++++++++++
+ .../trade/cairnport/CairnportTradeSafety.java |  11 +-
+ .../cairnport/CairnportSecurityPassTest.java  |  41 +++++++
+ 4 files changed, 187 insertions(+), 33 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportPayoutFee.java
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 2a5c603..d9b334d 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -103,6 +103,7 @@ import lombok.Getter;
+ import lombok.Setter;
+ import lombok.extern.slf4j.Slf4j;
+ import haveno.core.trade.cairnport.CairnportFcmp;
++import haveno.core.trade.cairnport.CairnportPayoutFee;
+ import haveno.core.trade.cairnport.CairnportTradeSafety;
+ import monero.common.MoneroError;
+ import monero.common.MoneroRpcConnection;
+@@ -116,6 +117,7 @@ import monero.wallet.MoneroWalletRpc;
+ import monero.wallet.model.MoneroDestination;
+ import monero.wallet.model.MoneroIncomingTransfer;
+ import monero.wallet.model.MoneroMultisigSignResult;
++import monero.daemon.model.MoneroFeeEstimate;
+ import monero.wallet.model.MoneroOutputQuery;
+ import monero.wallet.model.MoneroOutputWallet;
+ import monero.wallet.model.MoneroSyncResult;
+@@ -1494,13 +1496,13 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 .addDestination(sellerPayoutAddress, sellerPayoutAmount)
+                 .setSubtractFeeFrom(0, 1) // split tx fee
+                 .setRelay(false)
+-                .setPriority(XmrWalletService.PROTOCOL_FEE_PRIORITY));
++                .setPriority(CairnportPayoutFee.PAYOUT_PRIORITY)); // cairnport: fixed tier so co-signers can check the fee
+         } catch (Exception e) {
+             if (HavenoUtils.isMultisigError(e)) throw new IllegalStateException(e);
+             else throw e;
+         }
+         getCairnportSafety().recordPayout(allocation, CairnportTradeSafety.PayoutKind.NORMAL, CairnportTradeSafety.PayoutRole.CREATED, null, null, getEscrowKeyImagesFromWallet());
+-        CairnportTradeSafety.checkPayoutFee(payoutTx.getFee());
++        CairnportTradeSafety.checkPayoutFee(payoutTx.getFee(), CairnportFcmp.isFcmpSet(payoutTx.getTxSet().getMultisigTxHex()));
+ 
+         // update state
+         BigInteger payoutTxFeeSplit = payoutTx.getFee().divide(BigInteger.valueOf(2));
+@@ -1563,7 +1565,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 MoneroTxConfig txConfig = new MoneroTxConfig().setAccountIndex(0);
+                 String buyerPayoutAddress = contract.isBuyerMakerAndSellerTaker() ? contract.getMakerPayoutAddressString() : contract.getTakerPayoutAddressString();
+                 String sellerPayoutAddress = contract.isBuyerMakerAndSellerTaker() ? contract.getTakerPayoutAddressString() : contract.getMakerPayoutAddressString();
+-                txConfig.setPriority(XmrWalletService.PROTOCOL_FEE_PRIORITY);
++                txConfig.setPriority(CairnportPayoutFee.PAYOUT_PRIORITY); // cairnport: fixed tier so co-signers can check the fee
+                 if (disputeResult.getBuyerPayoutAmountBeforeCost().compareTo(BigInteger.ZERO) > 0) txConfig.addDestination(buyerPayoutAddress, disputeResult.getBuyerPayoutAmountBeforeCost());
+                 if (disputeResult.getSellerPayoutAmountBeforeCost().compareTo(BigInteger.ZERO) > 0) txConfig.addDestination(sellerPayoutAddress, disputeResult.getSellerPayoutAmountBeforeCost());
+ 
+@@ -1593,7 +1595,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 // create dispute payout tx
+                 MoneroTxWallet payoutTx = createDisputePayoutTx(txConfig);
+                 getCairnportSafety().recordPayout(allocation, CairnportTradeSafety.PayoutKind.DISPUTE, CairnportTradeSafety.PayoutRole.CREATED, rulingCloseDate, null, getEscrowKeyImagesFromWallet());
+-                CairnportTradeSafety.checkPayoutFee(payoutTx.getFee());
++                CairnportTradeSafety.checkPayoutFee(payoutTx.getFee(), CairnportFcmp.isFcmpSet(payoutTx.getTxSet().getMultisigTxHex()));
+ 
+                 // update trade state
+                 if (updateState) {
+@@ -1736,7 +1738,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         if (doSign) {
+ 
+             // cairnport: fee cap, one allocation per escrow, fresh nonces (CLSAG only; FCMP++ nonces are the wallet's)
+-            CairnportTradeSafety.checkPayoutFee(payoutTx.getFee());
++            CairnportTradeSafety.checkPayoutFee(payoutTx.getFee(), fcmp);
+             if (fcmp && isArbitrator() && getDisputeState().isDisputed()) throw new IllegalStateException("Arbitrator does not co-sign a normal FCMP++ payout while a dispute is open for " + getClass().getSimpleName() + " " + getId());
+             if (fcmp) {
+                 // phase 5: a proposal must not already be complete (describe_transfer does not verify complete sets),
+@@ -1867,32 +1869,38 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     /**
+-     * Cairnport phase 5: an FCMP++ proposal's fee must be at least the daemon's current estimate for a one-input,
+-     * three-output FCMP++ transaction's weight bound, and at most the payout fee cap (checked by the caller).
+-     * Incomplete sets report no weight, so the fee cannot be compared with an exact estimate.
++     * Cairnport payout fee rule (Dave, 2026-12-07): an FCMP++ proposal's fee may be at most 15% above the expected fee
++     * for the payout's shape (consensus weight of its input and output counts times the daemon's fee per weight unit
++     * at the fixed payout tier), never above the absolute backstop, and at least half the smallest payout's estimate.
++     * Proposers build payouts at the same fixed tier (review 10 H-1), and the input count is the proposal's own
++     * (review 10 M-1), so outputs sent to the escrow by others cannot raise the limit.
+      */
+     private void verifyFcmpPayoutFee(MoneroTxWallet proposal) {
+         if (proposal.getFee() == null || proposal.getFee().signum() <= 0) throw new IllegalArgumentException("FCMP++ payout proposal has no fee");
+-        BigInteger lowerBound = xmrWalletService.getFeeEstimate(FCMP_PAYOUT_MIN_WEIGHT);
+-        if (proposal.getFee().compareTo(lowerBound.divide(BigInteger.TWO)) < 0) {
+-            throw new IllegalArgumentException("FCMP++ payout proposal fee " + proposal.getFee() + " is below half the estimate " + lowerBound + " for weight " + FCMP_PAYOUT_MIN_WEIGHT);
+-        }
+-        // security pass (SEC-A2 L-1): also bounded relative to the estimate, not only by the absolute cap
+-        BigInteger upperBound = lowerBound.multiply(BigInteger.valueOf(FCMP_PAYOUT_MAX_FEE_FACTOR));
+-        log.info("Cairnport: FCMP++ payout proposal fee {} is {}x the estimate {} for weight {} for {} {}", proposal.getFee(),
+-                new java.math.BigDecimal(proposal.getFee()).divide(new java.math.BigDecimal(lowerBound.max(BigInteger.ONE)), 2, java.math.RoundingMode.HALF_UP),
+-                lowerBound, FCMP_PAYOUT_MIN_WEIGHT, getClass().getSimpleName(), getShortId());
+-        if (proposal.getFee().compareTo(upperBound) > 0) {
+-            throw new IllegalArgumentException("FCMP++ payout proposal fee " + proposal.getFee() + " is above " + FCMP_PAYOUT_MAX_FEE_FACTOR + " times the estimate " + lowerBound + " for weight " + FCMP_PAYOUT_MIN_WEIGHT);
+-        }
++        int nInputs;
++        String inputSource;
++        if (proposal.getInputs() != null && !proposal.getInputs().isEmpty()) {
++            nInputs = proposal.getInputs().size();
++            inputSource = "proposal";
++        } else {
++            nInputs = hasBuyerAsTakerWithoutDeposit() ? 1 : 2;
++            inputSource = "deposits";
++        }
++        if (nInputs > CairnportPayoutFee.MAX_INPUTS) throw new IllegalArgumentException("FCMP++ payout proposal spends " + nInputs + " inputs; at most " + CairnportPayoutFee.MAX_INPUTS + " are supported");
++        int nDestinations = proposal.getOutgoingTransfer() != null && proposal.getOutgoingTransfer().getDestinations() != null ? proposal.getOutgoingTransfer().getDestinations().size() : 2;
++        int nOutputs = CairnportPayoutFee.payoutOutputs(Math.max(1, nDestinations));
++        long weight = CairnportPayoutFee.fcmpTxWeight(nInputs, nOutputs);
++        MoneroFeeEstimate estimate = xmrWalletService.getMonerod().getFeeEstimate();
++        if (estimate == null || estimate.getFees() == null || estimate.getFees().isEmpty() || estimate.getQuantizationMask() == null) throw new IllegalStateException("Daemon gave no fee tiers; cannot check the FCMP++ payout fee for " + getClass().getSimpleName() + " " + getShortId());
++        BigInteger perWeight = estimate.getFees().get(CairnportPayoutFee.PAYOUT_PRIORITY.ordinal() - 1);
++        BigInteger expected = CairnportPayoutFee.feeFor(perWeight, weight, estimate.getQuantizationMask());
++        BigInteger smallest = CairnportPayoutFee.feeFor(perWeight, CairnportPayoutFee.fcmpTxWeight(1, 2), estimate.getQuantizationMask());
++        log.info("Cairnport: FCMP++ payout proposal fee {} is {}x the expected fee {} ({} inputs from {}, {} outputs, weight {}; limit +{}%) for {} {}",
++                proposal.getFee(), CairnportPayoutFee.ratio(proposal.getFee(), expected), expected, nInputs, inputSource, nOutputs, weight,
++                CairnportPayoutFee.MAX_OVER_EXPECTED_PCT, getClass().getSimpleName(), getShortId());
++        CairnportPayoutFee.check(proposal.getFee(), expected, smallest);
+     }
+ 
+-    /** Largest accepted FCMP++ payout fee, as a multiple of the estimate for FCMP_PAYOUT_MIN_WEIGHT (2 inputs, priority, margin). */
+-    private static final long FCMP_PAYOUT_MAX_FEE_FACTOR = 4; // honest payouts on the testnet: 2.5-3.1x
+-
+-    /** Weight of the smallest FCMP++ payout (1 input, 2 destinations + 1 dummy output), observed on the testnet. */
+-    private static final long FCMP_PAYOUT_MIN_WEIGHT = 3000;
+-
+     /** True if an FCMP++ set is complete (the wallet reports its transaction hash). */
+     private boolean isFcmpComplete(String multisigTxHex) {
+         return fcmpCompleteHash(multisigTxHex) != null;
+@@ -1949,7 +1957,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                     // re-verify the co-signed set against the contract with this wallet; it must not already be complete
+                     MoneroTxWallet payoutTx = describeAndVerifyNormalPayout(partialPayoutTxHex);
+                     if (payoutTx.getHash() != null) throw new IllegalArgumentException("Co-signature is already a complete transaction; refusing it");
+-                    CairnportTradeSafety.checkPayoutFee(payoutTx.getFee());
++                    CairnportTradeSafety.checkPayoutFee(payoutTx.getFee(), true);
+                     if (!isFcmpProposalLive(proposal)) throw new IllegalStateException("FCMP++ proposal nonce is not available: the proposal was not made by this wallet session, was already used or is near expiry");
+                     Contract contract = getContract();
+                     BigInteger sellerDepositAmount = getSeller().getDepositTx().getIncomingAmount();
+@@ -2029,7 +2037,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                     MoneroTxWallet partialTx = partialSet.getTxs().get(0);
+                     if (partialTx.getHash() != null) throw new IllegalArgumentException("Dispute co-signature is already a complete transaction; refusing it");
+                     verifyDisputePayoutTx(partialTx, contract, ruling);
+-                    CairnportTradeSafety.checkPayoutFee(partialTx.getFee());
++                    CairnportTradeSafety.checkPayoutFee(partialTx.getFee(), true);
+                     if (!isFcmpProposalLive(proposal)) throw new IllegalStateException("FCMP++ proposal nonce is not available: the proposal was not made by this wallet session, was already used or is near expiry");
+                     String allocation = CairnportTradeSafety.allocation(contract.getBuyerPayoutAddressString(), ruling.getBuyerPayoutAmountBeforeCost(), contract.getSellerPayoutAddressString(), ruling.getSellerPayoutAmountBeforeCost());
+                     Long rulingCloseDate = ruling.getCloseDate() == null ? null : ruling.getCloseDate().getTime();
+@@ -2316,7 +2324,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         if (getPayoutTxHex() == null) {
+ 
+             // cairnport: fee cap, one allocation per escrow (a newer ruling supersedes), fresh nonces (CLSAG only)
+-            CairnportTradeSafety.checkPayoutFee(arbitratorSignedPayoutTx.getFee());
++            CairnportTradeSafety.checkPayoutFee(arbitratorSignedPayoutTx.getFee(), fcmp);
+             if (fcmp) {
+                 // phase 5: the arbitrator's proposal must not already be complete (describe_transfer does not verify
+                 // complete sets) and its fee is checked before signing, without building an estimate payout
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPayoutFee.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPayoutFee.java
+new file mode 100644
+index 0000000..588f5b6
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPayoutFee.java
+@@ -0,0 +1,102 @@
++package haveno.core.trade.cairnport;
++
++import monero.wallet.model.MoneroTxPriority;
++
++import java.math.BigInteger;
++
++/**
++ * Cairnport payout fee rule (Dave, 2026-12-07): a co-signer accepts an FCMP++ payout proposal only if its fee is at
++ * most {@link #MAX_OVER_EXPECTED_PCT}% above the expected fee, and never above the absolute backstop
++ * {@link CairnportTradeSafety#MAX_FCMP_PAYOUT_FEE}. The expected fee is the daemon's fee per weight unit times the
++ * consensus weight of an FCMP++ transaction with the payout's shape.
++ *
++ * FCMP++ transaction weight is fixed by consensus from the number of inputs and outputs and the extra field length
++ * (cryptonote::get_fcmp_pp_transaction_weight_v1, which counts the membership proof at 7 tree layers whatever the
++ * real tree height). This class mirrors that function. It matches the weights of real payouts on the test network:
++ * 1 input and 2 outputs = 7650, 2 inputs and 3 outputs = 9315.
++ */
++public final class CairnportPayoutFee {
++
++    private CairnportPayoutFee() {}
++
++    /** Largest accepted payout fee, in percent above the expected fee (Dave chose 15%). Can only be lowered. */
++    public static final long MAX_OVER_EXPECTED_PCT = CairnportSettings.atMost("cairnport.maxPayoutFeeOverPct", 15);
++
++    /**
++     * Every payout is built at this fixed fee tier (the lowest), and co-signers check against the same tier. Wallets
++     * choosing a tier on their own can differ by 4x (review 10 H-1).
++     */
++    public static final MoneroTxPriority PAYOUT_PRIORITY = MoneroTxPriority.UNIMPORTANT;
++
++    /** fcmp_pp::membership_proof_len(n, 7) for n = 1..16 inputs (from the wallet's Rust library). */
++    private static final long[] MEMBERSHIP_PROOF_LEN = {6208, 7104, 7232, 8768, 9344, 9664, 10944, 11968, 12288, 13312, 13504, 14400, 15424, 16448, 17472, 18240};
++
++    public static final int MAX_INPUTS = MEMBERSHIP_PROOF_LEN.length;
++    public static final int MAX_OUTPUTS = 16; // FCMP_PLUS_PLUS_MAX_OUTPUTS
++
++    /**
++     * Carrot extra field length: 2 outputs share one ephemeral key (tag + 32 bytes), more outputs carry one key each
++     * (tag + count + 32 bytes each); both carry the encrypted payment id nonce (11 bytes).
++     */
++    static int carrotExtraLen(int nOutputs) {
++        return nOutputs == 2 ? 1 + 32 + 11 : 2 + 32 * nOutputs + 11;
++    }
++
++    /** Consensus weight of an FCMP++ transaction (get_fcmp_pp_transaction_weight_v1). */
++    public static long fcmpTxWeight(int nInputs, int nOutputs) {
++        if (nInputs < 1 || nInputs > MAX_INPUTS) throw new IllegalArgumentException("FCMP++ weight: unsupported input count " + nInputs);
++        if (nOutputs < 2 || nOutputs > MAX_OUTPUTS) throw new IllegalArgumentException("FCMP++ weight: unsupported output count " + nOutputs);
++        int extraLen = carrotExtraLen(nOutputs);
++        long txinToKey = 1 + 1 + 32;
++        long txOut = 1 + (32 + 3 + 16) + 1;
++        long prefix = 1 + 1 + (nInputs >= 128 ? 2 : 1) + nInputs * (txinToKey + 1) + 1 + nOutputs * txOut + (extraLen >= 128 ? 2 : 1) + extraLen;
++        long unprunable = prefix + 1 + 10 + nOutputs * (8 + 32);
++        long sal = nInputs * ((3 * 32 + 32) + 12 * 32);
++        long misc = 5 + 1;
++        int nrl = 0;
++        while ((1 << nrl) < nOutputs) nrl++;
++        nrl += 6;
++        long bp = 32L * (6 + 2 * nrl) + 2 + 1;
++        return unprunable + bp + sal + misc + MEMBERSHIP_PROOF_LEN[nInputs - 1];
++    }
++
++    /** Outputs of a Carrot payout with this many destinations: one per destination plus the self-send, at least 2. */
++    public static int payoutOutputs(int nDestinations) {
++        return Math.min(MAX_OUTPUTS, Math.max(2, nDestinations + 1));
++    }
++
++    /** perWeight x weight, rounded up to the quantization mask (as the wallet does). */
++    public static BigInteger feeFor(BigInteger perWeight, long weight, BigInteger qmask) {
++        BigInteger fee = perWeight.multiply(BigInteger.valueOf(weight));
++        if (qmask == null || qmask.signum() <= 0) return fee;
++        BigInteger[] qr = fee.divideAndRemainder(qmask);
++        return qr[1].signum() > 0 ? qr[0].add(BigInteger.ONE).multiply(qmask) : fee;
++    }
++
++    /** Largest accepted fee: expected + MAX_OVER_EXPECTED_PCT%, rounded down. */
++    public static BigInteger maxFee(BigInteger expectedFee) {
++        return expectedFee.multiply(BigInteger.valueOf(100 + MAX_OVER_EXPECTED_PCT)).divide(BigInteger.valueOf(100));
++    }
++
++    /**
++     * Checks a proposal's fee. expectedFee is the estimate for the payout's shape; minFee is the estimate for the
++     * smallest possible payout (1 input, 2 outputs), of which at least half is required (else it would not relay).
++     */
++    public static void check(BigInteger fee, BigInteger expectedFee, BigInteger minFee) {
++        if (fee == null || fee.signum() <= 0) throw new IllegalArgumentException("FCMP++ payout proposal has no fee");
++        if (expectedFee == null || expectedFee.signum() <= 0) throw new IllegalArgumentException("FCMP++ payout: no fee estimate");
++        if (fee.compareTo(minFee.divide(BigInteger.TWO)) < 0) {
++            throw new IllegalArgumentException("FCMP++ payout proposal fee " + fee + " is below half the smallest payout's estimate " + minFee);
++        }
++        BigInteger max = maxFee(expectedFee);
++        if (fee.compareTo(max) > 0) {
++            throw new IllegalArgumentException("FCMP++ payout proposal fee " + fee + " is more than " + MAX_OVER_EXPECTED_PCT + "% above the expected fee " + expectedFee + " (limit " + max + ")");
++        }
++        CairnportTradeSafety.checkPayoutFee(fee, true); // absolute backstop
++    }
++
++    /** fee / expected, for the log. */
++    public static String ratio(BigInteger fee, BigInteger expected) {
++        return new java.math.BigDecimal(fee).divide(new java.math.BigDecimal(expected.max(BigInteger.ONE)), 3, java.math.RoundingMode.HALF_UP).toPlainString();
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 3e237c3..df4d688 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -83,8 +83,10 @@ public final class CairnportTradeSafety {
+     public static final int SECURITY_MULTIPLE = (int) CairnportSettings.atLeast("cairnport.securityMultiple", 2);
+     /** Hard cap (about one day of 2-minute blocks). Larger trades are refused, not waited on. */
+     public static final int MAX_CONFIRMATIONS = Integer.getInteger("cairnport.maxConfirmations", 720);
+-    /** Absolute payout fee cap in atomic units (default 0.05 VEY). */
++    /** Absolute payout fee cap for older (CLSAG) escrows in atomic units (default 0.05 VEY). */
+     public static final BigInteger MAX_PAYOUT_FEE = BigInteger.valueOf(CairnportSettings.atMost("cairnport.maxPayoutFee", 50_000_000_000L));
++    /** Absolute FCMP++ payout fee backstop (default 0.2 VEY); the fee must also be within 15% of the expected fee (CairnportPayoutFee). */
++    public static final BigInteger MAX_FCMP_PAYOUT_FEE = BigInteger.valueOf(CairnportSettings.atMost("cairnport.maxFcmpPayoutFee", 200_000_000_000L));
+ 
+     private static final int MAX_EVENTS = 300;
+     /**
+@@ -1234,10 +1236,11 @@ public final class CairnportTradeSafety {
+ 
+     // ------------------------------ rule 5: fees ------------------------------
+ 
+-    public static void checkPayoutFee(BigInteger fee) {
++    public static void checkPayoutFee(BigInteger fee, boolean fcmp) {
+         if (fee == null || fee.signum() <= 0) throw new IllegalArgumentException("Cairnport: payout fee must be positive");
+-        if (fee.compareTo(MAX_PAYOUT_FEE) > 0) {
+-            throw new IllegalArgumentException("Cairnport: payout fee " + fee + " exceeds the cap " + MAX_PAYOUT_FEE + "; refusing rather than reducing the agreed recipient amounts further");
++        BigInteger cap = fcmp ? MAX_FCMP_PAYOUT_FEE : MAX_PAYOUT_FEE;
++        if (fee.compareTo(cap) > 0) {
++            throw new IllegalArgumentException("Cairnport: payout fee " + fee + " exceeds the cap " + cap + "; refusing rather than reducing the agreed recipient amounts further");
+         }
+     }
+ 
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index a16ea56..03bfd51 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertNotNull;
+ import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ // Cairnport security pass (2026-12-07): checks that need no daemon or wallet
+@@ -78,4 +79,44 @@ public class CairnportSecurityPassTest {
+         int inflated = CairnportTradeSafety.computeRequiredConfirmations(BigInteger.valueOf(100).multiply(reward), reward.multiply(BigInteger.valueOf(20)));
+         assertTrue(honest > inflated, "a fee-inflated tip reward would shrink the requirement, which is why the minimum is used");
+     }
++
++    @Test
++    public void fcmpWeightMatchesRealPayouts() { // payout fee rule (Dave 2026-12-07)
++        assertEquals(7650, CairnportPayoutFee.fcmpTxWeight(1, 2)); // one-sided refund, test network trade 48
++        assertEquals(9315, CairnportPayoutFee.fcmpTxWeight(2, 3)); // normal payout
++        assertEquals(2, CairnportPayoutFee.payoutOutputs(1));
++        assertEquals(3, CairnportPayoutFee.payoutOutputs(2));
++        assertThrows(IllegalArgumentException.class, () -> CairnportPayoutFee.fcmpTxWeight(0, 2));
++        assertThrows(IllegalArgumentException.class, () -> CairnportPayoutFee.fcmpTxWeight(1, 1));
++        assertThrows(IllegalArgumentException.class, () -> CairnportPayoutFee.fcmpTxWeight(17, 2));
++        assertTrue(CairnportPayoutFee.fcmpTxWeight(3, 3) > CairnportPayoutFee.fcmpTxWeight(2, 3));
++    }
++
++    @Test
++    public void payoutFeeAtMost15PercentOverExpected() { // payout fee rule (Dave 2026-12-07)
++        BigInteger perWeight = BigInteger.valueOf(4_700_000L); // test network estimate
++        BigInteger expected = perWeight.multiply(BigInteger.valueOf(9315)); // 0.0437805 VEY
++        BigInteger smallest = perWeight.multiply(BigInteger.valueOf(7650));
++        CairnportPayoutFee.check(expected, expected, smallest); // honest payout
++        CairnportPayoutFee.check(CairnportPayoutFee.maxFee(expected), expected, smallest); // exactly 15% over
++        assertEquals(expected.multiply(BigInteger.valueOf(115)).divide(BigInteger.valueOf(100)), CairnportPayoutFee.maxFee(expected));
++        assertThrows(IllegalArgumentException.class, () -> CairnportPayoutFee.check(CairnportPayoutFee.maxFee(expected).add(BigInteger.ONE), expected, smallest));
++        assertThrows(IllegalArgumentException.class, () -> CairnportPayoutFee.check(smallest.divide(BigInteger.valueOf(3)), expected, smallest));
++        assertThrows(IllegalArgumentException.class, () -> CairnportPayoutFee.check(BigInteger.ZERO, expected, smallest));
++        // the absolute backstop (0.2 VEY) still applies when fees rise far enough
++        BigInteger huge = BigInteger.valueOf(190_000_000_000L);
++        CairnportPayoutFee.check(huge, huge, smallest);
++        BigInteger over = BigInteger.valueOf(210_000_000_000L);
++        assertThrows(IllegalArgumentException.class, () -> CairnportPayoutFee.check(over, over, smallest));
++        assertEquals(BigInteger.valueOf(200_000_000_000L), CairnportTradeSafety.MAX_FCMP_PAYOUT_FEE);
++        assertEquals(BigInteger.valueOf(50_000_000_000L), CairnportTradeSafety.MAX_PAYOUT_FEE); // older escrows keep 0.05 VEY (review 10 L-2)
++        CairnportTradeSafety.checkPayoutFee(huge, true);
++        assertThrows(IllegalArgumentException.class, () -> CairnportTradeSafety.checkPayoutFee(huge, false));
++        // the wallet's own quantized fee for the measured payouts equals the expected fee exactly
++        BigInteger qmask = BigInteger.valueOf(10_000);
++        assertEquals(BigInteger.valueOf(43_780_500_000L), CairnportPayoutFee.feeFor(perWeight, 9315, qmask));
++        assertEquals(BigInteger.valueOf(35_955_000_000L), CairnportPayoutFee.feeFor(perWeight, 7650, qmask));
++        assertEquals(BigInteger.valueOf(20_000), CairnportPayoutFee.feeFor(BigInteger.ONE, 10_001, qmask));
++        assertEquals(monero.wallet.model.MoneroTxPriority.UNIMPORTANT, CairnportPayoutFee.PAYOUT_PRIORITY);
++    }
+ }
+-- 
+2.43.0
+
