@@ -28,7 +28,18 @@ import vey  # noqa: E402
 HOST = "172.31.250.40"
 PORTS = {"arbitrator": 9998, "alice": 9999, "bob": 10000}
 CONTAINER = "cairnport-vey-testnet-haveno-1"
-DEV_PRIV_KEY = "6ac43ea1df2a290c1c8391736aa42e4339c5cb4f110ff0257a13b63211977b7a"  # Haveno's public dev key (testnet only)
+# Security pass (SEC-A4 M1): VEY_TESTNET trusts only Cairnport's own privilege key, never Haveno's public dev key.
+# The private key stays outside the repository: CAIRNPORT_PRIVILEGE_KEY_FILE (default /home/claude/p5/secrets/...).
+def _privilege_key():
+    path = os.environ.get("CAIRNPORT_PRIVILEGE_KEY_FILE", "/home/claude/p5/secrets/cairnport-testnet-privilege.key")
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+DEV_PRIV_KEY = _privilege_key()  # name kept for the existing scripts
 ATOMIC = 10 ** 12
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 RESULTS = os.path.join(REPO, "evidence", "phase4", "results.jsonl")

@@ -44,6 +44,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -126,11 +127,53 @@ MIN_DEPOSIT_CONFIRMATIONS = 10
 
 
 def private_workdir(path):
-    """Create the work directory 0700, or refuse one that another user could write to (review of 8972622, AppSec M3)."""
+    """Create the work directory 0700, or refuse one that another user could write to (review of 8972622, AppSec M3).
+    Security pass 2026-12-07 (SEC-A3 L5): a symbolic link is refused, so the checked directory is the one used."""
     os.makedirs(path, mode=0o700, exist_ok=True)
-    st = os.stat(path)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"refusing: work directory {path} is a symbolic link or not a directory")
     if st.st_uid != os.geteuid() or st.st_mode & 0o077:
         raise SystemExit(f"refusing: work directory {path} must be owned by this user with mode 0700 (is {oct(st.st_mode & 0o777)})")
+
+
+def write_private(path, data):
+    """Write an output file readable by this user only, never through a symbolic link (SEC-A3 L5)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+# wallet-rpc builds this tool may run (SEC-A3 M2): sha256 of the pinned binaries. --rpc-bin-sha256 adds another.
+PINNED_RPC_SHA256 = {
+    "88701f6852806812ee485a80f42ecd33ca953d1f352b151171509e843a2261c1": "FCMP++ build (veylorah-fcmp 0001-0010, bins abacab42)",
+    "6a5c5eeeb2cb09db81d1d36f660068dc82dd19c9ef98b7af2728bdf22727563a": "pre-FCMP++ build (build/wallet-bins-SHA256SUMS)",
+}
+
+
+def private_rpc_bin(src, workdir, extra_sha256=None):
+    """Copy the wallet-rpc binary into the private work directory and run the copy, only if its hash is pinned (SEC-A3
+    M2): the default binary sits in the Haveno node's directory, which the Haveno user can change."""
+    with open(src, "rb") as f:
+        data = f.read()
+    digest = hashlib.sha256(data).hexdigest()
+    allowed = set(PINNED_RPC_SHA256) | ({extra_sha256.lower()} if extra_sha256 else set())
+    if digest not in allowed:
+        raise SystemExit(f"refusing: {src} has sha256 {digest}, which is not a pinned wallet-rpc build "
+                         "(give the right binary with --rpc-bin, or its hash with --rpc-bin-sha256 after checking it)")
+    dst = os.path.join(workdir, "monero-wallet-rpc-" + digest[:16])
+    tmp = dst + ".part"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o700)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, dst)
+    with open(dst, "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() != digest:
+            raise SystemExit("refusing: the private copy of wallet-rpc changed while it was written")
+    log(f"wallet-rpc {digest[:16]}… ({PINNED_RPC_SHA256.get(digest, 'hash given with --rpc-bin-sha256')}) copied into the work directory")
+    return dst
 
 
 # local addresses of a listening socket that accepts connections to 127.0.0.1 (IPv4 and dual-stack IPv6 forms)
@@ -234,7 +277,7 @@ class Wallet:
             self.logfile = os.path.join(a.workdir, f"wallet-rpc-{self.port}.log")
             if os.path.exists(self.logfile):
                 os.unlink(self.logfile)  # a stale "started" line must not count
-            args = [a.rpc_bin, "--rpc-bind-ip", "127.0.0.1", "--rpc-bind-port", str(self.port), "--config-file", conf,
+            args = [private_rpc_bin(a.rpc_bin, a.workdir, a.rpc_bin_sha256), "--rpc-bind-ip", "127.0.0.1", "--rpc-bind-port", str(self.port), "--config-file", conf,
                     "--wallet-dir", a.workdir, "--daemon-address", a.daemon, "--log-file", self.logfile,
                     "--non-interactive"]
             if a.testnet:
@@ -309,10 +352,15 @@ class Wallet:
 def password(a):
     """0035 (AppSec I3/F5): no default password; a password file must not be readable by group or others."""
     if a.password_file:
-        mode = os.stat(a.password_file).st_mode
-        if mode & 0o077:
-            raise SystemExit(f"refusing: password file {a.password_file} is readable by group or others (mode {oct(mode & 0o777)}); chmod 600 it")
-        return open(a.password_file).read().strip()
+        # SEC-A3 L5: no symbolic link, owned by this user, mode 600; the open file is the checked one
+        fd = os.open(a.password_file, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as f:
+            st = os.fstat(f.fileno())
+            if st.st_uid != os.geteuid():
+                raise SystemExit(f"refusing: password file {a.password_file} is not owned by this user")
+            if st.st_mode & 0o077:
+                raise SystemExit(f"refusing: password file {a.password_file} is readable by group or others (mode {oct(st.st_mode & 0o777)}); chmod 600 it")
+            return f.read().strip()
     pw = os.environ.get("CAIRNPORT_WALLET_PASSWORD")
     if not pw:
         raise SystemExit("refusing: no wallet password (give --password-file, mode 600, or CAIRNPORT_WALLET_PASSWORD); there is no default")
@@ -327,7 +375,7 @@ def cmd_export(a):
             raise SystemExit("not a ready multisig wallet")
         log(f"escrow: {info['threshold']}-of-{info['total']} multisig")
         hexinfo = w.call("export_multisig_info")["info"]
-        open(a.out, "w").write(hexinfo)
+        write_private(a.out, hexinfo)
         bal = w.call("get_balance")
         log(json.dumps({"exported": a.out, "balance": bal["balance"], "unlocked_balance": bal["unlocked_balance"]}))
     finally:
@@ -361,7 +409,7 @@ def cmd_create(a):
         if fcmp and not (a.cosigned and a.max_fee):
             raise SystemExit("refusing: this escrow makes FCMP++ sets; run create with --cosigned FILE --max-fee ATOMIC so this "
                              "process can finish the payout (nothing was written; the unused nonce is discarded)")
-        open(a.out, "w").write(txset)
+        write_private(a.out, txset)
         log(json.dumps({"txset": a.out, "to": a.to, "amounts": r.get("amount_list"), "fees": r.get("fee_list"),
                         "escrow_unlocked_balance": bal["unlocked_balance"], "format": "FCMP++" if fcmp else "older"}))
         if fcmp:
@@ -573,8 +621,7 @@ def cmd_sign_submit(a, submit=True):
             if signed.get("tx_hash_list"):
                 raise SystemExit("refusing: the set was already complete before this signature (expected one signer before the arbitrator)")
             tmp = a.out + ".part"
-            with open(tmp, "w") as f:  # review 5 L-6: whole file appears at once
-                f.write(signed["tx_data_hex"])
+            write_private(tmp, signed["tx_data_hex"])  # review 5 L-6: whole file appears at once
             os.replace(tmp, a.out)
             log(json.dumps({"cosigned": a.out, "amount": amount, "fee": fee, "to": a.expect_to,
                             "next": "give this file to the trader's waiting create"}))
@@ -626,6 +673,7 @@ def main():
         s.add_argument("--password-file")
         s.add_argument("--daemon", default="http://172.31.250.10:48081")
         s.add_argument("--rpc-bin")
+        s.add_argument("--rpc-bin-sha256", help="sha256 of a wallet-rpc build that is not pinned in this tool, after checking it")
         s.add_argument("--testnet", action="store_true", default=True)
         if name == "export":
             s.add_argument("--out", required=True)

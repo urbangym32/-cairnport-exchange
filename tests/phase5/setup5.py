@@ -1,10 +1,10 @@
-"""Phase 5 setup on the loopback FCMP++ stack: wait for the Haveno nodes, register the dev-key arbitrator, check every
+"""Phase 5 setup on the loopback FCMP++ stack: wait for the Haveno nodes, register the arbitrator with Cairnport's testnet privilege key, check every
 running monero-wallet-rpc is the pinned FCMP++ build, fund buyer (alice) and seller (bob) by mining to them, and make
 payment accounts (same as Phase 4 setup.py, local)."""
 import hashlib, json, os, subprocess
 import p5
 hv, pb, vey = p5.hv, p5.pb, p5.vey
-FCMP_WALLET_RPC = "a0e8f0f511a4656f565004739d4bd328eec7af96945ac172b28fdf6a55423246"  # tar cairnport-vey-bins 818e2e2c...
+FCMP_WALLET_RPC = "88701f6852806812ee485a80f42ecd33ca953d1f352b151171509e843a2261c1"  # tar cairnport-vey-bins abacab42... (veylorah-fcmp 0001-0010)
 
 
 def wallet_rpcs():
@@ -22,6 +22,12 @@ def main(fund_blocks=6):
     for n in nodes.values():
         n.ready()
     hv.log("setup5", "all Haveno nodes initialised on VEY_TESTNET (FCMP++ QA chain)", True, list(nodes))
+    try:
+        # security pass (SEC-A4 M1): a registration made with an earlier key is not re-registered by Haveno ("ignoring
+        # request to re-register"), so drop it first; peers only accept the current Cairnport key
+        nodes["arbitrator"].call("disputeagents", "UnregisterDisputeAgent", pb.UnregisterDisputeAgentRequest(dispute_agent_type="arbitrator"))
+    except Exception as e:
+        hv.log("setup5", "previous arbitrator registration dropped", None, str(e)[:200])
     try:
         nodes["arbitrator"].call("disputeagents", "RegisterDisputeAgent",
                                  pb.RegisterDisputeAgentRequest(dispute_agent_type="arbitrator", registration_key=hv.DEV_PRIV_KEY))

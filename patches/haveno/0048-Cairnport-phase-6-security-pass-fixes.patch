@@ -1,0 +1,1046 @@
+From 47c4235d6097720a9c2407126ecce70212dc7bb7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 17:19:05 +0000
+Subject: [PATCH] Cairnport phase 6: security pass fixes (SEC-A1 to SEC-A4)
+
+Escrow and trade safety (SEC-A1):
+- H1: the confirmation requirement uses the smallest block reward of the last
+  720 blocks; the tip's reward includes its fees, which a miner can inflate.
+- M2: deposit heights and confirmations come from the daemon, not a possibly
+  stale trade wallet; the daemon reorg check also checks the deposit's height.
+- M3: offer and trade ids are limited to [A-Za-z0-9-] (they become file and
+  wallet names); checked in the offer book, sign-offer and init-trade paths
+  and by the guard itself.
+- M4: a trade whose own deposit recovery is unfinished is not finished: it
+  stays initialised to step recovery and keeps its inputs reserved when closed.
+- L5: a refused payout marks only that payout's record; dispute submits pass
+  their hash. L6: payout signing refuses when the daemon check cannot run.
+  L7: re-freeze reserved outputs after the automatic main-wallet rescan.
+  L8: recovery waits for a synced daemon. L9: a deposit input spent on-chain
+  by an unknown tx stops recovery for operator review instead of looping.
+FCMP++ (SEC-A2):
+- M-1: a co-signer whose co-signature the wallet refuses as tampered is
+  ignored for the rest of the run, and that renewal is not counted.
+- L-1: FCMP++ payout fee is also bounded at 8x the estimate (logged ratio).
+- H-1 is fixed in the wallet (veylorah-fcmp 0010); bins pin updated.
+Config, fees, API, UI (SEC-A4):
+- M1: VEY_TESTNET trusts only Cairnport's own privilege key for arbitrator
+  registration, filters, alerts and private notifications, never Haveno's
+  public dev key; --useDevPrivilegeKeys is ignored there.
+- M2: the confirmation cap is checked for every offer and take (desktop,
+  clone, maker and arbitrator), not only gRPC.
+- L3: -Dcairnport.* loosening needs -Dcairnport.testHarness=true; negative,
+  NaN and infinite values are never honoured.
+- L6: VEY_TESTNET refuses a daemon that is not a testnet daemon.
+- Q1: the desktop approves the deposit fee up to the configured limit when
+  the user confirms an offer, clone or take (it never approved before, so
+  every desktop deposit was refused).
+Witness (SEC-A3 L4): a witness off loopback must be https.
+Dependencies: Bouncy Castle 1.85 (GHSA-9pwp-9qqc-pr26, GHSA-qp49-qgx5-5m26),
+Guava 33.7.2 (GHSA-xxph-c9ww-hj94), with verification metadata. The bitcoinj
+checksum is re-pinned to the local jitpack rebuild (12dd3fa5...), which is not
+byte-identical to the earlier build; the source commit is unchanged.
+Tests: CairnportSecurityPassTest (5), CreateOfferViewModelTest uses the
+display code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ build.gradle                                  |  4 +-
+ .../java/haveno/core/alert/AlertManager.java  |  3 +-
+ .../alert/PrivateNotificationManager.java     |  3 +-
+ .../haveno/core/api/XmrConnectionService.java |  4 ++
+ .../haveno/core/filter/FilterManager.java     |  3 +-
+ .../main/java/haveno/core/offer/Offer.java    |  8 +++
+ .../haveno/core/offer/OfferBookService.java   |  4 ++
+ .../haveno/core/offer/OpenOfferManager.java   | 14 ++++
+ .../arbitration/ArbitrationManager.java       |  7 +-
+ .../arbitrator/ArbitratorManager.java         |  3 +-
+ .../main/java/haveno/core/trade/Trade.java    | 55 +++++++++++----
+ .../java/haveno/core/trade/TradeManager.java  | 16 +++++
+ .../cairnport/CairnportDepositRecovery.java   | 26 +++++++
+ .../trade/cairnport/CairnportSettings.java    | 20 +++++-
+ .../trade/cairnport/CairnportTradeSafety.java | 60 +++++++++++++++-
+ .../trade/protocol/ArbitratorProtocol.java    |  2 +-
+ .../core/trade/protocol/SellerProtocol.java   |  9 ++-
+ .../core/trade/protocol/TradeProtocol.java    | 21 +++++-
+ .../core/xmr/wallet/XmrWalletService.java     | 10 +++
+ .../cairnport/CairnportSecurityPassTest.java  | 70 +++++++++++++++++++
+ .../main/offer/MutableOfferDataModel.java     |  7 +-
+ .../offer/takeoffer/TakeOfferDataModel.java   |  3 +
+ .../cloneoffer/CloneOfferDataModel.java       |  6 +-
+ .../createoffer/CreateOfferViewModelTest.java |  8 +--
+ gradle/libs.versions.toml                     |  4 +-
+ gradle/verification-metadata.xml              | 32 ++++++++-
+ 26 files changed, 365 insertions(+), 37 deletions(-)
+ create mode 100644 core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+
+diff --git a/build.gradle b/build.gradle
+index 91f299b..7f2550e 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -636,9 +636,9 @@ configure(project(':core')) {
+             // Cairnport Exchange: Haveno runs Veylorah (VEY) wallet binaries, not Monero's. Phase 5 (FCMP++, isolated
+             // testnet only): the archive holds veylorahd and veylorah-wallet-rpc renamed to monerod and monero-wallet-rpc,
+             // built from Veylorahlab/veylorah 806e8a8 (FCMP++) plus the ported haveno-dex/monero patches fb75bdf and
+-            // 6d241ad, Cairnport 0003 and the FCMP++ sender tx key fix (branch cairnport-haveno-fcmp, patches/veylorah-fcmp 0001-0009, veylorah 22bc237), with QA testnet heights 60/120/140.
++            // 6d241ad, Cairnport 0003 and the FCMP++ sender tx key fix (branch cairnport-haveno-fcmp, patches/veylorah-fcmp 0001-0010), with QA testnet heights 60/120/140.
+             // It is never downloaded: the build fails unless the local archive matches the pinned hash.
+-            String cairnportBinsSHA256 = '95c59690835a0853e73005ce9f9f17a5200e87319e7ee92d84c4748bc50baf3a' // phase 5 FCMP++ (phase 4 CLSAG: ac1bb84b...569f8)
++            String cairnportBinsSHA256 = 'abacab4287d76b1f11949547a733529d83422a7004b8057c7e03a3fec23b26ac' // phase 5 FCMP++ (phase 4 CLSAG: ac1bb84b...569f8)
+             if (Os.isFamily(Os.FAMILY_WINDOWS) || Os.isFamily(Os.FAMILY_MAC) || System.getProperty("os.arch").toLowerCase().contains('aarch64')) {
+                 throw new GradleException('Cairnport Phase 4 builds Veylorah wallet binaries for linux-x86_64 only')
+             }
+diff --git a/core/src/main/java/haveno/core/alert/AlertManager.java b/core/src/main/java/haveno/core/alert/AlertManager.java
+index 8e96b33..f7cec1d 100644
+--- a/core/src/main/java/haveno/core/alert/AlertManager.java
++++ b/core/src/main/java/haveno/core/alert/AlertManager.java
+@@ -95,10 +95,11 @@ public class AlertManager {
+     }
+ 
+     protected List<String> getPubKeyList() {
++        // security pass (SEC-A4 M1): Cairnport's own keys only, whatever --useDevPrivilegeKeys says
++        if (Config.baseCurrencyNetwork() == haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET) return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
+         if (useDevPrivilegeKeys) return List.of(DevEnv.DEV_PRIVILEGE_PUB_KEY);
+         switch (Config.baseCurrencyNetwork()) {
+         case XMR_LOCAL:
+-        case VEY_TESTNET: // Cairnport: isolated test network only, uses the public dev keys
+             return List.of(
+                     "027a381b5333a56e1cc3d90d3a7d07f26509adf7029ed06fc997c656621f8da1ee",
+                     "024baabdba90e7cc0dc4626ef73ea9d722ea7085d1104491da8c76f28187513492");
+diff --git a/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java b/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java
+index ae680a7..21dc381 100644
+--- a/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java
++++ b/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java
+@@ -98,10 +98,11 @@ public class PrivateNotificationManager implements MessageListener {
+     }
+ 
+     protected List<String> getPubKeyList() {
++        // security pass (SEC-A4 M1): Cairnport's own keys only, whatever --useDevPrivilegeKeys says
++        if (Config.baseCurrencyNetwork() == haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET) return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
+         if (useDevPrivilegeKeys) return List.of(DevEnv.DEV_PRIVILEGE_PUB_KEY);
+         switch (Config.baseCurrencyNetwork()) {
+         case XMR_LOCAL:
+-        case VEY_TESTNET: // Cairnport: isolated test network only, uses the public dev keys
+             return List.of(
+                     "027a381b5333a56e1cc3d90d3a7d07f26509adf7029ed06fc997c656621f8da1ee",
+                     "024baabdba90e7cc0dc4626ef73ea9d722ea7085d1104491da8c76f28187513492");
+diff --git a/core/src/main/java/haveno/core/api/XmrConnectionService.java b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+index e47d13f..14d81eb 100644
+--- a/core/src/main/java/haveno/core/api/XmrConnectionService.java
++++ b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+@@ -1078,6 +1078,10 @@ public final class XmrConnectionService {
+             if (Boolean.TRUE.equals(info.isRegtest()) != (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_LOCAL)) {
+                 throw new IllegalStateException("Monero node regtest mode does not match the configured network");
+             }
++            // security pass (SEC-A4 L6): the VEY testnet only ever talks to a testnet daemon
++            if (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.VEY_TESTNET && info.getNetworkType() != monero.daemon.model.MoneroNetworkType.TESTNET) {
++                throw new IllegalStateException("Cairnport: the node is a " + info.getNetworkType() + " daemon; VEY_TESTNET needs a testnet daemon");
++            }
+             connection.setOnline(getNumOutgoingConnections(info) != 0);
+             connection.setAuthenticated(true);
+             connection.setAttribute(LAST_INFO_KEY, info);
+diff --git a/core/src/main/java/haveno/core/filter/FilterManager.java b/core/src/main/java/haveno/core/filter/FilterManager.java
+index d074170..2c06791 100644
+--- a/core/src/main/java/haveno/core/filter/FilterManager.java
++++ b/core/src/main/java/haveno/core/filter/FilterManager.java
+@@ -122,9 +122,10 @@ public class FilterManager {
+     }
+ 
+     protected List<String> getPubKeyList() {
++        // security pass (SEC-A4 M1): Cairnport's own keys only, whatever --useDevPrivilegeKeys says
++        if (Config.baseCurrencyNetwork() == haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET) return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
+         switch (Config.baseCurrencyNetwork()) {
+         case XMR_LOCAL:
+-        case VEY_TESTNET: // Cairnport: isolated test network only, uses the public dev keys
+             if (useDevPrivilegeKeys) return Collections.singletonList(DevEnv.DEV_PRIVILEGE_PUB_KEY);
+             return List.of(
+                     "027a381b5333a56e1cc3d90d3a7d07f26509adf7029ed06fc997c656621f8da1ee",
+diff --git a/core/src/main/java/haveno/core/offer/Offer.java b/core/src/main/java/haveno/core/offer/Offer.java
+index 4ea5d03..db5978f 100644
+--- a/core/src/main/java/haveno/core/offer/Offer.java
++++ b/core/src/main/java/haveno/core/offer/Offer.java
+@@ -78,6 +78,14 @@ public class Offer implements NetworkPayload, PersistablePayload {
+     public static final String PRICE_NOT_AVAILABLE_MSG = "The offer price is currently unavailable.";
+     public static final String OFFER_UNAVAILABLE_MSG = "is already taken or unavailable";
+ 
++    // Cairnport security pass (SEC-A1 M3): offer ids become trade ids, file names and wallet names, so a
++    // peer-chosen id is limited to letters, digits and hyphens (Haveno ids: prefix-UUID-version).
++    private static final java.util.regex.Pattern VALID_ID = java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9-]{0,99}");
++
++    public static boolean isValidId(String id) {
++        return id != null && VALID_ID.matcher(id).matches();
++    }
++
+     ///////////////////////////////////////////////////////////////////////////////////////////
+     // Enums
+     ///////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/core/src/main/java/haveno/core/offer/OfferBookService.java b/core/src/main/java/haveno/core/offer/OfferBookService.java
+index fcedf91..d123ce9 100644
+--- a/core/src/main/java/haveno/core/offer/OfferBookService.java
++++ b/core/src/main/java/haveno/core/offer/OfferBookService.java
+@@ -350,6 +350,10 @@ public class OfferBookService {
+     private void addStoredOffer(ProtectedStorageEntry protectedStorageEntry, Map<NodeAddress, Arbitrator> arbitrators, boolean rescan) {
+         if (!(protectedStorageEntry.getProtectedStoragePayload() instanceof OfferPayload)) return;
+         OfferPayload offerPayload = (OfferPayload) protectedStorageEntry.getProtectedStoragePayload();
++        if (!Offer.isValidId(offerPayload.getId())) {
++            log.warn("Ignoring offer with an invalid id");
++            return;
++        }
+         Offer offer = new Offer(offerPayload);
+         offer.setPriceFeedService(priceFeedService);
+         synchronized (validOffers) {
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index fc2bd89..9aeec2c 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -574,6 +574,14 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+                            ErrorMessageHandler errorMessageHandler) {
+         ThreadUtils.execute(() -> {
+ 
++            // Cairnport security pass (SEC-A4 M2): the confirmation cap applies to every offer, not only gRPC ones
++            try {
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(offer.getAmount(), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
++            } catch (Exception e) {
++                errorMessageHandler.handleErrorMessage(e.getMessage());
++                return;
++            }
++
+             // cannot set trigger price for fixed price offers
+             if (triggerPrice != 0 && offer.getOfferPayload().getPrice() != 0) {
+                 errorMessageHandler.handleErrorMessage("Cannot set trigger price for fixed price offers.");
+@@ -1911,6 +1919,12 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+         String errorMessage = null;
+         try {
+ 
++            // Cairnport security pass (SEC-A1 M3): the offer id becomes file and wallet names
++            if (!Offer.isValidId(request.getOfferId()) || !request.getOfferId().equals(request.getOfferPayload().getId())) {
++                log.warn("Ignoring SignOfferRequest with an invalid offer id from {}", peer);
++                return;
++            }
++
+             // verify this node is an arbitrator
+             Arbitrator thisArbitrator = user.getRegisteredArbitrator();
+             NodeAddress thisAddress = p2PService.getNetworkNode().getNodeAddress();
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+index 1893ed6..cb14955 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+@@ -670,8 +670,13 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+      * the trade thread with the trade lock held. Bounded per trade.
+      */
+     public void reproposeFcmpDisputePayout(Trade trade, String why) {
++        reproposeFcmpDisputePayout(trade, why, true);
++    }
++
++    /** @param counted false for a renewal caused by a co-signer that is ignored from now on (security pass SEC-A2 M-1) */
++    public void reproposeFcmpDisputePayout(Trade trade, String why, boolean counted) {
+         if (!trade.isArbitrator() || trade.isPayoutPublished()) return;
+-        int count = fcmpDisputeReproposals.merge(trade.getId(), 1, Integer::sum);
++        int count = counted ? fcmpDisputeReproposals.merge(trade.getId(), 1, Integer::sum) : fcmpDisputeReproposals.getOrDefault(trade.getId(), 0);
+         if (count > TradeProtocol.MAX_ATTEMPTS) {
+             log.warn("Cairnport: not renewing the FCMP++ dispute payout proposal for trade {} again after {} renewals ({})", trade.getId(), count - 1, why);
+             return;
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java
+index 7a7967f..7e3b5de 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java
+@@ -60,8 +60,9 @@ public class ArbitratorManager extends DisputeAgentManager<Arbitrator> {
+     @Override
+     protected List<String> getPubKeyList() {
+         switch (Config.baseCurrencyNetwork()) {
++        case VEY_TESTNET: // security pass (SEC-A4 M1): Cairnport's own keys, never Haveno's public dev key
++            return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
+         case XMR_LOCAL:
+-        case VEY_TESTNET: // Cairnport: isolated test network only, uses the public dev keys
+             return List.of(
+                     "027a381b5333a56e1cc3d90d3a7d07f26509adf7029ed06fc997c656621f8da1ee",
+                     "024baabdba90e7cc0dc4626ef73ea9d722ea7085d1104491da8c76f28187513492",
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 24bdbae..c41bbc6 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -902,6 +902,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     // Note that this function is overriden by subclasses.
+     public boolean isFinished() {
+         if (!isCompleted()) return false;
++        // security pass (SEC-A1 M4): a trade whose own deposit recovery is still running keeps stepping it
++        if (!isArbitrator() && haveno.core.trade.cairnport.CairnportDepositRecovery.isUnfinished(getId())) return false;
+         if (isPayoutUnlocked() && !walletExistsNoSync()) return true;
+         return isPayoutFinalized();
+     }
+@@ -1875,8 +1877,19 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         if (proposal.getFee().compareTo(lowerBound.divide(BigInteger.TWO)) < 0) {
+             throw new IllegalArgumentException("FCMP++ payout proposal fee " + proposal.getFee() + " is below half the estimate " + lowerBound + " for weight " + FCMP_PAYOUT_MIN_WEIGHT);
+         }
++        // security pass (SEC-A2 L-1): also bounded relative to the estimate, not only by the absolute cap
++        BigInteger upperBound = lowerBound.multiply(BigInteger.valueOf(FCMP_PAYOUT_MAX_FEE_FACTOR));
++        log.info("Cairnport: FCMP++ payout proposal fee {} is {}x the estimate {} for weight {} for {} {}", proposal.getFee(),
++                new java.math.BigDecimal(proposal.getFee()).divide(new java.math.BigDecimal(lowerBound.max(BigInteger.ONE)), 2, java.math.RoundingMode.HALF_UP),
++                lowerBound, FCMP_PAYOUT_MIN_WEIGHT, getClass().getSimpleName(), getShortId());
++        if (proposal.getFee().compareTo(upperBound) > 0) {
++            throw new IllegalArgumentException("FCMP++ payout proposal fee " + proposal.getFee() + " is above " + FCMP_PAYOUT_MAX_FEE_FACTOR + " times the estimate " + lowerBound + " for weight " + FCMP_PAYOUT_MIN_WEIGHT);
++        }
+     }
+ 
++    /** Largest accepted FCMP++ payout fee, as a multiple of the estimate for FCMP_PAYOUT_MIN_WEIGHT (2 inputs, priority, margin). */
++    private static final long FCMP_PAYOUT_MAX_FEE_FACTOR = 8;
++
+     /** Weight of the smallest FCMP++ payout (1 input, 2 destinations + 1 dummy output), observed on the testnet. */
+     private static final long FCMP_PAYOUT_MIN_WEIGHT = 3000;
+ 
+@@ -2376,7 +2389,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 break;
+             } catch (Exception e) {
+                 if (isPayoutPublished()) return null;
+-                CairnportTradeSafety.SubmitClassification classification = getCairnportSafety().onSubmitFailure(e, getEscrowChainState(), null);
++                CairnportTradeSafety.SubmitClassification classification = getCairnportSafety().onSubmitFailure(e, getEscrowChainState(),
++                        disputeTxSet.getTxs() == null || disputeTxSet.getTxs().isEmpty() ? null : disputeTxSet.getTxs().get(0).getHash());
+                 if (classification == CairnportTradeSafety.SubmitClassification.PERMANENTLY_REJECTED) throw new IllegalArgumentException(e);
+                 log.warn("Failed to submit dispute payout tx, tradeId={}, attempt={}/{}, error={}", getShortId(), i + 1, TradeProtocol.MAX_ATTEMPTS, e.getMessage());
+                 if (i == TradeProtocol.MAX_ATTEMPTS - 1) throw e;
+@@ -4725,20 +4739,29 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+      * watch still applies).
+      */
+     public void checkCairnportDepositsOnDaemon() {
++        checkCairnportDepositsOnDaemonOk();
++    }
++
++    /** @return false if the daemon could not be read (security pass SEC-A1 L6: callers that settle must then refuse) */
++    private boolean checkCairnportDepositsOnDaemonOk() {
+         try {
+             MoneroDaemon monerod = xmrConnectionService.getMonerod();
+-            if (monerod == null) return;
++            if (monerod == null) return false;
+             CairnportTradeSafety safety = getCairnportSafety();
+             Map<String, Object[]> watches = safety.getDepositWatches();
+-            if (watches.isEmpty()) return;
++            if (watches.isEmpty()) return true;
+             long chainHeight = monerod.getHeight(); // blocks in the chain; top block is chainHeight - 1
+             long minConfirmations = Long.MAX_VALUE;
+             for (Map.Entry<String, Object[]> e : watches.entrySet()) {
+                 Long recordedHeight = (Long) e.getValue()[0];
+                 String recordedHash = (String) e.getValue()[1];
++                // security pass (SEC-A1 M2): the deposit's own height is read from the daemon too, so a recorded
++                // (height, block) pair can never vouch for a deposit that is not in that block
++                MoneroTx tx = monerod.getTx(e.getKey());
+                 if (recordedHash != null) {
+                     String hashNow = recordedHeight < chainHeight ? monerod.getBlockHeaderByHeight(recordedHeight).getHash() : null;
+-                    if (recordedHash.equals(hashNow)) { // still in the same block
++                    boolean txThere = tx != null && Boolean.TRUE.equals(tx.isConfirmed()) && recordedHeight.equals(tx.getHeight());
++                    if (recordedHash.equals(hashNow) && txThere) { // still in the same block
+                         minConfirmations = Math.min(minConfirmations, chainHeight - recordedHeight);
+                         continue;
+                     }
+@@ -4746,7 +4769,6 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                     minConfirmations = 0;
+                     continue; // not yet confirmed and nothing suspended: the wallet-based watch records it
+                 }
+-                MoneroTx tx = monerod.getTx(e.getKey());
+                 Long heightNow = tx == null || !Boolean.TRUE.equals(tx.isConfirmed()) ? null : tx.getHeight();
+                 String blockHashNow = heightNow == null ? null : monerod.getBlockHeaderByHeight(heightNow).getHash();
+                 long confirmations = heightNow == null ? 0 : Math.max(0, chainHeight - heightNow);
+@@ -4758,8 +4780,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 minConfirmations = Math.min(minConfirmations, confirmations);
+             }
+             if (minConfirmations != Long.MAX_VALUE) safety.maybeResume(minConfirmations);
++            return true;
+         } catch (Exception e) {
+             log.warn("Cairnport: daemon reorg check failed for {} {}: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
++            return false;
+         }
+     }
+ 
+@@ -4793,6 +4817,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+      */
+     private void checkCairnportCanSign(String allocation, CairnportTradeSafety.PayoutKind kind, Long rulingCloseDate, boolean fcmp) {
+         CairnportTradeSafety safety = getCairnportSafety();
++        // security pass (SEC-A1 L6): settle only after the deposits were just checked on the daemon
++        if (!checkCairnportDepositsOnDaemonOk()) throw new CairnportTradeSafety.Refused("cannot check the deposits on the daemon right now; try again when the daemon is reachable");
+         if (fcmp) {
+             safety.checkCanCreateOrSign(allocation, kind, rulingCloseDate, getEscrowChainState(), false);
+             return;
+@@ -4862,17 +4888,22 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             // fix the confirmation requirement from the whole escrow and the current block reward
+             if (safety.getRequiredConfirmations() == null) {
+                 BigInteger escrow = makerDepositTx.getIncomingAmount().add(takerDepositTx == null ? BigInteger.ZERO : takerDepositTx.getIncomingAmount());
+-                safety.getOrSetRequiredConfirmations(escrow, xmrConnectionService.getMonerod().getLastBlockHeader().getReward());
++                safety.getOrSetRequiredConfirmations(escrow, haveno.core.trade.cairnport.CairnportTradeSafety.getConservativeBlockReward());
+             }
+ 
+             // watch each deposit's block
+             long minConfirmations = Long.MAX_VALUE;
+-            for (MoneroTxWallet tx : Arrays.asList(makerDepositTx, takerDepositTx)) {
+-                if (tx == null) continue;
+-                Long height = Boolean.TRUE.equals(tx.isConfirmed()) ? tx.getHeight() : null;
+-                String blockHash = height == null ? null : xmrConnectionService.getMonerod().getBlockHeaderByHeight(height).getHash();
+-                long confirmations = tx.getNumConfirmations() == null ? 0 : tx.getNumConfirmations();
+-                safety.watchDeposit(tx.getHash(), height, blockHash, confirmations);
++            MoneroDaemon monerod = xmrConnectionService.getMonerod();
++            long chainHeight = monerod.getHeight();
++            for (MoneroTxWallet walletTx : Arrays.asList(makerDepositTx, takerDepositTx)) {
++                if (walletTx == null) continue;
++                // security pass (SEC-A1 M2): trade wallets are not refreshed every poll, so height and confirmations
++                // come from the daemon; a stale wallet could otherwise record the new chain's block for an old height
++                MoneroTx tx = monerod.getTx(walletTx.getHash());
++                Long height = tx != null && Boolean.TRUE.equals(tx.isConfirmed()) ? tx.getHeight() : null;
++                String blockHash = height == null ? null : monerod.getBlockHeaderByHeight(height).getHash();
++                long confirmations = height == null ? 0 : Math.max(0, chainHeight - height);
++                safety.watchDeposit(walletTx.getHash(), height, blockHash, confirmations);
+                 minConfirmations = Math.min(minConfirmations, height == null ? 0 : confirmations);
+             }
+             safety.maybeResume(minConfirmations);
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index 727cc90..a854847 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -813,6 +813,8 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+ 
+         try {
+             Validator.nonEmptyStringOf(request.getOfferId());
++            // Cairnport security pass (SEC-A1 M3): the trade id becomes file and wallet names
++            if (!Offer.isValidId(request.getOfferId())) throw new IllegalArgumentException("invalid offer id");
+         } catch (Throwable t) {
+             log.warn("Invalid InitTradeRequest message " + request.toString());
+             return;
+@@ -870,6 +872,8 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                 checkArgument(BigInteger.valueOf(request.getTradeAmount()).compareTo(offer.getAmount()) <= 0, "Trade amount exceeds offer amount");
+                 checkArgument(request.getTradePrice() > 0, "Trade price must be positive");
+                 offer.verifyTradePrice(request.getTradePrice(), true);
++                // Cairnport security pass (SEC-A4 M2): maker side of the confirmation cap
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
+             } catch (Exception e) {
+                 log.warn("Rejecting InitTradeRequest to maker, tradeId={}, error={}", request.getOfferId(), e.getMessage());
+                 sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, e.getMessage(), null);
+@@ -996,6 +1000,15 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                 return;
+             }
+ 
++            // Cairnport security pass (SEC-A4 M2): arbitrator side of the confirmation cap
++            try {
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
++            } catch (Exception e) {
++                log.warn("Rejecting InitTradeRequest to arbitrator, tradeId={}, error={}", request.getOfferId(), e.getMessage());
++                sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, e.getMessage(), null);
++                return;
++            }
++
+             // reject private offer with a buyer deposit if disabled
+             if (!HavenoUtils.isGeneralPrivateOffersEnabled() && offer.isPrivateOffer() && !offer.hasBuyerAsTakerWithoutDeposit()) {
+                 log.warn("Ignoring InitTradeRequest to arbitrator because private offers with a buyer deposit are not enabled, tradeId={}, sender={}", request.getOfferId(), sender);
+@@ -1138,6 +1151,9 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                         // check that offer is not already used in an open, closed, or failed trade
+                         checkArgument(!wasOfferAlreadyUsedInTrade(offer.getId()));
+ 
++                        // Cairnport security pass (SEC-A4 M2): the confirmation cap applies to every take, not only gRPC ones
++                        haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(tradeAmount, offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
++
+                         // check that trade is not already open
+                         Optional<Trade> tradeOptional = getOpenTrade(offer.getId());
+                         if (tradeOptional.isPresent()) throw new RuntimeException("Cannot create trade protocol because trade with ID " + offer.getId() + " is already open");
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index 7632e2f..e1ea3d3 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -310,6 +310,21 @@ public final class CairnportDepositRecovery {
+         return s == State.RELEASED || s == State.FINAL || s == State.TRAPPED;
+     }
+ 
++    /**
++     * Security pass (SEC-A1 M4): recovery was started and has not reached FINAL or TRAPPED, so the trade must stay
++     * initialised (to keep stepping it) and its unreleased deposit inputs stay reserved even after it is closed.
++     * An unreadable state file counts as unfinished.
++     */
++    public static boolean isUnfinished(String tradeId) {
++        State s;
++        try {
++            s = getState(tradeId);
++        } catch (RuntimeException e) {
++            return true;
++        }
++        return s != null && s != State.FINAL && s != State.TRAPPED;
++    }
++
+     /** The trader approves a recovery spend fee up to {@code maxFee} atomic units for this trade (Trades.ApproveRecoveryFee). */
+     public static void approveFee(String tradeId, long maxFee) {
+         ensureLoaded();
+@@ -413,6 +428,8 @@ public final class CairnportDepositRecovery {
+         XmrWalletService walletService = trade.getXmrWalletService();
+         MoneroDaemon monerod = walletService.getMonerod();
+         if (monerod == null) throw new IllegalStateException("no daemon connection");
++        // security pass (SEC-A1 L8): a lagging daemon could show a mined deposit as missing (false start or TRAPPED)
++        if (!haveno.core.trade.HavenoUtils.xmrConnectionService.isSyncedWithinTolerance()) throw new IllegalStateException("daemon is not synced");
+         Record r = RECORDS.get(id);
+ 
+         // the deposit itself: on chain means its funds went into the escrow, which was already paid out (trapped)
+@@ -572,6 +589,15 @@ public final class CairnportDepositRecovery {
+                 }
+             }
+             for (int i = 0; i < keyImages.size(); i++) {
++                if (statuses.get(i) == MoneroKeyImageSpentStatus.CONFIRMED) {
++                    // security pass (SEC-A1 L9): a confirmed foreign spend would make every later step throw; stop
++                    // for operator review instead (inputs stay reserved, resumed by recover/<tradeId>.resume-recovery)
++                    enterReview(id, r);
++                    save(id, r, "input " + keyImages.get(i) + " spent on-chain by a transaction that is not a recorded spend; operator review");
++                    log.error("Cairnport recovery for {}: deposit input {} is spent on-chain by an unknown transaction; stopped for operator review",
++                            trade.getShortId(), keyImages.get(i));
++                    return;
++                }
+                 if (statuses.get(i) != MoneroKeyImageSpentStatus.NOT_SPENT) {
+                     save(id, r, "input " + keyImages.get(i) + " spent by a transaction that is not a recorded spend; not released");
+                     throw new IllegalStateException("deposit input " + keyImages.get(i) + " is spent by an unknown transaction (" + statuses.get(i) + ")");
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+index 78e61f0..e5809e9 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+@@ -33,7 +33,16 @@ public final class CairnportSettings {
+ 
+     private CairnportSettings() {}
+ 
+-    /** True only on the isolated VEY testnet, where the test harness may loosen settings. */
++    /**
++     * Security pass (SEC-A4 M1): the keys that may register arbitrators and sign filters, alerts and private
++     * notifications on VEY_TESTNET. Haveno's dev key is public (its private key is in DevEnv), so it is never trusted
++     * here, and --useDevPrivilegeKeys is ignored on this network. The private key is kept outside the repository by
++     * the operator (docs/PRIVILEGE-KEYS.md); to rotate, replace this list and rebuild.
++     */
++    public static final java.util.List<String> PRIVILEGE_PUB_KEYS = java.util.List.of(
++            "02a38b52e975f0a14b544f86bcb2c41cca9b0097c81a1a65f69924a05696825967");
++
++    /** True only on the isolated VEY testnet with -Dcairnport.testHarness=true, where the test harness may loosen settings. */
+     public static boolean looseningAllowed() {
+         // 0036 (Code Reviewer R5, AppSec P5): before Config is constructed the static network is only a default, so a
+         // setting read that early is never loosened (fail closed)
+@@ -42,7 +51,8 @@ public final class CairnportSettings {
+         } catch (NullPointerException notYetConfigured) {
+             return false;
+         }
+-        return Config.baseCurrencyNetwork() == BaseCurrencyNetwork.VEY_TESTNET;
++        // security pass (SEC-A4 L3): only the test harness loosens, and says so explicitly
++        return Config.baseCurrencyNetwork() == BaseCurrencyNetwork.VEY_TESTNET && "true".equals(System.getProperty("cairnport.testHarness"));
+     }
+ 
+     private static String raw(String name) {
+@@ -60,6 +70,7 @@ public final class CairnportSettings {
+         String v = raw(name);
+         if (v == null || v.isEmpty()) return def;
+         long n = Long.parseLong(v);
++        if (n < 0) return refuse(name, v, def); // security pass (SEC-A4 L3): out of range, never honoured
+         return n < def && !looseningAllowed() ? refuse(name, v, def) : n;
+     }
+ 
+@@ -68,6 +79,7 @@ public final class CairnportSettings {
+         String v = raw(name);
+         if (v == null || v.isEmpty()) return def;
+         long n = Long.parseLong(v);
++        if (n < 0) return refuse(name, v, def); // security pass (SEC-A4 L3): out of range, never honoured
+         return n > def && !looseningAllowed() ? refuse(name, v, def) : n;
+     }
+ 
+@@ -75,7 +87,8 @@ public final class CairnportSettings {
+         String v = raw(name);
+         if (v == null || v.isEmpty()) return def;
+         double n = Double.parseDouble(v);
+-        return (n > def || Double.isNaN(n)) && !looseningAllowed() ? refuse(name, v, def) : n;
++        if (Double.isNaN(n) || Double.isInfinite(n) || n < 0) return refuse(name, v, def); // security pass (SEC-A4 L3)
++        return n > def && !looseningAllowed() ? refuse(name, v, def) : n;
+     }
+ 
+     /** An upper bound given in VEY (decimal), returned in atomic units. */
+@@ -84,6 +97,7 @@ public final class CairnportSettings {
+         String v = raw(name);
+         if (v == null || v.isEmpty()) return def;
+         long n = new BigDecimal(v).movePointRight(12).longValueExact();
++        if (n < 0) return refuse(name, v, def); // security pass (SEC-A4 L3)
+         return n > def && !looseningAllowed() ? refuse(name, v, def) : n;
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index bb8a84b..7b5fe37 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -219,6 +219,29 @@ public final class CairnportTradeSafety {
+             throw new Refused("no external witness configured (-Dcairnport.witnessUrl); node policy requires one, refusing to " + action);
+         }
+         if (witnessToken().isEmpty()) throw new Refused("the external witness is configured without this node's key (-Dcairnport.witnessTokenFile); refusing to " + action);
++        String urlProblem = witnessUrlProblem(WITNESS_URL);
++        if (urlProblem != null) throw new Refused(urlProblem + "; refusing to " + action);
++    }
++
++    /**
++     * Security pass (SEC-A3 L4): the witness MAC authenticates requests but does not hide them, so a witness on
++     * another host is reached over https. Plain http is accepted for a loopback witness, and for the test harness.
++     */
++    static String witnessUrlProblem(String url) {
++        URI uri;
++        try {
++            uri = URI.create(url);
++        } catch (IllegalArgumentException e) {
++            return "the external witness URL is not valid";
++        }
++        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
++        if (uri.getHost() == null || uri.getUserInfo() != null) return "the external witness URL needs a host and no user name";
++        if (scheme.equals("https")) return null;
++        if (!scheme.equals("http")) return "the external witness URL must be https";
++        String host = uri.getHost();
++        if (host.equals("127.0.0.1") || host.equals("[::1]") || host.equals("::1") || host.equals("localhost")) return null;
++        if (CairnportSettings.looseningAllowed()) return null; // isolated test network only
++        return "the external witness on " + host + " must be reached over https";
+     }
+ 
+     private static String witnessPinNow() {
+@@ -239,6 +262,8 @@ public final class CairnportTradeSafety {
+     private State state;
+ 
+     private CairnportTradeSafety(String tradeId, File mirrorDir, File anchorDir) {
++        // Cairnport security pass (SEC-A1 M3): never let a trade id leave the guard directories
++        if (!haveno.core.offer.Offer.isValidId(tradeId)) throw new IllegalArgumentException("Cairnport: invalid trade id");
+         this.tradeId = tradeId;
+         this.mirrorFile = new File(mirrorDir, tradeId + ".json");
+         this.anchorFile = new File(anchorDir, tradeId + ".json");
+@@ -1022,7 +1047,9 @@ public final class CairnportTradeSafety {
+         if (c == SubmitClassification.PERMANENTLY_REJECTED) {
+             for (PayoutRecord r : state.payouts) {
+                 if (r.status != PayoutStatus.LIVE) continue;
+-                if (payoutTxHash == null || payoutTxHash.equals(r.txHash) || r.txHash == null && r.role == PayoutRole.SIGNED) {
++                // security pass (SEC-A1 L5): only the record of the transaction that was refused, never every live one
++                boolean unhashedSigned = r.txHash == null && r.role == PayoutRole.SIGNED;
++                if (payoutTxHash != null ? payoutTxHash.equals(r.txHash) || unhashedSigned : unhashedSigned) {
+                     r.status = PayoutStatus.REJECTED_PERMANENTLY;
+                     r.note = why;
+                 }
+@@ -1087,13 +1114,42 @@ public final class CairnportTradeSafety {
+         BigInteger escrow = amount.add(maxBuyerDeposit == null ? BigInteger.ZERO : maxBuyerDeposit).add(maxSellerDeposit == null ? BigInteger.ZERO : maxSellerDeposit);
+         BigInteger reward;
+         try {
+-            reward = haveno.core.trade.HavenoUtils.xmrConnectionService.getMonerod().getLastBlockHeader().getReward();
++            reward = getConservativeBlockReward();
+         } catch (Exception e) {
+             throw new IllegalStateException("Cairnport: cannot read the block reward to check the confirmation cap: " + e.getMessage(), e);
+         }
+         checkWithinCap(escrow, reward);
+     }
+ 
++    /** Blocks looked at for the reward used by rule 3 (one day at 120 s blocks). */
++    public static final int REWARD_WINDOW = 720;
++    private static long cachedRewardHeight = -1;
++    private static BigInteger cachedReward;
++
++    /**
++     * Cairnport security pass (SEC-A1 H1): the header "reward" is the whole coinbase, base reward plus that block's
++     * fees, so a miner could raise one block's reward with a large self-paid fee and shrink a trade's requirement.
++     * Use the smallest reward of the last REWARD_WINDOW blocks: fees only ever raise a block's reward, so the
++     * minimum is at most the base reward unless every block in the window carries inflated fees.
++     */
++    public static synchronized BigInteger getConservativeBlockReward() {
++        monero.daemon.MoneroDaemonRpc monerod = haveno.core.trade.HavenoUtils.xmrConnectionService.getMonerod();
++        if (monerod == null) throw new IllegalStateException("no daemon connection");
++        long tip = monerod.getLastBlockHeader().getHeight();
++        if (tip == cachedRewardHeight && cachedReward != null) return cachedReward;
++        long start = Math.max(1, tip - REWARD_WINDOW + 1);
++        BigInteger min = null;
++        for (monero.daemon.model.MoneroBlockHeader h : monerod.getBlockHeadersByRange(start, tip)) {
++            BigInteger r = h.getReward();
++            if (r == null || r.signum() <= 0) continue;
++            if (min == null || r.compareTo(min) < 0) min = r;
++        }
++        if (min == null) throw new IllegalStateException("no block reward in the last " + REWARD_WINDOW + " blocks");
++        cachedRewardHeight = tip;
++        cachedReward = min;
++        return min;
++    }
++
+     /** Fix the requirement once, when both deposits are first known. Returns the stored requirement. */
+     public synchronized int getOrSetRequiredConfirmations(BigInteger escrowAmount, BigInteger blockReward) {
+         if (state.requiredConfirmations != null) return state.requiredConfirmations;
+diff --git a/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java b/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java
+index 902d6c0..27ecae2 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/ArbitratorProtocol.java
+@@ -54,7 +54,7 @@ public class ArbitratorProtocol extends DisputeProtocol {
+             super.onFcmpProposalLost(dispute, why);
+             return;
+         }
+-        HavenoUtils.arbitrationManager.reproposeFcmpDisputePayout(trade, why);
++        HavenoUtils.arbitrationManager.reproposeFcmpDisputePayout(trade, why, !fcmpLossBlamed);
+     }
+ 
+     @Override
+diff --git a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+index 114af8c..0e7b895 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+@@ -87,7 +87,7 @@ public class SellerProtocol extends DisputeProtocol {
+             super.onFcmpProposalLost(dispute, why);
+             return;
+         }
+-        renewFcmpPayoutProposal(why);
++        renewFcmpPayoutProposal(why, !fcmpLossBlamed);
+     }
+ 
+     /**
+@@ -97,6 +97,11 @@ public class SellerProtocol extends DisputeProtocol {
+      * one renewal at a time (review m1), and a bounded number per process.
+      */
+     public void renewFcmpPayoutProposal(String why) {
++        renewFcmpPayoutProposal(why, true);
++    }
++
++    /** @param counted false for a renewal caused by a co-signer that is ignored from now on (security pass SEC-A2 M-1) */
++    public void renewFcmpPayoutProposal(String why, boolean counted) {
+         if (!fcmpRenewing.compareAndSet(false, true)) {
+             log.info("Cairnport: an FCMP++ proposal renewal is already running for {} {}", trade.getClass().getSimpleName(), trade.getShortId());
+             return;
+@@ -109,7 +114,7 @@ public class SellerProtocol extends DisputeProtocol {
+                     if (trade.getState().ordinal() < Trade.State.SELLER_CONFIRMED_PAYMENT_RECEIPT.ordinal()) return;
+                     if (trade.isFcmpProposalLive()) return; // another path already made a live proposal
+                     if (trade.hasUnpublishedCompleteFcmpPayout()) return; // resubmitted, not replaced
+-                    if (++fcmpRenewals > MAX_FCMP_RENEWALS) {
++                    if (counted && ++fcmpRenewals > MAX_FCMP_RENEWALS) {
+                         log.error("Cairnport: not renewing the FCMP++ payout proposal for {} {} again after {} renewals ({}); the buyer can open a dispute", trade.getClass().getSimpleName(), trade.getShortId(), MAX_FCMP_RENEWALS, why);
+                         return;
+                     }
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index caf7e6f..a482b3b 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -181,6 +181,13 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+             log.warn("Ignoring PayoutPartialSignatureMessage for {} {} from {}: not a co-signer of a payout this node proposes", trade.getClass().getSimpleName(), trade.getId(), peer);
+             return;
+         }
++        // security pass (SEC-A2 M-1): a co-signer whose share was refused as tampered cannot burn further proposals
++        if (fcmpMisbehavingSigners.contains(sender)) {
++            log.warn("Ignoring PayoutPartialSignatureMessage for {} {} from {}: an earlier co-signature from it was tampered", trade.getClass().getSimpleName(), trade.getId(), peer);
++            sendAckMessage(peer, message, false, "an earlier co-signature from this party was refused as tampered; only the other co-signer's signature is completed");
++            removeMailboxMessageAfterProcessing(message);
++            return;
++        }
+         ThreadUtils.execute(() -> {
+             synchronized (trade.getLock()) {
+                 if (!trade.isInitialized() || trade.isShutDownStarted()) return;
+@@ -192,8 +199,11 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+                 } catch (Throwable t) {
+                     String error = t.getMessage();
+                     log.warn("Cairnport: could not complete FCMP++ payout with the co-signature for {} {}: {}", trade.getClass().getSimpleName(), trade.getId(), error);
++                    boolean blamed = false;
+                     if (CairnportFcmp.isMisbehaviour(t)) {
+                         log.error("Cairnport: FCMP++ co-signature from {} for {} {} was refused as tampered or invalid: {}", peer, trade.getClass().getSimpleName(), trade.getId(), error);
++                        // the proposal has two signers, this node and the sender, so the wallet's blame is the sender's
++                        blamed = fcmpMisbehavingSigners.add(sender);
+                     }
+ 
+                     // review M3: a temporary failure before the wallet was asked to complete (daemon, connection) keeps the
+@@ -210,7 +220,12 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+                     // review H1: once this process cannot complete its outstanding proposal (nonce lost, used by a
+                     // failed completion, or expired) it makes a new one; a held complete payout is resubmitted instead
+                     if (!trade.isPayoutPublished() && !trade.isFcmpProposalLive() && !trade.hasUnpublishedCompleteFcmpPayout()) {
+-                        onFcmpProposalLost(message.isDispute(), error);
++                        fcmpLossBlamed = blamed; // a renewal caused by a now-ignored co-signer is not counted against the limit
++                        try {
++                            onFcmpProposalLost(message.isDispute(), error);
++                        } finally {
++                            fcmpLossBlamed = false;
++                        }
+                     }
+                     sendAckMessage(peer, message, false, error);
+                     removeMailboxMessageAfterProcessing(message);
+@@ -220,6 +235,10 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+     }
+ 
+     private final java.util.Map<String, Integer> fcmpPartialAttempts = new java.util.concurrent.ConcurrentHashMap<>();
++    // security pass (SEC-A2 M-1): co-signers whose co-signature the wallet refused as tampered (this process)
++    private final java.util.Set<TradePeer> fcmpMisbehavingSigners = java.util.concurrent.ConcurrentHashMap.newKeySet();
++    /** True while onFcmpProposalLost runs for a loss caused by a co-signer that is ignored from now on. */
++    protected boolean fcmpLossBlamed;
+ 
+     /** Cairnport phase 5: the proposer's FCMP++ proposal is near the wallet's nonce expiry; renew it (review M3). Trade lock held. */
+     public void onFcmpProposalExpiring() {
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 3bc211b..758dcf4 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -988,6 +988,13 @@ public class XmrWalletService extends XmrWalletBase {
+             if (haveno.core.trade.cairnport.CairnportDepositRecovery.excludesReservation(trade.getId())) continue; // Cairnport: inputs spent by recovery sweeps (or by the deposit)
+             reservedKeyImages.addAll(trade.getSelf().getReserveTxKeyImages());
+         }
++        // security pass (SEC-A1 M4): a closed trade whose deposit recovery is unfinished keeps its inputs reserved
++        for (Trade trade : HavenoUtils.tradeManager.getClosedTrades()) {
++            if (trade.getSelf().getReserveTxKeyImages() == null) continue;
++            if (!haveno.core.trade.cairnport.CairnportDepositRecovery.isUnfinished(trade.getId())) continue;
++            if (haveno.core.trade.cairnport.CairnportDepositRecovery.excludesReservation(trade.getId())) continue;
++            reservedKeyImages.addAll(trade.getSelf().getReserveTxKeyImages());
++        }
+         for (OpenOffer openOffer : openOffers) {
+             if (openOffer.getOffer().getOfferPayload().getReserveTxKeyImages() == null) continue;
+             reservedKeyImages.addAll(openOffer.getOffer().getOfferPayload().getReserveTxKeyImages());
+@@ -2947,9 +2954,12 @@ public class XmrWalletService extends XmrWalletBase {
+                         log.warn("Cairnport: main wallet refused a reorganisation deeper than its limit; rescanning from the daemon");
+                         synchronized (walletLock) {
+                             walletRef.rescanBlockchain();
++                            // security pass (SEC-A1 L7): a rescan clears wallet2's transfer list and its frozen flags
++                            if (walletRef == wallet) fixReservedOutputs();
+                             walletRef.save();
+                         }
+                         forceRestartMainWallet();
++                        fixReservedOutputs();
+                         log.warn("Cairnport: main wallet rescanned and reopened after a deep reorganisation");
+                     } catch (Exception ex) {
+                         log.warn("Cairnport: automatic rescan of the main wallet failed: {}", ex.getMessage());
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+new file mode 100644
+index 0000000..2bed519
+--- /dev/null
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -0,0 +1,70 @@
++package haveno.core.trade.cairnport;
++
++import haveno.core.offer.Offer;
++import org.junit.jupiter.api.Test;
++
++import java.math.BigInteger;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++// Cairnport security pass (2026-12-07): checks that need no daemon or wallet
++public class CairnportSecurityPassTest {
++
++    @Test
++    public void offerIdsAreLimitedToSafeCharacters() { // SEC-A1 M3
++        assertTrue(Offer.isValidId("AbCdE-0c6b7b0e-3a7e-4ef2-9d64-6a3c1f5b2e10-110"));
++        assertTrue(Offer.isValidId("12345-ab"));
++        assertFalse(Offer.isValidId(null));
++        assertFalse(Offer.isValidId(""));
++        assertFalse(Offer.isValidId("../../x"));
++        assertFalse(Offer.isValidId("a/b"));
++        assertFalse(Offer.isValidId("a\\b"));
++        assertFalse(Offer.isValidId("-leading"));
++        assertFalse(Offer.isValidId("a.json"));
++        assertFalse(Offer.isValidId("a".repeat(101)));
++    }
++
++    @Test
++    public void witnessOffLoopbackNeedsHttps() { // SEC-A3 L4
++        assertNull(CairnportTradeSafety.witnessUrlProblem("https://witness.example:48100"));
++        assertNull(CairnportTradeSafety.witnessUrlProblem("http://127.0.0.1:48100"));
++        assertNull(CairnportTradeSafety.witnessUrlProblem("http://localhost:48100"));
++        assertNotNull(CairnportTradeSafety.witnessUrlProblem("http://witness.example:48100"));
++        assertNotNull(CairnportTradeSafety.witnessUrlProblem("ftp://witness.example"));
++        assertNotNull(CairnportTradeSafety.witnessUrlProblem("https://user@witness.example"));
++        assertNotNull(CairnportTradeSafety.witnessUrlProblem("not a url"));
++    }
++
++    @Test
++    public void outOfRangeSettingsAreNeverHonoured() { // SEC-A4 L3
++        System.setProperty("cairnport.test.secpass.n", "-5");
++        try {
++            assertEquals(10, CairnportSettings.atLeast("cairnport.test.secpass.n", 10));
++            assertEquals(10, CairnportSettings.atMost("cairnport.test.secpass.n", 10));
++            System.setProperty("cairnport.test.secpass.n", "NaN");
++            assertEquals(2.0, CairnportSettings.atMost("cairnport.test.secpass.n", 2.0));
++            System.setProperty("cairnport.test.secpass.n", "-1");
++            assertEquals(2.0, CairnportSettings.atMost("cairnport.test.secpass.n", 2.0));
++        } finally {
++            System.clearProperty("cairnport.test.secpass.n");
++        }
++    }
++
++    @Test
++    public void privilegeKeysAreNotHavenosPublicDevKey() { // SEC-A4 M1
++        assertFalse(CairnportSettings.PRIVILEGE_PUB_KEYS.isEmpty());
++        assertFalse(CairnportSettings.PRIVILEGE_PUB_KEYS.contains(haveno.common.app.DevEnv.DEV_PRIVILEGE_PUB_KEY));
++    }
++
++    @Test
++    public void requiredConfirmationsUseTheGivenReward() { // SEC-A1 H1: the caller passes the window minimum
++        BigInteger reward = BigInteger.valueOf(600_000_000_000L);
++        int honest = CairnportTradeSafety.computeRequiredConfirmations(BigInteger.valueOf(100).multiply(reward), reward);
++        int inflated = CairnportTradeSafety.computeRequiredConfirmations(BigInteger.valueOf(100).multiply(reward), reward.multiply(BigInteger.valueOf(20)));
++        assertTrue(honest > inflated, "a fee-inflated tip reward would shrink the requirement, which is why the minimum is used");
++    }
++}
+diff --git a/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferDataModel.java b/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferDataModel.java
+index 4b4f7f2..f47b57b 100644
+--- a/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferDataModel.java
++++ b/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferDataModel.java
+@@ -321,7 +321,12 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
+                 reserveExactAmount,
+                 false, // desktop ui resets address entries on cancel
+                 null,
+-                resultHandler,
++                transaction -> {
++                    // security pass (SEC-A4 Q1): the user confirmed the offer with its fees shown, which approves the
++                    // deposit fee up to the configured limit (gRPC clients approve their own maximum)
++                    haveno.core.xmr.wallet.CairnportFeePolicy.approveOffer(offer.getId(), haveno.core.xmr.wallet.CairnportFeePolicy.configuredLimit(offer.getAmount()).longValueExact());
++                    resultHandler.handleResult(transaction);
++                },
+                 errorMessageHandler);
+     }
+ 
+diff --git a/desktop/src/main/java/haveno/desktop/main/offer/takeoffer/TakeOfferDataModel.java b/desktop/src/main/java/haveno/desktop/main/offer/takeoffer/TakeOfferDataModel.java
+index f3be5b1..3a0224d 100644
+--- a/desktop/src/main/java/haveno/desktop/main/offer/takeoffer/TakeOfferDataModel.java
++++ b/desktop/src/main/java/haveno/desktop/main/offer/takeoffer/TakeOfferDataModel.java
+@@ -274,6 +274,9 @@ class TakeOfferDataModel extends OfferDataModel {
+         } else if (tradeManager.wasOfferAlreadyUsedInTrade(offer.getId())) {
+             errorMsg = Res.get("offerbook.warning.offerWasAlreadyUsedInTrade");
+         } else {
++            // security pass (SEC-A4 Q1): the user confirmed the take with its fees shown, which approves the deposit
++            // fee up to the configured limit (gRPC clients approve their own maximum)
++            haveno.core.xmr.wallet.CairnportFeePolicy.approveTake(offer.getId(), haveno.core.xmr.wallet.CairnportFeePolicy.configuredLimit(amount.get()).longValueExact());
+             tradeManager.onTakeOffer(amount.get(),
+                     fundsNeededForTrade,
+                     offer,
+diff --git a/desktop/src/main/java/haveno/desktop/main/portfolio/cloneoffer/CloneOfferDataModel.java b/desktop/src/main/java/haveno/desktop/main/portfolio/cloneoffer/CloneOfferDataModel.java
+index 5cb58a9..b893ec7 100644
+--- a/desktop/src/main/java/haveno/desktop/main/portfolio/cloneoffer/CloneOfferDataModel.java
++++ b/desktop/src/main/java/haveno/desktop/main/portfolio/cloneoffer/CloneOfferDataModel.java
+@@ -172,7 +172,11 @@ class CloneOfferDataModel extends MutableOfferDataModel {
+                 false,
+                 true,
+                 sourceOpenOffer.getId(),
+-                transaction -> resultHandler.handleResult(),
++                transaction -> {
++                    // security pass (SEC-A4 Q1): confirming the clone approves the deposit fee up to the configured limit
++                    haveno.core.xmr.wallet.CairnportFeePolicy.approveOffer(clonedOffer.getId(), haveno.core.xmr.wallet.CairnportFeePolicy.configuredLimit(clonedOffer.getAmount()).longValueExact());
++                    resultHandler.handleResult();
++                },
+                 errorMessageHandler);
+     }
+ 
+diff --git a/desktop/src/test/java/haveno/desktop/main/offer/createoffer/CreateOfferViewModelTest.java b/desktop/src/test/java/haveno/desktop/main/offer/createoffer/CreateOfferViewModelTest.java
+index 11ef3ba..6f7e8ad 100644
+--- a/desktop/src/test/java/haveno/desktop/main/offer/createoffer/CreateOfferViewModelTest.java
++++ b/desktop/src/test/java/haveno/desktop/main/offer/createoffer/CreateOfferViewModelTest.java
+@@ -318,20 +318,20 @@ public class CreateOfferViewModelTest {
+ 
+         model.amount.set("1");
+         assertEquals("15.00", model.securityDeposit.get());
+-        assertEquals("0.15 XMR", model.getSecurityDepositWithCode());
++        assertEquals("0.15 " + haveno.core.locale.Res.getBaseCurrencyDisplayCode(), model.getSecurityDepositWithCode()); // Cairnport: display code
+ 
+         model.onPaymentAccountSelected(otherAccount);
+         assertEquals(otherAccount, model.getPaymentAccount());
+         assertEquals("15.00", model.securityDeposit.get());
+-        assertEquals("0.15 XMR", model.getSecurityDepositWithCode());
++        assertEquals("0.15 " + haveno.core.locale.Res.getBaseCurrencyDisplayCode(), model.getSecurityDepositWithCode()); // Cairnport: display code
+ 
+         model.securityDeposit.set("25");
+-        assertEquals("0.25 XMR", model.getSecurityDepositWithCode());
++        assertEquals("0.25 " + haveno.core.locale.Res.getBaseCurrencyDisplayCode(), model.getSecurityDepositWithCode()); // Cairnport: display code
+ 
+         model.onPaymentAccountSelected(originalAccount);
+         assertEquals(originalAccount, model.getPaymentAccount());
+         assertEquals("25.00", model.securityDeposit.get());
+-        assertEquals("0.25 XMR", model.getSecurityDepositWithCode());
++        assertEquals("0.25 " + haveno.core.locale.Res.getBaseCurrencyDisplayCode(), model.getSecurityDepositWithCode()); // Cairnport: display code
+     }
+ 
+     @Test
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 20e23a7..4ed768d 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -1,5 +1,5 @@
+ [versions]
+-bc = "1.84"
++bc = "1.85" # Cairnport security pass: GHSA-9pwp-9qqc-pr26, GHSA-qp49-qgx5-5m26 fixed in 1.85
+ bitcoinj = "23ce3ee46df2fa3297dcceea98d93ed5ca028ade"
+ codec = "1.22.0"
+ cowwoc = "1.2"
+@@ -12,7 +12,7 @@ fontawesomefx-fontawesome = "4.7.0-9.1.2"
+ fontawesomefx-materialdesignfont = "2.0.26-9.1.2"
+ grpc = "1.81.0"
+ gson = "2.14.0"
+-guava = "33.6.0-jre"
++guava = "33.7.2-jre" # Cairnport security pass: GHSA-xxph-c9ww-hj94
+ guice = "7.0.0"
+ monero-java = "0.8.65-vey6"
+ httpclient5 = "5.6.4"
+diff --git a/gradle/verification-metadata.xml b/gradle/verification-metadata.xml
+index 5f4fec7..1e1bb9c 100644
+--- a/gradle/verification-metadata.xml
++++ b/gradle/verification-metadata.xml
+@@ -99,7 +99,7 @@
+       </component>
+       <component group="com.github.bisq-network" name="bitcoinj" version="23ce3ee46df2fa3297dcceea98d93ed5ca028ade">
+          <artifact name="bitcoinj-23ce3ee46df2fa3297dcceea98d93ed5ca028ade.jar">
+-            <sha256 value="204e25ae310cfff44755373828af4ce1aac39778968117f32c6142b6ed7176c0" origin="Cairnport: rebuilt from pinned source commit (jitpack.io blocked); see scripts/build-jitpack-deps.sh"/>
++            <sha256 value="12dd3fa53e35d733b35d7aa3dd2233ed648800fdacc4efd76bc0a0d9c81bec2a" origin="Cairnport: rebuilt from pinned source commit (jitpack.io blocked); see scripts/build-jitpack-deps.sh"/>
+          </artifact>
+       </component>
+       <component group="com.github.bisq-network" name="jsocks" version="8bfc68c58d443b0ea03a8e8ec352e120fd020127">
+@@ -356,6 +356,11 @@
+             <sha256 value="b49c5c958316ed67a09c699dda9aa749caf434d51d863dea599ef36a49b9c855" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
++      <component group="com.google.errorprone" name="error_prone_annotations" version="2.50.0">
++         <artifact name="error_prone_annotations-2.50.0.jar">
++            <sha256 value="4667724877f1d37a689202da191e23efa7657c62eef93ccdac406eccfe5cdd0a" origin="Generated by Gradle"/>
++         </artifact>
++      </component>
+       <component group="com.google.firebase" name="firebase-admin" version="9.9.0">
+          <artifact name="firebase-admin-9.9.0.jar">
+             <sha256 value="4c83636738b99748d57b1e21e7831aca802024fe295470e891585cfb1d14310d" origin="Generated by Gradle"/>
+@@ -381,6 +386,11 @@
+             <sha256 value="dc573e1fca4fd5454f4a5fd3d7da2df03002876a4175bafc14a95980dd7713b3" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
++      <component group="com.google.guava" name="guava" version="33.7.2-jre">
++         <artifact name="guava-33.7.2-jre.jar">
++            <sha256 value="b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c" origin="Generated by Gradle"/>
++         </artifact>
++      </component>
+       <component group="com.google.guava" name="listenablefuture" version="9999.0-empty-to-avoid-conflict-with-guava">
+          <artifact name="listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar">
+             <sha256 value="b372a037d4230aa57fbeffdef30fd6123f9c0c2db85d0aced00c91b974f33f99" origin="Generated by Gradle"/>
+@@ -1111,16 +1121,31 @@
+             <sha256 value="c0e6303a0d7589040f400950ecee87a14b81312e84ed15e5390ebb0c4566ddab" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
++      <component group="org.bouncycastle" name="bcpg-jdk18on" version="1.85">
++         <artifact name="bcpg-jdk18on-1.85.jar">
++            <sha256 value="39426367dc247dfaae9b1253457a39298b6b9a6c28a39b908bca829e315323dd" origin="Generated by Gradle"/>
++         </artifact>
++      </component>
+       <component group="org.bouncycastle" name="bcprov-jdk18on" version="1.84">
+          <artifact name="bcprov-jdk18on-1.84.jar">
+             <sha256 value="64d6c5a6121fcd927152dd182cbed39afe0fda641a970d9bcc0c9cb1858b2731" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
++      <component group="org.bouncycastle" name="bcprov-jdk18on" version="1.85">
++         <artifact name="bcprov-jdk18on-1.85.jar">
++            <sha256 value="20af26bf6060bb8005cc2389916812c1e0e998dc48d2ced7131b89461b54cff7" origin="Generated by Gradle"/>
++         </artifact>
++      </component>
+       <component group="org.bouncycastle" name="bcutil-jdk18on" version="1.84">
+          <artifact name="bcutil-jdk18on-1.84.jar">
+             <sha256 value="b374e16963421fb9cfb01cc20d7ad8fd2f8b8188e3eef0ec0a8965e245f7619a" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
++      <component group="org.bouncycastle" name="bcutil-jdk18on" version="1.85">
++         <artifact name="bcutil-jdk18on-1.85.jar">
++            <sha256 value="590f55ed5d68529239898a4a5c4f730b6e37f45d1cfa3fbe51f8485abe32c42d" origin="Generated by Gradle"/>
++         </artifact>
++      </component>
+       <component group="org.checkerframework" name="checker-qual" version="3.49.0">
+          <artifact name="checker-qual-3.49.0.jar">
+             <sha256 value="8b9d9a36eaaf7c0fc26503c83cd97d8c9c0f9e2913cc2a6e92ac26c735d4dcbe" origin="Generated by Gradle"/>
+@@ -1332,6 +1357,11 @@
+             <sha256 value="1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
++      <component group="org.jspecify" name="jspecify" version="1.0.1">
++         <artifact name="jspecify-1.0.1.jar">
++            <sha256 value="070d75f261fe4c5b8202508366715f7f2d4660f88c8ef7e6d3575e48c9683b66" origin="Generated by Gradle"/>
++         </artifact>
++      </component>
+       <component group="org.junit.jupiter" name="junit-jupiter-api" version="6.1.0">
+          <artifact name="junit-jupiter-api-6.1.0.jar">
+             <sha256 value="50f97eb800c2e888faa237a06f5a0ef445faed5567f994dac0c2b9d278a9ad20" origin="Generated by Gradle"/>
+-- 
+2.43.0
+

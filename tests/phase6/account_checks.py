@@ -26,10 +26,15 @@ def start():
     os.makedirs(DATA, exist_ok=True)
     if not os.path.exists(os.path.join(DATA, "monero-wallet-rpc")):
         subprocess.run(["cp", os.path.join(p5.DATA, "alice", "monero-wallet-rpc"), DATA], check=True)
-    args = ["java", "-Xmx1g", "-cp", JAR, "haveno.daemon.app.HavenoDaemonMain", "--baseCurrencyNetwork=VEY_TESTNET",
-            "--useLocalhostForP2P=true", "--useDevPrivilegeKeys=true", "--nodePort=7777", "--appName=cairnport-VEY_TESTNET_carol",
+    # security pass (SEC-A4 L4): the API password is in a 0600 haveno.properties, not on the command line
+    fd = os.open(os.path.join(DATA, "haveno.properties"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    os.write(fd, b"apiPassword=apitest\n")
+    os.close(fd)
+    args = ["java", "-Xmx1g", "-Dcairnport.testHarness=true", "-cp", JAR, "haveno.daemon.app.HavenoDaemonMain", "--baseCurrencyNetwork=VEY_TESTNET",
+            "--useLocalhostForP2P=true", "--nodePort=7777", "--appName=cairnport-VEY_TESTNET_carol",
             f"--appDataDir={DATA}", "--xmrNode=http://127.0.0.1:38081", "--ignoreLocalXmrNode=false",
-            "--providers=http://127.0.0.1:8078/", "--apiPassword=apitest", "--apiPort=10001", "--apiBindAddress=127.0.0.1",
+            "--providers=http://127.0.0.1:8078/", "--apiPort=10001", "--apiBindAddress=127.0.0.1",
             "--passwordRequired=true", "--useNativeXmrWallet=false", "--walletRpcBindPort=38193"]
     p = subprocess.Popen(args, stdout=open(DATA + ".out", "a"), stderr=subprocess.STDOUT)
     open(DATA + ".pid", "w").write(str(p.pid))

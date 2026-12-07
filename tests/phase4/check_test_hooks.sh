@@ -72,7 +72,10 @@ check "VEY_TESTNET, MAINNET daemon then a testnet report: still ignored" "$(hk V
 # 0036 (Code Reviewer R5, AppSec P5): safety settings are loosened only on VEY_TESTNET after Config exists
 javac -cp "$JAR" -d "$W" tests/phase4/SettingsChecks.java 2>&1 | grep -v JAVA_TOOL_OPTIONS
 sc() { java -Dcs.lower=1 -Dcs.upper=99 -Dcs.flag=false -cp "$JAR:$W" SettingsChecks "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -o "settings .*"; }
-check "safety settings: kept before Config, loosened on VEY_TESTNET, kept on XMR_STAGENET and XMR_MAINNET" "$(sc XMR_STAGENET) $(sc XMR_MAINNET | grep -o "other=.*")" "settings before-config=10/5/true testnet=1/99/false other=10/5/true other=10/5/true"
+sch() { java -Dcairnport.testHarness=true -Dcs.lower=1 -Dcs.upper=99 -Dcs.flag=false -cp "$JAR:$W" SettingsChecks "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -o "settings .*"; }
+# security pass (SEC-A4 L3): loosening needs the explicit test-harness switch as well as VEY_TESTNET
+check "safety settings: without -Dcairnport.testHarness=true nothing is loosened, even on VEY_TESTNET" "$(sc XMR_STAGENET)" "settings before-config=10/5/true testnet=10/5/true other=10/5/true"
+check "safety settings: kept before Config, loosened on VEY_TESTNET with the harness switch, kept on XMR_STAGENET and XMR_MAINNET" "$(sch XMR_STAGENET) $(sch XMR_MAINNET | grep -o "other=.*")" "settings before-config=10/5/true testnet=1/99/false other=10/5/true other=10/5/true"
 # 0036 (review R2/P2): the maker accepting a take, the arbitrator joining a trade or signing an offer, and offer
 # republishing call the witness policy. Static check of the jar: on the isolated testnet the startup republish waits
 # for an external price feed that does not exist there, so these paths cannot be reached live (s20 makerpolicy)
