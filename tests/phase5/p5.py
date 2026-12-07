@@ -104,3 +104,15 @@ def fcmp_facts(txid):
 def is_fcmp(facts):
     return bool(facts.get("found") and facts.get("rct_type") == 7 and facts.get("fcmp_pp_proof")
                 and not facts.get("clsag_present") and all(n == 0 for n in facts.get("ring_sizes", [])))
+
+
+# Each Node gets its own gRPC subchannel pool, so a node restarted by a test is reached on a fresh connection instead
+# of the shared, broken one to the old server (pilot trade 9: "alice not initialised" while alice was up).
+_insecure_channel = hv.grpc.insecure_channel
+
+
+def _own_pool_channel(target, options=None, *a, **k):
+    return _insecure_channel(target, list(options or []) + [("grpc.use_local_subchannel_pool", 1)], *a, **k)
+
+
+hv.grpc.insecure_channel = _own_pool_channel

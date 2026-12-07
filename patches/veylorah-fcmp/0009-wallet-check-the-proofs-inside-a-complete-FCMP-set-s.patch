@@ -1,0 +1,274 @@
+From 22bc23722f599fc74df0069ad870e232c4b758f2 Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@cairnport.invalid>
+Date: Mon, 7 Dec 2026 04:02:55 +0000
+Subject: [PATCH] wallet: check the proofs inside a complete FCMP++ set's final
+ tx; forged-set tests (Cairnport review 4)
+
+- M-1: the re-randomized inputs and pseudo-outs embedded in the final tx must equal the verified ones and each
+  embedded SA/L proof must verify. BP+ and the membership proof (needs the reference block's tree root) are left
+  to the daemon; documented, and pinned by a test.
+- L-5: submit_multisig reports a complete set that fails verification as bad multisig data, not as missing signers.
+- M-3: cairnport_fcmp_complete_set gtests on a fixture from tests/phase5/forged_set_fixture.py: honest set, final tx
+  of another proposal, attacker-chosen signable hash, bad set SA/L proof, bad embedded SA/L proof, bad embedded
+  input, and the documented membership-proof limit.
+---
+ src/wallet/wallet2_fcmp_multisig.cpp          |  37 ++++-
+ src/wallet/wallet_rpc_server.cpp              |   9 +-
+ tests/unit_tests/CMakeLists.txt               |   2 +-
+ .../cairnport_fcmp_complete_set.cpp           | 156 ++++++++++++++++++
+ 4 files changed, 199 insertions(+), 5 deletions(-)
+ create mode 100644 tests/unit_tests/cairnport_fcmp_complete_set.cpp
+
+diff --git a/src/wallet/wallet2_fcmp_multisig.cpp b/src/wallet/wallet2_fcmp_multisig.cpp
+index a69fbe4..e26cc87 100644
+--- a/src/wallet/wallet2_fcmp_multisig.cpp
++++ b/src/wallet/wallet2_fcmp_multisig.cpp
+@@ -296,8 +296,10 @@ void wallet2::fcmp_multisig_verify_tx(const wallet::fcmp_msig_tx &tx,
+ //----------------------------------------------------------------------------------------------------
+ // Cairnport: a set marked complete carries a final tx from whoever sent it. Before anything reports, stores or relays
+ // it, check it against our own view: the proposal and signable hash rebuilt from our scan (as for signing), the final
+-// tx's signable hash equal to that, its key images in order, and each input's SA/L proof valid for that hash. The
+-// membership proof needs the tree root of the reference block and is left to the daemon.
++// tx's signable hash equal to that, its key images in order, each input's SA/L proof valid for that hash, and the
++// proofs embedded in the final tx equal to / as valid as those. Not checked here (left to the daemon): the BP+ range
++// proofs and the membership proof, which needs the reference block's tree root. A complete set from a peer can
++// therefore still be a tx the daemon refuses; callers must not hold a peer's set for re-broadcast.
+ cryptonote::transaction wallet2::fcmp_multisig_verify_complete_tx(const wallet::fcmp_msig_tx &tx) const
+ {
+   THROW_WALLET_EXCEPTION_IF(tx.final_tx.empty(), error::wallet_internal_error,
+@@ -331,6 +333,37 @@ cryptonote::transaction wallet2::fcmp_multisig_verify_complete_tx(const wallet::
+         tx.inputs[i].key_image, sal), error::wallet_internal_error,
+       "FCMP++ multisig: an input's spend-authorization proof does not verify");
+   }
++
++  // review 4 M-1: the proofs inside the final tx (not covered by the signable hash) must be the verified ones: the
++  // embedded re-randomized inputs and pseudo-outs equal ours, and each embedded SA/L proof verifies. The BP+ range
++  // proofs and the membership proof (which needs the reference block's tree root) are left to the daemon.
++  const auto &prunable = ftx.rct_signatures.p;
++  THROW_WALLET_EXCEPTION_IF(prunable.pseudoOuts.size() != tx.inputs.size() || prunable.n_tree_layers == 0,
++    error::wallet_internal_error, "FCMP++ multisig: final transaction proof layout mismatch");
++  std::vector<crypto::ec_point> pseudo_outs;
++  for (const rct::key &k : prunable.pseudoOuts)
++    pseudo_outs.push_back(rct::rct2pt(k));
++  fcmp_pp::FcmpMembershipProof membership_proof;
++  std::vector<fcmp_pp::FcmpPpSalProof> embedded_sal;
++  std::vector<FcmpInputCompressed> embedded_inputs;
++  try
++  {
++    fcmp_pp::fcmp_pp_parts_from_proof_v1(prunable.fcmp_pp, pseudo_outs, prunable.n_tree_layers,
++      membership_proof, embedded_sal, embedded_inputs);
++  }
++  catch (const std::exception &e)
++  {
++    THROW_WALLET_EXCEPTION(error::wallet_internal_error, std::string("FCMP++ multisig: final transaction proof does not parse: ") + e.what());
++  }
++  THROW_WALLET_EXCEPTION_IF(embedded_inputs.size() != tx.inputs.size() || embedded_sal.size() != tx.inputs.size(),
++    error::wallet_internal_error, "FCMP++ multisig: final transaction proof input count mismatch");
++  for (std::size_t i = 0; i < tx.inputs.size(); ++i)
++  {
++    THROW_WALLET_EXCEPTION_IF(memcmp(&embedded_inputs[i], &prepared[i].rerandomized_output.input, sizeof(FcmpInputCompressed)) != 0,
++      error::wallet_internal_error, "FCMP++ multisig: final transaction re-randomized input differs from the signed one");
++    THROW_WALLET_EXCEPTION_IF(!fcmp_pp::verify_sal(tx.signable_tx_hash, embedded_inputs[i], tx.inputs[i].key_image, embedded_sal[i]),
++      error::wallet_internal_error, "FCMP++ multisig: final transaction spend-authorization proof does not verify");
++  }
+   return ftx;
+ }
+ //----------------------------------------------------------------------------------------------------
+diff --git a/src/wallet/wallet_rpc_server.cpp b/src/wallet/wallet_rpc_server.cpp
+index c942ef1..1754f81 100644
+--- a/src/wallet/wallet_rpc_server.cpp
++++ b/src/wallet/wallet_rpc_server.cpp
+@@ -4824,8 +4824,13 @@ namespace tools
+       }
+       catch (const std::exception &e)
+       {
+-        er.code = WALLET_RPC_ERROR_CODE_THRESHOLD_NOT_REACHED;
+-        er.message = std::string("Not enough signers signed this transaction: ") + e.what();
++        // review 4 L-5: an unsigned set and a complete set that fails verification are different errors
++        bool any_incomplete = false;
++        for (const auto &t : set.txs)
++          any_incomplete = any_incomplete || t.final_tx.empty();
++        er.code = any_incomplete ? WALLET_RPC_ERROR_CODE_THRESHOLD_NOT_REACHED : WALLET_RPC_ERROR_CODE_BAD_MULTISIG_TX_DATA;
++        er.message = std::string(any_incomplete ? "Not enough signers signed this transaction: "
++          : "FCMP++ multisig set does not verify against this wallet: ") + e.what();
+         return false;
+       }
+       try
+diff --git a/tests/unit_tests/CMakeLists.txt b/tests/unit_tests/CMakeLists.txt
+index a4fd9ff..139b066 100644
+--- a/tests/unit_tests/CMakeLists.txt
++++ b/tests/unit_tests/CMakeLists.txt
+@@ -220,7 +220,7 @@ target_link_libraries(unit_tests_fcmp
+ set_property(TARGET unit_tests_fcmp APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-sign-compare")
+ 
+ # Cairnport: small target for the Carrot sender tx key tests (builds without the full unit_tests binary)
+-add_executable(cairnport_txkey_tests cairnport_carrot_txkey.cpp)
++add_executable(cairnport_txkey_tests cairnport_carrot_txkey.cpp cairnport_fcmp_complete_set.cpp)
+ target_link_libraries(cairnport_txkey_tests
+   PRIVATE
+     wallet
+diff --git a/tests/unit_tests/cairnport_fcmp_complete_set.cpp b/tests/unit_tests/cairnport_fcmp_complete_set.cpp
+new file mode 100644
+index 0000000..4e6febf
+--- /dev/null
++++ b/tests/unit_tests/cairnport_fcmp_complete_set.cpp
+@@ -0,0 +1,156 @@
++// Cairnport (review 4 M-3): forged complete FCMP++ multisig sets must not be described as complete or relayed.
++// Needs a fixture made by tests/phase5/forged_set_fixture.py in the Cairnport repository (isolated QA testnet):
++// CAIRNPORT_FCMP_SET_DIR holds setA.hex, setB.hex and fixture.json (wallet path, expected tx hashes). Skipped without it.
++#include "gtest/gtest.h"
++
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++
++#include "cryptonote_basic/cryptonote_format_utils.h"
++#include "fcmp_pp/fcmp_pp_types.h"
++#include "fcmp_pp/prove.h"
++#include "serialization/binary_utils.h"
++#include "string_tools.h"
++#include "wallet/wallet2.h"
++
++namespace
++{
++std::string read_file(const std::string &p)
++{
++  std::ifstream f(p);
++  std::stringstream ss;
++  ss << f.rdbuf();
++  return ss.str();
++}
++
++std::string json_str(const std::string &json, const std::string &key, std::size_t from = 0)
++{
++  const std::size_t k = json.find("\"" + key + "\"", from);
++  if (k == std::string::npos) return {};
++  const std::size_t a = json.find('"', json.find(':', k) + 1);
++  const std::size_t b = json.find('"', a + 1);
++  return json.substr(a + 1, b - a - 1);
++}
++
++struct fixture
++{
++  bool ok = false;
++  std::unique_ptr<tools::wallet2> w;
++  tools::wallet2::fcmp_msig_tx_set a, b;
++  std::string hash_a;
++
++  fixture()
++  {
++    const char *dir = std::getenv("CAIRNPORT_FCMP_SET_DIR");
++    if (!dir) return;
++    const std::string d(dir);
++    const std::string fj = read_file(d + "/fixture.json");
++    w.reset(new tools::wallet2(cryptonote::TESTNET, 1, true));
++    w->load(json_str(fj, "wallet_dir") + "/" + json_str(fj, "wallet"), epee::wipeable_string(""));
++    std::string blob_a, blob_b;
++    if (!epee::string_tools::parse_hexstr_to_binbuff(read_file(d + "/setA.hex"), blob_a)) return;
++    if (!epee::string_tools::parse_hexstr_to_binbuff(read_file(d + "/setB.hex"), blob_b)) return;
++    if (!w->parse_fcmp_multisig_tx_set(blob_a, a) || !w->parse_fcmp_multisig_tx_set(blob_b, b)) return;
++    hash_a = json_str(fj, "tx_hash", fj.find("\"A\""));
++    ok = a.txs.size() == 1 && b.txs.size() == 1 && !a.txs[0].final_tx.empty() && !b.txs[0].final_tx.empty();
++  }
++
++  std::string describe_hash(const tools::wallet2::fcmp_msig_tx_set &set) const
++  {
++    std::vector<tools::wallet::tx_reconstruct_variant_t> c;
++    std::vector<std::uint64_t> weights;
++    std::vector<crypto::hash> hashes;
++    w->describe_fcmp_multisig_tx_set(set, c, weights, &hashes);
++    return epee::string_tools::pod_to_hex(hashes.at(0));
++  }
++
++  // both paths must refuse: describe (reports a hash) and the submit path (builds pending txs to relay)
++  void expect_refused(const tools::wallet2::fcmp_msig_tx_set &set, const char *what) const
++  {
++    EXPECT_ANY_THROW(describe_hash(set)) << what;
++    EXPECT_ANY_THROW(w->fcmp_multisig_completed_ptxs(set)) << what;
++  }
++};
++
++fixture &get()
++{
++  static fixture f;
++  return f;
++}
++
++// flip one byte of the final tx's FCMP++ proof at an offset counted back from the start of the membership proof
++tools::wallet2::fcmp_msig_tx_set flip_proof_byte(const tools::wallet2::fcmp_msig_tx_set &in, std::ptrdiff_t back_from_membership)
++{
++  tools::wallet2::fcmp_msig_tx_set out = in;
++  cryptonote::transaction ftx;
++  EXPECT_TRUE(cryptonote::parse_and_validate_tx_from_blob(out.txs[0].final_tx, ftx));
++  auto &proof = ftx.rct_signatures.p.fcmp_pp;
++  const std::size_t mlen = fcmp_pp::membership_proof_len(ftx.vin.size(), ftx.rct_signatures.p.n_tree_layers);
++  const std::size_t idx = proof.size() - mlen - back_from_membership;
++  proof[idx] ^= 0x01;
++  out.txs[0].final_tx = cryptonote::tx_to_blob(ftx);
++  return out;
++}
++} // namespace
++
++#define REQUIRE_FIXTURE() do { if (!get().ok) { GTEST_SKIP() << "CAIRNPORT_FCMP_SET_DIR fixture not available"; } } while (0)
++
++TEST(cairnport_fcmp_complete_set, honest_set_is_described_and_relayable)
++{
++  REQUIRE_FIXTURE();
++  EXPECT_EQ(get().describe_hash(get().a), get().hash_a);
++  EXPECT_NO_THROW(get().w->fcmp_multisig_completed_ptxs(get().a));
++}
++
++TEST(cairnport_fcmp_complete_set, final_tx_of_another_proposal_refused)
++{
++  REQUIRE_FIXTURE();
++  auto s = get().a;
++  s.txs[0].final_tx = get().b.txs[0].final_tx;
++  get().expect_refused(s, "A's proposal with B's final tx");
++}
++
++TEST(cairnport_fcmp_complete_set, attacker_chosen_signable_hash_refused)
++{
++  REQUIRE_FIXTURE();
++  // review 3 H-1: the set's own signable_tx_hash field matched the swapped final tx; it is now rebuilt from the proposal
++  auto s = get().a;
++  s.txs[0].final_tx = get().b.txs[0].final_tx;
++  s.txs[0].signable_tx_hash = get().b.txs[0].signable_tx_hash;
++  get().expect_refused(s, "A's proposal, B's final tx and B's signable hash");
++}
++
++TEST(cairnport_fcmp_complete_set, bad_set_sal_proof_refused)
++{
++  REQUIRE_FIXTURE();
++  auto s = get().a;
++  ASSERT_FALSE(s.txs[0].inputs.at(0).sal_proof.empty());
++  s.txs[0].inputs[0].sal_proof[10] ^= 0x01;
++  get().expect_refused(s, "set SA/L proof with one flipped byte");
++}
++
++TEST(cairnport_fcmp_complete_set, bad_embedded_sal_proof_refused)
++{
++  REQUIRE_FIXTURE();
++  get().expect_refused(flip_proof_byte(get().a, 1), "final tx's embedded SA/L proof with one flipped byte");
++}
++
++TEST(cairnport_fcmp_complete_set, bad_embedded_rerandomized_input_refused)
++{
++  REQUIRE_FIXTURE();
++  get().expect_refused(flip_proof_byte(get().a, FCMP_PP_SAL_PROOF_SIZE_V1 + 1), "final tx's embedded re-randomized input with one flipped byte");
++}
++
++TEST(cairnport_fcmp_complete_set, bad_membership_proof_is_not_detected_by_the_wallet)
++{
++  REQUIRE_FIXTURE();
++  // documented limit (review 4 M-1): the membership proof needs the reference block's tree root and is checked by
++  // the daemon only. Haveno 0039 therefore never stores or re-broadcasts a complete set it did not complete itself.
++  auto s = get().a;
++  cryptonote::transaction ftx;
++  ASSERT_TRUE(cryptonote::parse_and_validate_tx_from_blob(s.txs[0].final_tx, ftx));
++  ftx.rct_signatures.p.fcmp_pp.back() ^= 0x01;
++  s.txs[0].final_tx = cryptonote::tx_to_blob(ftx);
++  EXPECT_NO_THROW(get().describe_hash(s));
++}
+-- 
+2.43.0
+

@@ -51,7 +51,30 @@ deposit has 10 confirmations (unlocked).
                     --expect-to <trader address> --expect-deposit <late deposit hash> \
                     --max-fee <atomic units, at most 50000000000> --min-amount <atomic units>
 
-`sign-submit` refuses to sign unless: the late deposit has 10+ confirmations and is an incoming transfer of this
+### After the FCMP++ fork (rule set 18): three messages
+
+An FCMP++ multisig payout needs three messages instead of two: the proposer makes the set, the co-signer signs once,
+and the proposer adds the last signature and submits. The wallet uses the proposer's signing nonce only inside the
+process that made it (a nonce read back from wallet storage is refused, so a restored backup can never sign twice).
+So the trader's `create` keeps running until the arbitrator's file arrives:
+
+    # both: export multisig info (as above)
+    # trader: build the payout and WAIT (keep this running; it finishes the payout itself)
+    trader$     recover_trapped.py create --wallet <...> --workdir T --import arb.info --to <trader address> \
+                    --out recovery.txset --cosigned recovery.cosigned --max-fee <atomic units>
+    # arbitrator: the same checks as sign-submit, then co-sign without submitting
+    arbitrator$ recover_trapped.py cosign --wallet <...> --workdir A --import trader.info --txset recovery.txset \
+                    --expect-to <trader address> --expect-deposit <late deposit hash> \
+                    --max-fee <atomic units, at most 50000000000> --min-amount <atomic units> --out recovery.cosigned
+    # hand recovery.cosigned to the trader (copy it into place in one step); the trader's create then checks the set
+    # still pays only the trader's address, with no change and a fee within --max-fee, signs and submits
+
+If the trader's `create` is stopped before the file arrives, nothing was signed by the trader: run `create` again
+and the arbitrator co-signs the new set. `sign-submit` refuses an FCMP++ set, and `cosign` refuses an older set.
+On FCMP++ the description reports ring size 0 (no ring members), and the inputs are checked by their one-time
+addresses against the deposit's `carrot_v1` output keys. Drill: `tests/phase5/drill_trapped.py`.
+
+`sign-submit` (and `cosign`) refuses to sign unless: the late deposit has 10+ confirmations and is an incoming transfer of this
 escrow; the set is one transaction paying only `--expect-to`, with positive amounts, no unlock time and no change;
 the fee is at most `--max-fee`; the amount is at least `--min-amount`, which must not be below the deposit minus
 `--max-fee`; and amount plus fee equal the whole unlocked escrow balance, which equals the deposit. Since the review

@@ -19,6 +19,14 @@ between them. Nothing here prints keys, seeds or passwords.
                      is TRADER_ADDRESS; the fee is at most --max-fee; the amount received is at least --min-amount; amount
                      plus fee is the whole unlocked escrow balance, so no change and nothing else is moved; no unlock time.
                      Then signs and submits; prints the recovery tx hash)
+                     FCMP++ escrows (after the VEY FCMP++ fork) need three messages, so step 3 is split:
+  3a. arbitrator:    cosign      (same options and checks as sign-submit) --out recovery.cosigned
+                     (signs once, does NOT submit; the arbitrator's signature covers the transaction's outputs and fee)
+  3b. trader:        the trader's create (step 2) must be run with --cosigned recovery.cosigned --max-fee ATOMIC and
+                     keeps running: the wallet uses the signing nonce only inside the process that made it (a nonce read
+                     back from wallet storage is refused), so the same process waits for the arbitrator's file, checks
+                     the set still pays only TRADER_ADDRESS with no change and a fee within --max-fee, adds the second
+                     signature and submits. If it is stopped, run create again and the arbitrator cosigns the new set.
 
 The private wallet-rpc requires a login: a random user and password are made for each run, handed to wallet-rpc in a
 0600 config file that is deleted once it has started, and used with HTTP digest authentication.
@@ -105,6 +113,15 @@ def free_port():
 
 MAX_FEE_CAP = 5 * 10 ** 10  # 0.05 VEY: the tool never signs a larger fee, whatever --max-fee says
 RING_SIZE = 16  # VEY: HF_VERSION_MIN_MIXIN_15 (mixin 15)
+FCMP_RING_SIZE = 0  # FCMP++ (rule set 18): no ring members; describe_transfer reports 0
+FCMP_SET_MAGIC = b"Veylorah FCMP++ multisig tx set"
+
+
+def is_fcmp_set(txset_hex):
+    try:
+        return bytes.fromhex(txset_hex[:2 * len(FCMP_SET_MAGIC)]) == FCMP_SET_MAGIC
+    except ValueError:
+        return False
 MIN_DEPOSIT_CONFIRMATIONS = 10
 
 
@@ -334,9 +351,47 @@ def cmd_create(a):
         txset = r.get("multisig_txset")
         if not txset:
             raise SystemExit("no multisig tx set returned")
+        fcmp = is_fcmp_set(txset)
+        if fcmp and a.cosigned and os.path.exists(a.cosigned):
+            raise SystemExit(f"refusing: {a.cosigned} already exists (from an earlier attempt?); remove it or pick a new name "
+                             "(nothing was written; the unused nonce is discarded)")
+        if fcmp and not (a.cosigned and a.max_fee):
+            raise SystemExit("refusing: this escrow makes FCMP++ sets; run create with --cosigned FILE --max-fee ATOMIC so this "
+                             "process can finish the payout (nothing was written; the unused nonce is discarded)")
         open(a.out, "w").write(txset)
         log(json.dumps({"txset": a.out, "to": a.to, "amounts": r.get("amount_list"), "fees": r.get("fee_list"),
-                        "escrow_unlocked_balance": bal["unlocked_balance"]}))
+                        "escrow_unlocked_balance": bal["unlocked_balance"], "format": "FCMP++" if fcmp else "older"}))
+        if fcmp:
+            log(f"waiting for the arbitrator's co-signed set at {a.cosigned} (up to {a.wait_minutes} minutes; keep this running)")
+            deadline = time.time() + 60 * a.wait_minutes
+            # review 5 L-6: take the file only once it is a complete FCMP++ set whose size has stopped changing; a bad or
+            # half-copied file is reported and the process keeps waiting (exiting would throw away the only nonce)
+            last, seen_bad = None, None
+            while True:
+                if time.time() > deadline:
+                    raise SystemExit("gave up waiting for the co-signed set; run create again for a new set")
+                w.call("get_version", timeout=20)  # our wallet-rpc must still be the one holding the nonce
+                cur = os.path.getsize(a.cosigned) if os.path.exists(a.cosigned) else None
+                if cur and cur == last:
+                    data = open(a.cosigned).read().strip()
+                    try:
+                        bytes.fromhex(data)
+                        ok = is_fcmp_set(data) and data != txset
+                    except ValueError:
+                        ok = False
+                    if ok:
+                        try:
+                            finish_in_session(w, a, data)
+                            break
+                        except SystemExit as e:
+                            if data != seen_bad:
+                                log(f"the file at {a.cosigned} was refused ({e}); still waiting for a correct one")
+                            seen_bad = data
+                    elif data != seen_bad:
+                        log(f"the file at {a.cosigned} is not a co-signed FCMP++ set yet; still waiting")
+                        seen_bad = data
+                last = cur
+                time.sleep(5)
     finally:
         w.close()
 
@@ -362,7 +417,7 @@ def deposit_output_keys(daemon, h):
     keys = set()
     for o in json.loads(txs[0]["as_json"]).get("vout", []):
         t = o.get("target", {})
-        k = t.get("tagged_key", {}).get("key") or t.get("key")
+        k = t.get("tagged_key", {}).get("key") or t.get("key") or t.get("carrot_v1", {}).get("key")
         if k:
             keys.add(k)
     return keys
@@ -419,7 +474,7 @@ def check_limits(a):
         raise SystemExit("refusing: --min-amount must be above 0")
 
 
-def check_policy(desc, a, escrow_unlocked, deposit_in, deposit_keys=None):
+def check_policy(desc, a, escrow_unlocked, deposit_in, deposit_keys=None, fcmp=False):
     """Signing policy (review of 8972622). Returns (amount, fee) or raises SystemExit before anything is signed. Every field
     read must be present (no defaults: a description without them is refused)."""
     if len(desc) != 1:
@@ -429,8 +484,9 @@ def check_policy(desc, a, escrow_unlocked, deposit_in, deposit_keys=None):
         if k not in t:
             raise SystemExit(f"refusing to sign: the description has no {k}")
     # 0035 (AppSec F3): the network's ring size exactly, and at most the one dummy output a 1-destination tx gets
-    if int(t["ring_size"]) != RING_SIZE:
-        raise SystemExit(f"refusing to sign: ring size {t['ring_size']} is not {RING_SIZE}")
+    want_ring = FCMP_RING_SIZE if fcmp else RING_SIZE
+    if int(t["ring_size"]) != want_ring:
+        raise SystemExit(f"refusing to sign: ring size {t['ring_size']} is not {want_ring}")
     if int(t["dummy_outputs"]) > 1:
         raise SystemExit(f"refusing to sign: {t['dummy_outputs']} dummy outputs (at most 1)")
     dests = [(d.get("address"), int(d.get("amount", 0))) for d in t["recipients"]]
@@ -455,7 +511,11 @@ def check_policy(desc, a, escrow_unlocked, deposit_in, deposit_keys=None):
     # review of f6b3f44 (agent findings F8, I1): no payment id, only standard extra fields, inputs are the deposit's outputs
     if t.get("payment_id", "").strip("0"):
         raise SystemExit(f"refusing to sign: the transaction carries payment id {t['payment_id']}")
-    if "extra" not in t or not extra_ok(t["extra"]):
+    # review 5 L-7: for a Carrot/FCMP++ proposal, "extra" is only the proposal's optional extra field, not the real
+    # tx_extra, so require it to be empty
+    if fcmp and (t.get("extra") or "") != "":
+        raise SystemExit("refusing to sign: the FCMP++ proposal carries extra data")
+    if not fcmp and ("extra" not in t or not extra_ok(t["extra"])):
         raise SystemExit("refusing to sign: tx_extra holds non-standard fields")
     # describe_transfer's "pubkey" is the real ring member's ctkey (output key, then commitment): 64 bytes in hex; the first 32
     # bytes are the one-time output key (wallet_rpc_server.cpp on_describe_transfer). The first live run compared all 64 bytes
@@ -472,7 +532,7 @@ def daemon_height(daemon):
         return int(json.loads(r.read())["height"])
 
 
-def cmd_sign_submit(a):
+def cmd_sign_submit(a, submit=True):
     dep = daemon_tx(a.daemon, a.expect_deposit)
     if not dep or dep.get("in_pool") or not dep.get("block_height"):
         raise SystemExit(f"late deposit {a.expect_deposit} is not on chain; nothing to recover")
@@ -496,21 +556,67 @@ def cmd_sign_submit(a):
         if a.min_amount < deposit_in - a.max_fee:
             raise SystemExit(f"refusing: --min-amount {a.min_amount} is below the late deposit {deposit_in} minus --max-fee {a.max_fee}")
         txset = open(a.txset).read().strip()
+        fcmp = is_fcmp_set(txset)
+        if fcmp and submit:
+            raise SystemExit("refusing: this is an FCMP++ set; it needs three messages (arbitrator: cosign; the trader's create then submits)")
+        if not fcmp and not submit:
+            raise SystemExit("refusing: cosign is for FCMP++ sets; this older-format set is signed and submitted with sign-submit")
         desc = w.call("describe_transfer", {"multisig_txset": txset})["desc"]
-        amount, fee = check_policy(desc, a, int(bal["unlocked_balance"]), deposit_in, deposit_output_keys(a.daemon, a.expect_deposit))
+        amount, fee = check_policy(desc, a, int(bal["unlocked_balance"]), deposit_in, deposit_output_keys(a.daemon, a.expect_deposit), fcmp)
         log(json.dumps({"checked": "one tx; every destination is the trader's address; fee within --max-fee; amount at least "
                         "--min-amount; whole unlocked balance; no change; no unlock time; no payment id; standard extra; inputs are the deposit's outputs", "amount": amount, "fee": fee}))
         signed = w.call("sign_multisig", {"tx_data_hex": txset})
+        if not submit:
+            if signed.get("tx_hash_list"):
+                raise SystemExit("refusing: the set was already complete before this signature (expected one signer before the arbitrator)")
+            tmp = a.out + ".part"
+            with open(tmp, "w") as f:  # review 5 L-6: whole file appears at once
+                f.write(signed["tx_data_hex"])
+            os.replace(tmp, a.out)
+            log(json.dumps({"cosigned": a.out, "amount": amount, "fee": fee, "to": a.expect_to,
+                            "next": "give this file to the trader's waiting create"}))
+            return
         hashes = w.call("submit_multisig", {"tx_data_hex": signed["tx_data_hex"]})["tx_hash_list"]
         log(json.dumps({"submitted": hashes, "amount": amount, "fee": fee, "to": a.expect_to}))
     finally:
         w.close()
 
 
+def finish_in_session(w, a, txset):
+    """FCMP++ message 3 (trader), in the process that made the proposal: the set must pay only --to with no change and no
+    unlock time, with a fee within --max-fee; the wallet itself refuses a set that is not its own proposal or that the
+    arbitrator has not co-signed. Then the second signature and submit."""
+    if a.max_fee <= 0 or a.max_fee > MAX_FEE_CAP:
+        raise SystemExit(f"refusing: --max-fee must be above 0 and at most {MAX_FEE_CAP}")
+    if not is_fcmp_set(txset):
+        raise SystemExit("refusing: the co-signed file is not an FCMP++ set")
+    desc = w.call("describe_transfer", {"multisig_txset": txset})["desc"]
+    if len(desc) != 1:
+        raise SystemExit(f"refusing: the set holds {len(desc)} transactions, expected exactly 1")
+    t = desc[0]
+    dests = [(d.get("address"), int(d.get("amount", 0))) for d in t.get("recipients", [])]
+    if not dests or any(addr != a.to or x <= 0 for addr, x in dests):
+        raise SystemExit(f"refusing: destinations {dests} are not all {a.to}")
+    if int(t.get("change_amount", 1)) != 0 or int(t.get("unlock_time", 1)) != 0:
+        raise SystemExit("refusing: change or unlock time in the set")
+    if int(t.get("fee", a.max_fee + 1)) > a.max_fee:
+        raise SystemExit(f"refusing: fee {t.get('fee')} is above --max-fee {a.max_fee}")
+    if (t.get("extra") or "") != "" or (t.get("payment_id") or "").strip("0"):
+        raise SystemExit("refusing: an FCMP++ recovery set carries extra data or a payment id")
+    try:
+        signed = w.call("sign_multisig", {"tx_data_hex": txset})
+    except Exception as e:  # e.g. not co-signed yet, or not this wallet's proposal: keep waiting
+        raise SystemExit(f"the wallet refused to sign it: {e}")
+    if not signed.get("tx_hash_list"):
+        raise SystemExit("refusing: the set is not complete after this signature")
+    hashes = w.call("submit_multisig", {"tx_data_hex": signed["tx_data_hex"]})["tx_hash_list"]
+    log(json.dumps({"submitted": hashes, "amount": sum(x for _, x in dests), "fee": int(t["fee"]), "to": a.to}))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("export", "create", "sign-submit"):
+    for name in ("export", "create", "sign-submit", "cosign"):
         s = sub.add_parser(name)
         s.add_argument("--wallet", required=True, help="path of the party's escrow wallet file (without .keys)")
         s.add_argument("--workdir", required=True, help="this party's private work directory (keeps the wallet copy)")
@@ -524,18 +630,24 @@ def main():
             s.add_argument("--import", dest="import_", required=True)
             s.add_argument("--to", required=True)
             s.add_argument("--out", required=True)
-        if name == "sign-submit":
+            s.add_argument("--cosigned", help="FCMP++: file the arbitrator's cosign writes; this process waits for it, then submits")
+            s.add_argument("--max-fee", type=int, help="FCMP++: largest network fee to sign in the final step, atomic units")
+            s.add_argument("--wait-minutes", type=int, default=24 * 60)
+        if name in ("sign-submit", "cosign"):
             s.add_argument("--import", dest="import_", required=True)
             s.add_argument("--txset", required=True)
             s.add_argument("--expect-to", required=True)
             s.add_argument("--expect-deposit", required=True)
             s.add_argument("--max-fee", type=int, required=True, help="largest network fee to sign, atomic units")
             s.add_argument("--min-amount", type=int, required=True, help="smallest amount the trader must receive, atomic units")
+            if name == "cosign":
+                s.add_argument("--out", required=True)
     a = p.parse_args()
     if not a.rpc_bin:
         # Haveno's node directory holds the wallet-rpc it uses: <node>/vey_testnet/wallet/<file> -> <node>/monero-wallet-rpc
         a.rpc_bin = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(a.wallet)))), "monero-wallet-rpc")
-    {"export": cmd_export, "create": cmd_create, "sign-submit": cmd_sign_submit}[a.cmd](a)
+    {"export": cmd_export, "create": cmd_create, "sign-submit": cmd_sign_submit,
+     "cosign": lambda x: cmd_sign_submit(x, submit=False)}[a.cmd](a)
 
 
 if __name__ == "__main__":
