@@ -89,7 +89,7 @@ def main():
     hv.log(CASE, "backup: the recovery phrase is available (25 words, not printed)", len(seed.split()) == 25, {"words": len(seed.split())})
     zipb = b"".join(r.zip_bytes for r in n.account.BackupAccount(pb.BackupAccountRequest(), metadata=n.md, timeout=600))
     hv.log(CASE, "backup: the full account backup (wallets, trades, settings) downloads as one archive", len(zipb) > 1000, {"bytes": len(zipb)})
-    # a backup closes and reopens the account in-process; before Haveno 0044 a node started with --xmrNode lost its
+    # a backup closes and reopens the account in-process (as do CloseAccount + OpenAccount); before Haveno 0044 a node started with --xmrNode lost its
     # monerod connection there and the wallet stayed unavailable until a restart (first Phase 6 run)
     hv.log(CASE, "backup: the wallet keeps working after a backup, without a restart", primary() == addr, None)
     # password change, lock, wrong password refused
