@@ -1,0 +1,90 @@
+From f5f2fb6330e0c254bcc1b371584c235fb50e8af4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 05:33:43 +0000
+Subject: [PATCH] Cairnport review fix 3/6: apply operator recovery before the
+ confirm checks; recovery needs a readable chain state
+
+Found by tests/phase4/s5_backup.py b (run 5): with patch 0007 the seller's confirm is refused up front
+while recovery is required, but recovery was applied only inside the signer, so a pending operator
+recovery was never applied and the trade stayed blocked. Trade.isCairnportBlockingSettlement() applies a
+pending recovery request first; BuyerProtocol and SellerProtocol use it.
+
+Also: applyRecoveryIfEscrowUnspent accepted a chain state that could not be read (no key images or no
+daemon) as unspent. It now refuses unless the chain state is known. Regression test:
+tests/phase4/guard_checks.sh 'recover' (control against the previous jar shows the unknown-state case
+applied).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ core/src/main/java/haveno/core/trade/Trade.java        | 10 ++++++++++
+ .../core/trade/cairnport/CairnportTradeSafety.java     |  4 ++--
+ .../java/haveno/core/trade/protocol/BuyerProtocol.java |  2 +-
+ .../haveno/core/trade/protocol/SellerProtocol.java     |  2 +-
+ 4 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 9b50a1d..f778b9b 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -4022,6 +4022,16 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         return CairnportTradeSafety.get(getId(), walletExistsNoSync());
+     }
+ 
++    /**
++     * True while the guard blocks settlement (recovery required or settlement suspended). A pending operator
++     * recovery request is applied first, so a user action after recovery does not depend on reaching the signer.
++     */
++    public boolean isCairnportBlockingSettlement() {
++        CairnportTradeSafety safety = getCairnportSafety();
++        if (safety.isRecoveryRequired()) safety.applyRecoveryIfEscrowUnspent(getEscrowChainState());
++        return safety.isRecoveryRequired() || safety.isSettlementSuspended();
++    }
++
+     // signer path: a stale signer exports fresh nonces, then refuses with "stale data" so the peer rebuilds the payout
+     /** Review fix 2/6: the only place trade multisig txs are signed. Wallet opened first, then freshness, then sign. */
+     private MoneroMultisigSignResult signMultisigWithGuard(String txHex) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 5924fb6..28339be 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -311,8 +311,8 @@ public final class CairnportTradeSafety {
+             event("operator recovery ignored: empty reason");
+             return false;
+         }
+-        if (chain == null || chain.anySpentOnChain || chain.anyInPool) {
+-            event("operator recovery refused: escrow is " + (chain == null ? "unknown" : chain.anySpentOnChain ? "spent on-chain" : "being spent in the pool"));
++        if (chain == null || !chain.known || chain.anySpentOnChain || chain.anyInPool) {
++            event("operator recovery refused: escrow is " + (chain == null || !chain.known ? "unknown (chain state could not be read)" : chain.anySpentOnChain ? "spent on-chain" : "being spent in the pool"));
+             save();
+             return false;
+         }
+diff --git a/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java b/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java
+index 616cdc3..3735a00 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java
+@@ -114,7 +114,7 @@ public class BuyerProtocol extends DisputeProtocol {
+         }
+ 
+         // cairnport: no settlement while a deposit reorganisation is unresolved or signing needs recovery
+-        if (trade.getCairnportSafety().isSettlementSuspended() || trade.getCairnportSafety().isRecoveryRequired()) {
++        if (trade.isCairnportBlockingSettlement()) {
+             errorMessageHandler.handleErrorMessage("Cairnport: cannot confirm payment sent for " + trade.getClass().getSimpleName() + " " + trade.getShortId() + ": "
+                     + (trade.getCairnportSafety().isSettlementSuspended() ? trade.getCairnportSafety().getSuspendReason() : "recovery required, " + trade.getCairnportSafety().getRecoveryReason()));
+             return;
+diff --git a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+index 958d4c7..874d4d1 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+@@ -106,7 +106,7 @@ public class SellerProtocol extends DisputeProtocol {
+ 
+         // cairnport: no settlement while a deposit reorganisation is unresolved or signing needs recovery.
+         // Refusing here keeps the trade in its current state, so the seller confirms again after recovery.
+-        if (trade.getCairnportSafety().isSettlementSuspended() || trade.getCairnportSafety().isRecoveryRequired()) {
++        if (trade.isCairnportBlockingSettlement()) {
+             errorMessageHandler.handleErrorMessage("Cairnport: cannot confirm payment received for " + trade.getClass().getSimpleName() + " " + trade.getShortId() + ": "
+                     + (trade.getCairnportSafety().isSettlementSuspended() ? trade.getCairnportSafety().getSuspendReason() : "recovery required, " + trade.getCairnportSafety().getRecoveryReason()));
+             return;
+-- 
+2.43.0
+

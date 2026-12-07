@@ -1,0 +1,97 @@
+From b0e12360fbcf9092f0bf4556248581f5fbcf7e4a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 10:28:45 +0000
+Subject: [PATCH] Cairnport review fix 1: run the daemon reorg check on every
+ new block for idling trades; resume from the daemon
+
+s6 run 9 on 0011: the buyer suspended within 2 s of the reorg, but the seller's trade was idling
+(wallet polled every 28 minutes), so it stayed unsuspended. The idle block poller now runs the
+daemon-only check on every block, and the check also re-confirms a moved deposit and resumes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../main/java/haveno/core/trade/Trade.java    | 29 +++++++++++++++----
+ .../trade/cairnport/CairnportTradeSafety.java |  7 +++--
+ 2 files changed, 27 insertions(+), 9 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index f93b5cf..fad41fb 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -4048,22 +4048,35 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             MoneroDaemon monerod = xmrConnectionService.getMonerod();
+             if (monerod == null) return;
+             CairnportTradeSafety safety = getCairnportSafety();
+-            Map<String, Object[]> watches = safety.getConfirmedDepositWatches();
++            Map<String, Object[]> watches = safety.getDepositWatches();
+             if (watches.isEmpty()) return;
+             long chainHeight = monerod.getHeight(); // blocks in the chain; top block is chainHeight - 1
++            long minConfirmations = Long.MAX_VALUE;
+             for (Map.Entry<String, Object[]> e : watches.entrySet()) {
+-                long recordedHeight = (Long) e.getValue()[0];
++                Long recordedHeight = (Long) e.getValue()[0];
+                 String recordedHash = (String) e.getValue()[1];
+-                String hashNow = recordedHeight < chainHeight ? monerod.getBlockHeaderByHeight(recordedHeight).getHash() : null;
+-                if (recordedHash.equals(hashNow)) continue; // still in the same block
++                if (recordedHash != null) {
++                    String hashNow = recordedHeight < chainHeight ? monerod.getBlockHeaderByHeight(recordedHeight).getHash() : null;
++                    if (recordedHash.equals(hashNow)) { // still in the same block
++                        minConfirmations = Math.min(minConfirmations, chainHeight - recordedHeight);
++                        continue;
++                    }
++                } else if (!safety.isSettlementSuspended()) {
++                    minConfirmations = 0;
++                    continue; // not yet confirmed and nothing suspended: the wallet-based watch records it
++                }
+                 MoneroTx tx = monerod.getTx(e.getKey());
+                 Long heightNow = tx == null || !Boolean.TRUE.equals(tx.isConfirmed()) ? null : tx.getHeight();
+                 String blockHashNow = heightNow == null ? null : monerod.getBlockHeaderByHeight(heightNow).getHash();
+                 long confirmations = heightNow == null ? 0 : Math.max(0, chainHeight - heightNow);
+-                log.warn("Cairnport: daemon reorg check for {} {}: deposit {} recorded at {}/{}, block there is now {}, deposit now at {}",
+-                        getClass().getSimpleName(), getShortId(), e.getKey(), recordedHeight, recordedHash, hashNow, heightNow == null ? (tx == null ? "missing" : "pool") : heightNow);
++                if (recordedHash != null) {
++                    log.warn("Cairnport: daemon reorg check for {} {}: deposit {} recorded at {}/{} is no longer there; deposit now at {}",
++                            getClass().getSimpleName(), getShortId(), e.getKey(), recordedHeight, recordedHash, heightNow == null ? (tx == null ? "missing" : "pool") : heightNow);
++                }
+                 safety.watchDeposit(e.getKey(), heightNow, blockHashNow, confirmations);
++                minConfirmations = Math.min(minConfirmations, confirmations);
+             }
++            if (minConfirmations != Long.MAX_VALUE) safety.maybeResume(minConfirmations);
+         } catch (Exception e) {
+             log.warn("Cairnport: daemon reorg check failed for {} {}: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
+         }
+@@ -4734,6 +4747,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+                 try {
+ 
++                    // cairnport: an idling trader polls its wallet only every 28 minutes; check the deposits' blocks
++                    // against the daemon on every new block instead (s6 run 9: the idle seller missed a reorg)
++                    if (isInitialized && !isShutDownStarted && !isPayoutPublished()) checkCairnportDepositsOnDaemon();
++
+                     // skip unless idling or waiting for finalization
+                     if (isShutDownStarted || !isInitialized || !wasWalletPolledProperty.get() || !isIdling() || (isDepositsFinalized() && (!isPayoutPublished() || isPayoutFinalized())))  {
+                         return;
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 5847579..50e2c73 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -612,11 +612,12 @@ public final class CairnportTradeSafety {
+         if (changed) save();
+     }
+ 
+-    /** Deposits whose block is recorded: tx hash to {height, block hash}. Used by the daemon-only reorg check. */
+-    public synchronized Map<String, Object[]> getConfirmedDepositWatches() {
++    /** Watched deposits: tx hash to {height, block hash}, both null while unconfirmed. Used by the daemon-only reorg check. */
++    public synchronized Map<String, Object[]> getDepositWatches() {
+         Map<String, Object[]> out = new LinkedHashMap<>();
+         for (Map.Entry<String, DepositWatch> e : state.deposits.entrySet()) {
+-            if (e.getValue().blockHash != null && e.getValue().height != null) out.put(e.getKey(), new Object[] { e.getValue().height, e.getValue().blockHash });
++            boolean recorded = e.getValue().blockHash != null && e.getValue().height != null;
++            out.put(e.getKey(), new Object[] { recorded ? e.getValue().height : null, recorded ? e.getValue().blockHash : null });
+         }
+         return out;
+     }
+-- 
+2.43.0
+

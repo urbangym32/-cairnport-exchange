@@ -1,0 +1,373 @@
+From e8fbbfa9961b3acfef3a6a237e830ef7903a9c1a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 06:14:58 +0000
+Subject: [PATCH] Cairnport phase 5: exchange FCMP++ share announcements with
+ the deposit messages
+
+An FCMP++ (FROST) multisig wallet derives its signing keys from the share
+announcements of all signers. Haveno sent a trader's multisig export only after
+the deposits confirmed, so when one deposit never reached the chain the
+arbitrator could not sign the refund (pilot trade 48). Each trader now exports
+once into its DepositRequest; the arbitrator imports both and relays them with
+its own export in the DepositResponse.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ .../main/java/haveno/core/trade/Trade.java    | 24 +++++++
+ .../trade/cairnport/CairnportFcmpShares.java  | 69 +++++++++++++++++++
+ .../core/trade/messages/DepositRequest.java   | 19 ++++-
+ .../core/trade/messages/DepositResponse.java  | 31 ++++++++-
+ .../ArbitratorProcessDepositRequest.java      | 25 ++++++-
+ .../tasks/ProcessDepositResponse.java         | 13 ++++
+ .../protocol/tasks/SendDepositRequest.java    |  3 +-
+ proto/src/main/proto/pb.proto                 |  4 ++
+ 8 files changed, 184 insertions(+), 4 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 8543d28..8906444 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -1384,6 +1384,30 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         }
+     }
+ 
++    /** Cairnport FCMP++: export for the share announcement only (updatedMultisigHex is left alone). */
++    public String exportCairnportShareHex() {
++        synchronized (walletLock) {
++            if (getWallet() == null) throw new IllegalStateException("Cannot export multisig hex for trade wallet because it doesn't exist for " + getClass().getSimpleName() + " " + getId());
++            String hex = wallet.exportMultisigHex();
++            saveWallet();
++            return hex;
++        }
++    }
++
++    /** Cairnport FCMP++: import peers' early exports so every signer's share announcement is known. */
++    public void importCairnportShareHexes(List<String> hexes) {
++        synchronized (walletLock) {
++            if (getWallet() == null) throw new IllegalStateException("Cannot import multisig hex for trade wallet because it doesn't exist for " + getClass().getSimpleName() + " " + getId());
++            ReentrantLock daemonLock = HavenoUtils.acquireDaemonLock();
++            try {
++                wallet.importMultisigHex(hexes, false);
++            } finally {
++                HavenoUtils.releaseDaemonLock(daemonLock);
++            }
++            saveWallet();
++        }
++    }
++
+     public void scheduleImportMultisigHex() {
+         processModel.setImportMultisigHexScheduled(true);
+         requestPersistence();
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java
+new file mode 100644
+index 0000000..2784ad6
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java
+@@ -0,0 +1,69 @@
++package haveno.core.trade.cairnport;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++
++import haveno.core.trade.Trade;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Cairnport phase 5 (pilot trade 48): early exchange of FCMP++ share announcements.
++ *
++ * <p>An FCMP++ (FROST) multisig wallet derives its threshold signing keys from the share announcements of ALL n signers,
++ * not only the two who sign. The announcement travels inside {@code export_multisig_info}. Haveno sends that export only
++ * after the deposits confirm (DepositsConfirmedMessage) or with dispute and payment messages. When one trader's deposit
++ * never reaches the chain, that trader never sends any of those, so the arbitrator and the other trader cannot sign the
++ * refund ("multisig info (with FCMP++ share keys) missing from 1 signer(s)").
++ *
++ * <p>So, on FCMP++ only: each trader exports once into its DepositRequest; the arbitrator imports both and relays the
++ * maker's, the taker's and its own export in the DepositResponse; each trader imports the other two. The wallet checks
++ * every announcement against the escrow's group key before it accepts it, so a relayed announcement cannot be forged by
++ * the arbitrator. These exports are kept apart from the {@code updatedMultisigHex} fields (which must stay the post-deposit
++ * exports Haveno's payout flow relies on).
++ *
++ * <p>Limit: the arbitrator keeps the traders' exports in memory between the two DepositRequests and its DepositResponse;
++ * if it restarts in between, the response carries what it still has (the traders' own exports then arrive as usual
++ * with DepositsConfirmedMessage, so only a one-sided trade across that restart stays affected).
++ */
++@Slf4j
++public final class CairnportFcmpShares {
++
++    private static final Map<String, Map<String, String>> RECEIVED = new ConcurrentHashMap<>();
++
++    private CairnportFcmpShares() {}
++
++    /** Export this party's multisig info for its share announcement, without touching updatedMultisigHex. */
++    public static String export(Trade trade) {
++        if (!CairnportFcmp.ENABLED) return null;
++        String hex = trade.exportCairnportShareHex();
++        log.info("Cairnport FCMP++: exported share announcement for {} {}", trade.getClass().getSimpleName(), trade.getShortId());
++        return hex;
++    }
++
++    /** Import share announcements (each verified by the wallet against the group key). */
++    public static void importAll(Trade trade, List<String> hexes) {
++        if (!CairnportFcmp.ENABLED) return;
++        List<String> list = new ArrayList<>();
++        for (String h : hexes) if (h != null && !h.isEmpty()) list.add(h);
++        if (list.isEmpty()) return;
++        trade.importCairnportShareHexes(list);
++        log.info("Cairnport FCMP++: imported {} share announcement(s) for {} {}", list.size(), trade.getClass().getSimpleName(), trade.getShortId());
++    }
++
++    /** Arbitrator: remember a trader's export for the DepositResponse ("maker" or "taker"). */
++    public static void remember(String tradeId, String role, String hex) {
++        if (hex == null || hex.isEmpty()) return;
++        RECEIVED.computeIfAbsent(tradeId, k -> new ConcurrentHashMap<>()).put(role, hex);
++    }
++
++    public static String received(String tradeId, String role) {
++        Map<String, String> m = RECEIVED.get(tradeId);
++        return m == null ? null : m.get(role);
++    }
++
++    public static void forget(String tradeId) {
++        RECEIVED.remove(tradeId);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/messages/DepositRequest.java b/core/src/main/java/haveno/core/trade/messages/DepositRequest.java
+index b0ac60a..eb92237 100644
+--- a/core/src/main/java/haveno/core/trade/messages/DepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/messages/DepositRequest.java
+@@ -39,6 +39,8 @@ public final class DepositRequest extends TradeMessage implements DirectMessage
+     private final String depositTxKey;
+     @Nullable
+     private final byte[] paymentAccountKey;
++    @Nullable
++    private final String cairnportFcmpShareHex; // Cairnport FCMP++ (CairnportFcmpShares)
+ 
+     public DepositRequest(String tradeId,
+                                      String uid,
+@@ -48,7 +50,20 @@ public final class DepositRequest extends TradeMessage implements DirectMessage
+                                      @Nullable String depositTxHex,
+                                      @Nullable String depositTxKey,
+                                      @Nullable byte[] paymentAccountKey) {
++        this(tradeId, uid, messageVersion, currentDate, contractSignature, depositTxHex, depositTxKey, paymentAccountKey, null);
++    }
++
++    public DepositRequest(String tradeId,
++                                     String uid,
++                                     String messageVersion,
++                                     long currentDate,
++                                     byte[] contractSignature,
++                                     @Nullable String depositTxHex,
++                                     @Nullable String depositTxKey,
++                                     @Nullable byte[] paymentAccountKey,
++                                     @Nullable String cairnportFcmpShareHex) {
+         super(messageVersion, tradeId, uid);
++        this.cairnportFcmpShareHex = cairnportFcmpShareHex;
+         this.currentDate = currentDate;
+         this.contractSignature = contractSignature;
+         this.depositTxHex = depositTxHex;
+@@ -70,6 +85,7 @@ public final class DepositRequest extends TradeMessage implements DirectMessage
+         Optional.ofNullable(paymentAccountKey).ifPresent(e -> builder.setPaymentAccountKey(ByteString.copyFrom(e)));
+         Optional.ofNullable(depositTxHex).ifPresent(builder::setDepositTxHex);
+         Optional.ofNullable(depositTxKey).ifPresent(builder::setDepositTxKey);
++        Optional.ofNullable(cairnportFcmpShareHex).ifPresent(builder::setCairnportFcmpShareHex);
+         Optional.ofNullable(contractSignature).ifPresent(e -> builder.setContractSignature(ByteString.copyFrom(e)));
+         return getNetworkEnvelopeBuilder().setDepositRequest(builder).build();
+     }
+@@ -84,7 +100,8 @@ public final class DepositRequest extends TradeMessage implements DirectMessage
+                 ProtoUtil.byteArrayOrNullFromProto(proto.getContractSignature()),
+                 ProtoUtil.stringOrNullFromProto(proto.getDepositTxHex()),
+                 ProtoUtil.stringOrNullFromProto(proto.getDepositTxKey()),
+-                ProtoUtil.byteArrayOrNullFromProto(proto.getPaymentAccountKey()));
++                ProtoUtil.byteArrayOrNullFromProto(proto.getPaymentAccountKey()),
++                ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpShareHex()));
+     }
+ 
+     @Override
+diff --git a/core/src/main/java/haveno/core/trade/messages/DepositResponse.java b/core/src/main/java/haveno/core/trade/messages/DepositResponse.java
+index e5e8e07..a4fba86 100644
+--- a/core/src/main/java/haveno/core/trade/messages/DepositResponse.java
++++ b/core/src/main/java/haveno/core/trade/messages/DepositResponse.java
+@@ -17,6 +17,7 @@
+ 
+ package haveno.core.trade.messages;
+ 
++import javax.annotation.Nullable;
+ import haveno.common.proto.ProtoUtil;
+ import haveno.common.util.Utilities;
+ import haveno.core.proto.CoreProtoResolver;
+@@ -33,6 +34,12 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+     private final String errorMessage;
+     private final long buyerSecurityDeposit;
+     private final long sellerSecurityDeposit;
++    @Nullable
++    private final String cairnportFcmpMakerShareHex; // Cairnport FCMP++ (CairnportFcmpShares)
++    @Nullable
++    private final String cairnportFcmpTakerShareHex;
++    @Nullable
++    private final String cairnportFcmpArbitratorShareHex;
+ 
+     public DepositResponse(String tradeId,
+                                      String uid,
+@@ -41,7 +48,23 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+                                      String errorMessage,
+                                      long buyerSecurityDeposit,
+                                      long sellerSecurityDeposit) {
++        this(tradeId, uid, messageVersion, currentDate, errorMessage, buyerSecurityDeposit, sellerSecurityDeposit, null, null, null);
++    }
++
++    public DepositResponse(String tradeId,
++                                     String uid,
++                                     String messageVersion,
++                                     long currentDate,
++                                     String errorMessage,
++                                     long buyerSecurityDeposit,
++                                     long sellerSecurityDeposit,
++                                     @Nullable String cairnportFcmpMakerShareHex,
++                                     @Nullable String cairnportFcmpTakerShareHex,
++                                     @Nullable String cairnportFcmpArbitratorShareHex) {
+         super(messageVersion, tradeId, uid);
++        this.cairnportFcmpMakerShareHex = cairnportFcmpMakerShareHex;
++        this.cairnportFcmpTakerShareHex = cairnportFcmpTakerShareHex;
++        this.cairnportFcmpArbitratorShareHex = cairnportFcmpArbitratorShareHex;
+         this.currentDate = currentDate;
+         this.errorMessage = errorMessage;
+         this.buyerSecurityDeposit = buyerSecurityDeposit;
+@@ -62,6 +85,9 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+         builder.setBuyerSecurityDeposit(buyerSecurityDeposit);
+         builder.setSellerSecurityDeposit(sellerSecurityDeposit);
+         Optional.ofNullable(errorMessage).ifPresent(e -> builder.setErrorMessage(Utilities.redactSensitiveInfo(e)));
++        Optional.ofNullable(cairnportFcmpMakerShareHex).ifPresent(builder::setCairnportFcmpMakerShareHex);
++        Optional.ofNullable(cairnportFcmpTakerShareHex).ifPresent(builder::setCairnportFcmpTakerShareHex);
++        Optional.ofNullable(cairnportFcmpArbitratorShareHex).ifPresent(builder::setCairnportFcmpArbitratorShareHex);
+ 
+         return getNetworkEnvelopeBuilder().setDepositResponse(builder).build();
+     }
+@@ -75,7 +101,10 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+                 proto.getCurrentDate(),
+                 ProtoUtil.stringOrNullFromProto(proto.getErrorMessage()),
+                 proto.getBuyerSecurityDeposit(),
+-                proto.getSellerSecurityDeposit());
++                proto.getSellerSecurityDeposit(),
++                ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpMakerShareHex()),
++                ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpTakerShareHex()),
++                ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpArbitratorShareHex()));
+     }
+ 
+     @Override
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+index 6a1ccf8..860c528 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+@@ -96,6 +96,15 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+         // set peer's signature
+         sender.setContractSignature(signature);
+ 
++        // Cairnport FCMP++ (pilot trade 48): import the trader's share announcement now, and keep it for the response,
++        // so the arbitrator and the other trader can sign even if this trader's deposit never reaches the chain
++        if (haveno.core.trade.cairnport.CairnportFcmp.ENABLED) {
++            String share = request.getCairnportFcmpShareHex();
++            if (share == null || share.isEmpty()) throw new RuntimeException("FCMP++ escrow: the " + (sender == trade.getTaker() ? "taker" : "maker") + "'s deposit request has no multisig export (share announcement)");
++            haveno.core.trade.cairnport.CairnportFcmpShares.importAll(trade, java.util.List.of(share));
++            haveno.core.trade.cairnport.CairnportFcmpShares.remember(trade.getId(), sender == trade.getTaker() ? "taker" : "maker", share);
++        }
++
+         // subscribe to trade state once to send responses with ack or nack
+         if (!hasBothContractSignatures()) {
+             trade.stateProperty().addListener((obs, oldState, newState) -> {
+@@ -272,6 +281,19 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+             log.warn("Sending deposit responses for tradeId={}, error={}", trade.getId(), errorMessage);
+         }
+ 
++        // Cairnport FCMP++ (pilot trade 48): relay both traders' share announcements and the arbitrator's own
++        String makerShare = null, takerShare = null, arbitratorShare = null;
++        if (errorMessage == null && haveno.core.trade.cairnport.CairnportFcmp.ENABLED) {
++            makerShare = haveno.core.trade.cairnport.CairnportFcmpShares.received(trade.getId(), "maker");
++            takerShare = haveno.core.trade.cairnport.CairnportFcmpShares.received(trade.getId(), "taker");
++            try {
++                arbitratorShare = haveno.core.trade.cairnport.CairnportFcmpShares.export(trade);
++            } catch (Exception e) {
++                log.warn("Cairnport FCMP++: could not export the arbitrator's share announcement for {}: {}", trade.getId(), e.getMessage());
++            }
++            haveno.core.trade.cairnport.CairnportFcmpShares.forget(trade.getId());
++        }
++
+         // create deposit response
+         DepositResponse response = new DepositResponse(
+                 trade.getOffer().getId(),
+@@ -280,7 +302,8 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+                 new Date().getTime(),
+                 errorMessage,
+                 trade.getBuyer().getSecurityDeposit().longValue(),
+-                trade.getSeller().getSecurityDeposit().longValue());
++                trade.getSeller().getSecurityDeposit().longValue(),
++                makerShare, takerShare, arbitratorShare);
+ 
+         // send deposit response to maker and taker
+         sendDepositResponse(trade.getMaker().getNodeAddress(), trade.getMaker().getPubKeyRing(), response);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+index ad84fcf..2da7474 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+@@ -66,6 +66,19 @@ public class ProcessDepositResponse extends TradeTask {
+             log.warn("Failed to redundantly publish deposit transaction for {} {}: {}", trade.getClass().getSimpleName(), trade.getShortId(), e.getMessage());
+           }
+ 
++          // Cairnport FCMP++ (pilot trade 48): import the other trader's and the arbitrator's share announcements (the
++          // wallet verifies each against the escrow's group key), so a refund can be signed even if the other trader's
++          // deposit never reaches the chain
++          if (haveno.core.trade.cairnport.CairnportFcmp.ENABLED) {
++              boolean isMaker = trade instanceof haveno.core.trade.MakerTrade;
++              String peerShare = isMaker ? message.getCairnportFcmpTakerShareHex() : message.getCairnportFcmpMakerShareHex();
++              try {
++                  haveno.core.trade.cairnport.CairnportFcmpShares.importAll(trade, java.util.Arrays.asList(peerShare, message.getCairnportFcmpArbitratorShareHex()));
++              } catch (Exception e) {
++                  log.warn("Cairnport FCMP++: could not import relayed share announcements for {} {}: {}", trade.getClass().getSimpleName(), trade.getShortId(), e.getMessage());
++              }
++          }
++
+           // record security deposits
+           trade.getBuyer().setSecurityDeposit(BigInteger.valueOf(message.getBuyerSecurityDeposit()));
+           trade.getSeller().setSecurityDeposit(BigInteger.valueOf(message.getSellerSecurityDeposit()));
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+index a75616f..d16e31d 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+@@ -84,7 +84,8 @@ public class SendDepositRequest extends TradeTask {
+                         trade.getSelf().getContractSignature(),
+                         trade.getSelf().getDepositTxHex(),
+                         trade.getSelf().getDepositTxKey(),
+-                        trade.getSelf().getPaymentAccountKey());
++                        trade.getSelf().getPaymentAccountKey(),
++                        haveno.core.trade.cairnport.CairnportFcmpShares.export(trade)); // Cairnport FCMP++ (pilot trade 48)
+ 
+                 // update trade state
+                 trade.setState(Trade.State.SENT_PUBLISH_DEPOSIT_TX_REQUEST);
+diff --git a/proto/src/main/proto/pb.proto b/proto/src/main/proto/pb.proto
+index 7286b8c..17865a4 100644
+--- a/proto/src/main/proto/pb.proto
++++ b/proto/src/main/proto/pb.proto
+@@ -296,6 +296,7 @@ message DepositRequest {
+     string deposit_tx_hex = 5;
+     string deposit_tx_key = 6;
+     bytes payment_account_key = 7;
++    string cairnport_fcmp_share_hex = 8; // Cairnport FCMP++: sender's multisig export (share announcement)
+ }
+ 
+ message DepositResponse {
+@@ -305,6 +306,9 @@ message DepositResponse {
+     string error_message = 4;
+     int64 buyerSecurityDeposit = 5;
+     int64 sellerSecurityDeposit = 6;
++    string cairnport_fcmp_maker_share_hex = 7; // Cairnport FCMP++: relayed share announcements
++    string cairnport_fcmp_taker_share_hex = 8;
++    string cairnport_fcmp_arbitrator_share_hex = 9;
+ }
+ 
+ message DepositsConfirmedMessage {
+-- 
+2.43.0
+

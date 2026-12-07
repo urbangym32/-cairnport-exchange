@@ -1,0 +1,805 @@
+From 0963ccbd2b990f0d5dc78c1be19f6772a1ec0e7a Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Mon, 7 Dec 2026 01:09:01 +0000
+Subject: [PATCH] wallet: bind Carrot sender tx keys to the published D_e and
+ address type; opt-in provable self-payments (Cairnport phase 5)
+
+Review C-1/C-2/H-1/M-1 of the previous commit: check_tx_key now counts an output only if
+its published D_e equals d_e times the base for the stated address type (is_subaddress
+passed through from the address), reads D_e exactly as the recipient scanner does and
+refuses non-standard layouts and coinbase txs. Adversarial unit tests
+(cairnport_txkey_tests) show the previous check accepting a forged enote the recipient
+cannot open, and this one refusing it. Also: per-output key lists stored only when
+complete, secrets wiped on all paths, and transfer/transfer_split provable_self_payments
+to build payments to own addresses as normal (tx-key checkable) enotes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ src/wallet/api/wallet.cpp                    |   2 +-
+ src/wallet/scanning_tools.cpp                | 119 ++++++++
+ src/wallet/scanning_tools.h                  |  12 +
+ src/wallet/tx_builder.cpp                    |  16 +-
+ src/wallet/tx_builder.h                      |   3 +-
+ src/wallet/wallet2.cpp                       |  71 ++---
+ src/wallet/wallet2.h                         |   7 +-
+ src/wallet/wallet_rpc_server.cpp             |   6 +-
+ src/wallet/wallet_rpc_server_commands_defs.h |   4 +
+ tests/unit_tests/CMakeLists.txt              |  18 ++
+ tests/unit_tests/cairnport_carrot_txkey.cpp  | 285 +++++++++++++++++++
+ 11 files changed, 490 insertions(+), 53 deletions(-)
+ create mode 100644 tests/unit_tests/cairnport_carrot_txkey.cpp
+
+diff --git a/src/wallet/api/wallet.cpp b/src/wallet/api/wallet.cpp
+index bb9883b..54e7b2d 100644
+--- a/src/wallet/api/wallet.cpp
++++ b/src/wallet/api/wallet.cpp
+@@ -2093,7 +2093,7 @@ bool WalletImpl::checkTxKey(const std::string &txid_str, std::string tx_key_str,
+ 
+     try
+     {
+-        m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, received, in_pool, confirmations);
++        m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, info.is_subaddress, received, in_pool, confirmations);
+         clearStatus();
+         return true;
+     }
+diff --git a/src/wallet/scanning_tools.cpp b/src/wallet/scanning_tools.cpp
+index 47d64eb..572432f 100644
+--- a/src/wallet/scanning_tools.cpp
++++ b/src/wallet/scanning_tools.cpp
+@@ -28,6 +28,7 @@
+ 
+ //paired header
+ #include "scanning_tools.h"
++#include "scope_guard.h"
+ 
+ //local headers
+ #include "carrot_core/destination.h"
+@@ -897,6 +898,124 @@ std::vector<std::optional<enote_view_incoming_scan_info_t>> view_incoming_scan_t
+     return res;
+ }
+ //-------------------------------------------------------------------------------------------------------------------
++std::vector<std::optional<enote_view_incoming_scan_info_t>> view_incoming_scan_carrot_transaction_as_sender(
++    const cryptonote::transaction &tx,
++    const epee::span<const crypto::secret_key> enote_ephemeral_privkeys,
++    const cryptonote::account_public_address &address,
++    const bool is_subaddress)
++{
++    // Cairnport: sender-side check of a non-coinbase Carrot tx with the sender's enote ephemeral privkeys d_e.
++    // An output counts only if the published D_e is exactly d_e * (B or ConvertPointE(K^j_s)) for the stated address
++    // type. Then the recipient's k_v D_e equals s_sr = d_e ConvertPointE(K^j_v), so the recipient's own scan opens the
++    // same enote. Without that binding a sender could publish D_e for one key and build the enote from another.
++    CHECK_AND_ASSERT_THROW_MES(carrot::is_carrot_transaction_v1(tx) && !tx.is_coinbase(),
++        "sender tx key checks support non-coinbase FCMP++ (Carrot) transactions only");
++
++    const size_t n_outputs = tx.vout.size();
++    std::vector<crypto::public_key> main_tx_ephemeral_pubkeys;
++    std::vector<crypto::public_key> additional_tx_ephemeral_pubkeys;
++    cryptonote::blobdata tx_extra_nonce;
++    CHECK_AND_ASSERT_THROW_MES(parse_tx_extra_for_scanning(tx.extra,
++            n_outputs,
++            main_tx_ephemeral_pubkeys,
++            additional_tx_ephemeral_pubkeys,
++            tx_extra_nonce),
++        "transaction extra has an unsupported format");
++
++    // only the two standard layouts, read the same way the recipient's scanner reads them
++    const bool shared_ephemeral_pubkey = main_tx_ephemeral_pubkeys.size() == 1 && additional_tx_ephemeral_pubkeys.empty();
++    const bool per_output_ephemeral_pubkeys = main_tx_ephemeral_pubkeys.empty() && additional_tx_ephemeral_pubkeys.size() == n_outputs;
++    CHECK_AND_ASSERT_THROW_MES(shared_ephemeral_pubkey || per_output_ephemeral_pubkeys,
++        "transaction has a non-standard enote ephemeral pubkey layout");
++    CHECK_AND_ASSERT_THROW_MES(enote_ephemeral_privkeys.size() == (shared_ephemeral_pubkey ? 1 : n_outputs),
++        (shared_ephemeral_pubkey
++            ? "This transaction has one shared enote ephemeral pubkey, so exactly one tx key is needed"
++            : "The number of tx keys is wrong: this transaction needs one per output"));
++
++    const std::vector<crypto::public_key> &enote_ephemeral_pubkeys_pk = shared_ephemeral_pubkey
++        ? main_tx_ephemeral_pubkeys : additional_tx_ephemeral_pubkeys;
++    //! @TODO: breaks strict aliasing rules (same as the recipient scan)
++    const epee::span<const mx25519_pubkey> enote_ephemeral_pubkeys = {
++        reinterpret_cast<const mx25519_pubkey*>(enote_ephemeral_pubkeys_pk.data()),
++        enote_ephemeral_pubkeys_pk.size()};
++
++    std::optional<carrot::encrypted_payment_id_t> encrypted_payment_id;
++    {
++        crypto::hash8 pid_hash8;
++        if (cryptonote::get_encrypted_payment_id_from_tx_extra_nonce(tx_extra_nonce, pid_hash8))
++            encrypted_payment_id = carrot::raw_byte_convert<carrot::encrypted_payment_id_t>(pid_hash8);
++    }
++
++    const carrot::CarrotDestinationV1 destination{
++        .address_spend_pubkey = address.m_spend_public_key,
++        .address_view_pubkey = address.m_view_public_key,
++        .is_subaddress = is_subaddress
++    };
++
++    std::vector<std::optional<enote_view_incoming_scan_info_t>> res(n_outputs);
++    for (size_t local_output_index = 0; local_output_index < n_outputs; ++local_output_index)
++    {
++        carrot::CarrotEnoteV1 enote;
++        if (!carrot::try_load_carrot_enote_from_transaction_v1(tx, enote_ephemeral_pubkeys, local_output_index, enote))
++            continue;
++
++        const crypto::secret_key &enote_ephemeral_privkey =
++            enote_ephemeral_privkeys[shared_ephemeral_pubkey ? 0 : local_output_index];
++
++        // D_e ?= d_e * base for the stated address type
++        mx25519_pubkey expected_enote_ephemeral_pubkey;
++        if (!carrot::try_make_carrot_enote_ephemeral_pubkey(enote_ephemeral_privkey,
++                destination.address_spend_pubkey,
++                destination.is_subaddress,
++                expected_enote_ephemeral_pubkey))
++            continue;
++        if (0 != memcmp(&expected_enote_ephemeral_pubkey, &enote.enote_ephemeral_pubkey, sizeof(mx25519_pubkey)))
++            continue;
++
++        // s_sr = d_e ConvertPointE(K^j_v)
++        mx25519_pubkey s_sender_receiver;
++        const epee::scope_guard wipe_s_sr([&s_sender_receiver]{
++            memwipe(&s_sender_receiver, sizeof(s_sender_receiver)); });
++        if (!carrot::try_make_carrot_shared_key_sender(enote_ephemeral_privkey,
++                destination.address_view_pubkey,
++                s_sender_receiver))
++            continue;
++
++        if (!carrot::test_carrot_view_tag(s_sender_receiver.data,
++                carrot::make_carrot_input_context(enote.tx_first_key_image),
++                enote.onetime_address,
++                enote.view_tag))
++            continue;
++
++        enote_view_incoming_scan_info_t info;
++        crypto::secret_key amount_blinding_factor_sk;
++        const epee::scope_guard wipe_abf([&amount_blinding_factor_sk]{
++            memwipe(&amount_blinding_factor_sk, sizeof(amount_blinding_factor_sk)); });
++        carrot::CarrotEnoteType dummy_enote_type;
++        if (!carrot::try_scan_carrot_enote_external_sender(enote,
++                encrypted_payment_id,
++                destination,
++                s_sender_receiver,
++                info.sender_extension_g,
++                info.sender_extension_t,
++                info.amount,
++                amount_blinding_factor_sk,
++                dummy_enote_type,
++                /*check_payment_id=*/false))
++            continue;
++
++        info.use_biased_hash_to_point = false;
++        info.address_spend_pubkey = destination.address_spend_pubkey;
++        info.payment_id = crypto::null_hash;
++        info.subaddr_index.reset();
++        info.amount_blinding_factor = rct::sk2rct(amount_blinding_factor_sk);
++        info.main_tx_pubkey_index = 0;
++        res[local_output_index] = info;
++    }
++
++    return res;
++}
++//-------------------------------------------------------------------------------------------------------------------
+ bool is_long_payment_id(const crypto::hash &pid)
+ {
+     static_assert(sizeof(pid.data) / sizeof(pid.data[0]) == 32);
+diff --git a/src/wallet/scanning_tools.h b/src/wallet/scanning_tools.h
+index 81bcfb6..b34ad4a 100644
+--- a/src/wallet/scanning_tools.h
++++ b/src/wallet/scanning_tools.h
+@@ -171,6 +171,18 @@ std::vector<std::optional<enote_view_incoming_scan_info_t>> view_incoming_scan_t
+     const epee::span<const crypto::key_derivation> custom_additional_derivations,
+     const cryptonote::account_public_address &address);
+ 
++/**
++ * @brief Sender-side scan of a non-coinbase Carrot tx with the sender's enote ephemeral privkeys (Cairnport).
++ *        An output counts only if its published D_e equals d_e times the base for `is_subaddress`, so the
++ *        recipient's own scan opens the same enote. Throws on coinbase, non-Carrot, a non-standard D_e layout,
++ *        or a wrong key count (1 for a shared D_e, else one per output in output order).
++ */
++std::vector<std::optional<enote_view_incoming_scan_info_t>> view_incoming_scan_carrot_transaction_as_sender(
++    const cryptonote::transaction &tx,
++    const epee::span<const crypto::secret_key> enote_ephemeral_privkeys,
++    const cryptonote::account_public_address &address,
++    const bool is_subaddress);
++
+ /**
+  * @brief Return true iff `pid` is "long" payment ID (greater than 8 bytes)
+  */
+diff --git a/src/wallet/tx_builder.cpp b/src/wallet/tx_builder.cpp
+index ecf3284..115cfda 100644
+--- a/src/wallet/tx_builder.cpp
++++ b/src/wallet/tx_builder.cpp
+@@ -131,9 +131,15 @@ static bool build_payment_proposals(std::vector<carrot::CarrotPaymentProposalV1>
+     std::vector<carrot::CarrotPaymentProposalVerifiableSelfSendV1> &selfsend_payment_proposals_inout,
+     const cryptonote::tx_destination_entry &tx_dest_entry,
+     const crypto::hash8 payment_id,
+-    const carrot::subaddress_map &subaddress_map)
++    const carrot::subaddress_map &subaddress_map,
++    const bool provable_self_payment = false)
+ {
+-    const auto subaddr_it = subaddress_map.get_index_for_address_spend_pubkey(tx_dest_entry.addr.m_spend_public_key);
++    // Cairnport: with provable_self_payment, a payment to one of our own addresses is built as a normal enote, so the
++    // sender's tx key proves it like any other payment (a self-send enote can only be checked with our view key).
++    // Our wallet still finds it, as an incoming normal enote. Change stays a self-send.
++    const auto subaddr_it = provable_self_payment
++        ? decltype(subaddress_map.get_index_for_address_spend_pubkey(tx_dest_entry.addr.m_spend_public_key)){}
++        : subaddress_map.get_index_for_address_spend_pubkey(tx_dest_entry.addr.m_spend_public_key);
+ 
+     // Make N destinations
+     if (subaddr_it)
+@@ -679,7 +685,8 @@ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposa
+     const std::size_t max_n_inputs,
+     std::set<std::uint32_t> subtract_fee_from_outputs,
+     const std::uint64_t top_block_index,
+-    const cryptonote::network_type nettype)
++    const cryptonote::network_type nettype,
++    const bool provable_self_payments)
+ {
+     CARROT_CHECK_AND_THROW(subtract_fee_from_outputs.empty() || *subtract_fee_from_outputs.crbegin() < dsts.size(),
+         carrot::component_out_of_order, "subtract_fee_from_outputs index is out of bounds of destinations list");
+@@ -733,7 +740,8 @@ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposa
+                 selfsend_payment_proposals,
+                 part_dsts.at(i),
+                 payment_id,
+-                subaddress_map);
++                subaddress_map,
++                provable_self_payments);
+             if (part_subtractable.count(i))
+             {
+                 if (is_selfsend)
+diff --git a/src/wallet/tx_builder.h b/src/wallet/tx_builder.h
+index 7309d41..feb8eeb 100644
+--- a/src/wallet/tx_builder.h
++++ b/src/wallet/tx_builder.h
+@@ -205,7 +205,8 @@ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposa
+     const std::size_t max_n_inputs,
+     std::set<std::uint32_t> subtract_fee_from_outputs,
+     const std::uint64_t top_block_index,
+-    cryptonote::network_type nettype);
++    cryptonote::network_type nettype,
++    bool provable_self_payments = false);
+ /**
+  * @brief Create "sweep-multiple" style Carrot/FCMP++ transaction proposals
+  * @param transfers transfers list to perform input selection from
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 5843618..098675e 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -117,6 +117,7 @@ using namespace epee;
+ #include "net/socks_connect.h"
+ #include "pending_tx_validation.h"
+ #include "carrot_core/enote_utils.h"
++#include "scope_guard.h"
+ #include "carrot_impl/address_device_ram_borrowed.h"
+ #include "carrot_impl/address_utils.h"
+ #include "carrot_impl/format_utils.h"
+@@ -8399,7 +8400,8 @@ void wallet2::commit_tx(pending_tx& ptx)
+   }
+   add_unconfirmed_tx(txid, ptx.tx, amount_in, dests, payment_id, ptx.change_dts.amount, subaddr_account, subaddr_indices);
+   // Cairnport: an FCMP++ (Carrot) tx with one D_e per output has a null tx_key and its keys in additional_tx_keys
+-  if (store_tx_info() && (ptx.tx_key != crypto::null_skey || !ptx.additional_tx_keys.empty()))
++  if (store_tx_info() && (ptx.tx_key != crypto::null_skey || (ptx.additional_tx_keys.size() == ptx.tx.vout.size()
++      && std::none_of(ptx.additional_tx_keys.begin(), ptx.additional_tx_keys.end(), [](const crypto::secret_key &k){ return k == crypto::null_skey; }))))
+   {
+     m_tx_keys[txid] = ptx.tx_key;
+     m_additional_tx_keys[txid] = ptx.additional_tx_keys;
+@@ -11164,7 +11166,8 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(
+       max_n_inputs,
+       subtract_fee_from_outputs,
+       get_top_block_index(*this),
+-      m_nettype);
++      m_nettype,
++      m_provable_self_payments);
+ 
+     return carrot_tx_proposals_to_pending_txs(tx_proposals, *this);
+   }
+@@ -13079,16 +13082,16 @@ bool wallet2::check_spend_proof(const crypto::hash &txid, const std::string &mes
+ }
+ //----------------------------------------------------------------------------------------------------
+ 
+-void wallet2::check_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations)
++void wallet2::check_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, bool is_subaddress, uint64_t &received, bool &in_pool, uint64_t &confirmations)
+ {
+   cryptonote::transaction tx;
+   get_tx_for_knowledge_check(txid, tx, in_pool, confirmations);
+ 
+-  // Cairnport: an FCMP++ (Carrot) transaction derives s_sr = d_e ConvertPointE(K^j_v) over X25519,
+-  // not the legacy 8 r V, and has either one shared D_e (2 outputs) or one D_e per output
++  // Cairnport: an FCMP++ (Carrot) tx uses s_sr = d_e ConvertPointE(K^j_v) over X25519, not the legacy 8 r V, has one
++  // shared D_e (2 outputs) or one D_e per output, and D_e depends on the address type
+   if (carrot::is_carrot_transaction_v1(tx))
+   {
+-    check_tx_key_carrot(tx, tx_key, additional_tx_keys, address, received);
++    check_tx_key_carrot(tx, tx_key, additional_tx_keys, address, is_subaddress, received);
+     return;
+   }
+ 
+@@ -13107,59 +13110,39 @@ void wallet2::check_tx_key(const crypto::hash &txid, const crypto::secret_key &t
+   check_tx_key_helper(tx, derivation, additional_derivations, address, received);
+ }
+ 
+-void wallet2::check_tx_key_carrot(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received) const
++void wallet2::check_tx_key_carrot(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, bool is_subaddress, uint64_t &received) const
+ {
+   received = 0;
+ 
+   // the keys as one list in output order: a Carrot tx with one D_e per output stores a null tx_key, and wallets print
+-  // the key list either with that null key first (get_tx_key) or without it (transfer), so a null tx_key is dropped
++  // the key list either with that null key first (get_tx_key, sign/submit_transfer) or without it (transfer)
+   std::vector<crypto::secret_key> enote_ephemeral_privkeys;
++  const epee::scope_guard wipe_keys([&enote_ephemeral_privkeys]{
++    if (!enote_ephemeral_privkeys.empty())
++      memwipe(enote_ephemeral_privkeys.data(), enote_ephemeral_privkeys.size() * sizeof(crypto::secret_key)); });
+   if (tx_key != crypto::null_skey)
+     enote_ephemeral_privkeys.push_back(tx_key);
+   enote_ephemeral_privkeys.insert(enote_ephemeral_privkeys.end(), additional_tx_keys.begin(), additional_tx_keys.end());
+ 
+-  const std::vector<crypto::public_key> additional_tx_pub_keys = get_additional_tx_pub_keys_from_extra(tx);
+-  const bool shared_ephemeral_pubkey = additional_tx_pub_keys.empty();
+-  if (shared_ephemeral_pubkey)
+-  {
+-    THROW_WALLET_EXCEPTION_IF(get_tx_pub_key_from_extra(tx) == crypto::null_pkey, error::wallet_internal_error,
+-      "Tx pubkey was not found");
+-    THROW_WALLET_EXCEPTION_IF(enote_ephemeral_privkeys.size() != 1, error::wallet_internal_error,
+-      "This transaction has one shared enote ephemeral pubkey, so exactly one tx key is needed");
+-  }
+-  else
++  std::vector<std::optional<wallet::enote_view_incoming_scan_info_t>> enote_scan_infos;
++  try
+   {
+-    THROW_WALLET_EXCEPTION_IF(additional_tx_pub_keys.size() != tx.vout.size(), error::wallet_internal_error,
+-      "Tx enote ephemeral pubkeys do not match its outputs");
+-    THROW_WALLET_EXCEPTION_IF(enote_ephemeral_privkeys.size() != tx.vout.size(), error::wallet_internal_error,
+-      "The number of tx keys is wrong: this transaction needs one per output");
++    enote_scan_infos = wallet::view_incoming_scan_carrot_transaction_as_sender(tx,
++      epee::to_span(enote_ephemeral_privkeys),
++      address,
++      is_subaddress);
+   }
+-
+-  // s_sr = d_e ConvertPointE(K^j_v); the scan below recomputes D_e from the Janus anchor and refuses an enote whose
+-  // D_e does not match, so a key that is not the real d_e cannot make funds appear received
+-  std::vector<crypto::key_derivation> derivations(enote_ephemeral_privkeys.size());
+-  for (size_t i = 0; i < enote_ephemeral_privkeys.size(); ++i)
++  catch (const std::exception &e)
+   {
+-    mx25519_pubkey s_sender_receiver;
+-    THROW_WALLET_EXCEPTION_IF(!carrot::try_make_carrot_shared_key_sender(enote_ephemeral_privkeys[i], address.m_view_public_key, s_sender_receiver),
+-      error::wallet_internal_error, "Failed to generate key derivation from supplied parameters");
+-    derivations[i] = carrot::raw_byte_convert<crypto::key_derivation>(s_sender_receiver);
+-    memwipe(&s_sender_receiver, sizeof(s_sender_receiver));
++    THROW_WALLET_EXCEPTION(error::wallet_internal_error, e.what());
+   }
+ 
+-  const epee::span<const crypto::key_derivation> main_derivations = shared_ephemeral_pubkey
+-    ? epee::to_span(derivations) : epee::span<const crypto::key_derivation>{};
+-  const epee::span<const crypto::key_derivation> per_output_derivations = shared_ephemeral_pubkey
+-    ? epee::span<const crypto::key_derivation>{} : epee::to_span(derivations);
+-  const auto enote_scan_infos = wallet::view_incoming_scan_transaction_as_sender(tx,
+-    main_derivations,
+-    per_output_derivations,
+-    address);
+-  memwipe(derivations.data(), derivations.size() * sizeof(crypto::key_derivation));
+-
+-  for (const auto &enote_scan_info : enote_scan_infos)
++  for (auto &enote_scan_info : enote_scan_infos)
+   {
+-    if (!enote_scan_info || enote_scan_info->address_spend_pubkey != address.m_spend_public_key)
++    if (!enote_scan_info)
++      continue;
++    memwipe(&enote_scan_info->amount_blinding_factor, sizeof(enote_scan_info->amount_blinding_factor));
++    if (enote_scan_info->address_spend_pubkey != address.m_spend_public_key)
+       continue;
+     THROW_WALLET_EXCEPTION_IF(enote_scan_info->amount > std::numeric_limits<uint64_t>::max() - received, error::wallet_internal_error,
+       "Received amount overflow");
+diff --git a/src/wallet/wallet2.h b/src/wallet/wallet2.h
+index 6abba3a..463fbbe 100644
+--- a/src/wallet/wallet2.h
++++ b/src/wallet/wallet2.h
+@@ -1083,9 +1083,11 @@ private:
+     bool get_tx_key_cached(const crypto::hash &txid, crypto::secret_key &tx_key, std::vector<crypto::secret_key> &additional_tx_keys) const;
+     void set_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const boost::optional<cryptonote::account_public_address> &single_destination_subaddress = boost::none);
+     bool get_tx_key(const crypto::hash &txid, crypto::secret_key &tx_key, std::vector<crypto::secret_key> &additional_tx_keys);
+-    void check_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations);
++    void check_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, bool is_subaddress, uint64_t &received, bool &in_pool, uint64_t &confirmations);
++    void set_provable_self_payments(bool v) { m_provable_self_payments = v; }
++    bool provable_self_payments() const { return m_provable_self_payments; }
+     void get_tx_for_knowledge_check(const crypto::hash &txid, cryptonote::transaction &tx, bool &in_pool, uint64_t &confirmations);
+-    void check_tx_key_carrot(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received) const;
++    void check_tx_key_carrot(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, bool is_subaddress, uint64_t &received) const;
+     void check_tx_key_helper(const crypto::hash &txid, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations);
+     void check_tx_key_helper(const cryptonote::transaction &tx, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received) const;
+     std::string get_tx_proof(const crypto::hash &txid, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message);
+@@ -1656,6 +1658,7 @@ private:
+     bool is_old_file_format; /*!< Whether the wallet file is of an old file format */
+     bool m_watch_only; /*!< no spend key */
+     bool m_multisig; /*!< if > 1 spend secret key will not match spend public key */
++    bool m_provable_self_payments = false; /*!< Cairnport: build payments to own addresses as normal Carrot enotes (transient) */
+     uint32_t m_multisig_threshold;
+     std::vector<crypto::public_key> m_multisig_signers;
+     //in case of general M/N multisig wallet we should perform N - M + 1 key exchange rounds and remember how many rounds are passed.
+diff --git a/src/wallet/wallet_rpc_server.cpp b/src/wallet/wallet_rpc_server.cpp
+index 7c2c1ac..edf254e 100644
+--- a/src/wallet/wallet_rpc_server.cpp
++++ b/src/wallet/wallet_rpc_server.cpp
+@@ -1305,6 +1305,8 @@ namespace tools
+     {
+       uint64_t mixin = m_wallet->adjust_mixin(req.ring_size ? req.ring_size - 1 : 0);
+       const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority, fee_algo));
++      m_wallet->set_provable_self_payments(req.provable_self_payments);
++      const epee::scope_guard reset_provable_self_payments([this]{ m_wallet->set_provable_self_payments(false); });
+       std::vector<wallet2::pending_tx> ptx_vector = m_wallet->create_transactions_2(dsts, mixin, priority, extra, req.account_index, req.subaddr_indices, req.subtract_fee_from_outputs);
+ 
+       if (ptx_vector.empty())
+@@ -1397,6 +1399,8 @@ namespace tools
+       uint64_t mixin = m_wallet->adjust_mixin(req.ring_size ? req.ring_size - 1 : 0);
+       const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority, fee_algo));
+       LOG_PRINT_L2("on_transfer_split calling create_transactions_2");
++      m_wallet->set_provable_self_payments(req.provable_self_payments);
++      const epee::scope_guard reset_provable_self_payments([this]{ m_wallet->set_provable_self_payments(false); });
+       std::vector<wallet2::pending_tx> ptx_vector = m_wallet->create_transactions_2(dsts, mixin, priority, extra, req.account_index, req.subaddr_indices);
+       LOG_PRINT_L2("on_transfer_split called create_transactions_2");
+ 
+@@ -2806,7 +2810,7 @@ namespace tools
+ 
+     try
+     {
+-      m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, res.received, res.in_pool, res.confirmations);
++      m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, info.is_subaddress, res.received, res.in_pool, res.confirmations);
+     }
+     catch (const std::exception &e)
+     {
+diff --git a/src/wallet/wallet_rpc_server_commands_defs.h b/src/wallet/wallet_rpc_server_commands_defs.h
+index 6ac29d1..ed80d59 100644
+--- a/src/wallet/wallet_rpc_server_commands_defs.h
++++ b/src/wallet/wallet_rpc_server_commands_defs.h
+@@ -609,6 +609,7 @@ namespace wallet_rpc
+       bool do_not_relay;
+       bool get_tx_hex;
+       bool get_tx_metadata;
++      bool provable_self_payments; // Cairnport: payments to own addresses as normal (tx-key checkable) Carrot enotes
+ 
+       BEGIN_KV_SERIALIZE_MAP()
+         KV_SERIALIZE(destinations)
+@@ -623,6 +624,7 @@ namespace wallet_rpc
+         KV_SERIALIZE_OPT(do_not_relay, false)
+         KV_SERIALIZE_OPT(get_tx_hex, false)
+         KV_SERIALIZE_OPT(get_tx_metadata, false)
++        KV_SERIALIZE_OPT(provable_self_payments, false)
+       END_KV_SERIALIZE_MAP()
+     };
+     typedef epee::misc_utils::struct_init<request_t> request;
+@@ -675,6 +677,7 @@ namespace wallet_rpc
+       bool do_not_relay;
+       bool get_tx_hex;
+       bool get_tx_metadata;
++      bool provable_self_payments; // Cairnport: payments to own addresses as normal (tx-key checkable) Carrot enotes
+ 
+       BEGIN_KV_SERIALIZE_MAP()
+         KV_SERIALIZE(destinations)
+@@ -688,6 +691,7 @@ namespace wallet_rpc
+         KV_SERIALIZE_OPT(do_not_relay, false)
+         KV_SERIALIZE_OPT(get_tx_hex, false)
+         KV_SERIALIZE_OPT(get_tx_metadata, false)
++        KV_SERIALIZE_OPT(provable_self_payments, false)
+       END_KV_SERIALIZE_MAP()
+     };
+     typedef epee::misc_utils::struct_init<request_t> request;
+diff --git a/tests/unit_tests/CMakeLists.txt b/tests/unit_tests/CMakeLists.txt
+index a4e8b11..39db6de 100644
+--- a/tests/unit_tests/CMakeLists.txt
++++ b/tests/unit_tests/CMakeLists.txt
+@@ -218,3 +218,21 @@ target_link_libraries(unit_tests_fcmp
+     ${Boost_CHRONO_LIBRARY} ${Boost_THREAD_LIBRARY} ${GTEST_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT} ${EXTRA_LIBRARIES}
+     PkgConfig::libzmq)
+ set_property(TARGET unit_tests_fcmp APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-sign-compare")
++
++# Cairnport: small target for the Carrot sender tx key tests (builds without the full unit_tests binary)
++add_executable(cairnport_txkey_tests cairnport_carrot_txkey.cpp)
++target_link_libraries(cairnport_txkey_tests
++  PRIVATE
++    wallet
++    carrot_impl
++    carrot_core
++    cryptonote_core
++    ringct
++    fcmp_pp
++    device
++    ${Boost_CHRONO_LIBRARY}
++    ${Boost_THREAD_LIBRARY}
++    gtest
++    gtest_main
++    ${CMAKE_THREAD_LIBS_INIT}
++    ${EXTRA_LIBRARIES})
+diff --git a/tests/unit_tests/cairnport_carrot_txkey.cpp b/tests/unit_tests/cairnport_carrot_txkey.cpp
+new file mode 100644
+index 0000000..a6c8b0f
+--- /dev/null
++++ b/tests/unit_tests/cairnport_carrot_txkey.cpp
+@@ -0,0 +1,285 @@
++// Cairnport: adversarial tests for the sender-side Carrot tx key check
++// (tools::wallet::view_incoming_scan_carrot_transaction_as_sender, used by wallet2::check_tx_key).
++// Every accepted check must agree with what the recipient's own view key opens.
++
++#include "gtest/gtest.h"
++
++#include "carrot_core/enote_utils.h"
++#include "carrot_core/scan.h"
++#include "carrot_impl/format_utils.h"
++#include "crypto/crypto.h"
++#include "cryptonote_basic/account.h"
++#include "cryptonote_basic/cryptonote_format_utils.h"
++#include "device/device.hpp"
++#include "wallet/scanning_tools.h"
++#include "ringct/rctOps.h"
++
++using namespace carrot;
++
++namespace
++{
++struct recipient_t
++{
++    cryptonote::account_base acc;
++    cryptonote::account_public_address main;
++    cryptonote::account_public_address sub; // subaddress (0,1)
++    void generate()
++    {
++        acc.generate();
++        main = acc.get_keys().m_account_address;
++        sub = hw::get_device("default").get_subaddress(acc.get_keys(), {0, 1});
++    }
++    const crypto::secret_key &k_v() const { return acc.get_keys().m_view_secret_key; }
++};
++
++crypto::secret_key random_scalar()
++{
++    return rct::rct2sk(rct::skGen());
++}
++
++crypto::key_image random_key_image()
++{
++    return rct::rct2ki(rct::pkGen());
++}
++
++// build an enote from a chosen s_sr and a chosen published D_e (honest or forged)
++CarrotEnoteV1 build_enote(const mx25519_pubkey &s_sr,
++    const mx25519_pubkey &published_d_e,
++    const janus_anchor_t &anchor,
++    const crypto::public_key &address_spend_pubkey,
++    const xmr_amount amount,
++    const crypto::key_image &tx_first_key_image)
++{
++    const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
++    crypto::hash ctx;
++    make_carrot_contextualized_sender_receiver_secret(s_sr.data, published_d_e, input_context, ctx);
++    crypto::secret_key k_a;
++    make_carrot_amount_blinding_factor(ctx, amount, address_spend_pubkey, CarrotEnoteType::PAYMENT, k_a);
++    CarrotEnoteV1 e;
++    e.amount_commitment = commit_carrot_amount(amount, k_a);
++    EXPECT_TRUE(try_make_carrot_onetime_address(address_spend_pubkey, ctx, e.amount_commitment, e.onetime_address));
++    e.amount_enc = encrypt_carrot_amount(amount, ctx, e.onetime_address);
++    e.anchor_enc = encrypt_carrot_anchor(anchor, ctx, e.onetime_address);
++    make_carrot_view_tag(s_sr.data, input_context, e.onetime_address, e.view_tag);
++    e.enote_ephemeral_pubkey = published_d_e;
++    e.tx_first_key_image = tx_first_key_image;
++    return e;
++}
++
++struct honest_t { CarrotEnoteV1 enote; crypto::secret_key d_e; };
++
++honest_t honest_enote(const cryptonote::account_public_address &to, const bool is_subaddress, const xmr_amount amount,
++    const crypto::key_image &ki)
++{
++    honest_t h;
++    const janus_anchor_t anchor = gen_janus_anchor();
++    make_carrot_enote_ephemeral_privkey(anchor, make_carrot_input_context(ki), to.m_spend_public_key, to.m_view_public_key,
++        null_payment_id, h.d_e);
++    mx25519_pubkey d_e_pub, s_sr;
++    EXPECT_TRUE(try_make_carrot_enote_ephemeral_pubkey(h.d_e, to.m_spend_public_key, is_subaddress, d_e_pub));
++    EXPECT_TRUE(try_make_carrot_shared_key_sender(h.d_e, to.m_view_public_key, s_sr));
++    h.enote = build_enote(s_sr, d_e_pub, anchor, to.m_spend_public_key, amount, ki);
++    return h;
++}
++
++// what the recipient's own view key opens for output i (normal enote, Janus checked)
++xmr_amount recipient_sees(const recipient_t &r, const cryptonote::account_public_address &addr, const bool is_subaddress,
++    const CarrotEnoteV1 &e)
++{
++    mx25519_pubkey s_sr;
++    if (!try_make_carrot_shared_key_receiver(r.k_v(), e.enote_ephemeral_pubkey, s_sr))
++        return 0;
++    if (!test_carrot_view_tag(s_sr.data, make_carrot_input_context(e.tx_first_key_image), e.onetime_address, e.view_tag))
++        return 0;
++    crypto::secret_key g, t, k_a; xmr_amount a; CarrotEnoteType ty;
++    const CarrotDestinationV1 dest{.address_spend_pubkey = addr.m_spend_public_key,
++        .address_view_pubkey = addr.m_view_public_key, .is_subaddress = is_subaddress};
++    if (!try_scan_carrot_enote_external_sender(e, std::nullopt, dest, s_sr, g, t, a, k_a, ty, false))
++        return 0;
++    return a;
++}
++
++xmr_amount sender_check(const cryptonote::transaction &tx, const std::vector<crypto::secret_key> &keys,
++    const cryptonote::account_public_address &addr, const bool is_subaddress)
++{
++    const auto infos = tools::wallet::view_incoming_scan_carrot_transaction_as_sender(tx, epee::to_span(keys), addr,
++        is_subaddress);
++    xmr_amount total = 0;
++    for (const auto &i : infos)
++        if (i && i->address_spend_pubkey == addr.m_spend_public_key)
++            total += i->amount;
++    return total;
++}
++
++cryptonote::transaction make_tx(const std::vector<CarrotEnoteV1> &enotes, const crypto::key_image &ki)
++{
++    return store_carrot_to_transaction_v1(enotes, {ki}, 1000, encrypted_payment_id_t{});
++}
++
++// the pre-fix (v1) check, kept to show the forgery it accepted: s_sr from the supplied key, no D_e binding
++xmr_amount v1_check(const cryptonote::transaction &tx, const std::vector<crypto::secret_key> &keys,
++    const cryptonote::account_public_address &addr)
++{
++    std::vector<crypto::key_derivation> ds(keys.size());
++    for (size_t i = 0; i < keys.size(); ++i)
++    {
++        mx25519_pubkey s;
++        EXPECT_TRUE(try_make_carrot_shared_key_sender(keys[i], addr.m_view_public_key, s));
++        ds[i] = raw_byte_convert<crypto::key_derivation>(s);
++    }
++    const bool shared = keys.size() == 1;
++    const auto infos = tools::wallet::view_incoming_scan_transaction_as_sender(tx,
++        shared ? epee::to_span(ds) : epee::span<const crypto::key_derivation>{},
++        shared ? epee::span<const crypto::key_derivation>{} : epee::to_span(ds), addr);
++    xmr_amount total = 0;
++    for (const auto &i : infos)
++        if (i && i->address_spend_pubkey == addr.m_spend_public_key)
++            total += i->amount;
++    return total;
++}
++} // namespace
++
++TEST(cairnport_carrot_txkey, honest_shared_and_per_output)
++{
++    recipient_t r, other; r.generate(); other.generate();
++    const crypto::key_image ki = random_key_image();
++
++    // 2 outputs, shared D_e: both enotes use the same d_e (built for the payee)
++    honest_t h = honest_enote(r.main, false, 5000, ki);
++    mx25519_pubkey s_sr_other;
++    ASSERT_TRUE(try_make_carrot_shared_key_sender(h.d_e, other.main.m_view_public_key, s_sr_other));
++    // second output to `other`, same D_e (as the shared-D_e layout requires); `other` cannot be checked with h.d_e
++    // unless D_e also equals h.d_e * base for other's address type, which it does for a main address (D_e = d_e B)
++    CarrotEnoteV1 e2 = build_enote(s_sr_other, h.enote.enote_ephemeral_pubkey, gen_janus_anchor(), other.main.m_spend_public_key,
++        700, ki);
++    std::vector<CarrotEnoteV1> enotes{h.enote, e2};
++    std::sort(enotes.begin(), enotes.end(), [](const CarrotEnoteV1 &a, const CarrotEnoteV1 &b)
++        { return memcmp(&a.onetime_address, &b.onetime_address, 32) < 0; });
++    cryptonote::transaction tx = make_tx(enotes, ki);
++    EXPECT_EQ(sender_check(tx, {h.d_e}, r.main, false), 5000u);
++    EXPECT_EQ(recipient_sees(r, r.main, false, h.enote), 5000u);
++
++    // 3 outputs, one D_e per output, one of them to a subaddress
++    honest_t a = honest_enote(r.main, false, 1500, ki);
++    honest_t b = honest_enote(r.sub, true, 700, ki);
++    honest_t c = honest_enote(other.main, false, 999, ki);
++    std::vector<honest_t> hs{a, b, c};
++    std::sort(hs.begin(), hs.end(), [](const honest_t &x, const honest_t &y)
++        { return memcmp(&x.enote.onetime_address, &y.enote.onetime_address, 32) < 0; });
++    std::vector<CarrotEnoteV1> es; std::vector<crypto::secret_key> ks;
++    for (const auto &x : hs) { es.push_back(x.enote); ks.push_back(x.d_e); }
++    cryptonote::transaction tx3 = make_tx(es, ki);
++    EXPECT_EQ(sender_check(tx3, ks, r.main, false), 1500u);
++    EXPECT_EQ(sender_check(tx3, ks, r.sub, true), 700u);
++    EXPECT_EQ(sender_check(tx3, ks, other.main, false), 999u);
++    // the wrong address type for an address finds nothing
++    EXPECT_EQ(sender_check(tx3, ks, r.sub, false), 0u);
++    EXPECT_EQ(sender_check(tx3, ks, r.main, true), 0u);
++    EXPECT_EQ(recipient_sees(r, r.sub, true, b.enote), 700u);
++}
++
++TEST(cairnport_carrot_txkey, C1_supplied_key_not_matching_published_D_e)
++{
++    recipient_t r; r.generate();
++    const crypto::key_image ki = random_key_image();
++    const input_context_t ic = make_carrot_input_context(ki);
++
++    // attacker: anchor a gives d_e' (published as D_e); enote parts built from an unrelated key d_x
++    const janus_anchor_t anchor = gen_janus_anchor();
++    crypto::secret_key d_e_anchor;
++    make_carrot_enote_ephemeral_privkey(anchor, ic, r.main.m_spend_public_key, r.main.m_view_public_key, null_payment_id, d_e_anchor);
++    mx25519_pubkey published;
++    ASSERT_TRUE(try_make_carrot_enote_ephemeral_pubkey(d_e_anchor, r.main.m_spend_public_key, false, published));
++    const crypto::secret_key d_x = random_scalar();
++    mx25519_pubkey s_sr_x;
++    ASSERT_TRUE(try_make_carrot_shared_key_sender(d_x, r.main.m_view_public_key, s_sr_x));
++    CarrotEnoteV1 forged = build_enote(s_sr_x, published, anchor, r.main.m_spend_public_key, 123456, ki);
++    honest_t change = honest_enote(r.main, false, 1, ki); // filler, keeps 2 outputs shared layout impossible -> use 3
++    honest_t filler = honest_enote(r.main, false, 2, ki);
++    std::vector<std::pair<CarrotEnoteV1, crypto::secret_key>> outs{{forged, d_x}, {change.enote, change.d_e}, {filler.enote, filler.d_e}};
++    std::sort(outs.begin(), outs.end(), [](const auto &x, const auto &y)
++        { return memcmp(&x.first.onetime_address, &y.first.onetime_address, 32) < 0; });
++    std::vector<CarrotEnoteV1> es; std::vector<crypto::secret_key> ks;
++    for (const auto &o : outs) { es.push_back(o.first); ks.push_back(o.second); }
++    cryptonote::transaction tx = make_tx(es, ki);
++
++    // the recipient cannot open the forged enote
++    EXPECT_EQ(recipient_sees(r, r.main, false, forged), 0u);
++    // v1 (no D_e binding) reported it: this is the bug
++    EXPECT_EQ(v1_check(tx, ks, r.main), 123456u + 1 + 2);
++    // v2 reports only what the recipient can open
++    EXPECT_EQ(sender_check(tx, ks, r.main, false), 1u + 2u);
++    // and the anchor-derived key does not help: the parts were not built from it
++    for (auto &k : ks) if (k == d_x) k = d_e_anchor;
++    EXPECT_EQ(sender_check(tx, ks, r.main, false), 1u + 2u);
++}
++
++TEST(cairnport_carrot_txkey, C2_D_e_published_for_the_wrong_address_type)
++{
++    recipient_t r; r.generate();
++    const crypto::key_image ki = random_key_image();
++    const input_context_t ic = make_carrot_input_context(ki);
++    // real d_e from the anchor, but D_e published as for a subaddress although r.main is a main address
++    const janus_anchor_t anchor = gen_janus_anchor();
++    crypto::secret_key d_e;
++    make_carrot_enote_ephemeral_privkey(anchor, ic, r.main.m_spend_public_key, r.main.m_view_public_key, null_payment_id, d_e);
++    mx25519_pubkey wrong_type_d_e, s_sr;
++    ASSERT_TRUE(try_make_carrot_enote_ephemeral_pubkey(d_e, r.main.m_spend_public_key, /*is_subaddress=*/true, wrong_type_d_e));
++    ASSERT_TRUE(try_make_carrot_shared_key_sender(d_e, r.main.m_view_public_key, s_sr));
++    CarrotEnoteV1 forged = build_enote(s_sr, wrong_type_d_e, anchor, r.main.m_spend_public_key, 777, ki);
++    honest_t a = honest_enote(r.main, false, 1, ki), b = honest_enote(r.main, false, 2, ki);
++    std::vector<std::pair<CarrotEnoteV1, crypto::secret_key>> outs{{forged, d_e}, {a.enote, a.d_e}, {b.enote, b.d_e}};
++    std::sort(outs.begin(), outs.end(), [](const auto &x, const auto &y)
++        { return memcmp(&x.first.onetime_address, &y.first.onetime_address, 32) < 0; });
++    std::vector<CarrotEnoteV1> es; std::vector<crypto::secret_key> ks;
++    for (const auto &o : outs) { es.push_back(o.first); ks.push_back(o.second); }
++    cryptonote::transaction tx = make_tx(es, ki);
++
++    EXPECT_EQ(recipient_sees(r, r.main, false, forged), 0u);
++    EXPECT_EQ(sender_check(tx, ks, r.main, /*is_subaddress=*/false), 3u);
++}
++
++TEST(cairnport_carrot_txkey, H1_non_standard_extra_layouts_refused)
++{
++    recipient_t r; r.generate();
++    const crypto::key_image ki = random_key_image();
++    honest_t a = honest_enote(r.main, false, 10, ki), b = honest_enote(r.main, false, 20, ki), c = honest_enote(r.main, false, 30, ki);
++    std::vector<honest_t> hs{a, b, c};
++    std::sort(hs.begin(), hs.end(), [](const honest_t &x, const honest_t &y)
++        { return memcmp(&x.enote.onetime_address, &y.enote.onetime_address, 32) < 0; });
++    std::vector<CarrotEnoteV1> es; std::vector<crypto::secret_key> ks;
++    for (const auto &x : hs) { es.push_back(x.enote); ks.push_back(x.d_e); }
++    cryptonote::transaction tx = make_tx(es, ki);
++    ASSERT_EQ(sender_check(tx, ks, r.main, false), 60u);
++
++    // add a main tx pubkey too: both layouts present
++    cryptonote::transaction both = tx;
++    ASSERT_TRUE(cryptonote::add_tx_pub_key_to_extra(both.extra, raw_byte_convert<crypto::public_key>(hs[0].enote.enote_ephemeral_pubkey)));
++    EXPECT_THROW(sender_check(both, ks, r.main, false), std::exception);
++    EXPECT_THROW(sender_check(both, {ks[0]}, r.main, false), std::exception);
++
++    // wrong key counts
++    EXPECT_THROW(sender_check(tx, {ks[0], ks[1]}, r.main, false), std::exception);
++    EXPECT_THROW(sender_check(tx, {ks[0]}, r.main, false), std::exception);
++}
++
++TEST(cairnport_carrot_txkey, random_and_swapped_keys_never_over_report)
++{
++    recipient_t r; r.generate();
++    const crypto::key_image ki = random_key_image();
++    honest_t a = honest_enote(r.main, false, 100, ki), b = honest_enote(r.sub, true, 200, ki), c = honest_enote(r.main, false, 300, ki);
++    std::vector<honest_t> hs{a, b, c};
++    std::sort(hs.begin(), hs.end(), [](const honest_t &x, const honest_t &y)
++        { return memcmp(&x.enote.onetime_address, &y.enote.onetime_address, 32) < 0; });
++    std::vector<CarrotEnoteV1> es; std::vector<crypto::secret_key> ks;
++    for (const auto &x : hs) { es.push_back(x.enote); ks.push_back(x.d_e); }
++    cryptonote::transaction tx = make_tx(es, ki);
++    for (int trial = 0; trial < 20; ++trial)
++    {
++        std::vector<crypto::secret_key> f = ks;
++        f[trial % 3] = random_scalar();
++        if (trial % 2) std::swap(f[0], f[1]);
++        EXPECT_LE(sender_check(tx, f, r.main, false), 400u);
++        EXPECT_LE(sender_check(tx, f, r.sub, true), 200u);
++    }
++}
+-- 
+2.43.0
+

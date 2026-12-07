@@ -1,0 +1,230 @@
+From 19fb9a608e163afb963ccac8ba0d2328c1ab99fa Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@anthropic.com>
+Date: Fri, 20 Nov 2026 12:36:33 +0000
+Subject: [PATCH] Cairnport: recognise the witness's copy of a state this guard
+ saved; never sign a witnessed trade without the witness
+
+s8b (0033 full suite): the acknowledgement of a witness write was saved one save late, so after a crash, a
+restart while the witness was unreachable, or a run without -Dcairnport.witnessUrl, the guard no longer
+recognised the state the witness held (its own) and required recovery. Every state offered to the witness is now
+recorded (seq and digest) in the same local write; the witness is accepted only when it holds exactly one of those
+states, never a seq this copy did not save, never below the saved acknowledgement. The digest covers payouts, seq
+and a random id per save, so another copy of the same snapshot (old backup, clone) never matches (agency review
+M1). A refused write re-reads the witness once before requiring recovery; at the offer cap the witness is re-read
+once. A trade the witness has protected is never signed while no witness is configured. Test stages
+witness-before-put, witness-accepted, ack-saved and -Dcairnport.test.haltArmFile. A state written by 0033 (no save id)
+keeps the payouts-only digest, so in-flight trades upgrade without recovery (review N1).
+---
+ .../trade/cairnport/CairnportTradeSafety.java | 132 +++++++++++++++++-
+ 1 file changed, 126 insertions(+), 6 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 6f8ca3b..a0721f4 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -149,6 +149,24 @@ public final class CairnportTradeSafety {
+         public String suspendReason;
+         /** the last guard seq the external witness acknowledged (compare-and-set base for the next write) */
+         public long witnessAcked;
++        /**
++         * 0034 (s8b): every guard state this copy saved while the witness was configured and that the witness may now
++         * hold ({seq, digest}), from the last persisted acknowledgement on. The acknowledgement of a write is saved
++         * with the next local save, so after a crash, a restart with the witness unreachable, or a run without the
++         * witness, the witness can hold a state this copy saved but no longer recognises by seq. The digest covers
++         * payouts, seq and the random id of the save that wrote the state (saveId), so a match on an entry here (same
++         * seq AND digest) shows this copy wrote the state the witness holds; another copy of the same snapshot (an
++         * older backup, a clone elsewhere) writes different save ids and does not match.
++         */
++        public List<WitnessOffer> witnessOffered = new ArrayList<>();
++        /**
++         * 0034 (AppSec M1): random id of the save that wrote this state. It is part of the witness digest, so two
++         * copies of one snapshot (a restored backup, a clone on another host) never write the same digest, even
++         * while their payouts are equal (e.g. none yet). A digest match then proves this copy wrote that state.
++         */
++        public String saveId;
++        /** 0034: true once the external witness has accepted a state for this trade */
++        public boolean witnessUsed;
+         public boolean recoveryRequired;
+         public String recoveryReason;
+         public SubmitClassification lastSubmit;
+@@ -157,6 +175,13 @@ public final class CairnportTradeSafety {
+         public transient boolean unreadable;
+     }
+ 
++    public static class WitnessOffer {
++        public long seq;
++        public String digest;
++    }
++
++    static final int MAX_WITNESS_OFFERS = 1024;
++
+     /** Thrown when a rule refuses an action. Contains "stale data" when a fresh multisig sync resolves it,
+      *  so Haveno's existing stale-data handling exports fresh info and asks the peer to rebuild. */
+     public static class Refused extends IllegalStateException {
+@@ -270,7 +295,10 @@ public final class CairnportTradeSafety {
+      * state (rollback detected, recovery required) or cannot be reached (current state cannot be established).
+      */
+     private void witnessSyncOrRefuse(String action) {
+-        if (WITNESS_URL.isEmpty()) return;
++        if (WITNESS_URL.isEmpty()) {
++            if (witnessedBefore()) throw new Refused("this trade is protected by the external witness but no witness is configured (-Dcairnport.witnessUrl); refusing to " + action);
++            return;
++        }
+         Witness.Entry w = witnessGet();
+         if (w.unreachable) throw new Refused("external witness unreachable: current state cannot be established, refusing to " + action);
+         if (!witnessMatches(w)) {
+@@ -287,22 +315,72 @@ public final class CairnportTradeSafety {
+      * already holds this copy's current state (a crash after the write but before the next local save).
+      */
+     private boolean witnessMatches(Witness.Entry w) {
++        if (w.seq == state.witnessAcked) return true;
+         if (w.seq == state.seq && w.digest != null && w.digest.equals(digest())) {
+             state.witnessAcked = w.seq;
+             return true;
+         }
+-        return w.seq == state.witnessAcked;
++        // 0034 (s8b): the witness holds a state this copy saved after its last persisted acknowledgement. Exact
++        // seq and digest only, never a seq this copy did not save, never below the acknowledged seq (a witness
++        // that went backwards) and never "whichever is newer".
++        if (w.seq > state.witnessAcked && w.seq <= state.seq && w.digest != null && state.witnessOffered != null) {
++            for (WitnessOffer o : state.witnessOffered) {
++                if (o.seq == w.seq && w.digest.equals(o.digest)) {
++                    event("external witness holds guard seq " + w.seq + " saved by this copy (acknowledgement had not been saved, last saved " + state.witnessAcked + "); acknowledged");
++                    state.witnessAcked = w.seq;
++                    return true;
++                }
++            }
++        }
++        return false;
+     }
+ 
+     /** @return true when the witness holds the current state */
+     private boolean witnessPut(boolean quiet) {
+-        if (WITNESS_URL.isEmpty()) return true;
++        if (WITNESS_URL.isEmpty()) return !witnessedBefore();
++        if (!offered(state.seq)) {
++            // a state saved without being recorded as offered (cap reached, or saved before 0034): record it first
++            final long ack = state.witnessAcked;
++            state.witnessOffered.removeIf(o -> o.seq < ack);
++            if (state.witnessOffered.size() >= MAX_WITNESS_OFFERS && System.currentTimeMillis() - lastCapRead > 60_000) {
++                // review m4: re-read the witness (at most once a minute); a match prunes the list
++                lastCapRead = System.currentTimeMillis();
++                Witness.Entry w = witnessGet();
++                if (w != null && !w.unreachable && witnessMatches(w)) {
++                    final long acked = state.witnessAcked;
++                    state.witnessOffered.removeIf(o -> o.seq < acked);
++                }
++            }
++            if (state.witnessOffered.size() >= MAX_WITNESS_OFFERS) {
++                String last = state.events.isEmpty() ? "" : state.events.get(state.events.size() - 1);
++                if (!last.contains("external witness write skipped")) event("external witness write skipped: " + state.witnessOffered.size() + " unacknowledged writes");
++                return false;
++            }
++            saveLocal();
++        }
+         try {
++            if (testHaltHere("witness-before-put")) halt("witness-before-put");
+             int code = Witness.put(nodeName(), tradeId, state.witnessAcked, state.seq, digest(), GSON.toJson(state.payouts));
+             if (code == 200) {
+-                state.witnessAcked = state.seq; // persisted with the next save; a lag reads as "witness already holds current state"
++                if (testHaltHere("witness-accepted")) halt("witness-accepted");
++                state.witnessAcked = state.seq; // persisted with the next save; until then witnessOffered covers it
++                state.witnessUsed = true;
+                 return true;
+             }
++            if (code == 409 && !state.recoveryRequired) {
++                // 0034: the witness may hold a state this copy saved whose acknowledgement was lost (crash, or a
++                // restart while the witness was unreachable). Re-read it; continue only on an exact match.
++                Witness.Entry w = witnessGet();
++                if (w != null && !w.unreachable && w.seq != state.witnessAcked && witnessMatches(w)) {
++                    code = Witness.put(nodeName(), tradeId, state.witnessAcked, state.seq, digest(), GSON.toJson(state.payouts));
++                    if (code == 200) {
++                        if (testHaltHere("witness-accepted")) halt("witness-accepted");
++                        state.witnessAcked = state.seq;
++                        state.witnessUsed = true;
++                        return true;
++                    }
++                }
++            }
+             if (code == 409 && !state.recoveryRequired) {
+                 requireRecovery("external witness refused guard seq " + state.seq + " (it holds a newer or different state): restored from an old backup, or a copy on another host has moved on");
+                 saveLocal();
+@@ -314,9 +392,26 @@ public final class CairnportTradeSafety {
+         }
+     }
+ 
++    /** True when this state was recorded in witnessOffered by the save that wrote it (the PUT may then be sent). */
++    private boolean offered(long seq) {
++        if (state.witnessOffered == null) state.witnessOffered = new ArrayList<>();
++        for (WitnessOffer o : state.witnessOffered) if (o.seq == seq) return true;
++        return false;
++    }
++
++    /** 0034: a trade the witness has protected is never signed for without it (e.g. a restart that dropped -Dcairnport.witnessUrl). */
++    private boolean witnessedBefore() {
++        return state.witnessUsed || state.witnessAcked > 0 || (state.witnessOffered != null && !state.witnessOffered.isEmpty());
++    }
++
+     private String digest() {
+         try {
+-            byte[] h = MessageDigest.getInstance("SHA-256").digest(GSON.toJson(state.payouts).getBytes(StandardCharsets.UTF_8));
++            // 0034: payouts, seq and the id of the save that wrote them (see State.saveId). A state without a save id
++            // was written by 0033 or earlier (saveLocal always sets one), which sent the payouts-only digest: keep that
++            // so an in-flight trade upgraded from 0033 still matches exactly as it did on 0033 (review N1)
++            String material = state.saveId == null ? GSON.toJson(state.payouts)
++                    : GSON.toJson(state.payouts) + "|" + state.seq + "|" + state.saveId;
++            byte[] h = MessageDigest.getInstance("SHA-256").digest(material.getBytes(StandardCharsets.UTF_8));
+             return HexFormat.of().formatHex(h);
+         } catch (Exception e) {
+             throw new IllegalStateException(e);
+@@ -382,12 +477,31 @@ public final class CairnportTradeSafety {
+         witnessPut(false); // best effort here; signing paths and payout records fail closed (witnessSyncOrRefuse, recordPayout)
+     }
+ 
++    private long lastSavedAck = -1;
++    private long lastCapRead;
++    private static final java.security.SecureRandom SAVE_IDS = new java.security.SecureRandom();
++
+     private synchronized void saveLocal() {
+         state.seq++;
++        byte[] id = new byte[16];
++        SAVE_IDS.nextBytes(id);
++        state.saveId = HexFormat.of().formatHex(id);
++        if (state.witnessOffered == null) state.witnessOffered = new ArrayList<>();
++        final long ack = state.witnessAcked;
++        state.witnessOffered.removeIf(o -> o.seq < ack); // the persisted acknowledgement covers these
++        if (!WITNESS_URL.isEmpty() && state.witnessOffered.size() < MAX_WITNESS_OFFERS) {
++            // recorded in the same write as the state, before the PUT that may make the witness hold it
++            WitnessOffer o = new WitnessOffer();
++            o.seq = state.seq;
++            o.digest = digest();
++            state.witnessOffered.add(o);
++        }
+         String json = GSON.toJson(state);
+         try {
+             writeAtomic(anchorFile, json, "anchor"); // anchor first: a crash between the writes leaves the anchor ahead, which reads as a restore (safe)
+             writeAtomic(mirrorFile, json, "mirror");
++            if (lastSavedAck >= 0 && ack > lastSavedAck && testHaltHere("ack-saved")) halt("ack-saved");
++            lastSavedAck = ack;
+         } catch (IOException e) {
+             throw new IllegalStateException("Cairnport: cannot persist trade safety state for " + tradeId + ": " + e.getMessage(), e);
+         }
+@@ -429,8 +543,14 @@ public final class CairnportTradeSafety {
+         if (haltAt.isEmpty()) return false;
+         String[] parts = haltAt.split(":");
+         if (!parts[0].equals(stage)) return false;
++        // 0034: with -Dcairnport.test.haltArmFile=<path> a stage counts only while that file exists (the test arms
++        // it at the trade step it wants to crash); the file is removed when the halt fires
++        String arm = CairnportTestHooks.get("cairnport.test.haltArmFile", "");
++        if (!arm.isEmpty() && !new File(arm).exists()) return false;
+         int n = parts.length > 1 ? Integer.parseInt(parts[1]) : 1;
+-        return ++haltCount == n;
++        if (++haltCount != n) return false;
++        if (!arm.isEmpty()) new File(arm).delete();
++        return true;
+     }
+ 
+     private static void halt(String stage) {
+-- 
+2.43.0
+

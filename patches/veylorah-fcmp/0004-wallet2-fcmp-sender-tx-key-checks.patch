@@ -1,0 +1,230 @@
+From f14bf77f199437e5f09a615f204597892450548b Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Mon, 7 Dec 2026 00:44:55 +0000
+Subject: [PATCH] wallet2: FCMP++ (Carrot) sender tx key checks (Cairnport
+ phase 5)
+
+check_tx_key derived the legacy ed25519 8rV for Carrot txs and always used the
+main derivation, so a shared-D_e tx reported 0 received and a per-output-D_e tx
+failed on the key count. Use s_sr = d_e ConvertPointE(K^j_v) and the tx's own
+D_e layout; the Carrot sender scan still recomputes D_e from the Janus anchor.
+Store and return the per-output keys of a tx whose tx_key is null. Refuse
+legacy OutProofV2/InProofV2 proofs for Carrot txs instead of signing them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ src/wallet/wallet2.cpp | 111 +++++++++++++++++++++++++++++++++++++----
+ src/wallet/wallet2.h   |   2 +
+ 2 files changed, 103 insertions(+), 10 deletions(-)
+
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index b1d67d8..5843618 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -116,6 +116,7 @@ using namespace epee;
+ #include "device_trezor/device_trezor.hpp"
+ #include "net/socks_connect.h"
+ #include "pending_tx_validation.h"
++#include "carrot_core/enote_utils.h"
+ #include "carrot_impl/address_device_ram_borrowed.h"
+ #include "carrot_impl/address_utils.h"
+ #include "carrot_impl/format_utils.h"
+@@ -8397,7 +8398,8 @@ void wallet2::commit_tx(pending_tx& ptx)
+       amount_in += m_transfers[idx].amount();
+   }
+   add_unconfirmed_tx(txid, ptx.tx, amount_in, dests, payment_id, ptx.change_dts.amount, subaddr_account, subaddr_indices);
+-  if (store_tx_info() && ptx.tx_key != crypto::null_skey)
++  // Cairnport: an FCMP++ (Carrot) tx with one D_e per output has a null tx_key and its keys in additional_tx_keys
++  if (store_tx_info() && (ptx.tx_key != crypto::null_skey || !ptx.additional_tx_keys.empty()))
+   {
+     m_tx_keys[txid] = ptx.tx_key;
+     m_additional_tx_keys[txid] = ptx.additional_tx_keys;
+@@ -12706,11 +12708,12 @@ bool wallet2::get_tx_key_cached(const crypto::hash &txid, crypto::secret_key &tx
+   if (i == m_tx_keys.end())
+     return false;
+   tx_key = i->second;
+-  if (tx_key == crypto::null_skey)
+-    return false;
+   const auto j = m_additional_tx_keys.find(txid);
+   if (j != m_additional_tx_keys.end())
+     additional_tx_keys = j->second;
++  // Cairnport: an FCMP++ (Carrot) tx with one D_e per output stores a null tx_key and the per-output keys
++  if (tx_key == crypto::null_skey && additional_tx_keys.empty())
++    return false;
+   return true;
+ }
+ //----------------------------------------------------------------------------------------------------
+@@ -13078,6 +13081,17 @@ bool wallet2::check_spend_proof(const crypto::hash &txid, const std::string &mes
+ 
+ void wallet2::check_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations)
+ {
++  cryptonote::transaction tx;
++  get_tx_for_knowledge_check(txid, tx, in_pool, confirmations);
++
++  // Cairnport: an FCMP++ (Carrot) transaction derives s_sr = d_e ConvertPointE(K^j_v) over X25519,
++  // not the legacy 8 r V, and has either one shared D_e (2 outputs) or one D_e per output
++  if (carrot::is_carrot_transaction_v1(tx))
++  {
++    check_tx_key_carrot(tx, tx_key, additional_tx_keys, address, received);
++    return;
++  }
++
+   crypto::key_derivation derivation;
+   THROW_WALLET_EXCEPTION_IF(!crypto::generate_key_derivation(address.m_view_public_key, tx_key, derivation), error::wallet_internal_error,
+     "Failed to generate key derivation from supplied parameters");
+@@ -13088,7 +13102,69 @@ void wallet2::check_tx_key(const crypto::hash &txid, const crypto::secret_key &t
+     THROW_WALLET_EXCEPTION_IF(!crypto::generate_key_derivation(address.m_view_public_key, additional_tx_keys[i], additional_derivations[i]), error::wallet_internal_error,
+       "Failed to generate key derivation from supplied parameters");
+ 
+-  check_tx_key_helper(txid, derivation, additional_derivations, address, received, in_pool, confirmations);
++  THROW_WALLET_EXCEPTION_IF(!additional_derivations.empty() && additional_derivations.size() != tx.vout.size(), error::wallet_internal_error,
++    "The size of additional derivations is wrong");
++  check_tx_key_helper(tx, derivation, additional_derivations, address, received);
++}
++
++void wallet2::check_tx_key_carrot(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received) const
++{
++  received = 0;
++
++  // the keys as one list in output order: a Carrot tx with one D_e per output stores a null tx_key, and wallets print
++  // the key list either with that null key first (get_tx_key) or without it (transfer), so a null tx_key is dropped
++  std::vector<crypto::secret_key> enote_ephemeral_privkeys;
++  if (tx_key != crypto::null_skey)
++    enote_ephemeral_privkeys.push_back(tx_key);
++  enote_ephemeral_privkeys.insert(enote_ephemeral_privkeys.end(), additional_tx_keys.begin(), additional_tx_keys.end());
++
++  const std::vector<crypto::public_key> additional_tx_pub_keys = get_additional_tx_pub_keys_from_extra(tx);
++  const bool shared_ephemeral_pubkey = additional_tx_pub_keys.empty();
++  if (shared_ephemeral_pubkey)
++  {
++    THROW_WALLET_EXCEPTION_IF(get_tx_pub_key_from_extra(tx) == crypto::null_pkey, error::wallet_internal_error,
++      "Tx pubkey was not found");
++    THROW_WALLET_EXCEPTION_IF(enote_ephemeral_privkeys.size() != 1, error::wallet_internal_error,
++      "This transaction has one shared enote ephemeral pubkey, so exactly one tx key is needed");
++  }
++  else
++  {
++    THROW_WALLET_EXCEPTION_IF(additional_tx_pub_keys.size() != tx.vout.size(), error::wallet_internal_error,
++      "Tx enote ephemeral pubkeys do not match its outputs");
++    THROW_WALLET_EXCEPTION_IF(enote_ephemeral_privkeys.size() != tx.vout.size(), error::wallet_internal_error,
++      "The number of tx keys is wrong: this transaction needs one per output");
++  }
++
++  // s_sr = d_e ConvertPointE(K^j_v); the scan below recomputes D_e from the Janus anchor and refuses an enote whose
++  // D_e does not match, so a key that is not the real d_e cannot make funds appear received
++  std::vector<crypto::key_derivation> derivations(enote_ephemeral_privkeys.size());
++  for (size_t i = 0; i < enote_ephemeral_privkeys.size(); ++i)
++  {
++    mx25519_pubkey s_sender_receiver;
++    THROW_WALLET_EXCEPTION_IF(!carrot::try_make_carrot_shared_key_sender(enote_ephemeral_privkeys[i], address.m_view_public_key, s_sender_receiver),
++      error::wallet_internal_error, "Failed to generate key derivation from supplied parameters");
++    derivations[i] = carrot::raw_byte_convert<crypto::key_derivation>(s_sender_receiver);
++    memwipe(&s_sender_receiver, sizeof(s_sender_receiver));
++  }
++
++  const epee::span<const crypto::key_derivation> main_derivations = shared_ephemeral_pubkey
++    ? epee::to_span(derivations) : epee::span<const crypto::key_derivation>{};
++  const epee::span<const crypto::key_derivation> per_output_derivations = shared_ephemeral_pubkey
++    ? epee::span<const crypto::key_derivation>{} : epee::to_span(derivations);
++  const auto enote_scan_infos = wallet::view_incoming_scan_transaction_as_sender(tx,
++    main_derivations,
++    per_output_derivations,
++    address);
++  memwipe(derivations.data(), derivations.size() * sizeof(crypto::key_derivation));
++
++  for (const auto &enote_scan_info : enote_scan_infos)
++  {
++    if (!enote_scan_info || enote_scan_info->address_spend_pubkey != address.m_spend_public_key)
++      continue;
++    THROW_WALLET_EXCEPTION_IF(enote_scan_info->amount > std::numeric_limits<uint64_t>::max() - received, error::wallet_internal_error,
++      "Received amount overflow");
++    received += enote_scan_info->amount;
++  }
+ }
+ 
+ void wallet2::check_tx_key_helper(const cryptonote::transaction &tx, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received) const
+@@ -13105,7 +13181,7 @@ void wallet2::check_tx_key_helper(const cryptonote::transaction &tx, const crypt
+       received += enote_scan_info->amount; //! @TODO: check overflow
+ }
+ 
+-void wallet2::check_tx_key_helper(const crypto::hash &txid, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations)
++void wallet2::get_tx_for_knowledge_check(const crypto::hash &txid, cryptonote::transaction &tx, bool &in_pool, uint64_t &confirmations)
+ {
+   uint32_t rpc_version;
+   THROW_WALLET_EXCEPTION_IF(!check_connection(&rpc_version), error::wallet_internal_error, "Failed to connect to daemon: " + get_daemon_address());
+@@ -13124,17 +13200,12 @@ void wallet2::check_tx_key_helper(const crypto::hash &txid, const crypto::key_de
+       error::wallet_internal_error, "Failed to get transaction from daemon");
+   }
+ 
+-  cryptonote::transaction tx;
+   crypto::hash tx_hash;
+   ok = get_pruned_tx(res.txs.front(), tx, tx_hash);
+   THROW_WALLET_EXCEPTION_IF(!ok, error::wallet_internal_error, "Failed to parse transaction from daemon");
+ 
+   THROW_WALLET_EXCEPTION_IF(tx_hash != txid, error::wallet_internal_error,
+     "Failed to get the right transaction from daemon");
+-  THROW_WALLET_EXCEPTION_IF(!additional_derivations.empty() && additional_derivations.size() != tx.vout.size(), error::wallet_internal_error,
+-    "The size of additional derivations is wrong");
+-
+-  check_tx_key_helper(tx, derivation, additional_derivations, address, received);
+ 
+   in_pool = res.txs.front().in_pool;
+   confirmations = 0;
+@@ -13154,6 +13225,19 @@ void wallet2::check_tx_key_helper(const crypto::hash &txid, const crypto::key_de
+   }
+ }
+ 
++void wallet2::check_tx_key_helper(const crypto::hash &txid, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations)
++{
++  cryptonote::transaction tx;
++  get_tx_for_knowledge_check(txid, tx, in_pool, confirmations);
++  // Cairnport: these are legacy derivations; they cannot open an FCMP++ (Carrot) enote
++  THROW_WALLET_EXCEPTION_IF(carrot::is_carrot_transaction_v1(tx), error::wallet_internal_error,
++    "Legacy key derivations cannot check an FCMP++ (Carrot) transaction; use check_tx_key with the tx key");
++  THROW_WALLET_EXCEPTION_IF(!additional_derivations.empty() && additional_derivations.size() != tx.vout.size(), error::wallet_internal_error,
++    "The size of additional derivations is wrong");
++
++  check_tx_key_helper(tx, derivation, additional_derivations, address, received);
++}
++
+ std::string wallet2::get_tx_proof(const crypto::hash &txid, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message)
+ {
+     // fetch tx pubkey from the daemon
+@@ -13192,6 +13276,10 @@ std::string wallet2::get_tx_proof(const crypto::hash &txid, const cryptonote::ac
+ 
+ std::string wallet2::get_tx_proof(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message) const
+ {
++  // Cairnport: OutProofV2/InProofV2 prove an ed25519 shared secret r A / a R. An FCMP++ (Carrot) enote uses an X25519
++  // shared secret, so such a proof would not show what was paid. Refuse instead of signing a meaningless proof.
++  THROW_WALLET_EXCEPTION_IF(carrot::is_carrot_transaction_v1(tx), error::wallet_internal_error,
++    "Transaction proofs are not supported for FCMP++ (Carrot) transactions; use the tx key with check_tx_key");
+   hw::device &hwdev = m_account.get_device();
+   rct::key  aP;
+   // determine if the address is found in the subaddress hash table (i.e. whether the proof is outbound or inbound)
+@@ -13342,6 +13430,9 @@ bool wallet2::check_tx_proof(const crypto::hash &txid, const cryptonote::account
+ 
+ bool wallet2::check_tx_proof(const cryptonote::transaction &tx, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message, const std::string &sig_str, uint64_t &received) const
+ {
++  // Cairnport: see get_tx_proof; a legacy proof cannot show a payment in an FCMP++ (Carrot) enote
++  THROW_WALLET_EXCEPTION_IF(carrot::is_carrot_transaction_v1(tx), error::wallet_internal_error,
++    "Transaction proofs are not supported for FCMP++ (Carrot) transactions; use the tx key with check_tx_key");
+   // InProofV1, InProofV2, OutProofV1, OutProofV2
+   const bool is_out = sig_str.substr(0, 3) == "Out";
+   const std::string header = is_out ? sig_str.substr(0,10) : sig_str.substr(0,9);
+diff --git a/src/wallet/wallet2.h b/src/wallet/wallet2.h
+index c99de7c..6abba3a 100644
+--- a/src/wallet/wallet2.h
++++ b/src/wallet/wallet2.h
+@@ -1084,6 +1084,8 @@ private:
+     void set_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const boost::optional<cryptonote::account_public_address> &single_destination_subaddress = boost::none);
+     bool get_tx_key(const crypto::hash &txid, crypto::secret_key &tx_key, std::vector<crypto::secret_key> &additional_tx_keys);
+     void check_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations);
++    void get_tx_for_knowledge_check(const crypto::hash &txid, cryptonote::transaction &tx, bool &in_pool, uint64_t &confirmations);
++    void check_tx_key_carrot(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received) const;
+     void check_tx_key_helper(const crypto::hash &txid, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations);
+     void check_tx_key_helper(const cryptonote::transaction &tx, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received) const;
+     std::string get_tx_proof(const crypto::hash &txid, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message);
+-- 
+2.43.0
+

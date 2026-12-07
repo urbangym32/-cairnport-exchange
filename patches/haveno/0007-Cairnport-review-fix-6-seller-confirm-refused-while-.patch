@@ -1,0 +1,60 @@
+From 72ab6b78bf1864eeef4c739a2bfb84fa6782cfde Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 05:02:20 +0000
+Subject: [PATCH] Cairnport review fix 6: seller confirm refused while recovery
+ is required, no payout-less PaymentReceivedMessage
+
+Found by the Phase 4 scenario s5_backup b (run 4): with recovery required, the seller's signature was
+refused, but SellerPreparePaymentReceivedMessage then sent a PaymentReceivedMessage without a payout
+(Haveno's nack flow). The buyer marked it processed, so after operator recovery the resend was ignored and
+the trade could not complete without a dispute. SellerProtocol.onPaymentReceived now refuses up front
+(like BuyerProtocol.onPaymentSent), and the task fails instead of sending when the guard requires
+recovery or settlement is suspended.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../java/haveno/core/trade/protocol/SellerProtocol.java   | 8 ++++++++
+ .../tasks/SellerPreparePaymentReceivedMessage.java        | 7 ++++++-
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+index 56ce27b..958d4c7 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+@@ -104,6 +104,14 @@ public class SellerProtocol extends DisputeProtocol {
+     public void onPaymentReceived(ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
+         log.info(TradeProtocol.LOG_HIGHLIGHT + "SellerProtocol.onPaymentReceived() for {} {}", trade.getClass().getSimpleName(), trade.getShortId());
+ 
++        // cairnport: no settlement while a deposit reorganisation is unresolved or signing needs recovery.
++        // Refusing here keeps the trade in its current state, so the seller confirms again after recovery.
++        if (trade.getCairnportSafety().isSettlementSuspended() || trade.getCairnportSafety().isRecoveryRequired()) {
++            errorMessageHandler.handleErrorMessage("Cairnport: cannot confirm payment received for " + trade.getClass().getSimpleName() + " " + trade.getShortId() + ": "
++                    + (trade.getCairnportSafety().isSettlementSuspended() ? trade.getCairnportSafety().getSuspendReason() : "recovery required, " + trade.getCairnportSafety().getRecoveryReason()));
++            return;
++        }
++
+         // advance trade state
+         if (trade.isPaymentSentMessageProcessed()) {
+             trade.setStateIfValidTransitionTo(Trade.State.SELLER_CONFIRMED_PAYMENT_RECEIPT);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java
+index 5877050..3958c0a 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/SellerPreparePaymentReceivedMessage.java
+@@ -104,7 +104,12 @@ public class SellerPreparePaymentReceivedMessage extends TradeTask {
+             trade.requestPersistence();
+             complete();
+         } catch (Throwable t) {
+-            if (HavenoUtils.isIllegal(t)) {
++            if (trade.getCairnportSafety().isRecoveryRequired() || trade.getCairnportSafety().isSettlementSuspended()) {
++                // cairnport: do not send a PaymentReceivedMessage without a payout. The nack flow would mark the
++                // message processed at the buyer, and a resend after operator recovery would then be ignored.
++                log.warn("Cairnport: not sending PaymentReceivedMessage for {} {}: {}", trade.getClass().getSimpleName(), trade.getId(), t.getMessage());
++                failed(t);
++            } else if (HavenoUtils.isIllegal(t)) {
+                 log.error("Illegal exception preparing payment received message in {} {}: {}", trade.getClass().getSimpleName(), trade.getId(), t.getMessage(), t);
+                 trade.exportMultisigHex();
+                 complete(); // proceed to send the message to perform nack flow with updated multsig state
+-- 
+2.43.0
+

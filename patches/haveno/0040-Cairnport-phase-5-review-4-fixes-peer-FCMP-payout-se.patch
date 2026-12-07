@@ -1,0 +1,121 @@
+From 3649b0b5a6a2653371425d994073b6f86315cc1d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 04:03:12 +0000
+Subject: [PATCH] Cairnport phase 5: review 4 fixes (peer FCMP++ payout sets)
+
+- M-2, L-1, L-4: a complete FCMP++ set from a peer is only submitted. It never replaces this node's payout hex and
+  is stored only once the daemon accepts it; a refusal throws a retryable error and is not classified against this
+  node's own payout records.
+- L-2: only a LIVE or settled SIGNED record makes a held set this node's own.
+- L-3: fcmpCompleteHash treats only the wallet's refusal as 'not complete'; connection errors propagate.
+- Pin wallet bins 95c59690 (veylorah-fcmp 0001-0009).
+---
+ build.gradle                                  |  4 +-
+ .../main/java/haveno/core/trade/Trade.java    | 38 ++++++++++++++-----
+ .../trade/cairnport/CairnportTradeSafety.java |  5 ++-
+ 3 files changed, 35 insertions(+), 12 deletions(-)
+
+diff --git a/build.gradle b/build.gradle
+index f8e5d5f..91f299b 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -636,9 +636,9 @@ configure(project(':core')) {
+             // Cairnport Exchange: Haveno runs Veylorah (VEY) wallet binaries, not Monero's. Phase 5 (FCMP++, isolated
+             // testnet only): the archive holds veylorahd and veylorah-wallet-rpc renamed to monerod and monero-wallet-rpc,
+             // built from Veylorahlab/veylorah 806e8a8 (FCMP++) plus the ported haveno-dex/monero patches fb75bdf and
+-            // 6d241ad, Cairnport 0003 and the FCMP++ sender tx key fix (branch cairnport-haveno-fcmp, patches/veylorah-fcmp 0001-0008, veylorah 350342e), with QA testnet heights 60/120/140.
++            // 6d241ad, Cairnport 0003 and the FCMP++ sender tx key fix (branch cairnport-haveno-fcmp, patches/veylorah-fcmp 0001-0009, veylorah 22bc237), with QA testnet heights 60/120/140.
+             // It is never downloaded: the build fails unless the local archive matches the pinned hash.
+-            String cairnportBinsSHA256 = '50f9680fa1d6e8ee6320f75b1217fea920fd7f2b32572f88b45c26bab70a93c9' // phase 5 FCMP++ (phase 4 CLSAG: ac1bb84b...569f8)
++            String cairnportBinsSHA256 = '95c59690835a0853e73005ce9f9f17a5200e87319e7ee92d84c4748bc50baf3a' // phase 5 FCMP++ (phase 4 CLSAG: ac1bb84b...569f8)
+             if (Os.isFamily(Os.FAMILY_WINDOWS) || Os.isFamily(Os.FAMILY_MAC) || System.getProperty("os.arch").toLowerCase().contains('aarch64')) {
+                 throw new GradleException('Cairnport Phase 4 builds Veylorah wallet binaries for linux-x86_64 only')
+             }
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index db6a0e9..09952f0 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -1674,6 +1674,29 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             return;
+         }
+ 
++        // cairnport phase 5 (review 4 M-2, L-1, L-4): a complete FCMP++ set from a peer is only submitted. It never
++        // replaces this node's payout hex and is not stored before the daemon accepts it, so a set the daemon refuses
++        // (the wallet cannot check its membership proof) can neither displace this node's own payout nor block it.
++        if (fcmp && !sign && payoutTx.getHash() != null && !getCairnportSafety().hasSignedPayoutTx(payoutTx.getHash())) {
++            if (!publish || isPayoutPublished()) return;
++            verifyDaemonConnection();
++            try {
++                List<String> payoutTxIds = wallet.submitMultisigTxHex(payoutTxHex);
++                setPayoutTx(payoutTx);
++                setPayoutTxHex(payoutTxHex);
++                payoutTxId = payoutTxIds.get(0);
++                setPayoutStatePublished();
++                getCairnportSafety().onSubmitAccepted(payoutTxId);
++                saveWallet();
++                requestPersistence();
++            } catch (Exception e) {
++                if (isPayoutPublished()) return;
++                // not stored and not classified against this node's own payout records; the peer's message is retried
++                throw new RuntimeException("Peer's complete FCMP++ payout " + payoutTx.getHash() + " was not accepted by the daemon for " + getClass().getSimpleName() + " " + getId() + "; not kept, error=" + e.getMessage(), e);
++            }
++            return;
++        }
++
+         // update payout tx
+         setPayoutTx(payoutTx);
+ 
+@@ -1775,12 +1798,6 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                         if (!hadSignedPayoutTxHex) setPayoutTxHex(null); // clear hex recorded this call so a fresh payout tx can be processed
+                         throw new IllegalArgumentException(e);
+                     }
+-                    // review 3 H-1: a complete FCMP++ set a peer sent is kept only once it is seen in a pool or on chain
+-                    // (the escrow watcher picks it up then); it is not held for re-broadcast by this node
+-                    if (fcmp && !hadSignedPayoutTxHex && !getCairnportSafety().hasSignedPayoutTx(payoutTx.getHash())) {
+-                        setPayoutTxHex(null);
+-                        throw new IllegalArgumentException("Peer's complete FCMP++ payout was not accepted by the daemon (" + classification + "); not kept, error=" + e.getMessage(), e);
+-                    }
+                     throw new RuntimeException("Failed to submit payout tx for " + getClass().getSimpleName() + " " + getId() + " (" + classification + ", kept for re-broadcast), error=" + e.getMessage(), e);
+                 }
+             }
+@@ -1846,15 +1863,18 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+     /**
+      * The tx hash of a complete FCMP++ set, or null. The wallet reports it only after checking the final tx against
+-     * the proposal rebuilt from its own view (signable hash, key images, SA/L proofs; veylorah-fcmp 0008); a set
+-     * that fails that check is treated as not complete.
++     * the proposal rebuilt from its own view (signable hash, key images, SA/L proofs, the proofs' inputs; veylorah-fcmp
++     * 0008). It does not check the BP+ or membership proofs: the daemon does, so a peer's set may still be refused.
+      */
+     private String fcmpCompleteHash(String multisigTxHex) {
+         try {
+             MoneroTxSet txSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(multisigTxHex));
+             return txSet.getTxs() != null && txSet.getTxs().size() == 1 ? txSet.getTxs().get(0).getHash() : null;
+         } catch (Exception e) {
+-            log.warn("Cairnport: FCMP++ set does not verify as complete for {} {}: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
++            // review 4 L-3: only the wallet's refusal of the set means "not complete"; a connection error is not an answer
++            String msg = e.getMessage() == null ? "" : e.getMessage();
++            if (!msg.contains("FCMP++ multisig") && !msg.contains("failed to parse multisig transfers")) throw e;
++            log.warn("Cairnport: FCMP++ set does not verify as complete for {} {}: {}", getClass().getSimpleName(), getShortId(), msg);
+             return null;
+         }
+     }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index ca4cdb1..bb8a84b 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -953,7 +953,10 @@ public final class CairnportTradeSafety {
+     /** Cairnport phase 5 (review 3 H-1): true if this node itself completed (SIGNED) the payout with this tx hash. */
+     public synchronized boolean hasSignedPayoutTx(String txHash) {
+         if (txHash == null) return false;
+-        for (PayoutRecord r : state.payouts) if (r.role == PayoutRole.SIGNED && txHash.equals(r.txHash)) return true;
++        // review 4 L-2: a permanently rejected or superseded payout is not held for re-broadcast
++        for (PayoutRecord r : state.payouts) {
++            if (r.role == PayoutRole.SIGNED && txHash.equals(r.txHash) && (r.status == PayoutStatus.LIVE || r.status == PayoutStatus.SETTLED_ON_CHAIN)) return true;
++        }
+         return false;
+     }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,89 @@
+From 09b35daa95518a053871175a7fe8886df26cc3be Mon Sep 17 00:00:00 2001
+From: Cairnport Phase 4 <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 03:04:19 +0000
+Subject: [PATCH 3/6] Cairnport review fix 2/6: open wallet, validate, then
+ check freshness right before every multisig sign or proposal
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../main/java/haveno/core/trade/Trade.java    | 19 ++++++++++++++++---
+ .../trade/cairnport/CairnportTradeSafety.java | 11 +++++++++++
+ 2 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 185be99..0781227 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -1355,7 +1355,11 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         synchronized (walletLock) {
+             if (getWallet() == null) throw new IllegalStateException("Cannot create transaction for trade wallet because it doesn't exist for " + getClass().getSimpleName() + " " + getId());
+             synchronized (HavenoUtils.getWalletFunctionLock()) {
+-                MoneroTxWallet tx = wallet.createTx(txConfig);
++                // cairnport (review fix 2/6): every multisig payout proposal goes through here; it signs with the
++                // proposer's nonces, so freshness is checked after the wallet is open, right before creating
++                MoneroWallet w = getWallet();
++                getCairnportSafety().requireFreshNow("create a payout proposal");
++                MoneroTxWallet tx = w.createTx(txConfig);
+                 exportMultisigHex();
+                 return tx;
+             }
+@@ -1692,7 +1696,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             // sign tx
+             String signedPayoutTxHex;
+             try {
+-                MoneroMultisigSignResult result = wallet.signMultisigTxHex(payoutTxHex);
++                MoneroMultisigSignResult result = signMultisigWithGuard(payoutTxHex);
+                 if (result.getSignedMultisigTxHex() == null) throw new IllegalArgumentException("Error signing payout tx, signed multisig hex is null");
+                 signedPayoutTxHex = result.getSignedMultisigTxHex();
+             } catch (Exception e) {
+@@ -1843,7 +1847,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             checkCairnportCanSign(disputeAllocation, CairnportTradeSafety.PayoutKind.DISPUTE, rulingCloseDate);
+             try {
+                 log.info("Signing dispute payout tx for {} {}", getClass().getSimpleName(), getShortId());
+-                MoneroMultisigSignResult result = wallet.signMultisigTxHex(unsignedPayoutTxHex);
++                MoneroMultisigSignResult result = signMultisigWithGuard(unsignedPayoutTxHex);
+                 if (result.getSignedMultisigTxHex() == null) throw new RuntimeException("Error signing arbitrator-signed payout tx");
+                 String signedMultisigTxHex = result.getSignedMultisigTxHex();
+                 disputeTxSet.setMultisigTxHex(signedMultisigTxHex);
+@@ -4017,6 +4021,15 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     // signer path: a stale signer exports fresh nonces, then refuses with "stale data" so the peer rebuilds the payout
++    /** Review fix 2/6: the only place trade multisig txs are signed. Wallet opened first, then freshness, then sign. */
++    private MoneroMultisigSignResult signMultisigWithGuard(String txHex) {
++        synchronized (walletLock) {
++            MoneroWallet w = getWallet();
++            getCairnportSafety().requireFreshNow("sign a payout");
++            return w.signMultisigTxHex(txHex);
++        }
++    }
++
+     private void checkCairnportCanSign(String allocation, CairnportTradeSafety.PayoutKind kind, Long rulingCloseDate) {
+         CairnportTradeSafety safety = getCairnportSafety();
+         if (!safety.isNonceFresh() && !safety.isRecoveryRequired() && !safety.isSettlementSuspended()) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 940cc74..0fec01d 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -354,6 +354,17 @@ public final class CairnportTradeSafety {
+         }
+     }
+ 
++    /**
++     * Review fix 2: call with the trade wallet already open and the payout already validated, under the trade's
++     * wallet lock, immediately before the wallet call that uses multisig nonces (sign or create). Opening the wallet
++     * clears freshness, so a reopen between an earlier check and the signature is caught here.
++     */
++    public synchronized void requireFreshNow(String action) {
++        if (state.recoveryRequired) throw new Refused("signing stopped, recovery required: " + state.recoveryReason);
++        if (state.settlementSuspended) throw new Refused("settlement suspended: " + state.suspendReason);
++        if (!state.nonceFresh) throw new Refused("stale data: wallet " + state.nonceReason + " after the safety checks; refusing to " + action + " without a fresh multisig export");
++    }
++
+     public synchronized void recordPayout(String allocation, PayoutKind kind, PayoutRole role, Long rulingCloseDate, String txHash, List<String> escrowKeyImages) {
+         if (kind == PayoutKind.DISPUTE && rulingCloseDate != null) {
+             for (PayoutRecord r : state.payouts) {
+-- 
+2.43.0
+

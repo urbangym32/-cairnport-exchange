@@ -1,0 +1,184 @@
+From 350342e4c6ec7ed506d45f1bf934fadb4a8be518 Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@cairnport.invalid>
+Date: Mon, 7 Dec 2026 02:21:03 +0000
+Subject: [PATCH] wallet: verify a complete FCMP++ multisig set against the
+ local view before describing or relaying it (Cairnport review 3 H-1)
+
+describe_transfer and submit_multisig used to trust the final tx of a set marked complete: the proposal was only
+re-verified for incomplete sets and the reported hash was checked against the set's own signable_tx_hash field,
+which the sender controls. Now a complete set must pass the same proposal checks as signing (inputs, key images,
+outputs rebuilt with our view key, balance, signable hash), its final tx must be FCMP++ with that signable hash,
+the same key images in order and the expected output count, and every input's SA/L proof must verify. The
+membership proof is left to the daemon.
+---
+ src/wallet/wallet2.h                 |  3 +-
+ src/wallet/wallet2_fcmp_multisig.cpp | 95 ++++++++++++++++++----------
+ 2 files changed, 63 insertions(+), 35 deletions(-)
+
+diff --git a/src/wallet/wallet2.h b/src/wallet/wallet2.h
+index 97ba76c..9258a99 100644
+--- a/src/wallet/wallet2.h
++++ b/src/wallet/wallet2.h
+@@ -1639,7 +1639,8 @@ private:
+     void fcmp_multisig_verify_tx(const wallet::fcmp_msig_tx &tx,
+       std::vector<fcmp_msig_prepared_input> &prepared_out,
+       std::vector<carrot::RCTOutputEnoteProposal> &enotes_out,
+-      carrot::encrypted_payment_id_t &pid_out) const;
++      carrot::encrypted_payment_id_t &pid_out, bool allow_spent = false) const;
++    cryptonote::transaction fcmp_multisig_verify_complete_tx(const wallet::fcmp_msig_tx &tx) const;
+     std::unordered_map<crypto::public_key, crypto::key_image> m_cold_key_images;
+ 
+     uint64_t m_sync_blocks_time_ms;
+diff --git a/src/wallet/wallet2_fcmp_multisig.cpp b/src/wallet/wallet2_fcmp_multisig.cpp
+index accf6be..a69fbe4 100644
+--- a/src/wallet/wallet2_fcmp_multisig.cpp
++++ b/src/wallet/wallet2_fcmp_multisig.cpp
+@@ -17,6 +17,7 @@
+ #include "common/apply_permutation.h"
+ #include "cryptonote_basic/cryptonote_format_utils.h"
+ #include "fcmp_pp/fcmp_pp_rust/fcmp_pp_msig.h"
++#include "fcmp_pp/prove.h"
+ #include "memwipe.h"
+ #include "multisig/multisig_fcmp.h"
+ #include "ringct/rctOps.h"
+@@ -203,7 +204,7 @@ void wallet2::fcmp_multisig_derive_keys(epee::wipeable_string &keys_out, std::ui
+ void wallet2::fcmp_multisig_verify_tx(const wallet::fcmp_msig_tx &tx,
+   std::vector<fcmp_msig_prepared_input> &prepared_out,
+   std::vector<carrot::RCTOutputEnoteProposal> &enotes_out,
+-  carrot::encrypted_payment_id_t &pid_out) const
++  carrot::encrypted_payment_id_t &pid_out, bool allow_spent) const
+ {
+   prepared_out.clear();
+   const carrot::CarrotTransactionProposalV1 &proposal = tx.proposal;
+@@ -224,7 +225,8 @@ void wallet2::fcmp_multisig_verify_tx(const wallet::fcmp_msig_tx &tx,
+       "FCMP++ multisig tx spends an output this wallet does not own");
+     const transfer_details &td = m_transfers[it->second];
+     THROW_WALLET_EXCEPTION_IF(!td.m_key_image_known || td.m_key_image_partial, error::multisig_import_needed);
+-    THROW_WALLET_EXCEPTION_IF(td.m_spent, error::wallet_internal_error, "FCMP++ multisig tx spends an already spent output");
++    // a complete set may already be in the pool, which marks its inputs spent locally (Cairnport: allow_spent)
++    THROW_WALLET_EXCEPTION_IF(td.m_spent && !allow_spent, error::wallet_internal_error, "FCMP++ multisig tx spends an already spent output");
+     THROW_WALLET_EXCEPTION_IF(td.m_frozen, error::wallet_internal_error, "Will not sign multisig tx containing frozen outputs");
+     const carrot::OutputOpeningHintVariant local_hint = wallet::make_sal_opening_hint_from_transfer_details(td);
+     THROW_WALLET_EXCEPTION_IF(to_blob(local_hint) != to_blob(ip), error::wallet_internal_error,
+@@ -292,6 +294,46 @@ void wallet2::fcmp_multisig_verify_tx(const wallet::fcmp_msig_tx &tx,
+     "FCMP++ multisig tx: rerandomized input commitments do not balance the outputs");
+ }
+ //----------------------------------------------------------------------------------------------------
++// Cairnport: a set marked complete carries a final tx from whoever sent it. Before anything reports, stores or relays
++// it, check it against our own view: the proposal and signable hash rebuilt from our scan (as for signing), the final
++// tx's signable hash equal to that, its key images in order, and each input's SA/L proof valid for that hash. The
++// membership proof needs the tree root of the reference block and is left to the daemon.
++cryptonote::transaction wallet2::fcmp_multisig_verify_complete_tx(const wallet::fcmp_msig_tx &tx) const
++{
++  THROW_WALLET_EXCEPTION_IF(tx.final_tx.empty(), error::wallet_internal_error,
++    "FCMP++ multisig transaction is not fully signed yet");
++  std::vector<fcmp_msig_prepared_input> prepared;
++  std::vector<carrot::RCTOutputEnoteProposal> enotes;
++  carrot::encrypted_payment_id_t pid;
++  fcmp_multisig_verify_tx(tx, prepared, enotes, pid, /*allow_spent=*/true); // proposal + signable hash from our view
++  for (auto &p : prepared)
++  {
++    memwipe(&p.offset, sizeof(p.offset));
++    memwipe(&p.y, sizeof(p.y));
++  }
++  cryptonote::transaction ftx;
++  THROW_WALLET_EXCEPTION_IF(!cryptonote::parse_and_validate_tx_from_blob(tx.final_tx, ftx),
++    error::wallet_internal_error, "FCMP++ multisig: invalid final transaction");
++  THROW_WALLET_EXCEPTION_IF(!rct::is_rct_fcmp(ftx.rct_signatures.type), error::wallet_internal_error,
++    "FCMP++ multisig: final transaction is not FCMP++");
++  // a parsed tx carries no expanded rct message, so hash it the way the daemon does for a received tx
++  THROW_WALLET_EXCEPTION_IF(carrot::calculate_signable_fcmp_pp_transaction_hash(ftx) != tx.signable_tx_hash,
++    error::wallet_internal_error, "FCMP++ multisig: final transaction is not the one the proposal describes");
++  THROW_WALLET_EXCEPTION_IF(ftx.vin.size() != tx.inputs.size() || ftx.vout.size() != enotes.size(),
++    error::wallet_internal_error, "FCMP++ multisig: final transaction inputs/outputs mismatch");
++  for (std::size_t i = 0; i < tx.inputs.size(); ++i)
++  {
++    const auto *in = boost::get<cryptonote::txin_to_key>(&ftx.vin[i]);
++    THROW_WALLET_EXCEPTION_IF(!in || in->k_image != tx.inputs[i].key_image, error::wallet_internal_error,
++      "FCMP++ multisig: final transaction key images mismatch");
++    const fcmp_pp::FcmpPpSalProof sal(tx.inputs[i].sal_proof.begin(), tx.inputs[i].sal_proof.end());
++    THROW_WALLET_EXCEPTION_IF(sal.empty() || !fcmp_pp::verify_sal(tx.signable_tx_hash, prepared[i].rerandomized_output.input,
++        tx.inputs[i].key_image, sal), error::wallet_internal_error,
++      "FCMP++ multisig: an input's spend-authorization proof does not verify");
++  }
++  return ftx;
++}
++//----------------------------------------------------------------------------------------------------
+ std::string wallet2::save_fcmp_multisig_tx_set(const fcmp_msig_tx_set &set) const
+ {
+   std::string blob = to_blob(set);
+@@ -717,22 +759,10 @@ std::vector<wallet2::pending_tx> wallet2::fcmp_multisig_completed_ptxs(const fcm
+   const auto k_view_dev = get_view_incoming_key_device();
+   for (const wallet::fcmp_msig_tx &tx : set.txs)
+   {
+-    THROW_WALLET_EXCEPTION_IF(tx.final_tx.empty(), error::wallet_internal_error,
+-      "FCMP++ multisig transaction is not fully signed yet");
+-    cryptonote::transaction ftx;
+-    THROW_WALLET_EXCEPTION_IF(!cryptonote::parse_and_validate_tx_from_blob(tx.final_tx, ftx),
+-      error::wallet_internal_error, "FCMP++ multisig: invalid final transaction");
++    const cryptonote::transaction ftx = fcmp_multisig_verify_complete_tx(tx); // throws unless it is the verified proposal, signed
+     std::vector<crypto::key_image> sorted_ki;
+     for (const auto &in : tx.inputs)
+       sorted_ki.push_back(in.key_image);
+-    THROW_WALLET_EXCEPTION_IF(ftx.vin.size() != sorted_ki.size(), error::wallet_internal_error,
+-      "FCMP++ multisig: final transaction inputs mismatch");
+-    for (std::size_t i = 0; i < sorted_ki.size(); ++i)
+-    {
+-      const auto *in = boost::get<cryptonote::txin_to_key>(&ftx.vin[i]);
+-      THROW_WALLET_EXCEPTION_IF(!in || in->k_image != sorted_ki[i], error::wallet_internal_error,
+-        "FCMP++ multisig: final transaction key images mismatch");
+-    }
+     pending_tx ptx = wallet::make_pending_carrot_tx(tx.proposal, sorted_ki, *k_view_dev);
+     ptx.tx = ftx;
+     ptx.selected_transfers = wallet::collect_selected_transfer_indices(ptx.construction_data, m_transfers);
+@@ -748,31 +778,28 @@ void wallet2::describe_fcmp_multisig_tx_set(const fcmp_msig_tx_set &set,
+ {
+   for (const wallet::fcmp_msig_tx &tx : set.txs)
+   {
+-    std::vector<fcmp_msig_prepared_input> prepared;
+-    std::vector<carrot::RCTOutputEnoteProposal> enotes;
+-    carrot::encrypted_payment_id_t pid;
+-    if (tx.final_tx.empty())
+-      fcmp_multisig_verify_tx(tx, prepared, enotes, pid); // throws on any mismatch
+-    for (auto &p : prepared)
+-    {
+-      memwipe(&p.offset, sizeof(p.offset));
+-      memwipe(&p.y, sizeof(p.y));
+-    }
+-    constructions_out.push_back(tx.proposal);
+     std::uint64_t weight = 0;
+     crypto::hash tx_hash = crypto::null_hash;
+-    if (!tx.final_tx.empty())
++    if (tx.final_tx.empty())
+     {
+-      cryptonote::transaction ftx;
+-      if (cryptonote::parse_and_validate_tx_from_blob(tx.final_tx, ftx))
++      std::vector<fcmp_msig_prepared_input> prepared;
++      std::vector<carrot::RCTOutputEnoteProposal> enotes;
++      carrot::encrypted_payment_id_t pid;
++      fcmp_multisig_verify_tx(tx, prepared, enotes, pid); // throws on any mismatch
++      for (auto &p : prepared)
+       {
+-        weight = cryptonote::get_transaction_weight(ftx);
+-        // Cairnport: report a complete set's tx hash only if its final tx is the one the set's signers signed
+-        if (rct::is_rct_fcmp(ftx.rct_signatures.type)
+-            && carrot::calculate_signable_fcmp_pp_transaction_hash(ftx) == tx.signable_tx_hash)
+-          tx_hash = cryptonote::get_transaction_hash(ftx);
++        memwipe(&p.offset, sizeof(p.offset));
++        memwipe(&p.y, sizeof(p.y));
+       }
+     }
++    else
++    {
++      // Cairnport: a complete set is described (and its hash reported) only if its final tx is the verified proposal
++      const cryptonote::transaction ftx = fcmp_multisig_verify_complete_tx(tx); // throws on any mismatch
++      weight = cryptonote::get_transaction_weight(ftx);
++      tx_hash = cryptonote::get_transaction_hash(ftx);
++    }
++    constructions_out.push_back(tx.proposal);
+     weights_out.push_back(weight);
+     if (tx_hashes_out)
+       tx_hashes_out->push_back(tx_hash);
+-- 
+2.43.0
+

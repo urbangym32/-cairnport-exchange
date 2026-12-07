@@ -1,0 +1,182 @@
+From 3413a8179aef6a27d0676337a65399809ffc9352 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Mon, 7 Dec 2026 01:22:16 +0000
+Subject: [PATCH] wallet: bind legacy tx keys to the published R; refuse Carrot
+ txs in unbound scans; more forgery tests (Cairnport phase 5, review 2)
+
+H-1: simplewallet passes is_subaddress (missed in the previous commit).
+H-2: check_tx_key on a pre-Carrot tx counts an output only through a key whose R equals
+r G (main) or r K^j_s (subaddress); other keys get a derivation from a fresh random scalar.
+M-1: check_tx_key_helper(tx) and knowledge::check_tx_key refuse Carrot txs.
+M-3: shared-D_e forgery and subaddress wrong-type tests; cairnport_txkey_tests registered with ctest.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ src/simplewallet/simplewallet.cpp           |  2 +-
+ src/wallet/knowledge_proofs.cpp             |  5 ++
+ src/wallet/wallet2.cpp                      | 33 +++++++++++++
+ tests/unit_tests/CMakeLists.txt             |  1 +
+ tests/unit_tests/cairnport_carrot_txkey.cpp | 53 +++++++++++++++++++++
+ 5 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/src/simplewallet/simplewallet.cpp b/src/simplewallet/simplewallet.cpp
+index 7a1f5c0..cee8fcf 100644
+--- a/src/simplewallet/simplewallet.cpp
++++ b/src/simplewallet/simplewallet.cpp
+@@ -8069,7 +8069,7 @@ bool simple_wallet::check_tx_key(const std::vector<std::string> &args_)
+     uint64_t received;
+     bool in_pool;
+     uint64_t confirmations;
+-    m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, received, in_pool, confirmations);
++    m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, info.is_subaddress, received, in_pool, confirmations);
+ 
+     if (received > 0)
+     {
+diff --git a/src/wallet/knowledge_proofs.cpp b/src/wallet/knowledge_proofs.cpp
+index d7e1cb7..da3b708 100644
+--- a/src/wallet/knowledge_proofs.cpp
++++ b/src/wallet/knowledge_proofs.cpp
+@@ -31,6 +31,7 @@
+ 
+ //local headers
+ #include "scanning_tools.h"
++#include "carrot_impl/format_utils.h"
+ 
+ //third party headers
+ 
+@@ -54,6 +55,10 @@ void check_tx_key(const cryptonote::transaction &tx,
+ {
+     received_out = 0;
+ 
++    // Cairnport (review 2, M-1): unbound legacy scan; refuse Carrot txs (use view_incoming_scan_carrot_transaction_as_sender)
++    CHECK_AND_ASSERT_THROW_MES(!carrot::is_carrot_transaction_v1(tx),
++        "knowledge::check_tx_key cannot check an FCMP++ (Carrot) transaction");
++
+     const auto enote_scan_infos = wallet::view_incoming_scan_transaction_as_sender(tx,
+         {&derivation, 1},
+         additional_derivations,
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 098675e..b4be977 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -13107,6 +13107,36 @@ void wallet2::check_tx_key(const crypto::hash &txid, const crypto::secret_key &t
+ 
+   THROW_WALLET_EXCEPTION_IF(!additional_derivations.empty() && additional_derivations.size() != tx.vout.size(), error::wallet_internal_error,
+     "The size of additional derivations is wrong");
++
++  // Cairnport (review 2, H-2): bind each supplied key to the tx pubkey the recipient will use. The recipient derives
++  // k_v R, which equals the sender's r K^j_v only if R = r G (main address) or R = r K^j_s (subaddress). A key whose
++  // R does not match gets a derivation from a fresh random scalar instead, so no output can be counted through it.
++  const auto expected_tx_pub_key = [&](const crypto::secret_key &r) -> crypto::public_key
++  {
++    if (is_subaddress)
++      return rct::rct2pk(rct::scalarmultKey(rct::pk2rct(address.m_spend_public_key), rct::sk2rct(r)));
++    crypto::public_key R;
++    THROW_WALLET_EXCEPTION_IF(!crypto::secret_key_to_public_key(r, R), error::wallet_internal_error, "Invalid tx key");
++    return R;
++  };
++  const auto unusable_derivation = [&]() -> crypto::key_derivation
++  {
++    crypto::key_derivation d;
++    THROW_WALLET_EXCEPTION_IF(!crypto::generate_key_derivation(address.m_view_public_key, rct::rct2sk(rct::skGen()), d),
++      error::wallet_internal_error, "Failed to generate key derivation");
++    return d;
++  };
++  if (get_tx_pub_key_from_extra(tx) != expected_tx_pub_key(tx_key))
++    derivation = unusable_derivation();
++  if (!additional_tx_keys.empty())
++  {
++    const std::vector<crypto::public_key> additional_tx_pub_keys = get_additional_tx_pub_keys_from_extra(tx);
++    THROW_WALLET_EXCEPTION_IF(additional_tx_pub_keys.size() != additional_tx_keys.size(), error::wallet_internal_error,
++      "The number of additional tx keys does not match the transaction");
++    for (size_t i = 0; i < additional_tx_keys.size(); ++i)
++      if (additional_tx_pub_keys[i] != expected_tx_pub_key(additional_tx_keys[i]))
++        additional_derivations[i] = unusable_derivation();
++  }
+   check_tx_key_helper(tx, derivation, additional_derivations, address, received);
+ }
+ 
+@@ -13153,6 +13183,9 @@ void wallet2::check_tx_key_carrot(const cryptonote::transaction &tx, const crypt
+ void wallet2::check_tx_key_helper(const cryptonote::transaction &tx, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received) const
+ {
+   received = 0;
++  // Cairnport (review 2, M-1): this scan does not bind keys to D_e; Carrot txs go through check_tx_key_carrot
++  THROW_WALLET_EXCEPTION_IF(carrot::is_carrot_transaction_v1(tx), error::wallet_internal_error,
++    "Legacy key derivations cannot check an FCMP++ (Carrot) transaction");
+ 
+   const auto enote_scan_infos = wallet::view_incoming_scan_transaction_as_sender(tx,
+     {&derivation, 1},
+diff --git a/tests/unit_tests/CMakeLists.txt b/tests/unit_tests/CMakeLists.txt
+index 39db6de..a4fd9ff 100644
+--- a/tests/unit_tests/CMakeLists.txt
++++ b/tests/unit_tests/CMakeLists.txt
+@@ -236,3 +236,4 @@ target_link_libraries(cairnport_txkey_tests
+     gtest_main
+     ${CMAKE_THREAD_LIBS_INIT}
+     ${EXTRA_LIBRARIES})
++add_test(NAME cairnport_txkey_tests COMMAND cairnport_txkey_tests)
+diff --git a/tests/unit_tests/cairnport_carrot_txkey.cpp b/tests/unit_tests/cairnport_carrot_txkey.cpp
+index a6c8b0f..bc54859 100644
+--- a/tests/unit_tests/cairnport_carrot_txkey.cpp
++++ b/tests/unit_tests/cairnport_carrot_txkey.cpp
+@@ -283,3 +283,56 @@ TEST(cairnport_carrot_txkey, random_and_swapped_keys_never_over_report)
+         EXPECT_LE(sender_check(tx, f, r.sub, true), 200u);
+     }
+ }
++
++TEST(cairnport_carrot_txkey, C1_forgery_in_the_shared_D_e_layout)
++{
++    // 2 outputs with one shared D_e (the layout of most 2-output txs): D_e from an anchor-derived key, parts from d_x
++    recipient_t r; r.generate();
++    const crypto::key_image ki = random_key_image();
++    const input_context_t ic = make_carrot_input_context(ki);
++    const janus_anchor_t anchor = gen_janus_anchor();
++    crypto::secret_key d_e_anchor;
++    make_carrot_enote_ephemeral_privkey(anchor, ic, r.main.m_spend_public_key, r.main.m_view_public_key, null_payment_id, d_e_anchor);
++    mx25519_pubkey published;
++    ASSERT_TRUE(try_make_carrot_enote_ephemeral_pubkey(d_e_anchor, r.main.m_spend_public_key, false, published));
++    const crypto::secret_key d_x = random_scalar();
++    mx25519_pubkey s_sr_x;
++    ASSERT_TRUE(try_make_carrot_shared_key_sender(d_x, r.main.m_view_public_key, s_sr_x));
++    CarrotEnoteV1 forged = build_enote(s_sr_x, published, anchor, r.main.m_spend_public_key, 424242, ki);
++    // second output shares the published D_e
++    recipient_t other; other.generate();
++    mx25519_pubkey s_sr_o;
++    ASSERT_TRUE(try_make_carrot_shared_key_sender(d_e_anchor, other.main.m_view_public_key, s_sr_o));
++    CarrotEnoteV1 e2 = build_enote(s_sr_o, published, gen_janus_anchor(), other.main.m_spend_public_key, 5, ki);
++    std::vector<CarrotEnoteV1> es{forged, e2};
++    std::sort(es.begin(), es.end(), [](const CarrotEnoteV1 &a, const CarrotEnoteV1 &b)
++        { return memcmp(&a.onetime_address, &b.onetime_address, 32) < 0; });
++    cryptonote::transaction tx = make_tx(es, ki);
++    EXPECT_EQ(recipient_sees(r, r.main, false, forged), 0u);
++    EXPECT_EQ(v1_check(tx, {d_x}, r.main), 424242u); // the pre-fix check accepted it
++    EXPECT_EQ(sender_check(tx, {d_x}, r.main, false), 0u);
++    EXPECT_EQ(sender_check(tx, {d_e_anchor}, r.main, false), 0u);
++}
++
++TEST(cairnport_carrot_txkey, C2_mirror_subaddress_victim_with_main_type_D_e)
++{
++    recipient_t r; r.generate();
++    const crypto::key_image ki = random_key_image();
++    const input_context_t ic = make_carrot_input_context(ki);
++    const janus_anchor_t anchor = gen_janus_anchor();
++    crypto::secret_key d_e;
++    make_carrot_enote_ephemeral_privkey(anchor, ic, r.sub.m_spend_public_key, r.sub.m_view_public_key, null_payment_id, d_e);
++    mx25519_pubkey wrong_type_d_e, s_sr;
++    ASSERT_TRUE(try_make_carrot_enote_ephemeral_pubkey(d_e, r.sub.m_spend_public_key, /*is_subaddress=*/false, wrong_type_d_e));
++    ASSERT_TRUE(try_make_carrot_shared_key_sender(d_e, r.sub.m_view_public_key, s_sr));
++    CarrotEnoteV1 forged = build_enote(s_sr, wrong_type_d_e, anchor, r.sub.m_spend_public_key, 888, ki);
++    honest_t a = honest_enote(r.main, false, 1, ki), b = honest_enote(r.main, false, 2, ki);
++    std::vector<std::pair<CarrotEnoteV1, crypto::secret_key>> outs{{forged, d_e}, {a.enote, a.d_e}, {b.enote, b.d_e}};
++    std::sort(outs.begin(), outs.end(), [](const auto &x, const auto &y)
++        { return memcmp(&x.first.onetime_address, &y.first.onetime_address, 32) < 0; });
++    std::vector<CarrotEnoteV1> es; std::vector<crypto::secret_key> ks;
++    for (const auto &o : outs) { es.push_back(o.first); ks.push_back(o.second); }
++    cryptonote::transaction tx = make_tx(es, ki);
++    EXPECT_EQ(recipient_sees(r, r.sub, true, forged), 0u);
++    EXPECT_EQ(sender_check(tx, ks, r.sub, /*is_subaddress=*/true), 0u);
++}
+-- 
+2.43.0
+

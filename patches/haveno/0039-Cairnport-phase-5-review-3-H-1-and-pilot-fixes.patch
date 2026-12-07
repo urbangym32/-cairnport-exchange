@@ -1,0 +1,150 @@
+From 161d490e2f06f53e49966d52fc670ee1372ff0c3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 02:59:38 +0000
+Subject: [PATCH] Cairnport phase 5: review 3 H-1 and pilot fixes
+
+- Hold a complete FCMP++ payout for re-broadcast only if this node completed it (SIGNED record with that tx
+  hash); a peer's complete set that the daemon refuses is not kept (review 3 H-1).
+- isFcmpComplete treats a set the wallet refuses to describe as not complete (veylorah-fcmp 0008 verifies the
+  final tx against the proposal).
+- A trader awaiting the arbitrator's FCMP++ dispute payout is not idle, and a co-signer polls normally after
+  sending its partial signature (pilot trade 5: the winner saw the payout only at the 28-minute idle poll).
+- Pin wallet bins cb456faf (veylorah-fcmp 0001-0008).
+---
+ build.gradle                                  |  4 +--
+ .../arbitration/ArbitrationManager.java       |  8 +++++
+ .../main/java/haveno/core/trade/Trade.java    | 34 ++++++++++++++++---
+ .../trade/cairnport/CairnportTradeSafety.java |  7 ++++
+ 4 files changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/build.gradle b/build.gradle
+index d4d5b19..f8e5d5f 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -636,9 +636,9 @@ configure(project(':core')) {
+             // Cairnport Exchange: Haveno runs Veylorah (VEY) wallet binaries, not Monero's. Phase 5 (FCMP++, isolated
+             // testnet only): the archive holds veylorahd and veylorah-wallet-rpc renamed to monerod and monero-wallet-rpc,
+             // built from Veylorahlab/veylorah 806e8a8 (FCMP++) plus the ported haveno-dex/monero patches fb75bdf and
+-            // 6d241ad, Cairnport 0003 and the FCMP++ sender tx key fix (branch cairnport-haveno-fcmp, patches/veylorah-fcmp 0001-0007), with QA testnet heights 60/120/140.
++            // 6d241ad, Cairnport 0003 and the FCMP++ sender tx key fix (branch cairnport-haveno-fcmp, patches/veylorah-fcmp 0001-0008, veylorah 350342e), with QA testnet heights 60/120/140.
+             // It is never downloaded: the build fails unless the local archive matches the pinned hash.
+-            String cairnportBinsSHA256 = '043f5858db921bc0562d70f2ce8c3e15e1f9ea544add42be74b189dc61b8a24a' // phase 5 FCMP++ (phase 4 CLSAG: ac1bb84b...569f8)
++            String cairnportBinsSHA256 = '50f9680fa1d6e8ee6320f75b1217fea920fd7f2b32572f88b45c26bab70a93c9' // phase 5 FCMP++ (phase 4 CLSAG: ac1bb84b...569f8)
+             if (Os.isFamily(Os.FAMILY_WINDOWS) || Os.isFamily(Os.FAMILY_MAC) || System.getProperty("os.arch").toLowerCase().contains('aarch64')) {
+                 throw new GradleException('Cairnport Phase 4 builds Veylorah wallet binaries for linux-x86_64 only')
+             }
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+index 5aa03cb..1893ed6 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+@@ -93,6 +93,9 @@ import static com.google.common.base.Preconditions.checkNotNull;
+ @Singleton
+ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeList> {
+ 
++    /** Cairnport phase 5: how long an FCMP++ dispute co-signer polls normally for the arbitrator's published payout. */
++    private static final long FCMP_COSIGNER_POLL_MS = 30 * 60 * 1000;
++
+     private Map<String, Integer> reprocessDisputeClosedMessageCounts = new HashMap<>();
+     private Map<String, Set<String>> disputeClosedMessageNackUids = new ConcurrentHashMap<>();
+ 
+@@ -476,6 +479,11 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+                                     try {
+                                         log.info("Signing and publishing dispute payout tx for {} {}", trade.getClass().getSimpleName(), trade.getId());
+                                         trade.processDisputePayoutTx();
++
++                                        // cairnport phase 5: an FCMP++ co-signer only returns its partial signature; the
++                                        // arbitrator completes and publishes. Poll normally (not at the idle period) so the
++                                        // published payout is seen promptly instead of up to the idle period later.
++                                        if (!trade.isPayoutPublished()) trade.pollWalletNormallyForMs(FCMP_COSIGNER_POLL_MS);
+                                     } catch (Exception e) {
+ 
+                                         // check if payout published again
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index adf8625..db6a0e9 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -1102,6 +1102,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     public boolean isIdling() {
+         if (pollNormalStartTimeMs != null) return false;
+         if (isFcmpProposalLive() && !isPayoutPublished()) return false; // cairnport phase 5: closing the wallet wipes the proposal's nonce
++        if (!isArbitrator() && !isPayoutPublished() && hasDisputeClosedMessage()) return false; // cairnport phase 5: an FCMP++ dispute payout is published by the arbitrator; watch for it
+         if (!walletExistsNoSync()) return false;
+         if (isPayoutUnlocked()) return true;
+         if (isPayoutPublished()) return false;
+@@ -1774,6 +1775,12 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                         if (!hadSignedPayoutTxHex) setPayoutTxHex(null); // clear hex recorded this call so a fresh payout tx can be processed
+                         throw new IllegalArgumentException(e);
+                     }
++                    // review 3 H-1: a complete FCMP++ set a peer sent is kept only once it is seen in a pool or on chain
++                    // (the escrow watcher picks it up then); it is not held for re-broadcast by this node
++                    if (fcmp && !hadSignedPayoutTxHex && !getCairnportSafety().hasSignedPayoutTx(payoutTx.getHash())) {
++                        setPayoutTxHex(null);
++                        throw new IllegalArgumentException("Peer's complete FCMP++ payout was not accepted by the daemon (" + classification + "); not kept, error=" + e.getMessage(), e);
++                    }
+                     throw new RuntimeException("Failed to submit payout tx for " + getClass().getSimpleName() + " " + getId() + " (" + classification + ", kept for re-broadcast), error=" + e.getMessage(), e);
+                 }
+             }
+@@ -1834,8 +1841,22 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+     /** True if an FCMP++ set is complete (the wallet reports its transaction hash). */
+     private boolean isFcmpComplete(String multisigTxHex) {
+-        MoneroTxSet txSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(multisigTxHex));
+-        return txSet.getTxs() != null && txSet.getTxs().size() == 1 && txSet.getTxs().get(0).getHash() != null;
++        return fcmpCompleteHash(multisigTxHex) != null;
++    }
++
++    /**
++     * The tx hash of a complete FCMP++ set, or null. The wallet reports it only after checking the final tx against
++     * the proposal rebuilt from its own view (signable hash, key images, SA/L proofs; veylorah-fcmp 0008); a set
++     * that fails that check is treated as not complete.
++     */
++    private String fcmpCompleteHash(String multisigTxHex) {
++        try {
++            MoneroTxSet txSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(multisigTxHex));
++            return txSet.getTxs() != null && txSet.getTxs().size() == 1 ? txSet.getTxs().get(0).getHash() : null;
++        } catch (Exception e) {
++            log.warn("Cairnport: FCMP++ set does not verify as complete for {} {}: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
++            return null;
++        }
+     }
+ 
+     /**
+@@ -2133,10 +2154,15 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         }
+     }
+ 
+-    /** True when this node holds a complete FCMP++ payout it has not seen published (it is resubmitted, never signed again). */
++    /**
++     * True when this node holds a complete FCMP++ payout it completed itself and has not seen published (it is
++     * resubmitted, never signed again). A complete set a peer sent is never held for resubmission (review 3 H-1): it
++     * could be a valid-looking set the daemon keeps refusing, which would otherwise block this node's own payout.
++     */
+     public boolean hasUnpublishedCompleteFcmpPayout() {
+         String hex = getPayoutTxHex();
+-        return hex != null && CairnportFcmp.isFcmpSet(hex) && !isPayoutPublished() && isFcmpComplete(hex);
++        if (hex == null || !CairnportFcmp.isFcmpSet(hex) || isPayoutPublished()) return false;
++        return getCairnportSafety().hasSignedPayoutTx(fcmpCompleteHash(hex));
+     }
+ 
+     public void processDisputePayoutTx() {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 105ff21..ca4cdb1 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -950,6 +950,13 @@ public final class CairnportTradeSafety {
+         if (!witnessPut(false)) throw new Refused("external witness did not record the " + role + " payout " + allocation + "; not releasing it");
+     }
+ 
++    /** Cairnport phase 5 (review 3 H-1): true if this node itself completed (SIGNED) the payout with this tx hash. */
++    public synchronized boolean hasSignedPayoutTx(String txHash) {
++        if (txHash == null) return false;
++        for (PayoutRecord r : state.payouts) if (r.role == PayoutRole.SIGNED && txHash.equals(r.txHash)) return true;
++        return false;
++    }
++
+     public synchronized List<String> getEscrowKeyImages() {
+         return new ArrayList<>(state.escrowKeyImages);
+     }
+-- 
+2.43.0
+

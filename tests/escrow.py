@@ -66,12 +66,26 @@ class PayoutRefused(Exception):
     pass
 
 
+class RecoveryRequired(PayoutRefused):
+    """The guard cannot establish the escrow's current state (missing, corrupted or unregistered guard,
+    or a second copy of the wallet). Signing stops until an operator runs SignGuard.recover()."""
+
+
 class SignGuard:
     """R5, persisted. A participant may sign only if its wallet has completed a
     sync round since it was last opened from disk, last proposed and last
     signed. Opening counts because a restored backup can only be used by
     opening it. The flag lives OUTSIDE the wallet file (a restored backup
-    cannot bring back a stale 'fresh' flag) and is written atomically."""
+    cannot bring back a stale 'fresh' flag) and is written atomically.
+
+    Review fix 3: every escrow is registered when its multisig wallet is created
+    (register_escrow). A guard file that is missing or unreadable, or an escrow
+    wallet with no entry, is never treated as an empty history: sync, propose and
+    sign raise RecoveryRequired. Entries record the escrow's multisig address, so
+    a copy of the wallet under another name is refused. Rolling back the wallet
+    AND this file together cannot be detected locally (see SPEC-ESCROW-SAFETY)."""
+
+    STAGES = ("tmp-partial", "tmp-written", "replaced")
 
     def __init__(self, path):
         self.path = path
@@ -79,18 +93,105 @@ class SignGuard:
     def _load(self):
         try:
             with open(self.path) as f:
-                return json.load(f)
+                st = json.load(f)
         except FileNotFoundError:
-            return {}
+            st = None
+        except (ValueError, OSError) as e:
+            raise RecoveryRequired(f"guard file unreadable ({type(e).__name__}): current state cannot be established")
+        if st is None:
+            st = {}
+        if not isinstance(st, dict):
+            raise RecoveryRequired("guard file malformed: current state cannot be established")
+        return st
+
+    def _halt(self, stage):
+        """Review fix 4: ESCROW_GUARD_HALT_AT=<stage> kills the process (os._exit, no cleanup) at that save stage."""
+        if os.environ.get("ESCROW_GUARD_HALT_AT") == stage:
+            os._exit(77)
 
     def _save(self, state):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         tmp = self.path + ".tmp"
+        data = json.dumps(state, sort_keys=True)
         with open(tmp, "w") as f:
-            json.dump(state, f, sort_keys=True)
+            if os.environ.get("ESCROW_GUARD_HALT_AT") == "tmp-partial":
+                f.write(data[: len(data) // 2])
+                f.flush()
+                os.fsync(f.fileno())
+                self._halt("tmp-partial")
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        self._halt("tmp-written")
         os.replace(tmp, self.path)
+        dfd = os.open(os.path.dirname(self.path) or ".", os.O_RDONLY)
+        try:
+            os.fsync(dfd)                 # make the rename durable
+        finally:
+            os.close(dfd)
+        self._halt("replaced")
+
+    def lock(self, p):
+        """One wallet-rpc has one open wallet, so the lock is per participant. Held from opening the
+        wallet through validation, the freshness check, signing and storing (review fix 2)."""
+        import fcntl
+        import contextlib
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+
+        @contextlib.contextmanager
+        def held():
+            with open(f"{self.path}.{p}.lock", "w") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+        return held()
+
+    def register_escrow(self, p, wallet, address):
+        st = self._load()
+        key = f"{p}|{wallet}"
+        if key in st and st[key].get("address") not in (None, address):
+            raise RecoveryRequired(f"{key} already registered for another escrow")
+        owner = st.get("_escrows", {}).get(f"{p}|{address}")
+        if owner and owner != wallet:
+            raise RecoveryRequired(f"escrow {address[:12]} already registered to wallet {owner} for {p}")
+        e = st.setdefault(key, {"epoch": 0})
+        e.update({"address": address, "registered": int(time.time()), "fresh": False, "last": "registered"})
+        st.setdefault("_escrows", {})[f"{p}|{address}"] = wallet
+        self._save(st)
+
+    def entry(self, p, wallet, address=None):
+        """The registered entry for this escrow wallet, or RecoveryRequired."""
+        st = self._load()
+        if not os.path.exists(self.path):
+            raise RecoveryRequired("guard file missing: current state cannot be established")
+        e = st.get(f"{p}|{wallet}")
+        if not e or not e.get("address"):
+            raise RecoveryRequired(f"no guard entry for escrow wallet {wallet} ({p}): current state cannot be established")
+        if e.get("recovery_required"):
+            raise RecoveryRequired(e["recovery_required"])
+        if address is not None:
+            if address != e["address"]:
+                raise RecoveryRequired(f"wallet {wallet} now has address {address[:12]}, registered {e['address'][:12]}")
+            owner = st.get("_escrows", {}).get(f"{p}|{address}")
+            if owner != wallet:
+                raise RecoveryRequired(f"escrow {address[:12]} belongs to wallet {owner}; {wallet} is a copy")
+        return e
+
+    def recover(self, p, wallet, address, reason, escrow_unspent):
+        """Operator action, after checking the escrow's outputs are unspent and not in the pool
+        (escrow_unspent must be the result of that check). Earlier payouts become unknown, so the
+        entry is marked history_unknown and still needs a fresh sync before any signature."""
+        if not escrow_unspent:
+            raise RecoveryRequired("recovery refused: escrow outputs spent or being spent")
+        st = self._load() if os.path.exists(self.path) else {}
+        e = st.setdefault(f"{p}|{wallet}", {"epoch": 0})
+        e.update({"address": address, "fresh": False, "last": "recovered", "history_unknown": True,
+                  "recovered": {"reason": reason, "at": int(time.time())}})
+        e.pop("recovery_required", None)
+        st.setdefault("_escrows", {})[f"{p}|{address}"] = wallet
+        self._save(st)
 
     def set(self, p, wallet, fresh, why):
         st = self._load()
@@ -120,9 +221,16 @@ class SignGuard:
         self._save(st)
 
 
+def _set_on_open(p, wallet):
+    try:
+        GUARD.set(p, wallet, False, "opened from disk")
+    except RecoveryRequired:
+        pass  # an unreadable guard stays unreadable; every later operation refuses
+
+
 GUARD = SignGuard(os.environ.get("ESCROW_GUARD_FILE", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", ".state", "escrow-guard.json")))
-vey.ON_OPEN.append(lambda p, wallet: GUARD.set(p, wallet, False, "opened from disk"))
+vey.ON_OPEN.append(_set_on_open)
 
 
 def _import_needed(p, wallet):
@@ -135,7 +243,21 @@ def mark_stale(p, wallet):
     GUARD.set(p, wallet, False, "marked stale")
 
 
+def register(wallet, who):
+    """Register a newly created escrow wallet with every participant's guard (call once, at creation)."""
+    for p in who:
+        vey.use(p, wallet)
+        GUARD.register_escrow(p, wallet, vey.w(p, "get_address")["address"])
+
+
+def check_registered(p, wallet):
+    vey.use(p, wallet)
+    return GUARD.entry(p, wallet, vey.w(p, "get_address")["address"])
+
+
 def sync_round(wallet, who):
+    for p in who:
+        check_registered(p, wallet)     # review fix 3: a sync never revives a missing or copied guard
     exported = {}
     for p in who:
         vey.use(p, wallet)
@@ -174,13 +296,18 @@ def propose(wallet, proposer, who, dests, subtract=None, max_retries=2):
         params["subtract_fee_from_outputs"] = subtract
     for attempt in range(max_retries + 1):
         try:
-            vey.use(proposer, wallet)
-            txset = vey.w(proposer, "transfer", params)["multisig_txset"]
-            vey.w(proposer, "store")
-            GUARD.set(proposer, wallet, False, "proposed")   # the proposer has used its nonces too
+            with GUARD.lock(proposer):
+                vey.use(proposer, wallet)                   # open first: an open clears freshness
+                check_registered(proposer, wallet)
+                if not GUARD.fresh(proposer, wallet):       # review fix 6: creating a proposal signs with nonces
+                    raise PayoutRefused("stale data: proposer has no fresh multisig sync since it was last opened, proposed or signed (R5)")
+                check_escrow_unspent(proposer, wallet)
+                txset = vey.w(proposer, "transfer", params)["multisig_txset"]
+                GUARD.set(proposer, wallet, False, "proposed")   # the proposer has used its nonces too
+                vey.w(proposer, "store")
             return txset, attempt
-        except vey.RpcError as e:
-            if attempt == max_retries or not any(m in str(e) for m in STALE_MARKERS):
+        except (vey.RpcError, PayoutRefused) as e:   # PayoutRefused: our own R5 freshness refusal (review fix 6)
+            if attempt == max_retries or isinstance(e, RecoveryRequired) or not any(m in str(e) for m in STALE_MARKERS):
                 raise
             sync_round(wallet, who)
 
@@ -294,25 +421,52 @@ def verify_payout(wallet, checker, txset, agreed):
     return d
 
 
+def escrow_key_images(p, wallet):
+    vey.use(p, wallet)
+    r = vey.w(p, "incoming_transfers", {"transfer_type": "all"})
+    return [t["key_image"] for t in r.get("transfers", []) if t.get("key_image")]
+
+
+def check_escrow_unspent(p, wallet):
+    """Chain check that survives a rollback of both wallet and guard: refuse if any escrow output is
+    already spent on-chain or being spent in the pool."""
+    kis = escrow_key_images(p, wallet)
+    if not kis:
+        return True
+    spent = vey.other(vey.NODE, "is_key_image_spent", {"key_images": kis})["spent_status"]
+    if any(x != 0 for x in spent):
+        raise PayoutRefused(f"escrow outputs already spent on-chain or in the pool (spent_status={spent}): refusing another payout")
+    return True
+
+
 def sign(wallet, signer, who, txset, agreed):
     """R4-R7: verify against the signer's own terms, require a fresh sync,
-    sign, store, and only then return the signed set."""
-    if not GUARD.fresh(signer, wallet):
-        raise PayoutRefused("no multisig sync since this wallet was last opened, proposed or signed (R5)")
-    for rec in GUARD.payouts(signer, wallet):         # R5b: one live payout per escrow
-        if rec["abandoned"]:
-            continue
-        states = [payout_state(x)[0] for x in rec["txids"]]
-        if not states or not all(st in (CONFIRMED, FAILED_CONFLICT) for st in states):
-            raise PayoutRefused(f"this signer already signed payout {rec['txids'][0][:16]} for this escrow "
-                                f"and it is {states}: refusing a second, possibly conflicting payout (R5b)")
-    verify_payout(wallet, signer, txset, agreed)
-    vey.use(signer, wallet)
-    signed = vey.w(signer, "sign_multisig", {"tx_data_hex": txset})
-    GUARD.set(signer, wallet, False, "signed")
-    GUARD.add_payout(signer, wallet, signed.get("tx_hash_list", []))
-    vey.w(signer, "store")                # R6
-    return signed
+    sign, store, and only then return the signed set.
+
+    Review fix 2: the order is open the intended wallet, validate the payout, then
+    check freshness immediately before signing, all under the participant's lock, so
+    nothing can reopen or switch the wallet between the check and the signature."""
+    with GUARD.lock(signer):
+        vey.use(signer, wallet)                       # 1. open the intended wallet (an open clears freshness)
+        check_registered(signer, wallet)              # review fix 3: missing/corrupt/copied guard -> recovery
+        verify_payout(wallet, signer, txset, agreed)  # 2. validate (wallet already open: no reopen)
+        for rec in GUARD.payouts(signer, wallet):     # R5b: one live payout per escrow
+            if rec["abandoned"]:
+                continue
+            states = [payout_state(x)[0] for x in rec["txids"]]
+            if not states or not all(st in (CONFIRMED, FAILED_CONFLICT) for st in states):
+                raise PayoutRefused(f"this signer already signed payout {(rec['txids'] or ['?'])[0][:16]} for this escrow "
+                                    f"and it is {states}: refusing a second, possibly conflicting payout (R5b)")
+        check_escrow_unspent(signer, wallet)
+        if vey._open.get(signer) != wallet:           # 3. still the intended wallet, opened by us
+            raise PayoutRefused("wallet switched during signing checks")
+        if not GUARD.fresh(signer, wallet):           # 4. freshness, immediately before signing
+            raise PayoutRefused("no multisig sync since this wallet was last opened, proposed or signed (R5)")
+        signed = vey.w(signer, "sign_multisig", {"tx_data_hex": txset})
+        GUARD.set(signer, wallet, False, "signed")
+        GUARD.add_payout(signer, wallet, signed.get("tx_hash_list", []))
+        vey.w(signer, "store")                # R6
+        return signed
 
 
 # ---------- R8: lingering failed payouts ----------
