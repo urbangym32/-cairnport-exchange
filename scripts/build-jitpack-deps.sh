@@ -19,7 +19,9 @@ MVN=(mvn -B -q -Dmaven.test.skip=true -Dmaven.javadoc.skip=true -Dgpg.skip -Dmav
 fetch() { # repo commit dir
   local d=$WORK/$3
   if [[ ! -d $d/.git ]]; then git init -q "$d"; git -C "$d" remote add origin "https://github.com/$1"; fi
-  git -C "$d" fetch -q --depth 1 origin "$2" 2>/dev/null || git -C "$d" fetch -q origin
+  # a tag is fetched as a tag, so the checkout below finds it by name (a bare fetch only sets FETCH_HEAD)
+  local ref=$2; [[ $2 =~ ^[0-9a-f]{40}$ ]] || ref="refs/tags/$2:refs/tags/$2"
+  git -C "$d" fetch -q --depth 1 origin "$ref" 2>/dev/null || git -C "$d" fetch -q --tags origin
   # security pass (SEC-A4 L5): build exactly the pinned commit or stop; never fall back to a branch tip
   git -C "$d" checkout -q --detach "$2"
   local got; got=$(git -C "$d" rev-parse HEAD)
