@@ -31,7 +31,7 @@ automatic payment detection is stages 2 (BTC) and 3 (XMR).
 7. **Wallet binary name.** The Monero watcher (stages 2 to 3) needs Monero's own `monero-wallet-rpc`, which has the
    same file name as VEY's. They must live in separate directories and be pinned by hash separately.
 
-## Changes (Haveno patch 0051, branch cairnport-crypto)
+## Changes (Haveno patch 0053, branch cairnport-crypto)
 
 | File | Change |
 | --- | --- |
@@ -45,10 +45,42 @@ automatic payment detection is stages 2 (BTC) and 3 (XMR).
 | `core/.../api/CoreOffersService.java`, `CoreTradesService.java`, `offer/OpenOfferManager.java`, `trade/TradeManager.java` | market check beside every cap check, and on arbitrator offer signing |
 | `assets/src/test/.../MoneroTest.java`, `BitcoinTest.java` | address tests (VEY address refused, mainnet BTC refused on regtest) |
 
-## Still to do in stage 1
+## Review fixes (Haveno patches 0054 to 0056)
 
-- Desktop: audit every place a currency code is shown and use `CairnportMarkets.displayCode`.
-- Test chains: Bitcoin Core v29.0 regtest and Monero v0.18.5.5 regtest, built from source, in the isolated network.
-- 10 VEY/BTC and 10 VEY/XMR trades with payments made on the test chains, confirmed by hand.
-- Refusal tests: fiat offer, other coin, other payment method (maker, taker, arbitrator signing).
-- Independent security review 1, fixes, report.
+- 0054 (review 1): the rules switch on for every VEY network; market-based prices refused until stage 4; both
+  traders' payment accounts checked (method matches the offer, address valid for the coin and network); a buyer
+  whose seller account fails is told "Do not pay, open a dispute" and never sees the address; offer book and offer
+  edits run the market rules; more VEY/XMR labels in the desktop; unit test for the rules.
+- 0055: payment accounts for other coins or methods are refused when they are created (found by the batch run:
+  an LTC account could be created on 0053, though no trade could use it).
+- 0056 (review 2): in a dispute the arbitrator checks the seller's account and the trade is flagged if it fails;
+  the contract window marks it "INVALID, DO NOT PAY"; gRPC accounts must name their coin and instant crypto
+  accounts get the address check; trade steps, take-offer and offer book labels show XMR, not XMRM.
+
+## Results
+
+| Run | Build | Result |
+| --- | --- | --- |
+| Single trades | 0053 | VEY/BTC 9 VEY at 0.005 BTC, VEY/XMR 9.5 VEY at 0.02 XMR: pass |
+| Batch | 0053 | 10 of 10 VEY/BTC and 10 of 10 VEY/XMR trades pass; refusals 4 of 5 (LTC account creation, fixed in 0055) |
+| Re-test | 0055 | refusals 5 of 5; 2 VEY/BTC and 2 VEY/XMR trades pass |
+| Re-test | 0056 | refusals 5 of 5; 1 VEY/BTC and 1 VEY/XMR trade pass |
+| Unit tests | 0056 | new Cairnport market test passes; OpenOfferManagerTest has the same 7 failures as the unchanged base |
+
+Each trade checks: offer and payment address in the contract are the seller's own; volume = amount x fixed price;
+buyer pays from their own wallet on the test chain (3 BTC or 10 XMR confirmations); seller sees the payment;
+FCMP++ payout (rct_type 7) published and unlocked. Evidence: `evidence/crypto1/results.jsonl` (276 pass,
+1 fail = the 0053 LTC account, 4 observations). Payments in stage 1 are still marked "sent" and "received" by
+the test script; automatic marking is stages 2 and 3.
+
+Reviews: `/mnt/project-files/crypto1/reviews/REVIEW-1-0053.md` (approve with fixes),
+`REVIEW-2-0054-0055.md` (approve with fixes, fixed in 0056).
+
+## Open items
+
+- L-3: the desktop still lists fiat currencies in some pickers (offers in them are refused).
+- L-5: on the test network the Monero validator accepts real Monero mainnet addresses (Monero regtest uses
+  mainnet prefixes). Mainnet builds use the `Mainnet` asset class.
+- N-3: an offer edit refused by the market rules leaves the offer deactivated (same as Haveno's trigger-price error).
+- No end-to-end dispute test with a bad seller account yet (the seller's own app refuses to sign with one).
+- bitcoinj jar is not byte-reproducible (zip timestamps); a deterministic rebuild pin is waiting for Dave.
