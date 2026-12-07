@@ -3,6 +3,7 @@
 co-signs, seller completes and submits), both receive the agreed amounts after unlock, and the transaction data of
 both deposits and the payout must show FCMP++ (rct type 7, an fcmp_pp proof, no ring members). If any of them is in
 the older format the script stops with FORMAT_STOP and the other 49 trades must not run."""
+import os
 import sys
 import p5
 hv, pb, flow = p5.hv, p5.pb, p5.flow
@@ -26,7 +27,8 @@ def main():
     hf = p5.vey.daemon("hard_fork_info")
     hv.log(CASE, "chain is on rule set 18 (FCMP++ only)", hf.get("version") == 18, {"version": hf.get("version"), "height": p5.vey.height()}, 18)
     before = {k: int(n[k].balances().balance) for k in ("alice", "bob")}
-    offer = flow.post_offer(bob, 10)
+    # a distinct amount per run: Haveno refuses to take a second offer of the same amount while one is open
+    offer = flow.post_offer(bob, float(os.environ.get("T1_AMOUNT", "10")))
     hv.log(CASE, "seller posted offer", True, {"id": offer.id, "amount": int(offer.amount) / hv.ATOMIC})
     t = flow.take_offer(alice, offer.id)
     tid = t.trade_id
