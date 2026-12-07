@@ -334,10 +334,13 @@ def cmd_export(a):
         w.close()
 
 
-def import_info(w, path):
-    n = w.call("import_multisig_info", {"info": [open(path).read().strip()]})["n_outputs"]
+def import_info(w, paths):
+    """One or more other signers' exports. FCMP++ escrows need every signer's share announcement once (the wallet refuses
+    to build or sign without them): a Haveno escrow wallet already has them from the trade; otherwise pass both."""
+    paths = paths if isinstance(paths, list) else [paths]
+    n = w.call("import_multisig_info", {"info": [open(p).read().strip() for p in paths]})["n_outputs"]
     w.call("refresh", timeout=3600)
-    log(f"imported the other signer's multisig info ({n} outputs)")
+    log(f"imported multisig info from {len(paths)} other signer(s) ({n} outputs)")
 
 
 def cmd_create(a):
@@ -627,14 +630,14 @@ def main():
         if name == "export":
             s.add_argument("--out", required=True)
         if name == "create":
-            s.add_argument("--import", dest="import_", required=True)
+            s.add_argument("--import", dest="import_", required=True, nargs="+")
             s.add_argument("--to", required=True)
             s.add_argument("--out", required=True)
             s.add_argument("--cosigned", help="FCMP++: file the arbitrator's cosign writes; this process waits for it, then submits")
             s.add_argument("--max-fee", type=int, help="FCMP++: largest network fee to sign in the final step, atomic units")
             s.add_argument("--wait-minutes", type=int, default=24 * 60)
         if name in ("sign-submit", "cosign"):
-            s.add_argument("--import", dest="import_", required=True)
+            s.add_argument("--import", dest="import_", required=True, nargs="+")
             s.add_argument("--txset", required=True)
             s.add_argument("--expect-to", required=True)
             s.add_argument("--expect-deposit", required=True)

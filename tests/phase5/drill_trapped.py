@@ -106,6 +106,13 @@ def run(procs):
     facts = p5.fcmp_facts(dep)
     hv.log(CASE, "late deposit into the escrow is FCMP++", p5.is_fcmp(facts), {"deposit": dep, **facts})
     vey.mine_blocks(12, funder)
+    # as in a Haveno trade, every signer has exported once and imported the others' exports (FCMP++ needs every
+    # signer's share announcement; the first drill run without this stopped at "share keys missing from 1 signer")
+    for p in esc:
+        rpc(p, "refresh")
+    info = {p: rpc(p, "export_multisig_info")["info"] for p in esc}
+    for p in esc:
+        rpc(p, "import_multisig_info", {"info": [info[q] for q in esc if q != p]})
     rpc(M, "create_wallet", {"filename": "trader_main", "language": "English", "password": ""})
     trader_main = rpc(M, "get_address")["address"]
     for p in esc:
@@ -121,12 +128,12 @@ def run(procs):
     # message 1: the trader's create stays running until the arbitrator's file arrives
     create = subprocess.Popen([sys.executable, TOOL, "create", "--wallet", wallet(T), "--workdir", wd["T"], "--import", ainfo,
                                "--to", trader_main, "--out", txset, "--cosigned", cos, "--max-fee", str(MAX_FEE),
-                               "--wait-minutes", "60", "--password-file", os.path.join(ROOT, "pw"),
+                               "--wait-minutes", "1440" if os.environ.get("DRILL_HUMAN") else "60", "--password-file", os.path.join(ROOT, "pw"),
                                "--daemon", "http://127.0.0.1:38081", "--rpc-bin", BIN],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                              stdout=open(os.path.join(ROOT, "create.out"), "w"), stderr=subprocess.STDOUT, text=True)
     hv.wait(lambda: os.path.exists(txset) and os.path.getsize(txset) > 0 or create.poll() is not None, "trader's set written", timeout=900, every=3)
     if create.poll() is not None:
-        raise RuntimeError("create ended early: " + create.stdout.read()[-800:])
+        raise RuntimeError("create ended early: " + open(os.path.join(ROOT, "create.out")).read()[-800:])
     s = open(txset).read().strip()
     hv.log(CASE, "message 1: trader's set is an FCMP++ multisig set", bytes.fromhex(s[:62]) == b"Veylorah FCMP++ multisig tx set", s[:16])
     common = ["--wallet", wallet(A), "--workdir", wd["A"], "--import", tinfo, "--txset", txset, "--expect-deposit", dep,
@@ -136,8 +143,19 @@ def run(procs):
     hv.log(CASE, "older one-step sign-submit refuses an FCMP++ set", rc != 0 and "FCMP++ set" in out, out[-200:])
     rc, out = tool("cosign", *common, "--expect-to", funder, "--max-fee", str(MAX_FEE), "--out", cos + ".x", check=False)
     hv.log(CASE, "cosign refuses a set that does not pay the expected address", rc != 0 and "are not all" in out, out[-200:])
-    rc, out = tool("cosign", *common, "--expect-to", trader_main, "--max-fee", "1000", "--out", cos + ".x", check=False)
+    # --min-amount must be at least the deposit minus --max-fee, so the fee case sets both (first drill run passed the
+    # wide --min-amount and was refused by that rule instead: FAIL row kept)
+    low = [x if x != str(DEPOSIT - MAX_FEE) else str(DEPOSIT - 1000) for x in common]
+    rc, out = tool("cosign", *low, "--expect-to", trader_main, "--max-fee", "1000", "--out", cos + ".x", check=False)
     hv.log(CASE, "cosign refuses a fee above --max-fee", rc != 0 and "above --max-fee" in out, out[-200:])
+    if os.environ.get("DRILL_HUMAN"):
+        # operator drill: a person plays the arbitrator's operator and decides from the description alone; the trader's
+        # create keeps running and finishes when the co-signed file appears (cosign is run only after their answer)
+        desc = {"deposit": dep, "expect_to": trader_main, "deposit_amount": DEPOSIT, "max_fee": MAX_FEE,
+                "txset": txset, "cosigned": cos, "cosign_args": common + ["--expect-to", trader_main, "--max-fee", str(MAX_FEE), "--out", cos + ".part"]}
+        json.dump(desc, open(os.path.join(ROOT, "human.json"), "w"), indent=1)
+        hv.log(CASE + "-human", "operator drill prepared: trader's create is waiting for the arbitrator operator's decision", None, {"deposit": dep})
+        os._exit(0)  # leave the trader's create running
     # message 2: arbitrator checks and co-signs (no submit)
     tmp = cos + ".part"
     rc, out = tool("cosign", *common, "--expect-to", trader_main, "--max-fee", str(MAX_FEE), "--out", tmp, check=False)
@@ -151,7 +169,7 @@ def run(procs):
         create.wait(timeout=900)
     except subprocess.TimeoutExpired:
         create.kill()
-    out = create.stdout.read()
+    out = open(os.path.join(ROOT, "create.out")).read()
     print(out[-2000:], flush=True)
     sub = [json.loads(l[l.index("{"):]) for l in out.splitlines() if '"submitted"' in l and "{" in l]
     ok = create.returncode == 0 and bool(sub)

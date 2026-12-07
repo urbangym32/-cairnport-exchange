@@ -69,6 +69,11 @@ So the trader's `create` keeps running until the arbitrator's file arrives:
     # hand recovery.cosigned to the trader (copy it into place in one step); the trader's create then checks the set
     # still pays only the trader's address, with no change and a fee within --max-fee, signs and submits
 
+Every signer's share announcement must be in the wallet before an FCMP++ set can be built or signed. A Haveno
+escrow wallet already has them from the trade (since Haveno 0042 they travel with the deposit messages, so this
+holds even when one deposit never reached the chain). For any other escrow, pass every other signer's export:
+`--import arb.info seller.info`.
+
 If the trader's `create` is stopped before the file arrives, nothing was signed by the trader: run `create` again
 and the arbitrator co-signs the new set. `sign-submit` refuses an FCMP++ set, and `cosign` refuses an older set.
 On FCMP++ the description reports ring size 0 (no ring members), and the inputs are checked by their one-time
