@@ -36,8 +36,33 @@ full account backup is needed for open trades.
 ## Interface preview
 
 `docs/ui-preview/wallet-home.dc.html` is the first screen design in the Veylorah wallet app colours (navy #071321,
-surface #101f30, teal #71dfd1, silver #e3eaf1, Roboto). Brand name, logo and colours are settings. The build-out
-waits on the interface decision (restyle the desktop app, a web UI, or both).
+surface #101f30, teal #71dfd1, silver #e3eaf1, Roboto). Brand name, logo and colours are settings. Dave chose (7 Dec 2026)
+"both": restyle the desktop app now, build a web UI on the Haveno API after the first release.
+
+## Desktop restyle: Haveno 0045
+
+The Haveno JavaFX desktop app in the Veylorah colours, with the Cairnport logo and VEY shown as the currency.
+Screenshots on the VEY testnet: `evidence/phase6/desktop-screens/` (welcome, market, funds, history, portfolio).
+
+- `--brandName` (default `Cairnport Exchange`) replaces "Haveno" in interface text. Not replaced: legal and about
+  text (`tacWindow.legal*`, `setting.about*`) and text holding Haveno links, which must stay accurate.
+- `--brandTheme` (default `veylorah`; `none` gives plain Haveno) loads `theme-brand-<name>.css` over the dark theme and
+  takes logos from `images/brand/<name>/`. The light/dark switch is hidden while a brand theme is active. The name is
+  checked (`none` or lowercase letters, digits and dashes, at most 32).
+- `BaseCurrencyNetwork.displayCode`: VEY on `VEY_TESTNET`. Balances, labels, the market pair and buttons show VEY; the
+  internal code (protocol, offers, lookups) stays XMR.
+- Bug fixed on the way: the currency rename also rewrote web addresses in text (a link to `monero.social` became
+  `veylorah.social`). Addresses are now left alone.
+- Logos: `tools/brand/make_logos.py OUT_DIR [WORD] [TAG]` draws the cairn mark and the VEY coin at Haveno's sizes.
+- Tests: `ResBrandTest` (new, 4), `CoinUtilTest` and `DisplayUtilsTest` updated to the display code; all pass.
+  `EncryptionTest` (2) and `OpenOfferManagerTest` (4) fail on the base commit 4950c83 too, without these changes, and the
+  Tor binary test needs Tor binaries not present here.
+- Run the desktop with the start script (`desktop/build/app/bin/haveno-desktop`), not `java -jar` on the fat jar,
+  which breaks JFoenix reflection on the Funds screen.
+
+Still to do: a few hard-coded English error messages still say "Haveno"; the support text points to Haveno's own
+Matrix and Keybase channels, which the operator should replace with Cairnport's support channel; the wallet screen
+wording (balance parts, wallet versus escrow) to match the preview.
 
 ## Reproduce
 
