@@ -75,7 +75,7 @@ holds even when one deposit never reached the chain). For any other escrow, pass
 `--import arb.info seller.info`.
 
 If the trader's `create` is stopped before the file arrives, nothing was signed by the trader: run `create` again
-and the arbitrator co-signs the new set. `sign-submit` refuses an FCMP++ set, and `cosign` refuses an older set.
+and the arbitrator co-signs the new set (the operator drill of 7 Dec 2026 did exactly this after a container restart). `sign-submit` refuses an FCMP++ set, and `cosign` refuses an older set.
 On FCMP++ the description reports ring size 0 (no ring members), and the inputs are checked by their one-time
 addresses against the deposit's `carrot_v1` output keys. Drill: `tests/phase5/drill_trapped.py`.
 
