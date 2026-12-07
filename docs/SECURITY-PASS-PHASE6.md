@@ -136,13 +136,49 @@ CLSAG cap, fee rounding). FCMP++ trades 8 (normal), 5 (dispute, buyer wins), 9 (
 (one-sided refund) all pass. Every co-signer logged the proposal's fee at exactly 1.000x the expected fee, with the
 input count read from the proposal (2 inputs for normal payouts, 1 for the refund).
 
-Not changed: the deposit fee limit and the deposit recovery fee limit (both 0.05 VEY or 2%), and the recovery tool's
-0.05 VEY ceiling. These are separate limits; tell us if they should follow the same rule.
+## One fee rule everywhere (Haveno 0051 and 0052)
+
+Dave (2026-12-07 20:25 UTC): "one rule everything simpler". Every network fee the software pays or signs now follows
+the same rule:
+
+| Fee | At most 15% over the expected fee | 0.2 VEY backstop | Also at most 2% of the amount |
+|---|---|---|---|
+| Payout (normal and dispute) | yes | yes | no (the fee comes out of the escrow) |
+| Trade deposit | yes (rate of the chosen fee tier x the deposit's weight) | yes | yes (2% of the trade amount) |
+| Recovery spend of a dropped deposit | yes | yes | yes (2% of the input; the trader can approve more, but never past 0.2 VEY or 15%) |
+| Operator recovery tool (`tools/recover_trapped.py`) | yes, on both signing paths | yes (`--max-fee` is capped at 0.2 VEY) | operator's `--max-fee` |
+
+Tests: Haveno security-pass unit tests 9/9, recovery tool tests 40/40. FCMP++ trades 10 (normal), 12 (dispute, seller
+wins) and 48 (one-sided refund) passed on 0051, and trades 14 and 48 passed on the final 0052 build. Every deposit and
+payout logged a fee of exactly 1.000x the expected fee. On 0052, a dropped deposit's recovery spend was sent automatically
+within the limits and reached FINAL.
+
+VEY transfers can never be fee-free: the chain requires a minimum network fee on every transaction, and removing it
+would be a consensus change.
+
+Independent review 11 (`/mnt/project-files/phase6/security/REVIEW-11-ONE-FEE-RULE.md`) found no way past the limits.
+It found 3 medium issues and 7 low ones:
+- **M-1, fixed:** recovery spends had been moved to the lowest fee tier. When the network is busy, that slows the race
+  against the dropped deposit. They now use the wallet's load-adjusted tier explicitly, and the check uses that
+  tier's rate.
+- **M-2, fixed:** a trader's recovery fee approval had no upper bound. It can now lift only the 2% part; it is refused
+  above 0.2 VEY.
+- **M-3, fixed:** the tool's FCMP++ submit path now runs the 15% check too.
+- **Low, fixed:** the deposit fee tier is now explicit (L-1), a missing deposit weight is refused without freezing
+  coins (L-3), the tool sends the wallet's 1000-block grace window (L-4, tool only), the new tool tests run as a
+  script (L-6), and an old comment was corrected (L-7).
+- **Low, open:**
+  - L-2, a product consequence: when the network is busy, the deposit code picks a faster fee tier. At test network
+    rates the next tier costs about 0.18 VEY. The 2% rule allows that only for trades of about 9 VEY or more, so
+    smaller trades are refused and can be retried later. No funds are at risk.
+  - L-4 in Haveno: the Java library sends no grace window.
+  - L-5: the fee rate is read after the transaction is built, so a large rate drop in between refuses an honest spend.
+    The spend is retried.
 
 ## Builds
 
 | Component | Version |
 |---|---|
-| Haveno fork | patches `0048` (security fixes), `0049` (re-review fixes) and `0050` (payout fee rule) on top of 0047 |
+| Haveno fork | patches `0048` (security fixes), `0049` (re-review fixes), `0050` (payout fee rule), `0051` (one fee rule) and `0052` (review 11 fixes) on top of 0047 |
 | Wallet | `patches/veylorah-fcmp/0010` (veylorah 29ed003) |
 | Wallet binaries archive | sha256 `abacab42…` (wallet-rpc `88701f68…`; monerod `e4c65279…`, unchanged) |

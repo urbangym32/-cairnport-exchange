@@ -344,7 +344,35 @@ class FileSafety(unittest.TestCase):
         self.assertEqual(open(target).read(), "keep")
 
 
+class OneFeeRuleTest(unittest.TestCase):  # Dave 2026-12-07: one fee rule, 15% over expected, 0.2 VEY backstop
+    RATE = 4_700_000
+
+    def test_weight_matches_real_payouts(self):
+        self.assertEqual(rt.fcmp_tx_weight(1, 2), 7650)
+        self.assertEqual(rt.fcmp_tx_weight(2, 3), 9315)
+
+    def test_backstop_is_0_2_vey(self):
+        self.assertEqual(rt.MAX_FEE_CAP, 200_000_000_000)
+
+    def test_honest_and_limit_fees_pass(self):
+        t = {"sources": [{}], "recipients": [{"address": "x", "amount": 1}], "fee": self.RATE * 7650}
+        self.assertEqual(rt.check_expected_fee(t, self.RATE), self.RATE * 7650)
+        t["fee"] = self.RATE * 7650 * 115 // 100
+        rt.check_expected_fee(t, self.RATE)
+
+    def test_fee_over_15_percent_refused(self):
+        t = {"sources": [{}], "recipients": [{"address": "x", "amount": 1}], "fee": self.RATE * 7650 * 115 // 100 + 1}
+        with self.assertRaises(SystemExit) as c:
+            rt.check_expected_fee(t, self.RATE)
+        self.assertIn("15% above the expected fee", str(c.exception))
+
+    def test_no_sources_refused(self):
+        with self.assertRaises(SystemExit):
+            rt.check_expected_fee({"sources": [], "recipients": [{"address": "x", "amount": 1}], "fee": 1}, self.RATE)
+
+
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=2).result
     print(json.dumps({"tests": r.testsRun, "failures": len(r.failures), "errors": len(r.errors)}))
     sys.exit(0 if r.wasSuccessful() else 1)
+

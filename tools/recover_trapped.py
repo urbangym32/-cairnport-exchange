@@ -112,7 +112,49 @@ def free_port():
     return p
 
 
-MAX_FEE_CAP = 5 * 10 ** 10  # 0.05 VEY: the tool never signs a larger fee, whatever --max-fee says
+MAX_FEE_CAP = 2 * 10 ** 11  # 0.2 VEY backstop: the tool never signs a larger fee, whatever --max-fee says
+MAX_OVER_EXPECTED_PCT = 15  # one fee rule (Dave 2026-12-07): FCMP++ fee at most 15% above the expected fee
+
+# fcmp_pp::membership_proof_len(n, 7) for n = 1..16 (same table as Haveno's CairnportPayoutFee)
+MEMBERSHIP_PROOF_LEN = [6208, 7104, 7232, 8768, 9344, 9664, 10944, 11968, 12288, 13312, 13504, 14400, 15424, 16448, 17472, 18240]
+
+
+def fcmp_tx_weight(n_inputs, n_outputs):
+    """Consensus weight of an FCMP++ transaction (get_fcmp_pp_transaction_weight_v1) with the Carrot default extra."""
+    if not 1 <= n_inputs <= len(MEMBERSHIP_PROOF_LEN) or not 2 <= n_outputs <= 16:
+        raise SystemExit(f"refusing to sign: unsupported FCMP++ shape {n_inputs} inputs, {n_outputs} outputs")
+    extra = 1 + 32 + 11 if n_outputs == 2 else 2 + 32 * n_outputs + 11
+    prefix = 1 + 1 + 1 + n_inputs * 35 + 1 + n_outputs * 53 + (2 if extra >= 128 else 1) + extra
+    unprunable = prefix + 1 + 10 + n_outputs * 40
+    nrl = 0
+    while (1 << nrl) < n_outputs:
+        nrl += 1
+    bp = 32 * (6 + 2 * (nrl + 6)) + 2 + 1
+    return unprunable + bp + n_inputs * (128 + 384) + 6 + MEMBERSHIP_PROOF_LEN[n_inputs - 1]
+
+
+def check_expected_fee(t, rate):
+    """FCMP++ only: fee at most 15% above rate x the consensus weight of the proposal's shape. Returns the expected fee."""
+    n_in = len(t.get("sources") or [])
+    n_out = max(2, len(t["recipients"]) + 1)
+    expected = rate * fcmp_tx_weight(n_in, n_out)
+    fee = int(t["fee"])
+    if fee * 100 > expected * (100 + MAX_OVER_EXPECTED_PCT):
+        raise SystemExit(f"refusing to sign: fee {fee} is more than {MAX_OVER_EXPECTED_PCT}% above the expected fee {expected} "
+                         f"({n_in} inputs, {n_out} outputs)")
+    return expected
+
+
+def daemon_fee_rate(daemon):
+    """The daemon's lowest-tier fee per weight unit."""
+    req = urllib.request.Request(daemon.rstrip("/") + "/json_rpc", data=json.dumps({"jsonrpc": "2.0", "id": 0, "method": "get_fee_estimate", "params": {"grace_blocks": 1000}}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r:
+        out = json.loads(r.read())
+    fees = (out.get("result") or {}).get("fees") or []
+    if not fees or int(fees[0]) <= 0:
+        raise SystemExit("refusing to sign: the daemon gave no fee estimate")
+    return int(fees[0])
 RING_SIZE = 16  # VEY: HF_VERSION_MIN_MIXIN_15 (mixin 15)
 FCMP_RING_SIZE = 0  # FCMP++ (rule set 18): no ring members; describe_transfer reports 0
 FCMP_SET_MAGIC = b"Veylorah FCMP++ multisig tx set"
@@ -398,7 +440,7 @@ def cmd_create(a):
         bal = w.call("get_balance")
         if int(bal["unlocked_balance"]) == 0:
             raise SystemExit(f"nothing unlocked in the escrow (balance {bal['balance']}); is the late deposit unlocked?")
-        r = w.call("sweep_all", {"address": a.to, "do_not_relay": True, "get_tx_hex": True})
+        r = w.call("sweep_all", {"address": a.to, "do_not_relay": True, "get_tx_hex": True, "priority": 1})  # lowest tier (one fee rule)
         txset = r.get("multisig_txset")
         if not txset:
             raise SystemExit("no multisig tx set returned")
@@ -614,6 +656,9 @@ def cmd_sign_submit(a, submit=True):
             raise SystemExit("refusing: cosign is for FCMP++ sets; this older-format set is signed and submitted with sign-submit")
         desc = w.call("describe_transfer", {"multisig_txset": txset})["desc"]
         amount, fee = check_policy(desc, a, int(bal["unlocked_balance"]), deposit_in, deposit_output_keys(a.daemon, a.expect_deposit), fcmp)
+        if fcmp:
+            expected = check_expected_fee(desc[0], daemon_fee_rate(a.daemon))
+            log(json.dumps({"checked": f"fee at most {MAX_OVER_EXPECTED_PCT}% above the expected fee", "fee": fee, "expected": expected}))
         log(json.dumps({"checked": "one tx; every destination is the trader's address; fee within --max-fee; amount at least "
                         "--min-amount; whole unlocked balance; no change; no unlock time; no payment id; standard extra; inputs are the deposit's outputs", "amount": amount, "fee": fee}))
         signed = w.call("sign_multisig", {"tx_data_hex": txset})
@@ -651,6 +696,7 @@ def finish_in_session(w, a, txset):
         raise SystemExit("refusing: change or unlock time in the set")
     if int(t.get("fee", a.max_fee + 1)) > a.max_fee:
         raise SystemExit(f"refusing: fee {t.get('fee')} is above --max-fee {a.max_fee}")
+    check_expected_fee(t, daemon_fee_rate(a.daemon))  # review 11 M-3: the 15% rule on the FCMP++ submit path too
     if (t.get("extra") or "") != "" or (t.get("payment_id") or "").strip("0"):
         raise SystemExit("refusing: an FCMP++ recovery set carries extra data or a payment id")
     try:

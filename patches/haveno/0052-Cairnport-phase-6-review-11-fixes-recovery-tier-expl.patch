@@ -1,0 +1,148 @@
+From 8a1614a85c15a33066e9bdab7f58f8e7748c63a3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 20:35:42 +0000
+Subject: [PATCH 52/52] Cairnport phase 6: review 11 fixes (recovery tier
+ explicit and load-adjusted, approval cannot lift the backstop or 15% rule,
+ explicit deposit tier, null weight)
+
+---
+ .../cairnport/CairnportDepositRecovery.java   | 32 +++++++++++++------
+ .../core/xmr/wallet/CairnportFeePolicy.java   |  2 +-
+ .../core/xmr/wallet/XmrWalletService.java     |  2 +-
+ .../cairnport/CairnportSecurityPassTest.java  |  3 ++
+ 4 files changed, 28 insertions(+), 11 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index 1eec33c..3303130 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -21,6 +21,7 @@ import monero.wallet.MoneroWallet;
+ import monero.wallet.model.MoneroOutputQuery;
+ import monero.wallet.model.MoneroOutputWallet;
+ import monero.wallet.model.MoneroTxConfig;
++import monero.wallet.model.MoneroTxPriority;
+ import monero.wallet.model.MoneroTxWallet;
+ import monero.daemon.model.MoneroKeyImage;
+ 
+@@ -36,8 +37,9 @@ import monero.daemon.model.MoneroKeyImage;
+  * an orphaned spend moves the state back and re-reserves the inputs. A reorg deeper than the final depth is not handled.
+  *
+  * The recovery spend pays a network fee from the trader's own funds. It is sent automatically only within
+- * min(-Dcairnport.maxRecoveryFee, default 0.05 VEY; -Dcairnport.maxRecoveryFeePct, default 2% of the spent input),
+- * or up to a fee the trader approved for this trade (Trades.ApproveRecoveryFee). Above that it waits in
++ * min(-Dcairnport.maxRecoveryFee, default 0.2 VEY; -Dcairnport.maxRecoveryFeePct, default 2% of the spent input;
++ * 15% above the expected fee), or, past the 2% part only, up to a fee the trader approved for this trade
++ * (Trades.ApproveRecoveryFee). The 0.2 VEY backstop and the 15% rule always apply. Above that it waits in
+  * FEE_APPROVAL_NEEDED; an input smaller than the fee cannot be spent at all (UNECONOMIC). In both cases the old
+  * deposit stays valid and the inputs stay reserved.
+  *
+@@ -335,6 +337,8 @@ public final class CairnportDepositRecovery {
+     public static void approveFee(String tradeId, long maxFee) {
+         ensureLoaded();
+         if (maxFee <= 0) throw new IllegalArgumentException("approved recovery fee must be positive");
++        long backstop = CairnportSettings.atMostVey("cairnport.maxRecoveryFee", "0.2");
++        if (maxFee > backstop) throw new IllegalArgumentException("approved recovery fee " + maxFee + " is above the " + backstop + " backstop"); // review 11 M-2
+         synchronized (LOCKS.computeIfAbsent(tradeId, k -> new Object())) { // 0035 (CR i4/N2): never beside a running step
+             APPROVED_FEES.put(tradeId, maxFee);
+             Record r = RECORDS.get(tradeId);
+@@ -389,10 +393,15 @@ public final class CairnportDepositRecovery {
+      * (Dave 2026-12-07: one fee rule). Above it the trader can still approve (Trades.ApproveRecoveryFee).
+      */
+     static long feeLimit(long amount, long expected) {
+-        long cap = CairnportSettings.atMostVey("cairnport.maxRecoveryFee", "0.2"); // 0035 (N5): only tightened outside the testnet
+         double pct = CairnportSettings.atMost("cairnport.maxRecoveryFeePct", 2.0);
++        return Math.min(hardFeeLimit(expected), (long) (amount * pct / 100.0));
++    }
++
++    /** The part no approval can lift: the 0.2 VEY backstop and 15% above the expected fee (review 11 M-2). */
++    static long hardFeeLimit(long expected) {
++        long cap = CairnportSettings.atMostVey("cairnport.maxRecoveryFee", "0.2"); // 0035 (N5): only tightened outside the testnet
+         long overExpected = CairnportPayoutFee.maxFee(java.math.BigInteger.valueOf(expected)).longValueExact();
+-        return Math.min(Math.min(cap, (long) (amount * pct / 100.0)), overExpected);
++        return Math.min(cap, overExpected);
+     }
+ 
+     private static void testHold(String step, String tradeId) {
+@@ -639,10 +648,13 @@ public final class CairnportDepositRecovery {
+                 walletService.thawOutputs(List.of(best));
+                 try {
+                     MoneroTxWallet dry;
++                    MoneroTxPriority sweepPriority = MoneroTxPriority.UNIMPORTANT;
+                     try {
+                         String dryError = CairnportTestHooks.get("cairnport.test.recoveryDryRunError"); // test: e.g. "not enough money"
+                         if (dryError != null) throw new IllegalStateException("Cairnport TEST: " + dryError);
+-                        dry = wallet.sweepOutput(new MoneroTxConfig().setAddress(wallet.getPrimaryAddress()).setKeyImage(best).setRelay(false).setPriority(CairnportPayoutFee.PAYOUT_PRIORITY)); // one fee rule: lowest tier
++                        sweepPriority = wallet.getDefaultFeePriority(); // review 11 M-1: the wallet's load-adjusted tier (NORMAL under backlog), made explicit
++                        if (sweepPriority == null || sweepPriority == MoneroTxPriority.DEFAULT) sweepPriority = MoneroTxPriority.UNIMPORTANT;
++                        dry = wallet.sweepOutput(new MoneroTxConfig().setAddress(wallet.getPrimaryAddress()).setKeyImage(best).setRelay(false).setPriority(sweepPriority));
+                     } catch (Exception e) {
+                         if (e.getMessage() != null && (e.getMessage().contains("not enough") || e.getMessage().contains("too small") || e.getMessage().contains("fee"))) {
+                             r.state = State.UNECONOMIC;
+@@ -653,19 +665,21 @@ public final class CairnportDepositRecovery {
+                         throw e;
+                     }
+                     long fee = dry.getFee().longValue();
+-                    long rate = monerod.getFeeEstimate().getFees().get(CairnportPayoutFee.PAYOUT_PRIORITY.ordinal() - 1).longValueExact();
++                    long rate = monerod.getFeeEstimate().getFees().get(sweepPriority.ordinal() - 1).longValueExact();
+                     if (dry.getWeight() == null || dry.getWeight() <= 0) throw new IllegalStateException("recovery spend has no weight; cannot check its fee");
+-                    long limit = feeLimit(bestAmount, Math.multiplyExact(rate, dry.getWeight()));
++                    long expectedFee = Math.multiplyExact(rate, dry.getWeight());
++                    long limit = feeLimit(bestAmount, expectedFee);
++                    long hardLimit = hardFeeLimit(expectedFee);
+                     Long approved = APPROVED_FEES.get(id);
+                     if (fee >= bestAmount) {
+                         r.state = State.UNECONOMIC;
+                         save(id, r, "spend fee " + fee + " is not below input amount " + bestAmount + "; deposit stays valid, inputs reserved");
+                         return;
+                     }
+-                    if (fee > limit && (approved == null || fee > approved)) {
++                    if (fee > hardLimit || (fee > limit && (approved == null || fee > approved))) {
+                         r.state = State.FEE_APPROVAL_NEEDED;
+                         save(id, r, "spend fee " + fee + " for input " + best + " (" + bestAmount + ") exceeds the limit " + limit
+-                                + (approved == null ? "" : " and the approval " + approved) + "; approve with Trades.ApproveRecoveryFee. Deposit stays valid, inputs reserved");
++                                + (approved == null ? "" : " and the approval " + approved) + " (no approval lifts the " + hardLimit + " limit: 0.2 VEY or 15% over the expected fee " + expectedFee + "; retried on the next block)" + "; approve with Trades.ApproveRecoveryFee. Deposit stays valid, inputs reserved");
+                         log.warn("Cairnport recovery for {}: spend fee {} exceeds limit {} (approved {}); waiting for the trader's approval", trade.getShortId(), fee, limit, approved);
+                         return;
+                     }
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+index 1f418fc..072ac24 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+@@ -273,7 +273,7 @@ public class CairnportFeePolicy {
+             poolWeight += tx.getWeight();
+         }
+         if (!COMPETITIVE_TIER || blockWeight <= 0 || poolWeight < blockWeight) {
+-            return new Tier(defaultPriority, rates.get(base.ordinal() - 1), BigInteger.ZERO, poolWeight, blockWeight);
++            return new Tier(base, rates.get(base.ordinal() - 1), BigInteger.ZERO, poolWeight, blockWeight); // review 11 L-1: explicit tier, as checked
+         }
+         sorted.sort(Comparator.comparing((MoneroTx tx) -> tx.getFee().divide(BigInteger.valueOf(tx.getWeight()))).reversed());
+         long cumulative = 0;
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 4a72043..9c14ac7 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -1190,7 +1190,7 @@ public class XmrWalletService extends XmrWalletBase {
+                 log.info("Cairnport: deposit fee tier for {}: {}", trade.getShortId(), tier);
+                 MoneroTxWallet depositTx = createTradeTx(feeAmount, feeAddress, sendAmount, multisigAddress, reserveExactAmount, preferredSubaddressIndex, tier.priority, CairnportFeePolicy.FEE_ON_TOP);
+                 try {
+-                    CairnportFeePolicy.checkDepositFee(trade.getId(), trade instanceof MakerTrade, trade.getAmount(), depositTx.getFee(), depositTx.getWeight(), tier.ratePerByte);
++                    CairnportFeePolicy.checkDepositFee(trade.getId(), trade instanceof MakerTrade, trade.getAmount(), depositTx.getFee(), depositTx.getWeight() == null ? 0L : depositTx.getWeight(), tier.ratePerByte); // review 11 L-3
+                 } catch (CairnportFeePolicy.FeeLimitException e) {
+                     thawOutputs(HavenoUtils.getInputKeyImages(depositTx));
+                     log.warn(e.getMessage());
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 680e332..aa406cb 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -127,5 +127,8 @@ public class CairnportSecurityPassTest {
+         assertEquals(expected * 115 / 100, CairnportDepositRecovery.feeLimit(big, expected));
+         assertEquals(1_000_000_000L, CairnportDepositRecovery.feeLimit(50_000_000_000L, expected)); // 0.05 VEY input: 2% applies
+         assertEquals(200_000_000_000L, CairnportDepositRecovery.feeLimit(big * 100, 1_000_000_000_000L)); // 0.2 VEY backstop
++        // review 11 M-2: no approval lifts the backstop or the 15% rule
++        assertEquals(expected * 115 / 100, CairnportDepositRecovery.hardFeeLimit(expected));
++        assertEquals(200_000_000_000L, CairnportDepositRecovery.hardFeeLimit(1_000_000_000_000L));
+     }
+ }
+-- 
+2.43.0
+
