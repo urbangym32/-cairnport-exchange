@@ -1,0 +1,90 @@
+From 33f526a3e14d39ef372ba1233bb98f16356de97e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 06:35:15 +0000
+Subject: [PATCH] Cairnport review fix 6: stop the stale-export loop on payout
+ retries; failed sign attempts count as used
+
+Found by tests/phase4/s5_backup.py b (run 6) after operator recovery: the seller rebuilt the payout, the
+buyer (stale after creating the first payout) refused once and exported fresh multisig info, but Haveno
+delivers the PaymentReceivedMessage more than once. Each copy built from older multisig info failed in
+wallet2 ('stale data', before any nonce is used), and the nack path exported again every time, which
+invalidated the payout the seller was already rebuilding. The trade looped until Haveno stopped resending.
+
+- TradeProtocol (PaymentReceivedMessage nack): re-export only when the guard says the last export may have
+  been used; otherwise resend the unused export.
+- signMultisigWithGuard: a sign failure other than wallet2's stale-data refusal (raised before a nonce is
+  used) marks the wallet stale, since the nonces may have been consumed.
+
+Regression test: the Haveno scenario s5_backup b (recovery, then payout) and the leftover trades from runs
+5 and 6, which must complete on this build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ core/src/main/java/haveno/core/trade/Trade.java        | 10 +++++++++-
+ .../core/trade/cairnport/CairnportTradeSafety.java     |  7 +++++++
+ .../java/haveno/core/trade/protocol/TradeProtocol.java |  9 ++++++++-
+ 3 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index f778b9b..7a6c807 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -4038,7 +4038,15 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         synchronized (walletLock) {
+             MoneroWallet w = getWallet();
+             getCairnportSafety().requireFreshNow("sign a payout");
+-            return w.signMultisigTxHex(txHex);
++            try {
++                return w.signMultisigTxHex(txHex);
++            } catch (RuntimeException e) {
++                // wallet2 refuses a tx built from superseded multisig info before it signs ("stale data"); any other
++                // failure may have happened after the nonces were used, so the wallet is treated as stale
++                String msg = e.getMessage() == null ? "" : e.getMessage();
++                if (!msg.contains("stale data")) getCairnportSafety().onNoncesPossiblyUsed("sign attempt failed: " + msg.substring(0, Math.min(80, msg.length())));
++                throw e;
++            }
+         }
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 28339be..dac93b6 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -337,6 +337,13 @@ public final class CairnportTradeSafety {
+         save();
+     }
+ 
++    /** A sign attempt that may have used the wallet's nonces without being recorded (it failed after starting). */
++    public synchronized void onNoncesPossiblyUsed(String why) {
++        state.nonceFresh = false;
++        state.nonceReason = why;
++        save();
++    }
++
+     public synchronized void onMultisigExportedAndSaved() {
+         state.nonceFresh = true;
+         state.nonceReason = "exported fresh multisig info";
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index 5c34d15..b31b19e 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -841,7 +841,14 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+                                         } else {
+ 
+                                             // export fresh multisig info for nack
+-                                            trade.exportMultisigHex();
++                                            // cairnport: only when the last export may have been used. Re-exporting an unused export
++                                            // invalidates the payout the peer is already rebuilding from it; with duplicate messages
++                                            // in flight that looped indefinitely (tests/phase4 s5_backup b, run 6).
++                                            if (trade.getCairnportSafety().isNonceFresh()) {
++                                                log.info("Cairnport: keeping the unused multisig export for the nack of {} {}", trade.getClass().getSimpleName(), trade.getShortId());
++                                            } else {
++                                                trade.exportMultisigHex();
++                                            }
+ 
+                                             // handle payout error
+                                             boolean isFirstNack = lastAckedPaymentReceivedMessage == null; // TODO: this is "poor man's" first nack because it's only in memory
+-- 
+2.43.0
+

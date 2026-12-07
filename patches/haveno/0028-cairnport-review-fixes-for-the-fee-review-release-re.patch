@@ -1,0 +1,533 @@
+From 97a2804b905e5e4ed46acef4e759f31894a42f2f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 18 Nov 2026 15:34:24 +0000
+Subject: [PATCH] cairnport: review fixes for the fee review (release, relay
+ check, approval rules)
+
+- A trader whose own deposit never reached escrow (one-sided escrow refunded by a dispute) gets its deposit inputs back
+  by itself once the payout confirms without that deposit: they are no longer counted as reserved, are thawed, and the
+  wallet re-checks its spent flags. No close or restart is needed.
+- The arbitrator's relay-time fee check reads each deposit's fee and weight from the transaction held unrelayed in its
+  daemon's pool and compares the fee with the verified fee saved with the trade. A missing or differing record stops
+  the trade with nothing relayed (an in-memory record lost in a restart used to skip the check).
+- Approvals carry a role and creation time and expire (taker 600 s, maker 24 h by default). A take without an approval
+  revokes any earlier one; an approval is used once; a taker approval is revoked when its deposit is refused by a fee
+  limit; cancelling an offer revokes its approval.
+- Test-only hooks: -Dcairnport.test.relayOnlyDeposit=maker|taker, -Dcairnport.test.delayDepositRequestSec,
+  -Dcairnport.test.dropDepositFeeRecord=maker|taker.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../haveno/core/offer/OpenOfferManager.java   |   1 +
+ .../main/java/haveno/core/trade/Trade.java    |  35 ++++
+ .../ArbitratorProcessDepositRequest.java      |  37 ++--
+ .../tasks/ProcessDepositResponse.java         |   9 +-
+ .../protocol/tasks/SendDepositRequest.java    |   8 +
+ .../core/xmr/wallet/CairnportFeePolicy.java   | 163 +++++++++++++++---
+ .../core/xmr/wallet/XmrWalletService.java     |  23 ++-
+ .../haveno/daemon/grpc/GrpcOffersService.java |   2 +-
+ .../haveno/daemon/grpc/GrpcTradesService.java |   5 +-
+ 9 files changed, 235 insertions(+), 48 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index bb5712c..83d2647 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -1031,6 +1031,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+         Offer offer = openOffer.getOffer();
+         offer.setState(Offer.State.REMOVED);
+         openOffer.setState(OpenOffer.State.CANCELED);
++        haveno.core.xmr.wallet.CairnportFeePolicy.revoke(offer.getId(), "offer cancelled"); // Cairnport: a cancelled offer's fee approval ends with it
+         boolean hasClonedOffer = doRemoveOpenOffer(openOffer);
+         if (!hasClonedOffer) closedTradableManager.add(openOffer); // do not add clones to closed trades TODO: don't add canceled offers to closed tradables?
+         if (resetAddressEntries) xmrWalletService.resetAddressEntriesForOpenOffer(offer.getId());
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 1102f5f..e6333b4 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -3108,6 +3108,39 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         return getPayoutState().ordinal() >= PayoutState.PAYOUT_PUBLISHED.ordinal();
+     }
+ 
++    // Cairnport (review of 76f4c40): a trader whose own deposit never reached escrow (one-sided escrow refunded by a
++    // dispute) kept its deposit inputs frozen and counted as reserved until the trade was closed and the node restarted.
++    private volatile boolean cairnportOwnDepositUncommitted;
++
++    /** True once this trader's own deposit is known never to have been committed while the payout confirmed without it. */
++    public boolean isCairnportOwnDepositUncommitted() {
++        return cairnportOwnDepositUncommitted;
++    }
++
++    /**
++     * After the payout is confirmed, if this trader's own deposit tx is neither in the chain nor in the daemon's pool,
++     * the escrow was paid out without it, so its inputs are no longer reserved: thaw them and re-check their spent
++     * state against the daemon. Runs on every new block and poll until it applies once; no restart is needed.
++     */
++    public void maybeReleaseUncommittedCairnportDeposit() {
++        if (cairnportOwnDepositUncommitted || isArbitrator() || !isPayoutConfirmed()) return;
++        String ownDeposit = getSelf().getDepositTxHash();
++        if (ownDeposit == null || getSelf().getReserveTxKeyImages() == null || getSelf().getReserveTxKeyImages().isEmpty()) return;
++        try {
++            MoneroDaemon monerod = xmrConnectionService.getMonerod();
++            if (monerod == null) return;
++            if (monerod.getTx(ownDeposit) != null) return; // committed (in the chain or still pending): its inputs stay reserved or spent
++            for (MoneroTx tx : monerod.getTxPool()) if (ownDeposit.equals(tx.getHash())) return;
++            cairnportOwnDepositUncommitted = true;
++            log.warn("Cairnport: own deposit {} of {} {} was never committed and the payout is confirmed without it; releasing its inputs",
++                    ownDeposit, getClass().getSimpleName(), getShortId());
++            xmrWalletService.releaseUncommittedDepositInputs(this, new java.util.ArrayList<>(getSelf().getReserveTxKeyImages()));
++        } catch (Exception e) {
++            cairnportOwnDepositUncommitted = false;
++            log.warn("Cairnport: could not check or release the uncommitted deposit of {}: {}", getShortId(), e.getMessage());
++        }
++    }
++
+     public boolean isPayoutConfirmed() {
+         return getPayoutState().ordinal() >= PayoutState.PAYOUT_CONFIRMED.ordinal();
+     }
+@@ -3513,6 +3546,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             pollInProgress = true;
+         }
+         if (!isPayoutPublished()) checkCairnportDepositsOnDaemon(); // cairnport: daemon-only reorg check on every poll
++        else maybeReleaseUncommittedCairnportDeposit();
+         try {
+             doPollWallet();
+         } finally {
+@@ -4781,6 +4815,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                     // cairnport: an idling trader polls its wallet only every 28 minutes; check the deposits' blocks
+                     // against the daemon on every new block instead (s6 run 9: the idle seller missed a reorg)
+                     if (isInitialized && !isShutDownStarted && !isPayoutPublished()) checkCairnportDepositsOnDaemon();
++                    if (isInitialized && !isShutDownStarted && isPayoutConfirmed()) maybeReleaseUncommittedCairnportDeposit();
+ 
+                     // skip unless idling or waiting for finalization
+                     if (isShutDownStarted || !isInitialized || !wasWalletPolledProperty.get() || !isIdling() || (isDepositsFinalized() && (!isPayoutPublished() || isPayoutFinalized())))  {
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+index 5cf4579..d4aa7a8 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+@@ -151,7 +151,6 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+                 // update trade state
+                 // Cairnport: with the fee paid on top, escrow holds the full agreed security deposit
+                 sender.setSecurityDeposit(CairnportFeePolicy.FEE_ON_TOP ? securityDepositBeforeMiningFee : securityDepositBeforeMiningFee.subtract(verifiedTx.getFee()));
+-                CairnportFeePolicy.recordDeposit(trade.getId(), isFromTaker == false, verifiedTx.getFee(), verifiedTx.getWeight());
+                 sender.setDepositTxFee(verifiedTx.getFee());
+                 sender.setDepositTxHex(request.getDepositTxHex());
+                 sender.setDepositTxKey(request.getDepositTxKey());
+@@ -172,14 +171,6 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+             if (isTimedOut()) throw new RuntimeException("Trade protocol has timed out before relaying deposit txs for {} {}" + trade.getClass().getSimpleName() + " " + trade.getShortId());
+             trade.addInitProgressStep();
+ 
+-            // Cairnport: re-check both deposits against the pool right before relaying them together
+-            long[] makerDeposit = CairnportFeePolicy.getDeposit(trade.getId(), true);
+-            long[] takerDeposit = trade.hasBuyerAsTakerWithoutDeposit() ? null : CairnportFeePolicy.getDeposit(trade.getId(), false);
+-            if (makerDeposit != null) {
+-                CairnportFeePolicy.checkRelay(monerod, trade.getId(), BigInteger.valueOf(makerDeposit[0]), makerDeposit[1],
+-                        takerDeposit == null ? null : BigInteger.valueOf(takerDeposit[0]), takerDeposit == null ? 0 : takerDeposit[1]);
+-            }
+-
+             // relay deposit txs, collecting hashes upfront so an error flush covers txs whose submit timed out
+             boolean depositTxsRelayed = false;
+             List<String> txHashes = new ArrayList<>();
+@@ -198,12 +189,28 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+                     if (!takerResult.isGood()) throw new RuntimeException("Error submitting taker deposit tx: " + JsonUtils.serialize(takerResult));
+                 }
+ 
+-                // Cairnport test only (-Dcairnport.test.relayOnlyMakerDeposit=true): relay the maker's deposit alone and
+-                // drop the taker's, to exercise recovery when only one deposit is committed. Never set outside tests.
+-                if (Boolean.getBoolean("cairnport.test.relayOnlyMakerDeposit") && txHashes.size() > 1) {
+-                    log.warn("Cairnport TEST: relaying only the maker deposit for {} and dropping the taker deposit", trade.getId());
+-                    monerod.flushTxPool(txHashes.get(1));
+-                    txHashes = new ArrayList<>(List.of(txHashes.get(0)));
++                // Cairnport: re-check both deposits right before relaying them together. Their fee and weight are rebuilt
++                // from the transactions now held unrelayed in this daemon's pool and compared with the fee verified and
++                // persisted for each depositor, never taken from memory (review of 76f4c40: an in-memory record lost in an
++                // arbitrator restart skipped the check). If either is missing or differs, nothing is relayed (flushed below).
++                // (test only, -Dcairnport.test.dropDepositFeeRecord=maker|taker: treat that depositor's saved fee as missing)
++                String dropRecord = System.getProperty("cairnport.test.dropDepositFeeRecord");
++                BigInteger makerRecorded = "maker".equals(dropRecord) ? BigInteger.ZERO : processModel.getMaker().getDepositTxFee();
++                BigInteger takerRecorded = "taker".equals(dropRecord) ? BigInteger.ZERO : processModel.getTaker().getDepositTxFee();
++                long[] makerDeposit = CairnportFeePolicy.depositFromPool(monerod, trade.getId(), "maker", txHashes.get(0), makerRecorded);
++                long[] takerDeposit = trade.hasBuyerAsTakerWithoutDeposit() ? null
++                        : CairnportFeePolicy.depositFromPool(monerod, trade.getId(), "taker", txHashes.get(1), takerRecorded);
++                CairnportFeePolicy.checkRelay(monerod, trade.getId(), new java.util.HashSet<>(txHashes), BigInteger.valueOf(makerDeposit[0]), makerDeposit[1],
++                        takerDeposit == null ? null : BigInteger.valueOf(takerDeposit[0]), takerDeposit == null ? 0 : takerDeposit[1]);
++
++                // Cairnport test only (-Dcairnport.test.relayOnlyDeposit=maker|taker): relay one deposit alone and drop the
++                // other, to exercise recovery when only one deposit is committed. Never set outside tests.
++                String relayOnly = CairnportFeePolicy.testRelayOnly();
++                if (relayOnly != null && txHashes.size() > 1) {
++                    int keep = "maker".equals(relayOnly) ? 0 : 1;
++                    log.warn("Cairnport TEST: relaying only the {} deposit for {} and dropping the other", relayOnly, trade.getId());
++                    monerod.flushTxPool(txHashes.get(1 - keep));
++                    txHashes = new ArrayList<>(List.of(txHashes.get(keep)));
+                 }
+ 
+                 // relay txs
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+index a6bf93b..ad84fcf 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+@@ -55,9 +55,11 @@ public class ProcessDepositResponse extends TradeTask {
+           }
+ 
+           // publish deposit transaction for redundancy
+-          // (Cairnport test only, -Dcairnport.test.relayOnlyMakerDeposit=true on the taker: skip it, so the one-deposit fault holds)
+-          if (Boolean.getBoolean("cairnport.test.relayOnlyMakerDeposit") && trade instanceof haveno.core.trade.TakerTrade) {
+-            log.warn("Cairnport TEST: not re-publishing the taker deposit for {}", trade.getId());
++          // (Cairnport test only, -Dcairnport.test.relayOnlyDeposit=maker|taker: the party whose deposit the arbitrator drops
++          // skips it, so the one-deposit fault holds)
++          String cairnportRelayOnly = haveno.core.xmr.wallet.CairnportFeePolicy.testRelayOnly();
++          if (cairnportRelayOnly != null && (trade instanceof haveno.core.trade.TakerTrade) == "maker".equals(cairnportRelayOnly)) {
++            log.warn("Cairnport TEST: not re-publishing the dropped {} deposit for {}", "maker".equals(cairnportRelayOnly) ? "taker" : "maker", trade.getId());
+           } else try {
+             model.getXmrWalletService().getMonerod().submitTxHex(trade.getSelf().getDepositTxHex());
+           } catch (Exception e) {
+@@ -70,6 +72,7 @@ public class ProcessDepositResponse extends TradeTask {
+ 
+           // set success state
+           trade.setStateIfValidTransitionTo(Trade.State.ARBITRATOR_PUBLISHED_DEPOSIT_TXS);
++          if (trade instanceof haveno.core.trade.MakerTrade) haveno.core.xmr.wallet.CairnportFeePolicy.makerDepositCommitted(trade.getId()); // Cairnport
+           processModel.getTradeManager().requestPersistence();
+ 
+           // update balances
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+index 74153a8..748fee3 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+@@ -90,6 +90,14 @@ public class SendDepositRequest extends TradeTask {
+                 trade.setState(Trade.State.SENT_PUBLISH_DEPOSIT_TX_REQUEST);
+                 processModel.getTradeManager().requestPersistence();
+ 
++                // Cairnport test only (-Dcairnport.test.delayDepositRequestSec=N on the taker): hold the taker's request so the
++                // arbitrator can be restarted between the two deposit requests. Never set outside tests.
++                long cairnportDelaySec = Long.getLong("cairnport.test.delayDepositRequestSec", 0L);
++                if (cairnportDelaySec > 0 && trade instanceof haveno.core.trade.TakerTrade) {
++                    log.warn("Cairnport TEST: holding the taker DepositRequest for {} s for {}", cairnportDelaySec, trade.getId());
++                    HavenoUtils.waitFor(cairnportDelaySec * 1000);
++                }
++
+                 // send request to arbitrator
+                 log.info("Sending {} to arbitrator {}; offerId={}; uid={}", request.getClass().getSimpleName(), trade.getArbitrator().getNodeAddress(), trade.getId(), request.getUid());
+                 processModel.getP2PService().sendEncryptedDirectMessage(trade.getArbitrator().getNodeAddress(), trade.getArbitrator().getPubKeyRing(), request, new SendDirectMessageListener() {
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+index 514fd43..f0fe4a0 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+@@ -51,7 +51,36 @@ public class CairnportFeePolicy {
+         public FeeLimitException(String message) { super(message); }
+     }
+ 
+-    private static final Map<String, BigInteger> APPROVALS = new ConcurrentHashMap<>();
++    /** An approval: the ceiling the user approved, for which role, and when. */
++    public static class Approval {
++        public final BigInteger maxFee;
++        public final boolean maker;
++        public final long createdMs;
++        Approval(BigInteger maxFee, boolean maker, long createdMs) { this.maxFee = maxFee; this.maker = maker; this.createdMs = createdMs; }
++        long ttlMs() { return (maker ? MAKER_APPROVAL_TTL_SEC : TAKER_APPROVAL_TTL_SEC) * 1000L; }
++        boolean expired(long nowMs) { return nowMs - createdMs > ttlMs() || nowMs < createdMs - 60_000L; }
++        String encode() { return maxFee + "," + (maker ? "maker" : "taker") + "," + createdMs; }
++        static Approval decode(String v) {
++            String[] f = v.split(",");
++            if (f.length != 3) return null; // fee0027 format (ceiling only): no role or time, so not valid any more
++            return new Approval(new BigInteger(f[0]), "maker".equals(f[1]), Long.parseLong(f[2]));
++        }
++        @Override public String toString() { return encode(); }
++    }
++
++    // Approval rules (0028, review of 76f4c40):
++    // - Taker: every TakeOffer request replaces the approval for that offer. A request without an approval (absent or 0)
++    //   revokes any earlier one, so a retry never reuses an earlier attempt's consent. A taker approval is valid for
++    //   -Dcairnport.takerApprovalTtlSec (default 600 s) and is used once: it is consumed when the deposit tx is created
++    //   and revoked when that deposit is refused by a fee limit.
++    // - Maker: PostOffer sets the ceiling for that offer (none if absent or 0). It is valid for
++    //   -Dcairnport.makerApprovalTtlSec (default 86400 s) while the offer is open, is consumed when the maker's deposit is
++    //   committed (relayed; an attempt that fails before that leaves it), and is revoked when the offer is cancelled. A refusal by a fee limit leaves it unchanged (the fee was above
++    //   it, so the consent was not used); after consumption a reopened offer needs a new post.
++    // - Approvals survive a restart with their creation time, so the expiry still applies.
++    public static final long TAKER_APPROVAL_TTL_SEC = Long.parseLong(System.getProperty("cairnport.takerApprovalTtlSec", "600"));
++    public static final long MAKER_APPROVAL_TTL_SEC = Long.parseLong(System.getProperty("cairnport.makerApprovalTtlSec", "86400"));
++    private static final Map<String, Approval> APPROVALS = new ConcurrentHashMap<>();
+     private static volatile File approvalsFile;
+ 
+     /** Result of a fee tier decision. */
+@@ -87,22 +116,65 @@ public class CairnportFeePolicy {
+             Properties p = new Properties();
+             try (FileInputStream in = new FileInputStream(approvalsFile)) {
+                 p.load(in);
+-                for (String k : p.stringPropertyNames()) APPROVALS.put(k, new BigInteger(p.getProperty(k)));
++                for (String k : p.stringPropertyNames()) {
++                    Approval a = null;
++                    try { a = Approval.decode(p.getProperty(k)); } catch (Exception e) { /* unreadable: dropped */ }
++                    if (a != null) APPROVALS.put(k, a);
++                    else log.info("Cairnport: dropping fee approval for {} saved without role and time", k);
++                }
+             } catch (Exception e) {
+                 log.warn("Cairnport: could not read fee approvals: {}", e.getMessage());
+             }
+         }
+     }
+ 
+-    public static void approve(String offerId, long maxDepositFee) {
+-        if (offerId == null || maxDepositFee <= 0) return;
++    /** Taker: replaces any approval for the offer; 0 or less revokes it. */
++    public static void approveTake(String offerId, long maxDepositFee) {
++        set(offerId, maxDepositFee, false);
++    }
++
++    /** Maker: sets the ceiling for a new offer; 0 or less leaves the offer without approval. */
++    public static void approveOffer(String offerId, long maxDepositFee) {
++        set(offerId, maxDepositFee, true);
++    }
++
++    private static void set(String offerId, long maxDepositFee, boolean maker) {
++        if (offerId == null) return;
+         ensureLoaded();
+-        APPROVALS.put(offerId, BigInteger.valueOf(maxDepositFee));
+-        log.info("Cairnport: deposit fee approved up to {} for offer {}", maxDepositFee, offerId);
++        if (maxDepositFee <= 0) {
++            if (APPROVALS.remove(offerId) != null) log.info("Cairnport: {} request without approval revoked the earlier deposit fee approval for {}", maker ? "offer" : "take", offerId);
++        } else {
++            APPROVALS.put(offerId, new Approval(BigInteger.valueOf(maxDepositFee), maker, System.currentTimeMillis()));
++            log.info("Cairnport: deposit fee approved up to {} for {} {}", maxDepositFee, maker ? "offer" : "take of offer", offerId);
++        }
+         persist();
+     }
+ 
+-    public static BigInteger getApproval(String offerId) {
++    /** Removes the approval (offer cancelled, taker attempt refused). */
++    public static void revoke(String offerId, String why) {
++        if (offerId == null) return;
++        ensureLoaded();
++        if (APPROVALS.remove(offerId) != null) {
++            log.info("Cairnport: deposit fee approval for {} revoked: {}", offerId, why);
++            persist();
++        }
++    }
++
++    /** The approval in force for this deposit, or null (none, expired, or for the other role). */
++    public static Approval getApproval(String offerId, boolean maker) {
++        ensureLoaded();
++        Approval a = APPROVALS.get(offerId);
++        if (a == null) return null;
++        if (a.maker != maker) return null;
++        if (a.expired(System.currentTimeMillis())) {
++            revoke(offerId, "expired (" + (a.ttlMs() / 1000) + " s)");
++            return null;
++        }
++        return a;
++    }
++
++    /** Raw view for tests and the quote. */
++    public static Approval peekApproval(String offerId) {
+         ensureLoaded();
+         return APPROVALS.get(offerId);
+     }
+@@ -110,7 +182,7 @@ public class CairnportFeePolicy {
+     private static synchronized void persist() {
+         if (approvalsFile == null) return;
+         Properties p = new Properties();
+-        for (Map.Entry<String, BigInteger> e : APPROVALS.entrySet()) p.setProperty(e.getKey(), e.getValue().toString());
++        for (Map.Entry<String, Approval> e : APPROVALS.entrySet()) p.setProperty(e.getKey(), e.getValue().encode());
+         try {
+             File tmp = new File(approvalsFile.getPath() + ".tmp");
+             try (FileOutputStream out = new FileOutputStream(tmp)) { p.store(out, "Cairnport deposit fee approvals"); out.getFD().sync(); }
+@@ -120,16 +192,6 @@ public class CairnportFeePolicy {
+         }
+     }
+ 
+-    private static final Map<String, long[]> DEPOSITS = new ConcurrentHashMap<>(); // tradeId:role -> {fee, weight}
+-
+-    public static void recordDeposit(String tradeId, boolean maker, BigInteger fee, long weight) {
+-        DEPOSITS.put(tradeId + (maker ? ":maker" : ":taker"), new long[] { fee.longValueExact(), weight });
+-    }
+-
+-    public static long[] getDeposit(String tradeId, boolean maker) {
+-        return DEPOSITS.get(tradeId + (maker ? ":maker" : ":taker"));
+-    }
+-
+     // ---- limits ----
+ 
+     /** The configured limit for a trade amount, without the user's approval. */
+@@ -138,26 +200,51 @@ public class CairnportFeePolicy {
+         return MAX_DEPOSIT_FEE.min(pct);
+     }
+ 
+-    /** Throws if the deposit fee is not approved or above a limit. Nothing has been committed when this throws. */
+-    public static void checkDepositFee(String tradeId, BigInteger tradeAmount, BigInteger fee, long weight) {
++    /**
++     * Throws if the deposit fee is not approved or above a limit. Nothing has been committed when this throws.
++     * On success the approval is consumed (used once). A taker's approval is revoked when the fee is refused.
++     */
++    public static void checkDepositFee(String tradeId, boolean maker, BigInteger tradeAmount, BigInteger fee, long weight) {
+         BigInteger limit = configuredLimit(tradeAmount);
+-        BigInteger approval = getApproval(tradeId);
++        Approval approval = getApproval(tradeId, maker);
+         if (approval == null && REQUIRE_APPROVAL) {
+             throw new FeeLimitException("Cairnport: deposit fee " + fee + " (weight " + weight + ") needs the user's approval before funds are committed; "
+-                    + "quote it and approve a maximum (approved_max_deposit_fee). Configured limit " + limit + ". Nothing was committed.");
++                    + "quote it and approve a maximum (approved_max_deposit_fee). No valid approval for this " + (maker ? "offer" : "take")
++                    + " (none, revoked, used or expired). Configured limit " + limit + ". Nothing was committed.");
+         }
+-        if (approval != null) limit = limit.min(approval);
++        if (approval != null) limit = limit.min(approval.maxFee);
+         if (fee.compareTo(limit) > 0) {
++            if (!maker) revoke(tradeId, "fee " + fee + " above the limit " + limit + "; a retry needs a new approval");
+             throw new FeeLimitException("Cairnport: deposit fee " + fee + " (weight " + weight + ") exceeds the limit " + limit
+-                    + " (approval " + approval + ", max " + MAX_DEPOSIT_FEE + ", " + MAX_DEPOSIT_FEE_PCT + "% of trade amount " + tradeAmount
++                    + " (approval " + (approval == null ? null : approval.maxFee) + ", max " + MAX_DEPOSIT_FEE + ", " + MAX_DEPOSIT_FEE_PCT + "% of trade amount " + tradeAmount
+                     + "). The trade was stopped before any deposit was committed; re-quote and approve to retry.");
+         }
+         log.info("Cairnport: deposit fee {} within limit {} for {}", fee, limit, tradeId);
++        // a taker's approval is used here; a maker's only when its deposit is committed (relayed), see makerDepositCommitted:
++        // consuming it at creation let a taker's failed attempt use up the maker's consent (s15 approval-fee0028b, FAIL kept)
++        if (approval != null && !maker) revoke(tradeId, "used for this deposit");
++    }
++
++    /** The maker's deposit was committed (relayed by the arbitrator): its approval is used up. */
++    public static void makerDepositCommitted(String tradeId) {
++        revoke(tradeId, "maker deposit committed");
++    }
++
++    /** Test fault (never set outside tests): which single deposit the arbitrator relays, "maker" or "taker", or null. */
++    public static String testRelayOnly() {
++        String v = System.getProperty("cairnport.test.relayOnlyDeposit");
++        if (v == null && Boolean.getBoolean("cairnport.test.relayOnlyMakerDeposit")) v = "maker";
++        return "maker".equals(v) || "taker".equals(v) ? v : null;
+     }
+ 
+     // ---- tier choice ----
+ 
+     public static Tier chooseTier(MoneroDaemon monerod, MoneroTxPriority defaultPriority, MoneroTxPriority walletDefault) {
++        return chooseTier(monerod, defaultPriority, walletDefault, java.util.Collections.emptySet());
++    }
++
++    /** As above, leaving out the given pool txs (the arbitrator's own unrelayed deposits). */
++    public static Tier chooseTier(MoneroDaemon monerod, MoneroTxPriority defaultPriority, MoneroTxPriority walletDefault, java.util.Set<String> excludeHashes) {
+         List<BigInteger> rates = monerod.getFeeEstimate().getFees();
+         MoneroTxPriority base = defaultPriority == MoneroTxPriority.DEFAULT ? (walletDefault == null || walletDefault == MoneroTxPriority.DEFAULT ? MoneroTxPriority.UNIMPORTANT : walletDefault) : defaultPriority;
+         // one block of demand: the larger of the last block's weight and the median block weight (the size miners fill to
+@@ -171,6 +258,7 @@ public class CairnportFeePolicy {
+         List<MoneroTx> sorted = new ArrayList<>();
+         for (MoneroTx tx : pool) {
+             if (tx.getFee() == null || tx.getWeight() == null || tx.getWeight() <= 0) continue;
++            if (excludeHashes.contains(tx.getHash())) continue;
+             sorted.add(tx);
+             poolWeight += tx.getWeight();
+         }
+@@ -198,9 +286,32 @@ public class CairnportFeePolicy {
+     }
+ 
+     /** Arbitrator check right before relaying both deposits: refuse if either would now sit below the clearing rate. */
+-    public static void checkRelay(MoneroDaemon monerod, String tradeId, BigInteger makerFee, long makerWeight, BigInteger takerFee, long takerWeight) {
++    /**
++     * Fee and weight of a deposit from the transaction held in the daemon's pool, checked against the fee verified and
++     * persisted for that depositor. Throws (nothing relayed) if the tx is not in the pool, has no fee or weight, or if the
++     * persisted fee is missing or differs.
++     */
++    public static long[] depositFromPool(MoneroDaemon monerod, String tradeId, String role, String txHash, BigInteger recordedFee) {
++        if (txHash == null) throw new FeeLimitException("Cairnport: " + role + " deposit hash unknown before relay for " + tradeId + "; neither deposit was relayed.");
++        MoneroTx found = null;
++        for (MoneroTx tx : monerod.getTxPool()) if (txHash.equals(tx.getHash())) { found = tx; break; }
++        if (found == null || found.getFee() == null || found.getWeight() == null || found.getWeight() <= 0) {
++            throw new FeeLimitException("Cairnport: " + role + " deposit " + txHash + " not in the arbitrator's pool with a fee and weight before relay for " + tradeId + "; neither deposit was relayed.");
++        }
++        if (recordedFee == null || recordedFee.signum() <= 0) {
++            throw new FeeLimitException("Cairnport: no verified fee recorded for the " + role + " deposit of " + tradeId + "; neither deposit was relayed.");
++        }
++        if (recordedFee.compareTo(found.getFee()) != 0) {
++            throw new FeeLimitException("Cairnport: " + role + " deposit fee in the pool (" + found.getFee() + ") differs from the verified fee (" + recordedFee + ") for " + tradeId + "; neither deposit was relayed.");
++        }
++        log.info("Cairnport: {} deposit for {} rebuilt from the pool before relay: fee={} weight={}", role, tradeId, found.getFee(), found.getWeight());
++        return new long[] { found.getFee().longValueExact(), found.getWeight() };
++    }
++
++    public static void checkRelay(MoneroDaemon monerod, String tradeId, java.util.Set<String> ownHashes, BigInteger makerFee, long makerWeight, BigInteger takerFee, long takerWeight) {
++        if (makerFee == null || makerWeight <= 0) throw new FeeLimitException("Cairnport: maker deposit fee or weight unknown before relay for " + tradeId + "; neither deposit was relayed.");
+         if (!COMPETITIVE_TIER) return;
+-        Tier now = chooseTier(monerod, MoneroTxPriority.DEFAULT, MoneroTxPriority.UNIMPORTANT);
++        Tier now = chooseTier(monerod, MoneroTxPriority.DEFAULT, MoneroTxPriority.UNIMPORTANT, ownHashes);
+         if (now.clearingRate.signum() == 0) return;
+         BigInteger top = monerod.getFeeEstimate().getFees().get(3).multiply(BigInteger.valueOf(98)).divide(BigInteger.valueOf(100)); // fee rounding
+         BigInteger makerRate = rate(makerFee, makerWeight);
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index e6507ae..d0c4e3d 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -952,6 +952,26 @@ public class XmrWalletService extends XmrWalletBase {
+         }
+     }
+ 
++    /**
++     * Cairnport: release the inputs of a trader's own deposit that never reached escrow (the payout confirmed without it).
++     * Thaws them (they are no longer reserved), re-checks the wallet's spent flags against the daemon (the wallet may
++     * have seen the deposit in the pool before it was dropped), saves, and updates balances. No restart needed.
++     */
++    public void releaseUncommittedDepositInputs(Trade trade, java.util.List<String> keyImages) {
++        synchronized (walletLock) {
++            if (wallet == null) throw new IllegalStateException("main wallet not open");
++            fixReservedOutputs(keyImages);
++            try {
++                wallet.rescanSpent();
++            } catch (Exception e) {
++                log.warn("Cairnport: rescan of spent outputs after releasing {} failed: {}", trade.getShortId(), e.getMessage());
++            }
++            saveWallet();
++        }
++        updateBalanceListeners();
++        log.info("Cairnport: released {} deposit input(s) of {} {}", keyImages.size(), trade.getClass().getSimpleName(), trade.getShortId());
++    }
++
+     /**
+      * Freeze reserved outputs and thaw unreserved outputs.
+      */
+@@ -985,6 +1005,7 @@ public class XmrWalletService extends XmrWalletBase {
+         Set<String> reservedKeyImages = new HashSet<String>();
+         for (Trade trade : HavenoUtils.tradeManager.getOpenTrades()) {
+             if (trade.getSelf().getReserveTxKeyImages() == null) continue;
++            if (trade.isCairnportOwnDepositUncommitted()) continue; // Cairnport: own deposit never committed, payout confirmed
+             reservedKeyImages.addAll(trade.getSelf().getReserveTxKeyImages());
+         }
+         for (OpenOffer openOffer : openOffers) {
+@@ -1182,7 +1203,7 @@ public class XmrWalletService extends XmrWalletBase {
+                 log.info("Cairnport: deposit fee tier for {}: {}", trade.getShortId(), tier);
+                 MoneroTxWallet depositTx = createTradeTx(feeAmount, feeAddress, sendAmount, multisigAddress, reserveExactAmount, preferredSubaddressIndex, tier.priority, CairnportFeePolicy.FEE_ON_TOP);
+                 try {
+-                    CairnportFeePolicy.checkDepositFee(trade.getId(), trade.getAmount(), depositTx.getFee(), depositTx.getWeight());
++                    CairnportFeePolicy.checkDepositFee(trade.getId(), trade instanceof MakerTrade, trade.getAmount(), depositTx.getFee(), depositTx.getWeight());
+                 } catch (CairnportFeePolicy.FeeLimitException e) {
+                     thawOutputs(HavenoUtils.getInputKeyImages(depositTx));
+                     log.warn(e.getMessage());
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java
+index 0534963..754eb88 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java
+@@ -171,7 +171,7 @@ class GrpcOffersService extends OffersImplBase {
+                     offer -> {
+                         // This result handling consumer's accept operation will return
+                         // the new offer to the gRPC client after async placement is done.
+-                        haveno.core.xmr.wallet.CairnportFeePolicy.approve(offer.getId(), req.getApprovedMaxDepositFee()); // Cairnport: maker's approved deposit fee ceiling
++                        haveno.core.xmr.wallet.CairnportFeePolicy.approveOffer(offer.getId(), req.getApprovedMaxDepositFee()); // Cairnport: maker's approved deposit fee ceiling
+                         OpenOffer openOffer = coreApi.getMyOffer(offer.getId());
+                         OfferInfo offerInfo = OfferInfo.toMyOfferInfo(openOffer);
+                         PostOfferReply reply = PostOfferReply.newBuilder()
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
+index bbf094b..40cf9d9 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
+@@ -135,8 +135,9 @@ class GrpcTradesService extends TradesImplBase {
+                           StreamObserver<TakeOfferReply> responseObserver) {
+         GrpcErrorMessageHandler errorMessageHandler = new GrpcErrorMessageHandler(getTakeOfferMethod().getFullMethodName(), responseObserver, exceptionHandler, log);
+         try {
+-            // Cairnport: record the user's approved deposit fee ceiling for this take (trade id = offer id)
+-            haveno.core.xmr.wallet.CairnportFeePolicy.approve(req.getOfferId(), req.getApprovedMaxDepositFee());
++            // Cairnport: the user's approved deposit fee ceiling for this take (trade id = offer id); a take without an
++            // approval revokes any earlier one, so a retry never reuses an earlier attempt's consent
++            haveno.core.xmr.wallet.CairnportFeePolicy.approveTake(req.getOfferId(), req.getApprovedMaxDepositFee());
+             coreApi.takeOffer(req.getOfferId(),
+                     req.getPaymentAccountId(),
+                     req.getAmount(),
+-- 
+2.43.0
+

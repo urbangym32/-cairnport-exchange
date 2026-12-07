@@ -1,0 +1,586 @@
+From bc7712751027b5249a228a2eb5226f9a61af2d59 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 18 Nov 2026 08:08:59 +0000
+Subject: [PATCH] cairnport: deposit fee review: competitive fee tier, fee paid
+ on top of the agreed deposit, quote, approval and limits, relay-time re-check
+
+---
+ .../main/java/haveno/core/api/CoreApi.java    |   5 +
+ .../ArbitratorProcessDepositRequest.java      |  13 +-
+ .../tasks/MaybeSendSignContractRequest.java   |   4 +-
+ .../core/xmr/wallet/CairnportFeePolicy.java   | 221 ++++++++++++++++++
+ .../core/xmr/wallet/XmrWalletService.java     |  80 ++++---
+ .../haveno/daemon/grpc/GrpcOffersService.java |   1 +
+ .../haveno/daemon/grpc/GrpcTradesService.java |  14 ++
+ proto/src/main/proto/grpc.proto               |  12 +
+ 8 files changed, 307 insertions(+), 43 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+
+diff --git a/core/src/main/java/haveno/core/api/CoreApi.java b/core/src/main/java/haveno/core/api/CoreApi.java
+index a6b0f2e..345f7ee 100644
+--- a/core/src/main/java/haveno/core/api/CoreApi.java
++++ b/core/src/main/java/haveno/core/api/CoreApi.java
+@@ -215,6 +215,11 @@ public class CoreApi {
+     // Monero Connections
+     ///////////////////////////////////////////////////////////////////////////////////////////
+ 
++    // Cairnport: the daemon used for deposit fee quotes
++    public XmrConnectionService getXmrConnectionService() {
++        return xmrConnectionService;
++    }
++
+     public void addXmrConnection(MoneroRpcConnection connection) {
+         xmrConnectionService.addConnection(connection);
+     }
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+index 28dbba6..835d35a 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+@@ -25,6 +25,7 @@ import haveno.common.taskrunner.TaskRunner;
+ import haveno.core.offer.Offer;
+ import haveno.core.trade.HavenoUtils;
+ import haveno.core.trade.Trade;
++import haveno.core.xmr.wallet.CairnportFeePolicy;
+ import haveno.core.trade.messages.DepositRequest;
+ import haveno.core.trade.messages.DepositResponse;
+ import haveno.core.trade.protocol.TradePeer;
+@@ -148,7 +149,9 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+                 }
+ 
+                 // update trade state
+-                sender.setSecurityDeposit(securityDepositBeforeMiningFee.subtract(verifiedTx.getFee())); // subtract mining fee from security deposit
++                // Cairnport: with the fee paid on top, escrow holds the full agreed security deposit
++                sender.setSecurityDeposit(CairnportFeePolicy.FEE_ON_TOP ? securityDepositBeforeMiningFee : securityDepositBeforeMiningFee.subtract(verifiedTx.getFee()));
++                CairnportFeePolicy.recordDeposit(trade.getId(), isFromTaker == false, verifiedTx.getFee(), verifiedTx.getWeight());
+                 sender.setDepositTxFee(verifiedTx.getFee());
+                 sender.setDepositTxHex(request.getDepositTxHex());
+                 sender.setDepositTxKey(request.getDepositTxKey());
+@@ -169,6 +172,14 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+             if (isTimedOut()) throw new RuntimeException("Trade protocol has timed out before relaying deposit txs for {} {}" + trade.getClass().getSimpleName() + " " + trade.getShortId());
+             trade.addInitProgressStep();
+ 
++            // Cairnport: re-check both deposits against the pool right before relaying them together
++            long[] makerDeposit = CairnportFeePolicy.getDeposit(trade.getId(), true);
++            long[] takerDeposit = trade.hasBuyerAsTakerWithoutDeposit() ? null : CairnportFeePolicy.getDeposit(trade.getId(), false);
++            if (makerDeposit != null) {
++                CairnportFeePolicy.checkRelay(monerod, trade.getId(), BigInteger.valueOf(makerDeposit[0]), makerDeposit[1],
++                        takerDeposit == null ? null : BigInteger.valueOf(takerDeposit[0]), takerDeposit == null ? 0 : takerDeposit[1]);
++            }
++
+             // relay deposit txs, collecting hashes upfront so an error flush covers txs whose submit timed out
+             boolean depositTxsRelayed = false;
+             List<String> txHashes = new ArrayList<>();
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java
+index 94689bf..d5a21dc 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java
+@@ -25,6 +25,7 @@ import haveno.core.trade.BuyerTrade;
+ import haveno.core.trade.HavenoUtils;
+ import haveno.core.trade.MakerTrade;
+ import haveno.core.trade.Trade;
++import haveno.core.xmr.wallet.CairnportFeePolicy;
+ import haveno.core.trade.messages.SignContractRequest;
+ import haveno.core.trade.protocol.TradeProtocol;
+ import haveno.core.xmr.model.XmrAddressEntry;
+@@ -109,6 +110,7 @@ public class MaybeSendSignContractRequest extends TradeTask {
+                                 try {
+                                     depositTx = trade.getXmrWalletService().createDepositTx(trade, reserveExactAmount, subaddressIndex);
+                                 } catch (Exception e) {
++                                    if (e instanceof CairnportFeePolicy.FeeLimitException) throw e; // fee refusal: nothing committed, do not retry
+                                     log.warn("Error creating deposit tx, tradeId={}, attempt={}/{}, error={}", trade.getShortId(), i + 1, TradeProtocol.MAX_ATTEMPTS, e.getMessage());
+                                     trade.getXmrWalletService().handleMainWalletError(e, sourceConnection, i + 1);
+                                     if (isTimedOut()) throw new RuntimeException("Trade protocol has timed out while creating deposit tx, tradeId=" + trade.getShortId());
+@@ -156,7 +158,7 @@ public class MaybeSendSignContractRequest extends TradeTask {
+             if (depositTx == null) {
+                 trade.getSelf().setSecurityDeposit(securityDeposit);
+             } else {
+-                trade.getSelf().setSecurityDeposit(securityDeposit.subtract(depositTx.getFee()));
++                trade.getSelf().setSecurityDeposit(CairnportFeePolicy.FEE_ON_TOP ? securityDeposit : securityDeposit.subtract(depositTx.getFee()));
+                 trade.getSelf().setDepositTx(depositTx);
+                 trade.getSelf().setDepositTxHash(depositTx.getHash());
+                 trade.getSelf().setDepositTxFee(depositTx.getFee());
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+new file mode 100644
+index 0000000..b61f704
+--- /dev/null
++++ b/core/src/main/java/haveno/core/xmr/wallet/CairnportFeePolicy.java
+@@ -0,0 +1,221 @@
++package haveno.core.xmr.wallet;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.math.BigInteger;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Map;
++import java.util.Properties;
++import java.util.concurrent.ConcurrentHashMap;
++
++import lombok.extern.slf4j.Slf4j;
++import monero.daemon.MoneroDaemon;
++import monero.daemon.model.MoneroTx;
++import monero.wallet.model.MoneroTxPriority;
++
++/**
++ * Cairnport deposit-fee policy (Phase 4 fee review).
++ *
++ * - Fee tier: when the daemon's pool holds at least one block of transactions, a deposit uses the lowest wallet2
++ *   fee tier whose rate beats the "clearing rate" (the fee per byte of the transaction at one block's depth when
++ *   the pool is sorted by fee per byte). If no tier beats it, the top tier (equal rates are mined first come, first
++ *   served). With no backlog, the protocol default.
++ * - Funding: the deposit fee is paid on top of the agreed deposit by the depositor's wallet, so escrow receives
++ *   exactly the trade amount plus the agreed security deposit (-Dcairnport.depositFeeOnTop=false restores Haveno's
++ *   deduction from the security deposit).
++ * - Limits and approval: a deposit is only created if its actual fee is within
++ *   min(user approval, -Dcairnport.maxDepositFee, -Dcairnport.maxDepositFeePct x trade amount). The user approves
++ *   a ceiling per offer or take (approved_max_deposit_fee); with -Dcairnport.requireDepositFeeApproval=true (default)
++ *   a deposit without an approval is refused. A refusal happens before any deposit is sent to the arbitrator, so
++ *   nothing is committed; the trade stops and can be retried with a fresh quote and approval.
++ * - Relay check: the arbitrator re-checks both deposits right before relaying them together; if either would now be
++ *   below the clearing rate, neither is relayed.
++ */
++@Slf4j
++public class CairnportFeePolicy {
++
++    public static final boolean FEE_ON_TOP = !"false".equals(System.getProperty("cairnport.depositFeeOnTop"));
++    public static final boolean COMPETITIVE_TIER = !"false".equals(System.getProperty("cairnport.depositTopTierUnderLoad"));
++    public static final boolean REQUIRE_APPROVAL = !"false".equals(System.getProperty("cairnport.requireDepositFeeApproval"));
++    public static final BigInteger MAX_DEPOSIT_FEE = new BigInteger(System.getProperty("cairnport.maxDepositFee", "50000000000")); // 0.05 VEY
++    public static final double MAX_DEPOSIT_FEE_PCT = Double.parseDouble(System.getProperty("cairnport.maxDepositFeePct", "2.0")); // % of trade amount
++    public static final long ESTIMATED_DEPOSIT_WEIGHT = Long.parseLong(System.getProperty("cairnport.estimatedDepositWeight", "2200"));
++
++    /** A deposit fee refusal: nothing was committed, so retrying the same request is pointless. */
++    public static class FeeLimitException extends IllegalStateException {
++        public FeeLimitException(String message) { super(message); }
++    }
++
++    private static final Map<String, BigInteger> APPROVALS = new ConcurrentHashMap<>();
++    private static volatile File approvalsFile;
++
++    /** Result of a fee tier decision. */
++    public static class Tier {
++        public final MoneroTxPriority priority;
++        public final BigInteger ratePerByte;       // tier rate from the daemon's fee estimate
++        public final BigInteger clearingRate;      // fee per byte at one block's depth, or 0 with no backlog
++        public final long poolWeight;
++        public final long blockWeight;
++        Tier(MoneroTxPriority priority, BigInteger ratePerByte, BigInteger clearingRate, long poolWeight, long blockWeight) {
++            this.priority = priority; this.ratePerByte = ratePerByte; this.clearingRate = clearingRate;
++            this.poolWeight = poolWeight; this.blockWeight = blockWeight;
++        }
++        public int tierNumber() { return priority.ordinal(); }
++        @Override public String toString() {
++            return "tier=" + tierNumber() + " rate=" + ratePerByte + " clearingRate=" + clearingRate + " poolWeight=" + poolWeight + " blockWeight=" + blockWeight;
++        }
++    }
++
++    // ---- approvals ----
++
++    private static void ensureLoaded() {
++        if (approvalsFile == null) {
++            synchronized (CairnportFeePolicy.class) {
++                if (approvalsFile == null) init(haveno.common.config.Config.appDataDir());
++            }
++        }
++    }
++
++    public static void init(File appDataDir) {
++        approvalsFile = new File(appDataDir, "cairnport-fee-approvals.properties");
++        if (approvalsFile.exists()) {
++            Properties p = new Properties();
++            try (FileInputStream in = new FileInputStream(approvalsFile)) {
++                p.load(in);
++                for (String k : p.stringPropertyNames()) APPROVALS.put(k, new BigInteger(p.getProperty(k)));
++            } catch (Exception e) {
++                log.warn("Cairnport: could not read fee approvals: {}", e.getMessage());
++            }
++        }
++    }
++
++    public static void approve(String offerId, long maxDepositFee) {
++        if (offerId == null || maxDepositFee <= 0) return;
++        ensureLoaded();
++        APPROVALS.put(offerId, BigInteger.valueOf(maxDepositFee));
++        log.info("Cairnport: deposit fee approved up to {} for offer {}", maxDepositFee, offerId);
++        persist();
++    }
++
++    public static BigInteger getApproval(String offerId) {
++        ensureLoaded();
++        return APPROVALS.get(offerId);
++    }
++
++    private static synchronized void persist() {
++        if (approvalsFile == null) return;
++        Properties p = new Properties();
++        for (Map.Entry<String, BigInteger> e : APPROVALS.entrySet()) p.setProperty(e.getKey(), e.getValue().toString());
++        try {
++            File tmp = new File(approvalsFile.getPath() + ".tmp");
++            try (FileOutputStream out = new FileOutputStream(tmp)) { p.store(out, "Cairnport deposit fee approvals"); out.getFD().sync(); }
++            Files.move(tmp.toPath(), approvalsFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++        } catch (Exception e) {
++            log.warn("Cairnport: could not save fee approvals: {}", e.getMessage());
++        }
++    }
++
++    private static final Map<String, long[]> DEPOSITS = new ConcurrentHashMap<>(); // tradeId:role -> {fee, weight}
++
++    public static void recordDeposit(String tradeId, boolean maker, BigInteger fee, long weight) {
++        DEPOSITS.put(tradeId + (maker ? ":maker" : ":taker"), new long[] { fee.longValueExact(), weight });
++    }
++
++    public static long[] getDeposit(String tradeId, boolean maker) {
++        return DEPOSITS.get(tradeId + (maker ? ":maker" : ":taker"));
++    }
++
++    // ---- limits ----
++
++    /** The configured limit for a trade amount, without the user's approval. */
++    public static BigInteger configuredLimit(BigInteger tradeAmount) {
++        BigInteger pct = new BigInteger(String.valueOf((long) Math.floor(tradeAmount.doubleValue() * MAX_DEPOSIT_FEE_PCT / 100.0)));
++        return MAX_DEPOSIT_FEE.min(pct);
++    }
++
++    /** Throws if the deposit fee is not approved or above a limit. Nothing has been committed when this throws. */
++    public static void checkDepositFee(String tradeId, BigInteger tradeAmount, BigInteger fee, long weight) {
++        BigInteger limit = configuredLimit(tradeAmount);
++        BigInteger approval = getApproval(tradeId);
++        if (approval == null && REQUIRE_APPROVAL) {
++            throw new FeeLimitException("Cairnport: deposit fee " + fee + " (weight " + weight + ") needs the user's approval before funds are committed; "
++                    + "quote it and approve a maximum (approved_max_deposit_fee). Configured limit " + limit + ". Nothing was committed.");
++        }
++        if (approval != null) limit = limit.min(approval);
++        if (fee.compareTo(limit) > 0) {
++            throw new FeeLimitException("Cairnport: deposit fee " + fee + " (weight " + weight + ") exceeds the limit " + limit
++                    + " (approval " + approval + ", max " + MAX_DEPOSIT_FEE + ", " + MAX_DEPOSIT_FEE_PCT + "% of trade amount " + tradeAmount
++                    + "). The trade was stopped before any deposit was committed; re-quote and approve to retry.");
++        }
++        log.info("Cairnport: deposit fee {} within limit {} for {}", fee, limit, tradeId);
++    }
++
++    // ---- tier choice ----
++
++    public static Tier chooseTier(MoneroDaemon monerod, MoneroTxPriority defaultPriority, MoneroTxPriority walletDefault) {
++        List<BigInteger> rates = monerod.getFeeEstimate().getFees();
++        MoneroTxPriority base = defaultPriority == MoneroTxPriority.DEFAULT ? (walletDefault == null || walletDefault == MoneroTxPriority.DEFAULT ? MoneroTxPriority.UNIMPORTANT : walletDefault) : defaultPriority;
++        long blockWeight = monerod.getLastBlockHeader().getWeight();
++        List<MoneroTx> pool = monerod.getTxPool();
++        long poolWeight = 0;
++        List<MoneroTx> sorted = new ArrayList<>();
++        for (MoneroTx tx : pool) {
++            if (tx.getFee() == null || tx.getWeight() == null || tx.getWeight() <= 0) continue;
++            sorted.add(tx);
++            poolWeight += tx.getWeight();
++        }
++        if (!COMPETITIVE_TIER || blockWeight <= 0 || poolWeight < blockWeight) {
++            return new Tier(defaultPriority, rates.get(base.ordinal() - 1), BigInteger.ZERO, poolWeight, blockWeight);
++        }
++        sorted.sort(Comparator.comparing((MoneroTx tx) -> tx.getFee().divide(BigInteger.valueOf(tx.getWeight()))).reversed());
++        long cumulative = 0;
++        BigInteger clearing = BigInteger.ZERO;
++        for (MoneroTx tx : sorted) {
++            cumulative += tx.getWeight();
++            clearing = tx.getFee().divide(BigInteger.valueOf(tx.getWeight()));
++            if (cumulative >= blockWeight) break;
++        }
++        MoneroTxPriority[] tiers = { MoneroTxPriority.UNIMPORTANT, MoneroTxPriority.NORMAL, MoneroTxPriority.ELEVATED, MoneroTxPriority.PRIORITY };
++        for (int i = Math.max(0, base.ordinal() - 1); i < tiers.length; i++) {
++            if (rates.get(i).compareTo(clearing) > 0) return new Tier(tiers[i], rates.get(i), clearing, poolWeight, blockWeight);
++        }
++        return new Tier(MoneroTxPriority.PRIORITY, rates.get(3), clearing, poolWeight, blockWeight);
++    }
++
++    /** Fee per byte of a tx, rounded down. */
++    public static BigInteger rate(BigInteger fee, long weight) {
++        return weight <= 0 ? BigInteger.ZERO : fee.divide(BigInteger.valueOf(weight));
++    }
++
++    /** Arbitrator check right before relaying both deposits: refuse if either would now sit below the clearing rate. */
++    public static void checkRelay(MoneroDaemon monerod, String tradeId, BigInteger makerFee, long makerWeight, BigInteger takerFee, long takerWeight) {
++        if (!COMPETITIVE_TIER) return;
++        Tier now = chooseTier(monerod, MoneroTxPriority.DEFAULT, MoneroTxPriority.UNIMPORTANT);
++        if (now.clearingRate.signum() == 0) return;
++        BigInteger top = monerod.getFeeEstimate().getFees().get(3).multiply(BigInteger.valueOf(98)).divide(BigInteger.valueOf(100)); // fee rounding
++        BigInteger makerRate = rate(makerFee, makerWeight);
++        BigInteger takerRate = takerFee == null ? null : rate(takerFee, takerWeight);
++        // competitive: above the clearing rate, or at the top tier (equal rates are mined first come, first served)
++        boolean makerLow = !(makerRate.compareTo(now.clearingRate) > 0 || makerRate.compareTo(top) >= 0);
++        boolean takerLow = takerRate != null && !(takerRate.compareTo(now.clearingRate) > 0 || takerRate.compareTo(top) >= 0);
++        if (makerLow || takerLow) {
++            throw new FeeLimitException("Cairnport: fees rose before the deposits were relayed for " + tradeId + " (clearing rate " + now.clearingRate
++                    + ", maker rate " + makerRate + ", taker rate " + takerRate + "). Neither deposit was relayed; the trade stops and can be retried with a new quote.");
++        }
++    }
++
++    /** Quote for the API: tier, rate, estimated weight and fee, configured limit for the amount. */
++    public static String quote(MoneroDaemon monerod, BigInteger tradeAmount) {
++        Tier t = chooseTier(monerod, XmrWalletService.PROTOCOL_FEE_PRIORITY, MoneroTxPriority.UNIMPORTANT);
++        BigInteger est = t.ratePerByte.multiply(BigInteger.valueOf(ESTIMATED_DEPOSIT_WEIGHT));
++        return String.format(
++                "{\"tier\":%d,\"rate_per_byte\":%s,\"clearing_rate\":%s,\"pool_weight\":%d,\"block_weight\":%d,\"estimated_weight\":%d,\"estimated_fee\":%s,\"configured_limit\":%s,\"max_deposit_fee\":%s,\"max_deposit_fee_pct\":%s,\"fee_on_top\":%s,\"approval_required\":%s}",
++                t.tierNumber() == 0 ? 1 : t.tierNumber(), t.ratePerByte, t.clearingRate, t.poolWeight, t.blockWeight, ESTIMATED_DEPOSIT_WEIGHT, est,
++                configuredLimit(tradeAmount), MAX_DEPOSIT_FEE, MAX_DEPOSIT_FEE_PCT, FEE_ON_TOP, REQUIRE_APPROVAL);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 8fca1ec..8954ccd 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -127,11 +127,6 @@ public class XmrWalletService extends XmrWalletBase {
+     private static volatile String moneroBinsDir;
+     public static final String MONERO_WALLET_RPC_NAME = Utilities.isWindows() ? "monero-wallet-rpc.exe" : "monero-wallet-rpc";
+     public static final MoneroTxPriority PROTOCOL_FEE_PRIORITY = MoneroTxPriority.DEFAULT;
+-    // Cairnport (s8a): with a pool backlog of at least one full block, deposit and reserve txs use wallet2's top
+-    // fee tier so higher-fee traffic cannot hold them out of blocks indefinitely (final0021: deposits at the default
+-    // tier stayed unconfirmed for an hour). The fee comes from the depositor's own security deposit, as before;
+-    // payout recipient amounts are unchanged. -Dcairnport.depositTopTierUnderLoad=false restores the old behaviour.
+-    private static final boolean CAIRNPORT_DEPOSIT_TOP_TIER_UNDER_LOAD = !"false".equals(System.getProperty("cairnport.depositTopTierUnderLoad"));
+     public static final int MONERO_LOG_LEVEL = -1; // monero library log level, -1 to disable
+     private static final MoneroNetworkType MONERO_NETWORK_TYPE = getMoneroNetworkType();
+     private static final MoneroWalletRpcManager MONERO_WALLET_RPC_MANAGER = new MoneroWalletRpcManager();
+@@ -1131,7 +1126,7 @@ public class XmrWalletService extends XmrWalletBase {
+                 log.info("Creating reserve tx for {} {} with preferred subaddress index={}, return address={}", tradable.getClass().getSimpleName(), tradable.getShortId(), preferredSubaddressIndex, returnAddress);
+                 long time = System.currentTimeMillis();
+                 BigInteger sendAmount = sendTradeAmount.add(securityDeposit).add(tradeFee).subtract(penaltyFee);
+-                MoneroTxWallet reserveTx = createTradeTx(penaltyFee, HavenoUtils.getBurnAddress(), sendAmount, returnAddress, reserveExactAmount, preferredSubaddressIndex);
++                MoneroTxWallet reserveTx = createTradeTx(penaltyFee, HavenoUtils.getBurnAddress(), sendAmount, returnAddress, reserveExactAmount, preferredSubaddressIndex, PROTOCOL_FEE_PRIORITY, false);
+                 log.info("Done creating reserve tx for {} {} in {} ms", tradable.getClass().getSimpleName(), tradable.getShortId(), System.currentTimeMillis() - time);
+                 return reserveTx;
+             }
+@@ -1157,14 +1152,23 @@ public class XmrWalletService extends XmrWalletBase {
+                 String multisigAddress = trade.getProcessModel().getMultisigAddress();
+                 long time = System.currentTimeMillis();
+                 log.info("Creating deposit tx for trade {} {} with multisig address={}", trade.getClass().getSimpleName(), trade.getShortId(), multisigAddress);
+-                MoneroTxWallet depositTx = createTradeTx(feeAmount, feeAddress, sendAmount, multisigAddress, reserveExactAmount, preferredSubaddressIndex);
++                CairnportFeePolicy.Tier tier = CairnportFeePolicy.chooseTier(getMonerod(), PROTOCOL_FEE_PRIORITY, PROTOCOL_FEE_PRIORITY == MoneroTxPriority.DEFAULT ? wallet.getDefaultFeePriority() : PROTOCOL_FEE_PRIORITY);
++                log.info("Cairnport: deposit fee tier for {}: {}", trade.getShortId(), tier);
++                MoneroTxWallet depositTx = createTradeTx(feeAmount, feeAddress, sendAmount, multisigAddress, reserveExactAmount, preferredSubaddressIndex, tier.priority, CairnportFeePolicy.FEE_ON_TOP);
++                try {
++                    CairnportFeePolicy.checkDepositFee(trade.getId(), trade.getAmount(), depositTx.getFee(), depositTx.getWeight());
++                } catch (CairnportFeePolicy.FeeLimitException e) {
++                    thawOutputs(HavenoUtils.getInputKeyImages(depositTx));
++                    log.warn(e.getMessage());
++                    throw e;
++                }
+                 log.info("Done creating deposit tx for trade {} {} in {} ms", trade.getClass().getSimpleName(), trade.getShortId(), System.currentTimeMillis() - time);
+                 return depositTx;
+             }
+         }
+     }
+ 
+-    private MoneroTxWallet createTradeTx(BigInteger feeAmount, String feeAddress, BigInteger sendAmount, String sendAddress, boolean reserveExactAmount, Integer preferredSubaddressIndex) {
++    private MoneroTxWallet createTradeTx(BigInteger feeAmount, String feeAddress, BigInteger sendAmount, String sendAddress, boolean reserveExactAmount, Integer preferredSubaddressIndex, MoneroTxPriority priority, boolean feeOnTop) {
+         synchronized (walletLock) {
+             MoneroWallet wallet = getWallet();
+ 
+@@ -1189,7 +1193,7 @@ public class XmrWalletService extends XmrWalletBase {
+             // first try preferred subaddressess
+             for (int i = 0; i < subaddressIndices.size(); i++) {
+                 try {
+-                    return createTradeTxFromSubaddress(feeAmount, feeAddress, sendAmount, sendAddress, subaddressIndices.get(i));
++                    return createTradeTxFromSubaddress(feeAmount, feeAddress, sendAmount, sendAddress, subaddressIndices.get(i), priority, feeOnTop);
+                 } catch (Exception e) {
+                     log.info("Cannot create trade tx from preferred subaddress index " + subaddressIndices.get(i) + ": " + e.getMessage());
+                 }
+@@ -1197,20 +1201,20 @@ public class XmrWalletService extends XmrWalletBase {
+ 
+             // try any subaddress
+             if (!subaddressIndices.isEmpty()) log.info("Could not create trade tx from preferred subaddresses, trying any subaddress");
+-            return createTradeTxFromSubaddress(feeAmount, feeAddress, sendAmount, sendAddress, null);
++            return createTradeTxFromSubaddress(feeAmount, feeAddress, sendAmount, sendAddress, null, priority, feeOnTop);
+         }
+     }
+ 
+-    private MoneroTxWallet createTradeTxFromSubaddress(BigInteger feeAmount, String feeAddress, BigInteger sendAmount, String sendAddress, Integer subaddressIndex) {
++    private MoneroTxWallet createTradeTxFromSubaddress(BigInteger feeAmount, String feeAddress, BigInteger sendAmount, String sendAddress, Integer subaddressIndex, MoneroTxPriority priority, boolean feeOnTop) {
+         synchronized (walletLock) {
+ 
+-            // create tx
++            // create tx (Cairnport: a deposit pays its miner fee on top, so escrow receives the full agreed amount)
+             MoneroTxConfig txConfig = new MoneroTxConfig()
+                     .setAccountIndex(0)
+                     .setSubaddressIndices(subaddressIndex)
+                     .addDestination(sendAddress, sendAmount)
+-                    .setSubtractFeeFrom(0) // pay mining fee from send amount
+-                    .setPriority(getCairnportTradeTxPriority());
++                    .setPriority(priority);
++            if (!feeOnTop) txConfig.setSubtractFeeFrom(0); // pay mining fee from send amount
+             if (!BigInteger.valueOf(0).equals(feeAmount)) txConfig.addDestination(feeAddress, feeAmount);
+             MoneroTxWallet tradeTx = createTx(txConfig);
+ 
+@@ -1229,7 +1233,7 @@ public class XmrWalletService extends XmrWalletBase {
+ 
+     public MoneroTx verifyDepositTx(String offerId, BigInteger feeAmount, String feeAddress, BigInteger sendTradeAmount, BigInteger securityDeposit, String multisigAddress, String txHash, String txHex, String txKey, List<String> keyImages) {
+         BigInteger sendAmount = sendTradeAmount.add(securityDeposit);
+-        return verifyTradeTx(offerId, feeAmount, feeAddress, sendAmount, multisigAddress, txHash, txHex, txKey, keyImages);
++        return verifyTradeTx(offerId, feeAmount, feeAddress, sendAmount, multisigAddress, txHash, txHex, txKey, keyImages, CairnportFeePolicy.FEE_ON_TOP);
+     }
+ 
+     /**
+@@ -1249,6 +1253,10 @@ public class XmrWalletService extends XmrWalletBase {
+      * @return the verified tx
+      */
+     public MoneroTx verifyTradeTx(String offerId, BigInteger tradeFeeAmount, String feeAddress, BigInteger sendAmount, String sendAddress, String txHash, String txHex, String txKey, List<String> keyImages) {
++        return verifyTradeTx(offerId, tradeFeeAmount, feeAddress, sendAmount, sendAddress, txHash, txHex, txKey, keyImages, false);
++    }
++
++    public MoneroTx verifyTradeTx(String offerId, BigInteger tradeFeeAmount, String feeAddress, BigInteger sendAmount, String sendAddress, String txHash, String txHex, String txKey, List<String> keyImages, boolean feeOnTop) {
+         if (txHash == null) throw new IllegalArgumentException("Cannot verify trade tx with null id");
+         MoneroDaemonRpc monerod = getMonerod();
+         MoneroTx tx = null;
+@@ -1282,12 +1290,21 @@ public class XmrWalletService extends XmrWalletBase {
+                 try {
+                     HavenoUtils.verifyMinerFee(minerFeeEstimate, tx.getFee());
+                 } catch (IllegalArgumentException e) {
+-                    // Cairnport: a peer that saw a backlog may have paid the top tier; accept that band too (never less)
+-                    if (!CAIRNPORT_DEPOSIT_TOP_TIER_UNDER_LOAD) throw e;
+-                    BigInteger topTier = getFeeEstimate(tx.getWeight(), MoneroTxPriority.PRIORITY);
+-                    if (tx.getFee().compareTo(minerFeeEstimate) < 0) throw e;
+-                    HavenoUtils.verifyMinerFee(topTier, tx.getFee());
+-                    log.info("Cairnport: trade tx miner fee {} accepted at the top fee tier (estimate {})", tx.getFee(), topTier);
++                    // Cairnport: a depositor that saw a backlog may have paid a higher tier; accept a fee within
++                    // tolerance of any tier's estimate, but never below the default estimate
++                    if (!CairnportFeePolicy.COMPETITIVE_TIER || tx.getFee().compareTo(minerFeeEstimate) < 0) throw e;
++                    boolean ok = false;
++                    for (MoneroTxPriority p : new MoneroTxPriority[] { MoneroTxPriority.NORMAL, MoneroTxPriority.ELEVATED, MoneroTxPriority.PRIORITY }) {
++                        try {
++                            HavenoUtils.verifyMinerFee(getFeeEstimate(tx.getWeight(), p), tx.getFee());
++                            log.info("Cairnport: trade tx miner fee {} accepted at fee tier {}", tx.getFee(), p.ordinal());
++                            ok = true;
++                            break;
++                        } catch (IllegalArgumentException e2) {
++                            // try the next tier
++                        }
++                    }
++                    if (!ok) throw e;
+                 }
+                 log.info("Trade miner fee {} is within tolerance", tx.getFee());
+ 
+@@ -1314,7 +1331,7 @@ public class XmrWalletService extends XmrWalletBase {
+                 }
+ 
+                 // verify send amount
+-                BigInteger expectedSendAmount = sendAmount.subtract(tx.getFee());
++                BigInteger expectedSendAmount = feeOnTop ? sendAmount : sendAmount.subtract(tx.getFee());
+                 if (!actualSendAmount.equals(expectedSendAmount)) {
+                     if (equalsWithinFractionError(actualSendAmount, expectedSendAmount)) {
+                         log.warn("Trade tx send amount is within fraction error, expected " + expectedSendAmount + " but was " + actualSendAmount + " with tx fee " + tx.getFee());
+@@ -1362,25 +1379,6 @@ public class XmrWalletService extends XmrWalletBase {
+      * @param txWeight - the tx weight
+      * @return the tx fee estimate
+      */
+-    /**
+-     * Cairnport: fee priority for deposit and reserve txs. Wallet2's top tier when the daemon's pool holds at least
+-     * one full block of transactions, otherwise the protocol default.
+-     */
+-    public MoneroTxPriority getCairnportTradeTxPriority() {
+-        if (!CAIRNPORT_DEPOSIT_TOP_TIER_UNDER_LOAD) return PROTOCOL_FEE_PRIORITY;
+-        try {
+-            Long pool = getMonerod().getTxPoolStats().getBytesTotal();
+-            Long block = getMonerod().getLastBlockHeader().getWeight();
+-            if (pool != null && block != null && block > 0 && pool >= block) {
+-                log.warn("Cairnport: pool backlog {} bytes >= last block weight {}; trade tx uses the top fee tier", pool, block);
+-                return MoneroTxPriority.PRIORITY;
+-            }
+-        } catch (Exception e) {
+-            log.warn("Cairnport: could not read the pool backlog, using the default fee priority: {}", e.getMessage());
+-        }
+-        return PROTOCOL_FEE_PRIORITY;
+-    }
+-
+     public BigInteger getFeeEstimate(long txWeight) {
+         return getFeeEstimate(txWeight, null);
+     }
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java
+index 7c1ca58..0534963 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcOffersService.java
+@@ -171,6 +171,7 @@ class GrpcOffersService extends OffersImplBase {
+                     offer -> {
+                         // This result handling consumer's accept operation will return
+                         // the new offer to the gRPC client after async placement is done.
++                        haveno.core.xmr.wallet.CairnportFeePolicy.approve(offer.getId(), req.getApprovedMaxDepositFee()); // Cairnport: maker's approved deposit fee ceiling
+                         OpenOffer openOffer = coreApi.getMyOffer(offer.getId());
+                         OfferInfo offerInfo = OfferInfo.toMyOfferInfo(openOffer);
+                         PostOfferReply reply = PostOfferReply.newBuilder()
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
+index 245a88f..744fee0 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
+@@ -135,6 +135,8 @@ class GrpcTradesService extends TradesImplBase {
+                           StreamObserver<TakeOfferReply> responseObserver) {
+         GrpcErrorMessageHandler errorMessageHandler = new GrpcErrorMessageHandler(getTakeOfferMethod().getFullMethodName(), responseObserver, exceptionHandler, log);
+         try {
++            // Cairnport: record the user's approved deposit fee ceiling for this take (trade id = offer id)
++            haveno.core.xmr.wallet.CairnportFeePolicy.approve(req.getOfferId(), req.getApprovedMaxDepositFee());
+             coreApi.takeOffer(req.getOfferId(),
+                     req.getPaymentAccountId(),
+                     req.getAmount(),
+@@ -155,6 +157,18 @@ class GrpcTradesService extends TradesImplBase {
+         }
+     }
+ 
++    @Override
++    public void getDepositFeeQuote(haveno.proto.grpc.GetDepositFeeQuoteRequest req,
++                                   StreamObserver<haveno.proto.grpc.GetDepositFeeQuoteReply> responseObserver) {
++        try {
++            String quote = haveno.core.xmr.wallet.CairnportFeePolicy.quote(coreApi.getXmrConnectionService().getMonerod(), java.math.BigInteger.valueOf(req.getAmount()));
++            responseObserver.onNext(haveno.proto.grpc.GetDepositFeeQuoteReply.newBuilder().setQuoteJson(quote).build());
++            responseObserver.onCompleted();
++        } catch (Throwable cause) {
++            exceptionHandler.handleException(log, cause, responseObserver);
++        }
++    }
++
+     @Override
+     public void confirmPaymentSent(ConfirmPaymentSentRequest req,
+                                       StreamObserver<ConfirmPaymentSentReply> responseObserver) {
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index a581bb6..be9bce3 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -552,6 +552,7 @@ message PostOfferRequest {
+     string extra_info = 14;
+     string source_offer_id = 15;
+     bool require_signed_taker = 16;
++    uint64 approved_max_deposit_fee = 17 [jstype = JS_STRING]; // Cairnport: the maker's approved deposit fee ceiling
+ }
+ 
+ message PostOfferReply {
+@@ -830,6 +831,8 @@ service Trades {
+     }
+     rpc TakeOffer (TakeOfferRequest) returns (TakeOfferReply) {
+     }
++    rpc GetDepositFeeQuote (GetDepositFeeQuoteRequest) returns (GetDepositFeeQuoteReply) {
++    }
+     rpc ConfirmPaymentSent (ConfirmPaymentSentRequest) returns (ConfirmPaymentSentReply) {
+     }
+     rpc ConfirmPaymentReceived (ConfirmPaymentReceivedRequest) returns (ConfirmPaymentReceivedReply) {
+@@ -844,11 +847,20 @@ service Trades {
+     }
+ }
+ 
++message GetDepositFeeQuoteRequest {
++    uint64 amount = 1 [jstype = JS_STRING];
++}
++
++message GetDepositFeeQuoteReply {
++    string quote_json = 1;
++}
++
+ message TakeOfferRequest {
+     string offer_id = 1;
+     string payment_account_id = 2;
+     uint64 amount = 3 [jstype = JS_STRING];
+     string challenge = 4;
++    uint64 approved_max_deposit_fee = 5 [jstype = JS_STRING]; // Cairnport: the user's approved deposit fee ceiling
+ }
+ 
+ message TakeOfferReply {
+-- 
+2.43.0
+

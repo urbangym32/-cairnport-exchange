@@ -1,0 +1,106 @@
+From a8a331e0dfdfc86b49a8029a06e580796a3d481d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 09:18:36 +0000
+Subject: [PATCH] Cairnport review fix 1: daemon-only reorg check on every poll
+ and before settlement actions
+
+The wallet-based deposit watch ran only when the poll read the trade wallet's txs; in s6 run 8 a
+25-block reorg went undetected for 15 minutes and the buyer's confirm was accepted. The new check
+compares the recorded deposit block hash with the daemon's main chain and suspends settlement.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../main/java/haveno/core/trade/Trade.java    | 37 +++++++++++++++++++
+ .../trade/cairnport/CairnportTradeSafety.java |  9 +++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 7a6c807..f93b5cf 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -139,6 +139,7 @@ import java.util.Arrays;
+ import java.util.Comparator;
+ import java.util.Date;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Optional;
+ import java.util.concurrent.ThreadLocalRandom;
+ import java.util.concurrent.TimeUnit;
+@@ -3511,6 +3512,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             if (pollInProgress) return;
+             pollInProgress = true;
+         }
++        if (!isPayoutPublished()) checkCairnportDepositsOnDaemon(); // cairnport: daemon-only reorg check on every poll
+         try {
+             doPollWallet();
+         } finally {
+@@ -4028,10 +4030,45 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+      */
+     public boolean isCairnportBlockingSettlement() {
+         CairnportTradeSafety safety = getCairnportSafety();
++        checkCairnportDepositsOnDaemon();
+         if (safety.isRecoveryRequired()) safety.applyRecoveryIfEscrowUnspent(getEscrowChainState());
+         return safety.isRecoveryRequired() || safety.isSettlementSuspended();
+     }
+ 
++    /**
++     * Review fix 1 (patch 0011): reorg check that needs only the daemon, not the trade wallet. The wallet-based watch
++     * in setDepositTxs runs only when the poll reads the wallet's txs, which after the deposits unlock can be minutes
++     * apart (run 8 of s6: no detection in 15 minutes). For each deposit whose block is recorded, compare the
++     * main-chain block at the recorded height and the deposit's current height on the daemon; any difference
++     * suspends settlement through watchDeposit. If the daemon cannot be read, nothing changes (the wallet-based
++     * watch still applies).
++     */
++    public void checkCairnportDepositsOnDaemon() {
++        try {
++            MoneroDaemon monerod = xmrConnectionService.getMonerod();
++            if (monerod == null) return;
++            CairnportTradeSafety safety = getCairnportSafety();
++            Map<String, Object[]> watches = safety.getConfirmedDepositWatches();
++            if (watches.isEmpty()) return;
++            long chainHeight = monerod.getHeight(); // blocks in the chain; top block is chainHeight - 1
++            for (Map.Entry<String, Object[]> e : watches.entrySet()) {
++                long recordedHeight = (Long) e.getValue()[0];
++                String recordedHash = (String) e.getValue()[1];
++                String hashNow = recordedHeight < chainHeight ? monerod.getBlockHeaderByHeight(recordedHeight).getHash() : null;
++                if (recordedHash.equals(hashNow)) continue; // still in the same block
++                MoneroTx tx = monerod.getTx(e.getKey());
++                Long heightNow = tx == null || !Boolean.TRUE.equals(tx.isConfirmed()) ? null : tx.getHeight();
++                String blockHashNow = heightNow == null ? null : monerod.getBlockHeaderByHeight(heightNow).getHash();
++                long confirmations = heightNow == null ? 0 : Math.max(0, chainHeight - heightNow);
++                log.warn("Cairnport: daemon reorg check for {} {}: deposit {} recorded at {}/{}, block there is now {}, deposit now at {}",
++                        getClass().getSimpleName(), getShortId(), e.getKey(), recordedHeight, recordedHash, hashNow, heightNow == null ? (tx == null ? "missing" : "pool") : heightNow);
++                safety.watchDeposit(e.getKey(), heightNow, blockHashNow, confirmations);
++            }
++        } catch (Exception e) {
++            log.warn("Cairnport: daemon reorg check failed for {} {}: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
++        }
++    }
++
+     // signer path: a stale signer exports fresh nonces, then refuses with "stale data" so the peer rebuilds the payout
+     /** Review fix 2/6: the only place trade multisig txs are signed. Wallet opened first, then freshness, then sign. */
+     private MoneroMultisigSignResult signMultisigWithGuard(String txHex) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index dac93b6..5847579 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -612,6 +612,15 @@ public final class CairnportTradeSafety {
+         if (changed) save();
+     }
+ 
++    /** Deposits whose block is recorded: tx hash to {height, block hash}. Used by the daemon-only reorg check. */
++    public synchronized Map<String, Object[]> getConfirmedDepositWatches() {
++        Map<String, Object[]> out = new LinkedHashMap<>();
++        for (Map.Entry<String, DepositWatch> e : state.deposits.entrySet()) {
++            if (e.getValue().blockHash != null && e.getValue().height != null) out.put(e.getKey(), new Object[] { e.getValue().height, e.getValue().blockHash });
++        }
++        return out;
++    }
++
+     /** Resume a suspended settlement once every deposit is confirmed to the requirement in the current chain. */
+     public synchronized void maybeResume(long minDepositConfirmations) {
+         if (!state.settlementSuspended || state.requiredConfirmations == null) return;
+-- 
+2.43.0
+

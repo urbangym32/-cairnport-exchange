@@ -1,0 +1,100 @@
+From d8db85ec64be17dd99497f917432b07c7688c138 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 19 Nov 2026 14:40:22 +0000
+Subject: [PATCH] Cairnport: release only at the required depth, re-checked at
+ release time; record the recovery spend before broadcast
+
+Review of 8972622, findings 1 and 3. SWEEP_CONFIRMED goes back to SWEEP_SENT when the spend's depth fell
+below the requirement (a retry after a failed release and a reorg), and the release step re-reads every
+spend's depth from the daemon right before releasing. The spend's hash is saved before it is relayed,
+so a crash after the broadcast finds its own spend on restart. Test hook -Dcairnport.test.haltAfterRelay.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../cairnport/CairnportDepositRecovery.java   | 47 ++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index 0477e99..4befa52 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -301,6 +301,12 @@ public final class CairnportDepositRecovery {
+                 r.state = State.SWEEP_CONFIRMED;
+                 save(id, r, "the spend has at least " + need + " confirmations; the deposit cannot be mined unless a reorg removes the spend");
+             }
++            if (r.state == State.SWEEP_CONFIRMED && minDepth < need) { // review of 8972622: a reorg re-mined the spend shallower
++                r.state = State.SWEEP_SENT;
++                save(id, r, "spend depth fell to " + minDepth + " (reorg) before release; waiting for " + need + " confirmations again");
++                log.warn("Cairnport recovery for {}: spend depth fell to {} before release (reorg); not released", trade.getShortId(), minDepth);
++                return;
++            }
+             if (r.state == State.RELEASED) {
+                 long fin = finalDepth(need);
+                 if (minDepth < need) { // shallower than before: a reorg replaced blocks
+@@ -378,9 +384,23 @@ public final class CairnportDepositRecovery {
+                         log.warn("Cairnport recovery for {}: spend fee {} exceeds limit {} (approved {}); waiting for the trader's approval", trade.getShortId(), fee, limit, approved);
+                         return;
+                     }
+-                    String hash = wallet.relayTx(dry);
+-                    r.sweeps.put(best, hash);
++                    // review of 8972622: record the spend before it is broadcast. A crash after the broadcast then finds its own
++                    // spend on restart instead of an unknown transaction. If it was never broadcast, the watch finds it gone with
++                    // the input unspent and spends again.
++                    String planned = dry.getHash();
++                    if (planned == null || planned.isEmpty()) throw new IllegalStateException("spend has no hash before relay");
++                    r.sweeps.put(best, planned);
+                     r.state = State.SWEEP_SENT;
++                    save(id, r, "spend " + planned + " of input " + best + " recorded; broadcasting");
++                    String hash = wallet.relayTx(dry);
++                    if (!planned.equals(hash)) {
++                        log.error("Cairnport recovery for {}: relayed hash {} differs from the recorded {}; recording the relayed one", trade.getShortId(), hash, planned);
++                        r.sweeps.put(best, hash);
++                    }
++                    if (Boolean.getBoolean("cairnport.test.haltAfterRelay")) {
++                        log.warn("Cairnport TEST: halting the JVM right after relaying recovery spend {} for {}", hash, id);
++                        Runtime.getRuntime().halt(137);
++                    }
+                     save(id, r, "input " + best + " (" + bestAmount + ") spent back to this wallet by " + hash + ", fee " + fee + " (limit " + limit
+                             + (approved == null ? "" : ", approved " + approved) + "); waiting for " + need + " confirmations");
+                     log.info("Cairnport recovery for {}: deposit input {} spent back to this wallet by {} (fee {}, limit {}); other inputs stay reserved until it is buried",
+@@ -402,6 +422,17 @@ public final class CairnportDepositRecovery {
+                 MoneroWallet wallet = walletService.getWallet();
+                 if (wallet == null) throw new IllegalStateException("main wallet not open");
+                 refreshSpentFlags(wallet, monerod, trade, r); // throws if not proven: stays SWEEP_CONFIRMED and is retried
++                // review of 8972622: the release may run long after the depth was checked (a failed or slow attempt, a
++                // reorg meanwhile). Re-read every spend's depth from the daemon now and release only at the required depth.
++                long depthNow = spendDepth(monerod, r);
++                if (depthNow < need) {
++                    r.state = State.SWEEP_SENT;
++                    save(id, r, "spend depth is " + (depthNow < 0 ? "unconfirmed" : Long.toString(depthNow)) + " at release time (reorg); not released; waiting for "
++                            + need + " confirmations again");
++                    log.warn("Cairnport recovery for {}: spend depth {} below {} at release time; not released", trade.getShortId(), depthNow, need);
++                    walletService.fixReservedOutputs();
++                    return;
++                }
+                 r.state = State.RELEASED;
+                 save(id, r, "released: input(s) " + r.sweeps.keySet() + " spent by " + r.sweeps.values() + ", buried " + need
+                         + "+ blocks; other inputs released; watched until buried " + finalDepth(need) + " blocks");
+@@ -414,6 +445,18 @@ public final class CairnportDepositRecovery {
+         }
+     }
+ 
++    /** Smallest depth of the recorded spends on the daemon's current chain, or -1 if any is not confirmed. */
++    private static long spendDepth(MoneroDaemon monerod, Record r) {
++        long height = monerod.getHeight();
++        long min = Long.MAX_VALUE;
++        for (String h : r.sweeps.values()) {
++            MoneroTx t = monerod.getTx(h);
++            if (t == null || !Boolean.TRUE.equals(t.isConfirmed()) || t.getHeight() == null) return -1;
++            min = Math.min(min, height - t.getHeight());
++        }
++        return r.sweeps.isEmpty() ? -1 : min;
++    }
++
+     private static void reReserve(XmrWalletService walletService) {
+         try {
+             synchronized (walletService.getWalletLock()) { walletService.fixReservedOutputs(); walletService.saveWallet(); }
+-- 
+2.43.0
+

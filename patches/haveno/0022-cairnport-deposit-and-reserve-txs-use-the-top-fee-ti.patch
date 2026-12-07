@@ -1,0 +1,126 @@
+From 08178072aac657c8eb542477827ae4bc30454929 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 18 Nov 2026 01:56:13 +0000
+Subject: [PATCH] cairnport: deposit and reserve txs use the top fee tier under
+ a pool backlog (monero-java 0.8.65-vey2)
+
+---
+ .../core/xmr/wallet/XmrWalletService.java     | 45 +++++++++++++++++--
+ gradle/libs.versions.toml                     |  2 +-
+ gradle/verification-metadata.xml              |  6 +--
+ 3 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index e4149d8..8fca1ec 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -127,6 +127,11 @@ public class XmrWalletService extends XmrWalletBase {
+     private static volatile String moneroBinsDir;
+     public static final String MONERO_WALLET_RPC_NAME = Utilities.isWindows() ? "monero-wallet-rpc.exe" : "monero-wallet-rpc";
+     public static final MoneroTxPriority PROTOCOL_FEE_PRIORITY = MoneroTxPriority.DEFAULT;
++    // Cairnport (s8a): with a pool backlog of at least one full block, deposit and reserve txs use wallet2's top
++    // fee tier so higher-fee traffic cannot hold them out of blocks indefinitely (final0021: deposits at the default
++    // tier stayed unconfirmed for an hour). The fee comes from the depositor's own security deposit, as before;
++    // payout recipient amounts are unchanged. -Dcairnport.depositTopTierUnderLoad=false restores the old behaviour.
++    private static final boolean CAIRNPORT_DEPOSIT_TOP_TIER_UNDER_LOAD = !"false".equals(System.getProperty("cairnport.depositTopTierUnderLoad"));
+     public static final int MONERO_LOG_LEVEL = -1; // monero library log level, -1 to disable
+     private static final MoneroNetworkType MONERO_NETWORK_TYPE = getMoneroNetworkType();
+     private static final MoneroWalletRpcManager MONERO_WALLET_RPC_MANAGER = new MoneroWalletRpcManager();
+@@ -1205,7 +1210,7 @@ public class XmrWalletService extends XmrWalletBase {
+                     .setSubaddressIndices(subaddressIndex)
+                     .addDestination(sendAddress, sendAmount)
+                     .setSubtractFeeFrom(0) // pay mining fee from send amount
+-                    .setPriority(XmrWalletService.PROTOCOL_FEE_PRIORITY);
++                    .setPriority(getCairnportTradeTxPriority());
+             if (!BigInteger.valueOf(0).equals(feeAmount)) txConfig.addDestination(feeAddress, feeAmount);
+             MoneroTxWallet tradeTx = createTx(txConfig);
+ 
+@@ -1274,7 +1279,16 @@ public class XmrWalletService extends XmrWalletBase {
+ 
+                 // verify miner fee
+                 BigInteger minerFeeEstimate = getFeeEstimate(tx.getWeight());
+-                HavenoUtils.verifyMinerFee(minerFeeEstimate, tx.getFee());
++                try {
++                    HavenoUtils.verifyMinerFee(minerFeeEstimate, tx.getFee());
++                } catch (IllegalArgumentException e) {
++                    // Cairnport: a peer that saw a backlog may have paid the top tier; accept that band too (never less)
++                    if (!CAIRNPORT_DEPOSIT_TOP_TIER_UNDER_LOAD) throw e;
++                    BigInteger topTier = getFeeEstimate(tx.getWeight(), MoneroTxPriority.PRIORITY);
++                    if (tx.getFee().compareTo(minerFeeEstimate) < 0) throw e;
++                    HavenoUtils.verifyMinerFee(topTier, tx.getFee());
++                    log.info("Cairnport: trade tx miner fee {} accepted at the top fee tier (estimate {})", tx.getFee(), topTier);
++                }
+                 log.info("Trade miner fee {} is within tolerance", tx.getFee());
+ 
+                 // verify proof to fee address
+@@ -1348,11 +1362,36 @@ public class XmrWalletService extends XmrWalletBase {
+      * @param txWeight - the tx weight
+      * @return the tx fee estimate
+      */
++    /**
++     * Cairnport: fee priority for deposit and reserve txs. Wallet2's top tier when the daemon's pool holds at least
++     * one full block of transactions, otherwise the protocol default.
++     */
++    public MoneroTxPriority getCairnportTradeTxPriority() {
++        if (!CAIRNPORT_DEPOSIT_TOP_TIER_UNDER_LOAD) return PROTOCOL_FEE_PRIORITY;
++        try {
++            Long pool = getMonerod().getTxPoolStats().getBytesTotal();
++            Long block = getMonerod().getLastBlockHeader().getWeight();
++            if (pool != null && block != null && block > 0 && pool >= block) {
++                log.warn("Cairnport: pool backlog {} bytes >= last block weight {}; trade tx uses the top fee tier", pool, block);
++                return MoneroTxPriority.PRIORITY;
++            }
++        } catch (Exception e) {
++            log.warn("Cairnport: could not read the pool backlog, using the default fee priority: {}", e.getMessage());
++        }
++        return PROTOCOL_FEE_PRIORITY;
++    }
++
+     public BigInteger getFeeEstimate(long txWeight) {
++        return getFeeEstimate(txWeight, null);
++    }
++
++    public BigInteger getFeeEstimate(long txWeight, MoneroTxPriority requested) {
+ 
+         // get fee priority
+         MoneroTxPriority priority;
+-        if (PROTOCOL_FEE_PRIORITY == MoneroTxPriority.DEFAULT) {
++        if (requested != null && requested != MoneroTxPriority.DEFAULT) {
++            priority = requested;
++        } else if (PROTOCOL_FEE_PRIORITY == MoneroTxPriority.DEFAULT) {
+             priority = wallet.getDefaultFeePriority();
+         } else {
+             priority = PROTOCOL_FEE_PRIORITY;
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index d26a0b4..d51ae2b 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -14,7 +14,7 @@ grpc = "1.81.0"
+ gson = "2.14.0"
+ guava = "33.6.0-jre"
+ guice = "7.0.0"
+-monero-java = "0.8.65-vey1"
++monero-java = "0.8.65-vey2"
+ httpclient5 = "5.6.4"
+ httpcore5 = "5.4.3"
+ hamcrest = "3.0"
+diff --git a/gradle/verification-metadata.xml b/gradle/verification-metadata.xml
+index 5c5db5b..889a8d4 100644
+--- a/gradle/verification-metadata.xml
++++ b/gradle/verification-metadata.xml
+@@ -589,9 +589,9 @@
+             <sha256 value="084b7158f36fe8533de4fe7df19c09c343727bc944ac608d4fd9124937c579d6" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
+-      <component group="io.github.woodser" name="monero-java" version="0.8.65-vey1">
+-         <artifact name="monero-java-0.8.65-vey1.jar">
+-            <sha256 value="56f1b73be20923b59532a5b5ed907c33406b933b8ffef8aaf48548aad1c1fc20" origin="Cairnport: monero-java v0.8.65 (6cdb4efd) + patches/monero-java/0001, built with outputTimestamp 2026-11-17T00:00:00Z"/>
++      <component group="io.github.woodser" name="monero-java" version="0.8.65-vey2">
++         <artifact name="monero-java-0.8.65-vey2.jar">
++            <sha256 value="64fab9dcfa849055381f0f6e6eabeefa565437a9ac7d892d98abf12567c49c1c" origin="Cairnport: monero-java v0.8.65 (6cdb4efd) + patches/monero-java/0001-0002, built with outputTimestamp 2026-11-17T00:00:00Z"/>
+          </artifact>
+       </component>
+       <component group="io.grpc" name="grpc-alts" version="1.76.3">
+-- 
+2.43.0
+

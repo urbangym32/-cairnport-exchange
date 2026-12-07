@@ -1,0 +1,113 @@
+From 267dee57745a019cc65fab3d6e0153786477eb1a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 16:34:59 +0000
+Subject: [PATCH 18/18] cairnport: rescan wallets automatically after a
+ reorganisation deeper than wallet2's limit
+
+Main and trade wallets that refuse a reorg deeper than 100 blocks are rescanned from the daemon,
+reopened, and (trade wallets) re-import multisig info; at most once per 10 minutes per wallet.
+Settlement stays suspended by the daemon-only deposit check until re-confirmation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../main/java/haveno/core/trade/Trade.java    | 22 +++++++++++++++++++
+ .../haveno/core/xmr/wallet/XmrWalletBase.java | 19 ++++++++++++++++
+ .../core/xmr/wallet/XmrWalletService.java     | 18 +++++++++++++++
+ 3 files changed, 59 insertions(+)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index ee4e3b7..c20fcc2 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -3689,6 +3689,28 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 }
+             }
+ 
++            // cairnport: a reorganisation deeper than wallet2's limit stops the trade wallet. Rescan it from the
++            // daemon, reopen it (a multisig wallet reports "not yet finalized" after a rescan until reopened) and
++            // re-import multisig info. Settlement stays suspended by the daemon-only deposit check until the
++            // deposits re-confirm, and the reopen makes the guard require fresh nonces before any signature.
++            if (!offlinePoll && XmrWalletBase.isDeepReorgError(e) && XmrWalletBase.deepReorgRescanDue(XmrWalletBase.DEEP_REORG_RESCANS, getId())) {
++                ThreadUtils.execute(() -> {
++                    try {
++                        synchronized (walletLock) {
++                            log.warn("Cairnport: trade wallet for {} {} refused a reorganisation deeper than its limit; rescanning", getClass().getSimpleName(), getShortId());
++                            checkCairnportDepositsOnDaemon();
++                            rescanBlockchain();
++                            getWallet().save();
++                            forceRestartTradeWallet();
++                            if (!isPayoutPublished()) updateWallet();
++                            log.warn("Cairnport: trade wallet for {} {} rescanned and reopened after a deep reorganisation", getClass().getSimpleName(), getShortId());
++                        }
++                    } catch (Exception ex) {
++                        log.warn("Cairnport: automatic rescan of the trade wallet for {} {} failed: {}", getClass().getSimpleName(), getShortId(), ex.getMessage());
++                    }
++                }, getId() + "-deep-reorg");
++            }
++
+             // restart wallet on frequent disconnections despite healthy connection, which indicates a stuck native client that switching connections cannot fix
+             boolean restartWallet = !offlinePoll && HavenoUtils.isNotConnectedToDaemon(e) && Boolean.TRUE.equals(xmrConnectionService.isConnected()) && shouldRestartFromDisconnections();
+             if (restartWallet) {
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java
+index ca876d7..98da8bf 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java
+@@ -314,6 +314,25 @@ public abstract class XmrWalletBase {
+         }
+     }
+ 
++    /** Cairnport: wallet2 refuses to follow a reorganisation deeper than its max-reorg-depth (100 blocks). */
++    public static boolean isDeepReorgError(Throwable e) {
++        for (Throwable t = e; t != null; t = t.getCause()) {
++            if (t.getMessage() != null && t.getMessage().contains("reorg exceeds maximum allowed depth")) return true;
++        }
++        return false;
++    }
++
++    /** at most one automatic rescan per wallet per 10 minutes */
++    protected static boolean deepReorgRescanDue(java.util.Map<String, Long> last, String key) {
++        long now = System.currentTimeMillis();
++        Long prev = last.get(key);
++        if (prev != null && now - prev < 600_000) return false;
++        last.put(key, now);
++        return true;
++    }
++
++    protected static final java.util.Map<String, Long> DEEP_REORG_RESCANS = new java.util.concurrent.ConcurrentHashMap<>();
++
+     public boolean wasWalletSynced() {
+         return wasWalletSynced;
+     }
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 67d3540..39a1e86 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -2867,6 +2867,24 @@ public class XmrWalletService extends XmrWalletBase {
+                 forceCloseMainWallet();
+             }
+ 
++            // cairnport: a reorganisation deeper than wallet2's limit stops the wallet; rescan it from the daemon
++            if (isDeepReorgError(e) && deepReorgRescanDue(DEEP_REORG_RESCANS, "main")) {
++                MoneroWallet walletRef = sourceWallet;
++                ThreadUtils.submitToPool(() -> {
++                    try {
++                        log.warn("Cairnport: main wallet refused a reorganisation deeper than its limit; rescanning from the daemon");
++                        synchronized (walletLock) {
++                            walletRef.rescanBlockchain();
++                            walletRef.save();
++                        }
++                        forceRestartMainWallet();
++                        log.warn("Cairnport: main wallet rescanned and reopened after a deep reorganisation");
++                    } catch (Exception ex) {
++                        log.warn("Cairnport: automatic rescan of the main wallet failed: {}", ex.getMessage());
++                    }
++                });
++            }
++
+             // request connection switch when uninitialized, unresponsive, or disconnected beyond a grace period
+             if (!isWalletServiceInitialized() || HavenoUtils.isUnresponsive(e) || isSustainedDisconnection(e)) {
+                 requestConnectionSwitchSynchronous(sourceConnection);
+-- 
+2.43.0
+

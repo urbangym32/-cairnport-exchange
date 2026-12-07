@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Runs the Phase 4 Haveno stack in ONE container, because Haveno's localhost P2P mode
+# (no Tor) needs every node on the same loopback: seed node 2002, arbitrator 4444/API 9998,
+# buyer ("alice") 5555/API 9999, seller ("bob") 6666/API 10000.
+# Each node can be stopped/started individually (crash tests): see /opt/haveno/node.sh.
+set -u
+DATA=/home/vey/haveno
+NODE=${XMR_NODE:-http://172.31.250.10:48081}
+start() { # name kind port apiport walletport
+  local name=$1 kind=$2 port=$3 api=${4:-} wport=${5:-}
+  local jar=/opt/haveno/daemon.jar main=haveno.daemon.app.HavenoDaemonMain
+  [[ $kind == seed ]] && { jar=/opt/haveno/seednode.jar; main=haveno.seednode.SeedNodeMain; }
+  local args=(--baseCurrencyNetwork=VEY_TESTNET --useLocalhostForP2P=true --useDevPrivilegeKeys=true
+              --nodePort=$port --appName=cairnport-VEY_TESTNET_$name --appDataDir=$DATA/$name
+              --xmrNode=$NODE --ignoreLocalXmrNode=true)
+  if [[ $kind != seed ]]; then
+    args+=(--apiPassword=apitest --apiPort=$api --apiBindAddress=0.0.0.0 --passwordRequired=false --useNativeXmrWallet=false
+           --walletRpcBindPort=$wport)
+  fi
+  mkdir -p $DATA/$name
+  echo "$(date -u +%FT%TZ) starting $name" >> $DATA/stack.log
+  # CAIRNPORT_JAVA_OPTS: test-only overrides of the Cairnport guard settings (e.g. -Dcairnport.maxPayoutFee=...)
+  nohup java -Xmx1g ${CAIRNPORT_JAVA_OPTS:-} -cp $jar $main "${args[@]}" > $DATA/$name.out 2>&1 &
+  echo $! > $DATA/$name.pid
+}
+case "${1:-all}" in
+  all)
+    start seed seed 2002; sleep 15
+    start arbitrator daemon 4444 9998 38090
+    start alice daemon 5555 9999 38091
+    start bob daemon 6666 10000 38092
+    while sleep 3600; do :; done ;;
+  start) shift; start "$@" ;;
+esac

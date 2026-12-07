@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Regression test for tools/recover_trapped.py sign-submit (review of 8972622, finding 2): the signing policy refuses a
+set before anything is signed unless every condition holds. Mocked wallet-rpc and daemon; no network, no wallets.
+
+    python3 -I tests/test_recover_trapped.py
+"""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("recover_trapped", os.path.join(HERE, "..", "tools", "recover_trapped.py"))
+rt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rt)
+
+TO = "TRADERADDR"
+DEP = "ab" * 32
+BAL = 973_500_000_000
+FEE = 1_677_500_000
+KEY = "cd" * 32
+EXTRA = "01" + "ab" * 32 + "020901" + "00" * 8
+
+
+def good_desc():
+    return [{"recipients": [{"address": TO, "amount": BAL - FEE}], "fee": FEE, "unlock_time": 0, "change_amount": 0,
+             "payment_id": "", "extra": EXTRA, "ring_size": 16, "dummy_outputs": 1, "sources": [{"amount": BAL, "pubkey": KEY + "cd" * 32, "global_index": 1}]}]
+
+
+class FakeWallet:
+    calls = []
+    desc = None
+    balance = BAL
+    deposit_in = BAL
+
+    def __init__(self, a):
+        FakeWallet.calls = []
+
+    def call(self, method, params=None, timeout=900):
+        FakeWallet.calls.append(method)
+        if method == "import_multisig_info":
+            return {"n_outputs": 2}
+        if method == "get_balance":
+            return {"balance": FakeWallet.balance, "unlocked_balance": FakeWallet.balance}
+        if method == "describe_transfer":
+            return {"desc": FakeWallet.desc}
+        if method == "get_transfer_by_txid":
+            if FakeWallet.deposit_in is None:
+                raise RuntimeError("get_transfer_by_txid: Transaction not found.")
+            return {"transfer": {"type": "in", "amount": FakeWallet.deposit_in}, "transfers": [{"type": "in", "amount": FakeWallet.deposit_in}]}
+        if method == "sign_multisig":
+            return {"tx_data_hex": "signed"}
+        if method == "submit_multisig":
+            return {"tx_hash_list": ["cd" * 32]}
+        return {}
+
+    def close(self):
+        pass
+
+
+class SignPolicy(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.txset = os.path.join(self.tmp, "recovery.txset")
+        self.info = os.path.join(self.tmp, "trader.info")
+        open(self.txset, "w").write("00")
+        open(self.info, "w").write("00")
+        rt.Wallet = FakeWallet
+        rt.daemon_tx = lambda daemon, h: {"in_pool": False, "block_height": 35781}
+        rt.daemon_height = lambda daemon: 35781 + 20
+        rt.deposit_output_keys = lambda daemon, h: {KEY, "ef" * 32}
+        rt.log = lambda msg: None
+        FakeWallet.desc, FakeWallet.balance, FakeWallet.deposit_in = good_desc(), BAL, BAL
+        self.argv = sys.argv[:]
+
+    def tearDown(self):
+        sys.argv = self.argv
+
+    def args(self, **kw):
+        d = dict(wallet="w", workdir=self.tmp, password_file=None, daemon="http://x", rpc_bin="x", testnet=True,
+                 import_=self.info, txset=self.txset, expect_to=TO, expect_deposit=DEP, max_fee=2 * FEE, min_amount=BAL - 2 * FEE)
+        d.update(kw)
+        return types.SimpleNamespace(**d)
+
+    def refused(self, a, why):
+        with self.assertRaises(SystemExit) as cm:
+            rt.cmd_sign_submit(a)
+        self.assertIn(why, str(cm.exception))
+        self.assertNotIn("sign_multisig", FakeWallet.calls, "signed although the policy failed")
+        self.assertNotIn("submit_multisig", FakeWallet.calls)
+        return str(cm.exception)
+
+    def test_good_set_is_signed(self):
+        rt.cmd_sign_submit(self.args())
+        self.assertIn("sign_multisig", FakeWallet.calls)
+        self.assertIn("submit_multisig", FakeWallet.calls)
+
+    def test_fee_above_ceiling(self):
+        self.refused(self.args(max_fee=FEE - 1, min_amount=BAL - FEE + 1), "above --max-fee")
+
+    def test_amount_below_minimum(self):
+        self.refused(self.args(min_amount=BAL - FEE + 1), "below --min-amount")
+
+    def test_unlock_time(self):
+        FakeWallet.desc[0]["unlock_time"] = 40000
+        self.refused(self.args(), "unlock_time")
+
+    def test_other_destination(self):
+        FakeWallet.desc[0]["recipients"].append({"address": "OTHER", "amount": 1})
+        self.refused(self.args(), "destinations")
+
+    def test_change_left_in_escrow(self):
+        FakeWallet.desc[0]["change_amount"] = 5
+        self.refused(self.args(), "change")
+
+    def test_not_whole_balance(self):
+        FakeWallet.balance = BAL + 10 ** 12  # a second output in the escrow that this set does not move
+        self.refused(self.args(), "unlocked balance")
+
+    # agent reviews of the fix (Code Reviewer B, AppSec M2, L1, L2)
+    def test_zero_or_negative_limits(self):
+        self.refused(self.args(min_amount=0), "--min-amount must be above 0")
+        self.refused(self.args(max_fee=0), "--max-fee must be above 0")
+        self.refused(self.args(max_fee=-5), "--max-fee must be above 0")
+
+    def test_fee_ceiling_above_hard_cap(self):
+        self.refused(self.args(max_fee=rt.MAX_FEE_CAP + 1), "at most")
+
+    def test_min_amount_far_below_deposit(self):
+        self.refused(self.args(min_amount=1), "minus --max-fee")
+
+    def test_missing_fields_refused(self):
+        for k in ("unlock_time", "change_amount", "fee", "ring_size", "dummy_outputs"):
+            FakeWallet.desc = good_desc()
+            del FakeWallet.desc[0][k]
+            self.refused(self.args(), f"no {k}")
+
+    def test_zero_amount_destination(self):
+        FakeWallet.desc[0]["recipients"].append({"address": TO, "amount": 0})
+        self.refused(self.args(), "not positive")
+
+    def test_deposit_not_in_this_escrow(self):
+        FakeWallet.deposit_in = None
+        self.refused(self.args(), "not an incoming transfer")
+
+    def test_deposit_too_few_confirmations(self):
+        rt.daemon_height = lambda daemon: 35781 + 3
+        with self.assertRaises(SystemExit) as cm:
+            rt.cmd_sign_submit(self.args())
+        self.assertIn("confirmations", str(cm.exception))
+
+    def test_two_transactions(self):
+        FakeWallet.desc = good_desc() + good_desc()
+        self.refused(self.args(), "exactly 1")
+
+    def test_deposit_not_on_chain(self):
+        rt.daemon_tx = lambda daemon, h: {"in_pool": True, "block_height": 0}
+        with self.assertRaises(SystemExit) as cm:
+            rt.cmd_sign_submit(self.args())
+        self.assertIn("not on chain", str(cm.exception))
+
+    # review of f6b3f44 (agent findings F8, I1)
+    def test_payment_id(self):
+        FakeWallet.desc[0]["payment_id"] = "1122334455667788"
+        self.refused(self.args(), "payment id")
+
+    def test_nonstandard_extra(self):
+        FakeWallet.desc[0]["extra"] = EXTRA + "de0400000000"
+        self.refused(self.args(), "non-standard")
+
+    def test_second_payment_id_nonce(self):
+        # s18 cd-extra: signing keeps only the first nonce, so a second one would be shown but not signed
+        FakeWallet.desc[0]["extra"] = EXTRA + "020901" + "11" * 8
+        self.refused(self.args(), "non-standard")
+
+    def test_input_not_from_deposit(self):
+        FakeWallet.desc[0]["sources"].append({"amount": 1, "pubkey": "99" * 32, "global_index": 2})
+        self.refused(self.args(), "not outputs of the late deposit")
+
+    def test_no_sources(self):
+        FakeWallet.desc[0]["sources"] = []
+        self.refused(self.args(), "not outputs of the late deposit")
+
+    def test_ring_size_not_16(self):  # 0035 (AppSec F3)
+        FakeWallet.desc[0]["ring_size"] = 11
+        self.refused(self.args(), "ring size 11 is not 16")
+
+    def test_extra_dummy_outputs(self):  # 0035 (AppSec F3)
+        FakeWallet.desc[0]["dummy_outputs"] = 3
+        self.refused(self.args(), "3 dummy outputs")
+
+    def test_no_default_password(self):  # 0035 (AppSec I3/F5)
+        old = os.environ.pop("CAIRNPORT_WALLET_PASSWORD", None)
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                rt.password(self.args())
+            self.assertIn("no default", str(cm.exception))
+        finally:
+            if old is not None:
+                os.environ["CAIRNPORT_WALLET_PASSWORD"] = old
+
+    def test_password_file_mode(self):  # 0035 (AppSec F5)
+        f = os.path.join(self.tmp, "pw")
+        open(f, "w").write("secret-for-test\n")
+        os.chmod(f, 0o644)
+        with self.assertRaises(SystemExit) as cm:
+            rt.password(self.args(password_file=f))
+        self.assertIn("readable by group or others", str(cm.exception))
+        os.chmod(f, 0o600)
+        self.assertEqual(rt.password(self.args(password_file=f)), "secret-for-test")
+
+    def test_limits_are_required_arguments(self):
+        sys.argv = ["recover_trapped.py", "sign-submit", "--wallet", "w", "--workdir", self.tmp, "--import", self.info,
+                    "--txset", self.txset, "--expect-to", TO, "--expect-deposit", DEP]
+        with self.assertRaises(SystemExit):
+            rt.main()
+
+
+class ListenerIPv6(unittest.TestCase):
+    """0035 (CR F11): the kernel of the test environment has no IPv6 (socket(AF_INET6) fails with EAFNOSUPPORT), so no IPv6
+    listener can exist there and the live IPv6 case cannot run. The IPv6 branch of listeners() is checked here on
+    synthetic /proc/net/tcp6 content: a dual-stack "::" listener, a v4-mapped 127.0.0.1 listener and a v4-mapped
+    0.0.0.0 listener on the port are counted; "::1" (cannot accept 127.0.0.1), another port and non-LISTEN states are not."""
+    PORT = 0x9C40
+    HEAD = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+    def fake(self, tcp4, tcp6):
+        files = {"/proc/net/tcp": tcp4, "/proc/net/tcp6": tcp6}
+        real = open
+
+        def op(path, *a, **k):
+            if path in files:
+                if files[path] is None:
+                    raise OSError("absent")
+                import io
+                return io.StringIO(files[path])
+            return real(path, *a, **k)
+        rt.open = op
+        self.addCleanup(lambda: delattr(rt, "open"))
+
+    def row(self, addr, port, st, uid, inode):
+        return f"   0: {addr}:{port:04X} {'0' * len(addr)}:0000 {st} 00000000:00000000 00:00000000 00000000 {uid:5d}        0 {inode} 1 0\n"
+
+    def test_ipv6_listeners_counted(self):
+        p = self.PORT
+        tcp6 = self.HEAD + "".join([
+            self.row("00000000000000000000000000000000", p, "0A", 1000, 11),   # "::" dual stack: accepts 127.0.0.1
+            self.row("0000000000000000FFFF00000100007F", p, "0A", 1001, 12),   # ::ffff:127.0.0.1
+            self.row("0000000000000000FFFF000000000000", p, "0A", 1002, 13),   # ::ffff:0.0.0.0
+            self.row("00000000000000000000000001000000", p, "0A", 1003, 14),   # ::1: cannot accept 127.0.0.1
+            self.row("00000000000000000000000000000000", p + 1, "0A", 1004, 15),  # another port
+            self.row("00000000000000000000000000000000", p, "01", 1005, 16),   # ESTABLISHED, not LISTEN
+        ])
+        self.fake(self.HEAD + self.row("0100007F", p, "0A", 999, 10), tcp6)
+        self.assertEqual(sorted(rt.listeners(p)), [(999, 10), (1000, 11), (1001, 12), (1002, 13)])
+
+    def test_ipv6_listener_alone_is_refused_as_second_socket(self):
+        p = self.PORT
+        self.fake(self.HEAD + self.row("0100007F", p, "0A", os.geteuid(), 10),
+                  self.HEAD + self.row("00000000000000000000000000000000", p, "0A", os.geteuid(), 11))
+
+        class Alive:
+            pid = os.getpid()
+
+            def poll(self):
+                return None
+        log = os.path.join(tempfile.mkdtemp(), "log")
+        open(log, "w").write("Starting wallet RPC server\n")
+        with self.assertRaises(SystemExit) as cm:
+            rt.check_listener(p, Alive(), log)
+        self.assertIn("2 listening sockets", str(cm.exception))
+
+    def test_no_tcp6_file(self):
+        self.fake(self.HEAD + self.row("0100007F", self.PORT, "0A", 5, 10), None)
+        self.assertEqual(rt.listeners(self.PORT), [(5, 10)])
+
+
+if __name__ == "__main__":
+    r = unittest.main(exit=False, verbosity=2).result
+    print(json.dumps({"tests": r.testsRun, "failures": len(r.failures), "errors": len(r.errors)}))
+    sys.exit(0 if r.wasSuccessful() else 1)

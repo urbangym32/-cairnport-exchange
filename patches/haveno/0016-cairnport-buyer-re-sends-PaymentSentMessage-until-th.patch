@@ -1,0 +1,81 @@
+From 4219644e38b93309b200dd67b8afb4beaee0377d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 16:34:59 +0000
+Subject: [PATCH 16/18] cairnport: buyer re-sends PaymentSentMessage until the
+ payout is published
+
+A seller restored from a backup taken before it processed the message lost it and waited forever
+(s5a, s12). The buyer now re-sends the same signed message every -Dcairnport.paymentSentNudgeMinutes
+(default 10) while payment is sent and the payout is unpublished; a seller that has it ACKs again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdew4ji6wvqt9y28NRMc
+---
+ .../core/trade/protocol/BuyerProtocol.java    | 40 +++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java b/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java
+index 3735a00..3395d9e 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/BuyerProtocol.java
+@@ -35,6 +35,10 @@
+ package haveno.core.trade.protocol;
+ 
+ import haveno.common.ThreadUtils;
++import haveno.common.Timer;
++import haveno.common.UserThread;
++import haveno.network.p2p.SendMailboxMessageListener;
++import java.util.concurrent.TimeUnit;
+ import haveno.common.handlers.ErrorMessageHandler;
+ import haveno.common.handlers.ResultHandler;
+ import haveno.core.trade.BuyerTrade;
+@@ -65,10 +69,46 @@ public class BuyerProtocol extends DisputeProtocol {
+         super(trade);
+     }
+ 
++    /**
++     * Cairnport: while payment is sent and the payout is not published, re-send the (unchanged, signed)
++     * PaymentSentMessage to the seller every few minutes even after the seller acknowledged it. A seller
++     * restored from a backup taken before it processed the message has lost it and would otherwise wait
++     * forever; a seller that still has it just ACKs again (TradeProtocol.handle ignores a processed one).
++     * It never changes the buyer's trade state.
++     */
++    private static final long PAYMENT_SENT_NUDGE_MINUTES = Long.getLong("cairnport.paymentSentNudgeMinutes", 10);
++    private Timer paymentSentNudgeTimer;
++
+     @Override
+     protected void onInitializeAfterMailboxMessages() {
+         super.onInitializeAfterMailboxMessages();
+         maybeResendPaymentSentMessage();
++        if (PAYMENT_SENT_NUDGE_MINUTES > 0 && paymentSentNudgeTimer == null) {
++            paymentSentNudgeTimer = UserThread.runPeriodically(this::nudgePaymentSent, PAYMENT_SENT_NUDGE_MINUTES, TimeUnit.MINUTES);
++        }
++    }
++
++    private void nudgePaymentSent() {
++        try {
++            if (trade.isShutDownStarted() || trade.isPayoutPublished() || trade.isCompleted()) {
++                if (paymentSentNudgeTimer != null) paymentSentNudgeTimer.stop();
++                paymentSentNudgeTimer = null;
++                return;
++            }
++            if (trade.getState().ordinal() < Trade.State.SELLER_RECEIVED_PAYMENT_SENT_MSG.ordinal() || trade.isPaymentReceived()) return;
++            var message = trade.getSeller().getPaymentSentMessage();
++            if (message == null || trade.getSeller().getNodeAddress() == null) return;
++            log.info("Cairnport: re-sending PaymentSentMessage to the seller for {} (payout not yet published)", trade.getShortId());
++            processModel.getP2PService().getMailboxMessageService().sendEncryptedMailboxMessage(
++                    trade.getSeller().getNodeAddress(), trade.getSeller().getPubKeyRing(), message,
++                    new SendMailboxMessageListener() {
++                        @Override public void onArrived() { log.info("Cairnport: re-sent PaymentSentMessage arrived for {}", trade.getShortId()); }
++                        @Override public void onStoredInMailbox() { log.info("Cairnport: re-sent PaymentSentMessage stored in mailbox for {}", trade.getShortId()); }
++                        @Override public void onFault(String errorMessage) { log.info("Cairnport: re-sending PaymentSentMessage failed for {}: {}", trade.getShortId(), errorMessage); }
++                    });
++        } catch (Exception e) {
++            log.warn("Cairnport: payment-sent nudge failed for {}: {}", trade.getShortId(), e.getMessage());
++        }
+     }
+ 
+     private void maybeResendPaymentSentMessage() {
+-- 
+2.43.0
+
