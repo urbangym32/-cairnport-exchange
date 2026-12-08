@@ -1,0 +1,463 @@
+From 04dd8e2ada6954b385ce28e6fa0bad8ae5a641d4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 02:24:34 +0000
+Subject: [PATCH] Cairnport 0063: fixes from re-review A3
+
+- N1: the strictest revocation of an admin counts (fewest records kept);
+  a revocation naming a record not held counts as none (fails closed)
+- N2: isPrintable uses fixed code point ranges, not the Java runtime's
+  Unicode tables, so nodes on different Java versions agree
+- N3: drop the 1 h live date window (a missed broadcast could never be
+  resent, and initial sync bypassed it anyway); backdating by a
+  certified key is handled by revocation-by-hash
+- H1 (part): certificates may not go back in time along a chain, so a
+  replaced certificate with more roles cannot be reused; Admins tab
+  flags expired keys that are not revoked
+- N4: refuse to sign while the clock is behind the admin's last record
+- N6: separate wrong-password counters for this computer (max 1 h) and
+  the API (max 1 day); session cap 2 h
+- N7: keep the reviewed declaration wording; warn API users at start
+- N8: decline takes down every own offer that is not in a trade
+- L3: warn when extra or unit-test root keys are trusted
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevoRDhkkprkwwkQffb
+---
+ .../cairnport/admin/CairnportAdminRecord.java | 13 +----
+ .../cairnport/admin/CairnportAdminRules.java  | 39 +++++++++++++--
+ .../admin/CairnportAdminService.java          | 48 ++++++++++++-------
+ .../cairnport/admin/CairnportAdminState.java  | 26 +++++++---
+ .../user/CairnportDeclarationService.java     |  9 +++-
+ .../haveno/core/offer/OpenOfferManager.java   |  2 +-
+ .../cairnport/admin/CairnportAdminTest.java   | 48 +++++++++++++++----
+ .../grpc/GrpcCairnportAdminService.java       |  2 +-
+ .../main/cairnportadmin/AdminView.java        |  3 +-
+ 9 files changed, 140 insertions(+), 50 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 0d73a8127..3208e252b 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -23,7 +23,6 @@ import com.google.protobuf.ByteString;
+ import haveno.common.app.Capabilities;
+ import haveno.common.app.Capability;
+ import haveno.network.p2p.storage.payload.CapabilityRequiringPayload;
+-import haveno.network.p2p.storage.payload.DateTolerantPayload;
+ import haveno.network.p2p.storage.payload.InvalidPersistableNetworkPayloadException;
+ import haveno.network.p2p.storage.payload.PersistableNetworkPayload;
+ import java.util.Arrays;
+@@ -46,10 +45,7 @@ import org.bitcoinj.core.ECKey;
+  * dropped before it reaches the store and is never relayed.
+  */
+ @Getter
+-public final class CairnportAdminRecord implements PersistableNetworkPayload, CapabilityRequiringPayload, DateTolerantPayload {
+-
+-    /** Live broadcasts must be this fresh (review A1 H1); records from the initial sync are not date checked. */
+-    public static final long LIVE_PAST_TOLERANCE_MS = 60 * 60 * 1000L;
++public final class CairnportAdminRecord implements PersistableNetworkPayload, CapabilityRequiringPayload {
+ 
+     public static final int HASH_LENGTH = 32;
+     public static final int MAX_PROTO_BYTES = 8192;
+@@ -180,13 +176,6 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         return hash;
+     }
+ 
+-    @Override
+-    public boolean isDateInTolerance(java.time.Clock clock) {
+-        long now = clock.millis();
+-        // peer-controlled date: compare without a subtraction that could overflow
+-        return createdAt >= now - LIVE_PAST_TOLERANCE_MS && createdAt <= now + CairnportAdminRules.MAX_FUTURE_SKEW_MS;
+-    }
+-
+     @Override
+     public boolean verifyHashSize() {
+         return hash != null && hash.length == HASH_LENGTH;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index 512ffaa19..8be55e952 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -62,9 +62,12 @@ public final class CairnportAdminRules {
+ 
+     /** Test hook: replace the root keys on VEY_TESTNET only, and only with the test harness flag set. */
+     public static void setTestRootKeys(List<String> keys) {
++        if (keys != null) log.warn("Cairnport: unit-test admin root keys set");
+         testRootKeysOverride = keys == null ? null : List.copyOf(keys);
+     }
+ 
++    private static volatile boolean extraRootKeyWarned;
++
+     public static List<String> rootPubKeys() {
+         List<String> keys = new ArrayList<>();
+         BaseCurrencyNetwork net;
+@@ -80,7 +83,10 @@ public final class CairnportAdminRules {
+             // adding a trusted key loosens security, so only the isolated testnet harness may do it
+             if (CairnportSettings.looseningAllowed()) {
+                 for (String k : extra.trim().split(",")) {
+-                    if (k.trim().matches("0[23][0-9a-fA-F]{64}")) keys.add(k.trim().toLowerCase());
++                    if (k.trim().matches("0[23][0-9a-fA-F]{64}")) {
++                        keys.add(k.trim().toLowerCase());
++                        if (!extraRootKeyWarned) { extraRootKeyWarned = true; log.warn("Cairnport: extra admin root key trusted for testing: {}", k.trim()); }
++                    }
+                     else log.error("Cairnport: ignoring malformed -Dcairnport.adminRootPubKeys entry");
+                 }
+             }
+@@ -99,10 +105,35 @@ public final class CairnportAdminRules {
+     public static final long MAX_SEQ = 1_000_000_000L;
+ 
+     /** No control characters except a line break, and no invisible or direction-changing characters (review A1 L5). */
++    /**
++     * True if the text has no control, invisible, direction-changing, private-use or lone surrogate characters (except
++     * a line feed). Uses fixed code point ranges, not the Java runtime's Unicode tables, so every node gives the same
++     * answer whatever its Java version (review A3 N2).
++     */
+     public static boolean isPrintable(String s) {
+-        return s.codePoints().noneMatch(c -> (Character.isISOControl(c) && c != '\n') || Character.getType(c) == Character.FORMAT
+-                || Character.getType(c) == Character.UNASSIGNED || Character.getType(c) == Character.PRIVATE_USE || Character.getType(c) == Character.SURROGATE
+-                || Character.getType(c) == Character.LINE_SEPARATOR || Character.getType(c) == Character.PARAGRAPH_SEPARATOR);
++        for (int i = 0; i < s.length(); i++) {
++            char ch = s.charAt(i);
++            if (Character.isHighSurrogate(ch)) {
++                if (i + 1 >= s.length() || !Character.isLowSurrogate(s.charAt(i + 1))) return false; // lone surrogate
++                int c = Character.toCodePoint(ch, s.charAt(++i));
++                if (c >= 0xE0000 && c <= 0xE007F) return false;   // tag characters
++                if (c >= 0xF0000) return false;                    // supplementary private use
++                continue;
++            }
++            if (Character.isLowSurrogate(ch)) return false;
++            int c = ch;
++            if (c < 0x20 && c != '\n') return false;               // C0 controls
++            if (c >= 0x7F && c <= 0x9F) return false;              // DEL and C1 controls
++            if (c == 0x00AD || c == 0x034F || c == 0x061C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5
++                    || c == 0x180E || c == 0x3164 || c == 0xFEFF || c == 0xFFA0) return false; // invisible or format
++            if (c >= 0x180B && c <= 0x180F) return false;          // Mongolian variation selectors
++            if (c >= 0x200B && c <= 0x200F) return false;          // zero width, LRM, RLM
++            if (c >= 0x2028 && c <= 0x202E) return false;          // line/paragraph separators, bidi embedding
++            if (c >= 0x2060 && c <= 0x206F) return false;          // word joiner, invisible operators, bidi isolates
++            if (c >= 0xE000 && c <= 0xF8FF) return false;          // private use
++            if (c >= 0xFFF0 && c <= 0xFFFF) return false;          // specials and non-characters
++        }
++        return true;
+     }
+ 
+     /** Payment addresses compare case-insensitively for bech32 (case carries no meaning there) (review A1 L4). */
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index c6362ac94..1f3656853 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -63,7 +63,7 @@ public class CairnportAdminService {
+ 
+     public static final long IDLE_LOCK_MS = 15 * 60 * 1000;
+     /** An admin session locks after this long however busy it is (review A1 M5). */
+-    public static final long MAX_SESSION_MS = 8 * 60 * 60 * 1000L;
++    public static final long MAX_SESSION_MS = 2 * 60 * 60 * 1000L;
+     /** New records are counted together after this pause, so a burst of records costs one recompute (A1 M2). */
+     static final long RECOMPUTE_DEBOUNCE_MS = 2000;
+ 
+@@ -195,37 +195,52 @@ public class CairnportAdminService {
+         }
+     }
+ 
+-    private int failedUnlocks;
+-    private long unlockBlockedUntil;
++    /** Wrong-password counters, kept apart for this computer's screen and for the API (review A3 N6). */
++    private static final class Throttle {
++        final long maxWaitMs;
++        int failed;
++        long blockedUntil;
++
++        Throttle(long maxWaitMs) {
++            this.maxWaitMs = maxWaitMs;
++        }
++    }
++
++    private final Throttle localThrottle = new Throttle(60L * 60 * 1000);
++    private final Throttle apiThrottle = new Throttle(24L * 60 * 60 * 1000);
+ 
+     /**
+      * Unlocks the admin session. After 5 wrong passwords in a row further tries are refused for 5 minutes, doubling
+      * with every further failure (at most an hour), whatever the API rate limits say.
+      */
+     public void unlock(char[] password) throws IOException {
++        unlock(password, false);
++    }
++
++    /** {@code viaApi}: the request came over the API, which has its own wrong-password counter (up to a day). */
++    public void unlock(char[] password, boolean viaApi) throws IOException {
+         synchronized (keyLock) {
+             long now = System.currentTimeMillis();
+-            if (now < unlockBlockedUntil) throw new SecurityException("Too many wrong admin passwords; try again after " + new java.util.Date(unlockBlockedUntil));
+-            ECKey key = checkPassword(password, now);
++            ECKey key = checkPassword(password, now, viaApi ? apiThrottle : localThrottle);
+             unlockedKey = key;
+             lastUse = unlockedAt = System.currentTimeMillis();
+             log.info("Cairnport: admin session unlocked for {}", key.getPublicKeyAsHex());
+         }
+     }
+ 
+-    private ECKey checkPassword(char[] password, long now) throws IOException {
+-        if (now < unlockBlockedUntil) throw new SecurityException("Too many wrong admin passwords; try again after " + new java.util.Date(unlockBlockedUntil));
++    private ECKey checkPassword(char[] password, long now, Throttle t) throws IOException {
++        if (now < t.blockedUntil) throw new SecurityException("Too many wrong admin passwords; try again after " + new java.util.Date(t.blockedUntil));
+         try {
+             ECKey key = keyStore.unlock(password);
+-            failedUnlocks = 0;
++            t.failed = 0;
+             return key;
+         } catch (SecurityException e) {
+-            failedUnlocks++;
+-            if (failedUnlocks >= 5) {
+-                long wait = Math.min(60L * 60 * 1000, (5L * 60 * 1000) << Math.min(failedUnlocks - 5, 4));
+-                unlockBlockedUntil = now + wait;
++            t.failed++;
++            if (t.failed >= 5) {
++                long wait = Math.min(t.maxWaitMs, (5L * 60 * 1000) << Math.min(t.failed - 5, 10));
++                t.blockedUntil = now + wait;
+             }
+-            log.warn("Cairnport: wrong admin password ({} in a row)", failedUnlocks);
++            log.warn("Cairnport: wrong admin password ({} in a row{})", t.failed, t == apiThrottle ? ", over the API" : "");
+             throw e;
+         }
+     }
+@@ -239,7 +254,7 @@ public class CairnportAdminService {
+             if (password == null || password.length == 0) throw new SecurityException("The admin password is required for this action");
+             maybeIdleLock();
+             requireUnlocked();
+-            ECKey key = checkPassword(password, System.currentTimeMillis());
++            ECKey key = checkPassword(password, System.currentTimeMillis(), apiThrottle);
+             if (!Arrays.equals(key.getPubKey(), unlockedKey.getPubKey())) throw new SecurityException("The admin key changed; unlock again");
+         }
+     }
+@@ -338,6 +353,9 @@ public class CairnportAdminService {
+         if (bodyErr != null) throw new IllegalArgumentException(bodyErr);
+         CairnportAdminRecord prev = lastRecord(pub);
+         long now = System.currentTimeMillis();
++        if (prev != null && prev.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS)
++            throw new IllegalStateException("This computer's clock is behind your last admin record (" + new java.util.Date(prev.getCreatedAt())
++                    + "); fix the clock first, or the new record would be dated in the future");
+         // each record must be dated after the previous one (chain rule); clocks can step back a little
+         long createdAt = prev == null ? now : Math.max(now, prev.getCreatedAt() + 1);
+         CairnportAdminRecord r = CairnportAdminRecord.create(unlockedKey, cert, seq, prev == null ? null : prev.getHash(), createdAt, type, body);
+@@ -354,8 +372,6 @@ public class CairnportAdminService {
+     public CairnportAdminRecord relay(CairnportAdminRecord r) {
+         String err = r.validate();
+         if (err != null) throw new IllegalArgumentException("Record refused: " + err);
+-        if (!r.isDateInTolerance(java.time.Clock.systemUTC()))
+-            throw new IllegalArgumentException("Record refused: it is too old or dated in the future; the network only takes fresh admin records");
+         p2PService.addPersistableNetworkPayload(r, true);
+         recompute();
+         return r;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 2b330507d..edc9968a6 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -40,12 +40,15 @@ import lombok.Value;
+  *
+  * <p>Root records (signed by the root key, no certificate) stand alone: each is number 1 with no previous hash, so
+  * one missing or duplicate root record never affects another. A revocation names the admin's last record that keeps
+- * counting ({@code lastValidHash}, or "none"); if an admin is revoked more than once, the earliest revocation counts.
++ * counting ({@code lastValidHash}, or "none"); if an admin is revoked more than once, the strictest revocation counts
++ * (the one that keeps the fewest records), so a later, stricter revocation can correct an earlier one (review A3 N1).
++ * A revocation that names a record this node does not have counts as "none" until that record arrives (fails closed).
+  *
+  * <p>An admin record takes effect only if all of these hold, else it stays in the audit log with the reason:
+  * <ul>
+- *   <li>it is linked: every earlier record of the same signer is present, chained by hash, numbered one by one and
+- *       dated strictly later than the one before ({@link Status#UNLINKED});</li>
++ *   <li>it is linked: every earlier record of the same signer is present, chained by hash, numbered one by one,
++ *       dated strictly later than the one before, and carries a certificate issued no earlier than the one before
++ *       (so a replaced certificate with more roles cannot be used again) ({@link Status#UNLINKED});</li>
+  *   <li>no other record from the same signer has the same number ({@link Status#FORKED}; the signer's later
+  *       records stop applying too, because the chain can no longer be trusted);</li>
+  *   <li>if the signer is revoked, it is on the chain that ends at the revocation's last valid record
+@@ -137,13 +140,17 @@ public final class CairnportAdminState {
+             else bySigner.computeIfAbsent(r.getSignerHex(), k -> new ArrayList<>()).add(r);
+         }
+         roots.sort(APPLY_ORDER);
++        Map<String, CairnportAdminRecord> byHashAll = new HashMap<>();
++        for (CairnportAdminRecord r : records) byHashAll.put(r.getHashHex(), r);
+         Map<String, CairnportAdminRecord> countingRevocation = new HashMap<>();
+         for (CairnportAdminRecord r : roots) {
+             linked.add(r);
+             if (r.getRecordType() != AdminRecordType.ROOT_REVOKE || r.getCreatedAt() > horizon) continue;
+             String key = r.getBody().get("adminPubKey").toLowerCase();
+-            if (countingRevocation.putIfAbsent(key, r) == null) s.revocations.put(key, r.getBody().get("lastValidHash").toLowerCase());
++            CairnportAdminRecord cur = countingRevocation.get(key);
++            if (cur == null || keptSeq(r, key, byHashAll) < keptSeq(cur, key, byHashAll)) countingRevocation.put(key, r);
+         }
++        countingRevocation.forEach((key, r) -> s.revocations.put(key, r.getBody().get("lastValidHash").toLowerCase()));
+ 
+         // 2. admin chains
+         for (Map.Entry<String, List<CairnportAdminRecord>> e : bySigner.entrySet()) {
+@@ -159,7 +166,7 @@ public final class CairnportAdminState {
+             if (r.getCreatedAt() > horizon) { status.put(r, Status.FUTURE); detail.put(r, "dated in the future"); continue; }
+             if (r.getRecordType() == AdminRecordType.ROOT_REVOKE
+                     && countingRevocation.get(r.getBody().get("adminPubKey").toLowerCase()) != r) {
+-                status.put(r, Status.LOGGED); detail.put(r, "an earlier revocation of this admin counts"); continue;
++                status.put(r, Status.LOGGED); detail.put(r, "a stricter revocation of this admin counts"); continue;
+             }
+             String refused = s.apply(r);
+             if (refused != null) { status.put(r, Status.REFUSED); detail.put(r, refused); continue; }
+@@ -222,10 +229,17 @@ public final class CairnportAdminState {
+         }
+     }
+ 
++    /** How many records a revocation keeps: the number of its last valid record, 0 for "none" or a record not held here. */
++    private static long keptSeq(CairnportAdminRecord revoke, String adminKey, Map<String, CairnportAdminRecord> byHash) {
++        CairnportAdminRecord last = byHash.get(revoke.getBody().get("lastValidHash").toLowerCase());
++        return last == null || last.isRootRecord() || !last.getSignerHex().equals(adminKey) ? 0 : last.getSeq();
++    }
++
+     private static boolean chainedTo(@Nullable CairnportAdminRecord prev, CairnportAdminRecord r) {
+         if (r.getSeq() == 1) return prev == null && r.getPrevHash().length == 0;
+         return prev != null && prev.getSeq() == r.getSeq() - 1 && Arrays.equals(prev.getHash(), r.getPrevHash())
+-                && r.getCreatedAt() > prev.getCreatedAt();
++                && r.getCreatedAt() > prev.getCreatedAt()
++                && (prev.getCert() == null || r.getCert() == null || r.getCert().getIssuedAt() >= prev.getCert().getIssuedAt());
+     }
+ 
+     private static boolean isPolicyChange(AdminRecordType t) {
+diff --git a/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+index 11476b477..d6853cd9f 100644
+--- a/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
++++ b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+@@ -50,7 +50,7 @@ public class CairnportDeclarationService {
+     public static final String DECLARATION_TEXT =
+             "I confirm that I am not resident in the United Kingdom.\n\n"
+             + "Cairnport is not offered to UK residents. If this declaration is false, I am responsible for that, "
+-            + "and Cairnport may block my offers and trades.";
++            + "and Cairnport may close my access.";
+ 
+     private static volatile CairnportDeclarationService instance;
+     private final File file;
+@@ -59,6 +59,13 @@ public class CairnportDeclarationService {
+     public CairnportDeclarationService(@Named(Config.APP_DATA_DIR) File appDataDir) {
+         this.file = new File(appDataDir, "cairnport-declaration.json");
+         instance = this;
++        try {
++            if (CairnportUserRules.isActive() && !isAccepted())
++                log.warn("Cairnport: the sign-up declaration is not confirmed on this node, so it cannot post, take or accept offers. "
++                        + "Desktop users see it at start; API users call CairnportUser.GetDeclaration, show the text, then AcceptDeclaration.");
++        } catch (Throwable t) {
++            // network not configured yet (tests)
++        }
+     }
+ 
+     @Nullable
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index 7266f1582..fe9bdf0aa 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -2761,7 +2761,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+     /** Takes this node's open offers off the network, e.g. after the user said they are resident in the UK (0062, A2-05). */
+     public void deactivateAllOpenOffers() {
+         for (OpenOffer o : new ArrayList<>(getOpenOffers())) {
+-            if (o.isAvailable() || o.isPending()) {
++            if (!o.isDeactivated() && !o.isCanceled() && !o.isReserved()) {
+                 deactivateOpenOffer(o, false, () -> {}, err -> log.warn("Cairnport: could not deactivate offer {}: {}", o.getId(), err));
+             }
+         }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 5a6e57d40..fea95ae74 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -282,11 +282,22 @@ public class CairnportAdminTest {
+         CairnportAdminState s = CairnportAdminState.compute(List.of(a1, ra, rb), T0 + DAY);
+         assertTrue(s.isRevoked(a.key.getPublicKeyAsHex()));
+         assertTrue(s.isRevoked(b.key.getPublicKeyAsHex()));
+-        // a later revocation of the same admin does not widen or narrow the first one
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, a1));
++        // the strictest revocation of an admin counts, whatever its date (review A3 N1)
+         CairnportAdminRecord later = revoke(a.key, "none", T0 + 62_000);
+         s = CairnportAdminState.compute(List.of(a1, ra, rb, later), T0 + DAY);
+-        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, a1));
+-        assertEquals(CairnportAdminState.Status.LOGGED, statusOf(s, later));
++        assertEquals(CairnportAdminState.Status.REVOKED, statusOf(s, a1));
++        assertEquals(CairnportAdminState.Status.LOGGED, statusOf(s, ra));
++        // a looser later revocation does not widen a stricter earlier one
++        CairnportAdminRecord strictFirst = revoke(b.key, "none", T0 + 1000);
++        CairnportAdminRecord b1 = b.sign(AdminRecordType.NOTE, Map.of("text", "x"));
++        CairnportAdminRecord looser = revoke(b.key, b1.getHashHex(), T0 + 90_000);
++        s = CairnportAdminState.compute(List.of(b1, strictFirst, looser), T0 + DAY);
++        assertEquals(CairnportAdminState.Status.REVOKED, statusOf(s, b1));
++        // a revocation naming a record this node does not have counts as "none" until it arrives
++        CairnportAdminRecord a2 = a.sign(AdminRecordType.NOTE, Map.of("text", "y"));
++        s = CairnportAdminState.compute(List.of(a1, revoke(a.key, a2.getHashHex(), T0 + 99_000)), T0 + DAY);
++        assertNull(s.getMarketPolicy("BTC"));
+         // root records must be number 1 with no previous hash
+         assertNotNull(CairnportAdminRecord.create(root, null, 2, null, T0, AdminRecordType.ROOT_REVOKE,
+                 Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "lastValidHash", "none")).validate());
+@@ -329,18 +340,39 @@ public class CairnportAdminTest {
+     }
+ 
+     @Test
+-    public void liveRecordsMustBeFreshAndAddressesAreNormalised() {
++    public void paymentAddressesAreNormalised() {
+         Admin a = new Admin(AdminRole.MODERATION);
+         CairnportAdminRecord r = a.sign(AdminRecordType.BAN_PAYMENT_ADDRESS, Map.of("address", "TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX", "reason", "fraud"));
+-        java.time.Clock at = java.time.Clock.fixed(java.time.Instant.ofEpochMilli(r.getCreatedAt()), java.time.ZoneOffset.UTC);
+-        assertTrue(r.isDateInTolerance(at));
+-        assertFalse(r.isDateInTolerance(java.time.Clock.offset(at, java.time.Duration.ofHours(2))));
+-        assertFalse(r.isDateInTolerance(java.time.Clock.offset(at, java.time.Duration.ofHours(-1))));
+         CairnportAdminState s = CairnportAdminState.compute(List.of(r), T0 + DAY);
+         assertTrue(s.isPaymentAddressBanned("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"));
+         assertTrue(s.isPaymentAddressBanned(" TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX "));
+     }
+ 
++    @Test
++    public void replacedCertificateCannotBeUsedAgain() {
++        Admin a = new Admin(AdminRole.PRICING, AdminRole.FEES);
++        CairnportAdminCert wide = a.cert;
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.NOTE, Map.of("text", "x"));
++        // the root key holder narrows the roles with a newer certificate for the same key
++        CairnportAdminCert narrow = CairnportAdminCert.issue(root, a.key.getPubKey(), "narrow", java.util.EnumSet.of(AdminRole.PRICING), T0, T0 + 30 * DAY);
++        CairnportAdminRecord r2 = CairnportAdminRecord.create(a.key, narrow, 2, r1.getHash(), T0 + 5000, AdminRecordType.ADMIN_ACTIVATED, Map.of("label", "narrow"));
++        CairnportAdminRecord r3 = CairnportAdminRecord.create(a.key, wide, 3, r2.getHash(), T0 + 6000, AdminRecordType.SET_FEE_POLICY,
++                Map.of("market", "BTC", "makerFeePct", "0.01", "takerFeePct", "0.01"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(r1, r2, r3), T0 + DAY);
++        assertEquals(CairnportAdminState.Status.UNLINKED, statusOf(s, r3));
++        assertNull(s.getFeePolicy("BTC"));
++    }
++
++    @Test
++    public void printableCheckDoesNotDependOnTheJavaVersion() {
++        assertTrue(CairnportAdminRules.isPrintable("new emoji \uD83E\uDEE8 and \uD83E\uDECF ok"));
++        assertTrue(CairnportAdminRules.isPrintable("line one\nline two"));
++        assertFalse(CairnportAdminRules.isPrintable("lone \uD83E surrogate"));
++        assertFalse(CairnportAdminRules.isPrintable("tag \uDB40\uDC41"));
++        assertFalse(CairnportAdminRules.isPrintable("isolate \u2066x\u2069"));
++        assertFalse(CairnportAdminRules.isPrintable("soft\u00ADhyphen"));
++    }
++
+     @Test
+     public void invisibleCharactersAreRefused() {
+         Admin a = new Admin(AdminRole.MODERATION);
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+index a9c4bfd75..723763514 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+@@ -128,7 +128,7 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+     @Override
+     public void unlockAdmin(UnlockAdminRequest req, StreamObserver<UnlockAdminReply> obs) {
+         reply(obs, () -> {
+-            admin.unlock(req.getPassword().toCharArray());
++            admin.unlock(req.getPassword().toCharArray(), true);
+             return UnlockAdminReply.newBuilder().build();
+         });
+     }
+diff --git a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+index 6c0af7948..bead6d401 100644
+--- a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
++++ b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+@@ -515,7 +515,8 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                     x.put("Certificate until", r.getCert() == null ? "" : date(r.getCert().getExpiresAt()));
+                     x.put("Last action", date(r.getCreatedAt()));
+                     x.put("Records", "0");
+-                    x.put("State", s.getForkedSigners().contains(k) ? "CHAIN FORK" : s.isRevoked(k) ? "revoked" : "active");
++                    x.put("State", s.getForkedSigners().contains(k) ? "CHAIN FORK" : s.isRevoked(k) ? "revoked"
++                            : r.getCert() != null && r.getCert().getExpiresAt() < System.currentTimeMillis() ? "EXPIRED, NOT REVOKED: revoke this key" : "active");
+                     return x;
+                 });
+                 m.put("Records", String.valueOf(Integer.parseInt(m.get("Records")) + 1));
+-- 
+2.43.0
+

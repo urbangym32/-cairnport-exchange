@@ -1,0 +1,118 @@
+From 0fa58de2a92a80497b28f7cea8cdc160aebfe6e1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 03:14:57 +0000
+Subject: [PATCH] Cairnport 0064: fixes found in the live P2P admin run
+
+- admin and declaration services read the data folder from Config
+  (the named appDataDir File is not bound; seed node and daemon failed
+  to start)
+- the admin state follows the network from construction, not only after
+  every service has started (a node without a chain node never
+  recounted records); recompute waits until the record store is loaded
+- CairnportAdminTool keeps stdout to the printed certificate or record
+
+Live run on loopback VEY_TESTNET (seed + 2 daemons): 18/18 checks pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevoRDhkkprkwwkQffb
+---
+ .../admin/CairnportAdminService.java          | 25 +++++++++++++++----
+ .../cairnport/admin/CairnportAdminTool.java   |  2 ++
+ .../user/CairnportDeclarationService.java     |  5 ++--
+ 3 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 1f3656853..87a660425 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -97,14 +97,19 @@ public class CairnportAdminService {
+     public CairnportAdminService(P2PService p2PService,
+                                  AppendOnlyDataStoreService appendOnlyDataStoreService,
+                                  CairnportAdminRecordStorageService storageService,
+-                                 @Named(Config.APP_DATA_DIR) File appDataDir) {
++                                 Config config) {
+         this.p2PService = p2PService;
+         this.storageService = storageService;
+-        this.keyStore = new CairnportAdminKeyStore(new File(appDataDir, "cairnport-admin"));
++        this.keyStore = new CairnportAdminKeyStore(new File(config.appDataDir, "cairnport-admin"));
+         appendOnlyDataStoreService.addService(storageService);
+         instance = this;
++        // listen from the start: the admin state must follow the network even while other services are still
++        // starting (e.g. no chain node yet); before, a node only recounted records after full start-up (live run)
++        start();
+     }
+ 
++    private final java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean();
++
+     /** For code that is not injected (static helpers such as the fee lookup). Null before startup. */
+     @Nullable
+     public static CairnportAdminService getInstance() {
+@@ -112,6 +117,12 @@ public class CairnportAdminService {
+     }
+ 
+     public void onAllServicesInitialized() {
++        start();
++        recompute();
++    }
++
++    private void start() {
++        if (!started.compareAndSet(false, true)) return;
+         p2PService.getP2PDataStorage().addAppendOnlyDataStoreListener(payload -> {
+             if (payload instanceof CairnportAdminRecord && recomputeScheduled.compareAndSet(false, true)) {
+                 UserThread.runAfter(() -> {
+@@ -120,7 +131,6 @@ public class CairnportAdminService {
+                 }, RECOMPUTE_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+             }
+         });
+-        recompute();
+         // records dated slightly ahead become valid later, and an idle admin session must lock itself
+         UserThread.runPeriodically(() -> {
+             recompute();
+@@ -129,8 +139,13 @@ public class CairnportAdminService {
+     }
+ 
+     public synchronized void recompute() {
+-        List<CairnportAdminRecord> records = storageService.getMap().values().stream()
+-                .filter(p -> p instanceof CairnportAdminRecord).map(p -> (CairnportAdminRecord) p).collect(Collectors.toList());
++        List<CairnportAdminRecord> records;
++        try {
++            records = storageService.getMap().values().stream()
++                    .filter(p -> p instanceof CairnportAdminRecord).map(p -> (CairnportAdminRecord) p).collect(Collectors.toList());
++        } catch (NullPointerException e) {
++            return; // the record store is not read from disk yet; the listener and timer recount once it is
++        }
+         state = CairnportAdminState.compute(records, System.currentTimeMillis());
+         listeners.forEach(l -> {
+             try {
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+index c46f9b53c..4031e13fe 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -53,6 +53,8 @@ public final class CairnportAdminTool {
+ 
+     public static void main(String[] args) throws Exception {
+         if (args.length == 0) usage();
++        // keep stdout to the printed certificate or record only (library logging went to stdout; found in the live run)
++        ((ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME)).setLevel(ch.qos.logback.classic.Level.ERROR);
+         Map<String, String> o = new HashMap<>();
+         for (int i = 1; i < args.length; i += 2) {
+             if (!args[i].startsWith("--") || i + 1 >= args.length) usage();
+diff --git a/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+index d6853cd9f..bd97450f9 100644
+--- a/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
++++ b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+@@ -56,8 +56,9 @@ public class CairnportDeclarationService {
+     private final File file;
+ 
+     @Inject
+-    public CairnportDeclarationService(@Named(Config.APP_DATA_DIR) File appDataDir) {
+-        this.file = new File(appDataDir, "cairnport-declaration.json");
++    public CairnportDeclarationService(Config config) {
++        // the app data dir comes from Config: it is not bound as a named File (found in the live run)
++        this.file = new File(config.appDataDir, "cairnport-declaration.json");
+         instance = this;
+         try {
+             if (CairnportUserRules.isActive() && !isAccepted())
+-- 
+2.43.0
+
