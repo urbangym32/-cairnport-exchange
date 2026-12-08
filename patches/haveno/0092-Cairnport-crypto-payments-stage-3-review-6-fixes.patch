@@ -1,0 +1,837 @@
+From 36625408aee33aad7bedfeae9c5f28cf154260f1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 01:35:40 +0000
+Subject: [PATCH 92/93] Cairnport crypto payments stage 3: review 6 fixes
+
+Monero wallets without an RPC login are refused (probe plus a challenge on
+every call); the plain MD5 digest challenge is chosen and calls are
+serialised per wallet. Each view wallet is bound to its own local Monero
+node (cairnport.xmrWatchDaemon), which must be synced. Release uses a
+strict check right before it: wallets still view-only, the wallet's own
+outputs counted once per output key, and every counted transaction final
+on every node (same block, enough confirmations, no time lock, no
+duplicate output keys). The arbitrator's check reads the transaction
+from its own node (cairnport.xmrCheckDaemon) and prints UNVERIFIED
+without one. Monero and Bitcoin settings errors no longer switch each
+other off; the watch account is limited to 1-49; older entries need a
+manual release; the payment proof limit and format apply to Monero
+trades only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdey5CJd4FQyaiMztXN1
+---
+ .../cairnport/CairnportPaymentWatcher.java    | 339 ++++++++++++++----
+ .../core/trade/cairnport/CairnportXmrRpc.java | 105 ++++--
+ .../tasks/ProcessPaymentSentMessage.java      |  11 +-
+ .../cairnport/CairnportSecurityPassTest.java  |  98 +++++
+ 4 files changed, 465 insertions(+), 88 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 6ca5da8d1..077b166e4 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -21,6 +21,7 @@ import com.google.gson.Gson;
+ import com.google.gson.GsonBuilder;
+ import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
+ import haveno.common.ThreadUtils;
+ import haveno.common.config.Config;
+ import haveno.core.payment.payload.AssetAccountPayload;
+@@ -45,6 +46,7 @@ import java.nio.file.Files;
+ import java.nio.file.StandardCopyOption;
+ import java.util.ArrayList;
+ import java.util.HashSet;
++import java.util.HashMap;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -112,6 +114,10 @@ public final class CairnportPaymentWatcher {
+     private List<CairnportXmrRpc> xmrWatch = new ArrayList<>();
+     private CairnportXmrRpc xmrBuyer;
+     private CairnportXmrRpc xmrCheck;
++    private List<CairnportXmrRpc> xmrWatchDaemons = new ArrayList<>();
++    private CairnportXmrRpc xmrCheckDaemon;
++    private String xmrError;
++    static final int XMR_MAX_ACCOUNT = 49; // review 6 N-8: inside the spending wallet's default account lookahead (50)
+     private int xmrPaidConfirmations = 1;
+     private int xmrReleaseConfirmations = 10;
+ 
+@@ -125,10 +131,13 @@ public final class CairnportPaymentWatcher {
+         this.stateFile = stateFile;
+     }
+ 
+-    /** The node's watcher, or null when no Bitcoin node is configured or the configuration is broken. */
++    /**
++     * The node's watcher, or null when neither coin is set up. A coin whose settings are broken is switched off on
++     * its own (its sources are cleared), so the other coin keeps working (review 6 N-7).
++     */
+     public static CairnportPaymentWatcher get() {
+         CairnportPaymentWatcher w = instance();
+-        return (w.sources.isEmpty() && w.xmrWatch.isEmpty() && w.xmrBuyer == null && w.xmrCheck == null) || w.configError != null ? null : w;
++        return w.sources.isEmpty() && w.xmrWatch.isEmpty() && w.xmrBuyer == null && w.xmrCheck == null ? null : w;
+     }
+ 
+     private static CairnportPaymentWatcher instance() {
+@@ -164,9 +173,13 @@ public final class CairnportPaymentWatcher {
+             if (paid < 1 || release < 3) throw new IllegalStateException("paid confirmations must be at least 1 and release confirmations at least 3");
+         } catch (RuntimeException e) {
+             error = e.getMessage();
+-            log.error("Cairnport payment watcher disabled: {}", error);
++            sources.clear(); // review 6 N-7: a Bitcoin setting error switches off Bitcoin watching only
++            log.error("Cairnport Bitcoin payment watching disabled: {}", error);
+         }
+-        String buyerWallet = System.getProperty("cairnport.btcBuyerWallet", "").trim();
++        String buyerWallet = error != null ? "" : System.getProperty("cairnport.btcBuyerWallet", "").trim();
++        String xmrError = null;
++        List<CairnportXmrRpc> xmrWatchDaemons = new ArrayList<>();
++        CairnportXmrRpc xmrCheckDaemon = null;
+         List<CairnportXmrRpc> xmrWatch = new ArrayList<>();
+         CairnportXmrRpc xmrBuyer = null;
+         CairnportXmrRpc xmrCheck = null;
+@@ -183,27 +196,56 @@ public final class CairnportPaymentWatcher {
+             }
+             if (xmrWatch.size() == 1 && !Boolean.getBoolean("cairnport.xmrAllowSingleWatch"))
+                 throw new IllegalStateException("Monero release needs at least two view-only wallets on different Monero nodes (cairnport.xmrWatchRpc)");
++            // review 6 N-3: Cairnport holds the Monero node of each view wallet itself: one local node per wallet, all different
++            String daemonUser = System.getProperty("cairnport.xmrDaemonUser", "");
++            String daemonPasswordFile = System.getProperty("cairnport.xmrDaemonPasswordFile", "");
++            Set<String> daemonHosts = new HashSet<>();
++            for (String url : System.getProperty("cairnport.xmrWatchDaemon", "").split(",")) {
++                if (url.isBlank()) continue;
++                requireLoopback(url.trim());
++                URI u = URI.create(url.trim());
++                if (!daemonHosts.add(u.getHost().toLowerCase(java.util.Locale.ROOT) + ":" + u.getPort()))
++                    throw new IllegalStateException("each Monero view wallet needs its own Monero node (cairnport.xmrWatchDaemon lists " + url.trim() + " twice)");
++                xmrWatchDaemons.add(CairnportXmrRpc.daemon(url.trim(), daemonUser, daemonPasswordFile));
++            }
++            if (xmrWatchDaemons.size() != xmrWatch.size())
++                throw new IllegalStateException("cairnport.xmrWatchDaemon must name one local Monero node for each view wallet in cairnport.xmrWatchRpc, in the same order");
+             String buyer = System.getProperty("cairnport.xmrBuyerWalletRpc", "").trim();
+             if (!buyer.isEmpty()) {
+                 requireLoopback(buyer);
+-                xmrBuyer = CairnportXmrRpc.fromPasswordFile(buyer, xmrUser, xmrPasswordFile);
++                // review 6 H-1(b): the buyer's spending wallet may have its own password file
++                xmrBuyer = CairnportXmrRpc.fromPasswordFile(buyer, System.getProperty("cairnport.xmrBuyerRpcUser", xmrUser),
++                        System.getProperty("cairnport.xmrBuyerRpcPasswordFile", xmrPasswordFile));
+             }
+             String check = System.getProperty("cairnport.xmrCheckRpc", "").trim();
+             if (!check.isEmpty()) {
+                 requireLoopback(check);
+                 xmrCheck = CairnportXmrRpc.fromPasswordFile(check, xmrUser, xmrPasswordFile);
++                String checkDaemon = System.getProperty("cairnport.xmrCheckDaemon", "").trim();
++                if (!checkDaemon.isEmpty()) { // review 6 N-2: lets the arbitrator check the time lock and the outputs
++                    requireLoopback(checkDaemon);
++                    xmrCheckDaemon = CairnportXmrRpc.daemon(checkDaemon, daemonUser, daemonPasswordFile);
++                }
+             }
+             xmrPaid = Integer.getInteger("cairnport.xmrPaidConfirmations", 1);
+             xmrRelease = Integer.getInteger("cairnport.xmrReleaseConfirmations", 10);
+             if (xmrPaid < 1 || xmrRelease < 10) throw new IllegalStateException("Monero paid confirmations must be at least 1 and release confirmations at least 10");
+         } catch (RuntimeException e) {
+-            error = error == null ? e.getMessage() : error + "; " + e.getMessage();
+-            log.error("Cairnport payment watcher disabled: {}", e.getMessage());
++            xmrError = e.getMessage();
++            xmrWatch.clear(); // review 6 N-7: a Monero setting error switches off Monero watching only
++            xmrWatchDaemons.clear();
++            xmrBuyer = null;
++            xmrCheck = null;
++            xmrCheckDaemon = null;
++            log.error("Cairnport Monero payment watching disabled: {}", xmrError);
+         }
+         CairnportPaymentWatcher w = new CairnportPaymentWatcher(sources, buyerWallet.isEmpty() ? null : buyerWallet, error, paid, release, keys, state);
++        w.xmrError = xmrError;
+         w.xmrWatch = xmrWatch;
++        w.xmrWatchDaemons = xmrWatchDaemons;
+         w.xmrBuyer = xmrBuyer;
+         w.xmrCheck = xmrCheck;
++        w.xmrCheckDaemon = xmrCheckDaemon;
+         w.xmrPaidConfirmations = xmrPaid;
+         w.xmrReleaseConfirmations = xmrRelease;
+         return w;
+@@ -273,7 +315,7 @@ public final class CairnportPaymentWatcher {
+         boolean xmr = isXmrTrade(trade);
+         if (xmr != descriptor.startsWith(XMR_VIEW_PREFIX))
+             throw new CairnportTradeSafety.Refused("Cairnport: the seller's payment watch key is for the other coin");
+-        if ((xmr ? w.xmrWatch.isEmpty() : w.sources.isEmpty()) || w.configError != null)
++        if (xmr ? w.xmrWatch.isEmpty() : w.sources.isEmpty())
+             throw new CairnportTradeSafety.Refused("Cairnport: this payment account has a watch key but the seller's " + (xmr ? "Monero" : "Bitcoin") + " watch is not set up");
+         String address;
+         try {
+@@ -281,7 +323,8 @@ public final class CairnportPaymentWatcher {
+                 String spec = descriptor.substring(XMR_VIEW_PREFIX.length()).trim();
+                 int hash = spec.indexOf('#');
+                 int xmrAccount = hash < 0 ? XMR_DEFAULT_ACCOUNT : Integer.parseInt(spec.substring(hash + 1).trim());
+-                if (xmrAccount < 1) throw new IllegalStateException("the Monero watch account must not be account 0 (the wallet's everyday account)");
++                if (xmrAccount < 1 || xmrAccount > XMR_MAX_ACCOUNT)
++                    throw new IllegalStateException("the Monero watch account must be 1 to " + XMR_MAX_ACCOUNT + " (not 0, the wallet's everyday account)");
+                 address = w.xmrAddressForTrade(trade.getId(), hash < 0 ? spec : spec.substring(0, hash).trim(), xmrAccount);
+             } else {
+                 requirePublicDescriptor(descriptor);
+@@ -657,63 +700,106 @@ public final class CairnportPaymentWatcher {
+ 
+     /**
+      * Seller: a new subaddress of the seller's view-only wallet for this trade. Every watch wallet must be view-only,
+-     * belong to the configured primary address, and derive the same subaddress; the subaddress must have no payments.
++     * belong to the configured primary address, run against its own synced Monero node, and derive the same
++     * subaddress; the subaddress must have no payments. The slow wallet calls (binding to the node, refresh) run
++     * before the watcher lock is taken (review 6 N-6).
+      */
+-    private synchronized String xmrAddressForTrade(String tradeId, String primaryAddress, int account) {
+-        JsonObject state = readState();
+-        JsonObject trades = state.getAsJsonObject("trades");
+-        if (trades.has(tradeId)) return trades.getAsJsonObject(tradeId).get("address").getAsString();
+-        for (CairnportXmrRpc wallet : xmrWatch) {
++    private String xmrAddressForTrade(String tradeId, String primaryAddress, int account) {
++        String known = xmrKnownAddress(tradeId);
++        if (known != null) return known;
++        for (int i = 0; i < xmrWatch.size(); i++) {
++            CairnportXmrRpc wallet = xmrWatch.get(i);
+             String primary = wallet.call("get_address", CairnportXmrRpc.params("account_index", 0)).get("address").getAsString();
+             if (!primary.equals(primaryAddress)) throw new IllegalStateException("Monero watch wallet " + wallet.getUrl() + " belongs to another address");
+             if (!wallet.isViewOnly()) throw new IllegalStateException("Monero watch wallet " + wallet.getUrl() + " can spend; Cairnport only accepts a view-only wallet");
+-        }
+-        for (CairnportXmrRpc wallet : xmrWatch) {
+             xmrEnsureAccount(wallet, account);
+-            wallet.call("refresh", null); // review 5 M-3: a wallet that cannot sync fails here (fail closed)
++            xmrBindAndCheckSync(i, true); // review 6 N-3, N-4: own node, synced, before the start height is taken
++        }
++        synchronized (this) {
++            known = xmrKnownAddress(tradeId);
++            if (known != null) return known;
++            JsonObject state = readState();
++            JsonObject trades = state.getAsJsonObject("trades");
++            long height = xmrWatch.get(0).call("get_height", null).get("height").getAsLong();
++            JsonObject created = xmrWatch.get(0).call("create_address", CairnportXmrRpc.params("account_index", account, "label", "cairnport " + tradeId));
++            xmrWatch.get(0).call("store", null); // keep the wallet's subaddress counter across a crash
++            String address = created.get("address").getAsString();
++            int index = created.get("address_index").getAsInt();
++            for (CairnportXmrRpc wallet : xmrWatch.subList(1, xmrWatch.size())) {
++                if (!address.equals(xmrSubaddress(wallet, account, index, true))) throw new IllegalStateException("Monero watch wallets disagree on subaddress " + index);
++            }
++            Set<String> taken = new HashSet<>();
++            for (Map.Entry<String, JsonElement> e : trades.entrySet()) taken.add(e.getValue().getAsJsonObject().get("address").getAsString());
++            taken.addAll(openTradeAddresses());
++            if (taken.contains(address)) throw new IllegalStateException("Monero subaddress " + index + " is already used by another trade");
++            for (CairnportXmrRpc wallet : xmrWatch) {
++                if (!xmrIncoming(wallet, account, index, false).isEmpty()) throw new IllegalStateException("Monero subaddress " + account + "/" + index + " already has payments; another wallet uses this account");
++            }
++            JsonObject entry = new JsonObject();
++            entry.addProperty("coin", XMR);
++            entry.addProperty("account", account);
++            entry.addProperty("index", index);
++            entry.addProperty("height", height); // only payments in later blocks (or the pool) count
++            entry.addProperty("address", address);
++            entry.addProperty("created", System.currentTimeMillis() / 1000);
++            trades.add(tradeId, entry);
++            writeState(state);
++            return address;
+         }
+-        JsonObject created = xmrWatch.get(0).call("create_address", CairnportXmrRpc.params("account_index", account, "label", "cairnport " + tradeId));
+-        xmrWatch.get(0).call("store", null); // keep the wallet's subaddress counter across a crash
+-        String address = created.get("address").getAsString();
+-        int index = created.get("address_index").getAsInt();
+-        for (CairnportXmrRpc wallet : xmrWatch.subList(1, xmrWatch.size())) {
+-            if (!address.equals(xmrSubaddress(wallet, account, index))) throw new IllegalStateException("Monero watch wallets disagree on subaddress " + index);
++    }
++
++    private synchronized String xmrKnownAddress(String tradeId) {
++        JsonObject trades = readState().getAsJsonObject("trades");
++        return trades.has(tradeId) ? trades.getAsJsonObject(tradeId).get("address").getAsString() : null;
++    }
++
++    /**
++     * Review 6 N-3, N-4: points view wallet i at its own Monero node (as untrusted), refreshes it, and refuses when
++     * that node is not synced or the wallet is behind it. {@code bind} re-sends set_daemon, so a wallet restarted with
++     * another node is moved back; it is done at trade start, before release, and every few minutes.
++     */
++    private void xmrBindAndCheckSync(int i, boolean bind) {
++        CairnportXmrRpc wallet = xmrWatch.get(i);
++        CairnportXmrRpc daemon = xmrWatchDaemons.get(i);
++        Long last = xmrBoundAt.get(i);
++        if (bind || last == null || System.currentTimeMillis() - last > XMR_REBIND_MILLIS) {
++            wallet.call("set_daemon", CairnportXmrRpc.params("address", daemon.getUrl(), "trusted", false));
++            xmrBoundAt.put(i, System.currentTimeMillis());
+         }
+-        long height = xmrWatch.get(0).call("get_height", null).get("height").getAsLong();
+-        Set<String> taken = new HashSet<>();
+-        for (Map.Entry<String, JsonElement> e : trades.entrySet()) taken.add(e.getValue().getAsJsonObject().get("address").getAsString());
+-        taken.addAll(openTradeAddresses());
+-        if (taken.contains(address)) throw new IllegalStateException("Monero subaddress " + index + " is already used by another trade");
+-        for (CairnportXmrRpc wallet : xmrWatch) {
+-            if (!xmrIncoming(wallet, account, index).isEmpty()) throw new IllegalStateException("Monero subaddress " + account + "/" + index + " already has payments; another wallet uses this account");
+-        }
+-        JsonObject entry = new JsonObject();
+-        entry.addProperty("coin", XMR);
+-        entry.addProperty("account", account);
+-        entry.addProperty("index", index);
+-        entry.addProperty("height", height); // only payments in later blocks (or the pool) count
+-        entry.addProperty("address", address);
+-        entry.addProperty("created", System.currentTimeMillis() / 1000);
+-        trades.add(tradeId, entry);
+-        writeState(state);
+-        return address;
++        wallet.call("refresh", null);
++        JsonObject info = daemon.call("get_info", null);
++        long daemonHeight = info.get("height").getAsLong();
++        long target = info.has("target_height") ? info.get("target_height").getAsLong() : 0;
++        if (!info.has("synchronized") || !info.get("synchronized").getAsBoolean() || (info.has("offline") && info.get("offline").getAsBoolean()) || target > daemonHeight)
++            throw new IllegalStateException("Monero node " + daemon.getUrl() + " is not synced");
++        long walletHeight = wallet.call("get_height", null).get("height").getAsLong();
++        if (walletHeight + 1 < daemonHeight) throw new IllegalStateException("Monero view wallet " + wallet.getUrl() + " is behind its node (" + walletHeight + " < " + daemonHeight + ")");
+     }
+ 
++    private final Map<Integer, Long> xmrBoundAt = new ConcurrentHashMap<>();
++    static final long XMR_REBIND_MILLIS = 5 * 60_000;
++
+     private static void xmrEnsureAccount(CairnportXmrRpc wallet, int account) {
++        if (account < 1 || account > XMR_MAX_ACCOUNT) throw new IllegalStateException("Monero watch account " + account + " out of range");
+         int accounts = wallet.call("get_accounts", null).getAsJsonArray("subaddress_accounts").size();
+-        if (accounts > account + 1000) throw new IllegalStateException("unexpected number of wallet accounts");
+         for (int i = accounts; i <= account; i++) wallet.call("create_account", CairnportXmrRpc.params("label", i == account ? "cairnport" : ""));
+         if (accounts <= account) wallet.call("store", null);
+     }
+ 
+-    /** The subaddress at account/index of this wallet, creating subaddresses up to it if this wallet has fewer. */
+-    private static String xmrSubaddress(CairnportXmrRpc wallet, int account, int index) {
+-        xmrEnsureAccount(wallet, account);
++    /**
++     * The subaddress at account/index of this wallet. With {@code create} (trade start only) subaddresses up to it are
++     * created when this wallet has fewer; the poll never creates anything and fails instead (review 6 N-6).
++     */
++    private static String xmrSubaddress(CairnportXmrRpc wallet, int account, int index, boolean create) {
++        if (create) xmrEnsureAccount(wallet, account);
+         com.google.gson.JsonArray all = wallet.call("get_address", CairnportXmrRpc.params("account_index", account)).getAsJsonArray("addresses");
+         int have = all.size();
+-        if (index - have > 1000) throw new IllegalStateException("subaddress " + index + " is far beyond this wallet's " + have);
+-        for (int i = have; i <= index; i++) wallet.call("create_address", CairnportXmrRpc.params("account_index", account));
+-        if (have <= index) wallet.call("store", null);
++        if (have <= index) {
++            if (!create) throw new IllegalStateException("watch wallet " + wallet.getUrl() + " has no subaddress " + account + "/" + index);
++            if (index - have > 1000) throw new IllegalStateException("subaddress " + index + " is far beyond this wallet's " + have);
++            wallet.call("create_address", CairnportXmrRpc.params("account_index", account, "count", index - have + 1));
++            wallet.call("store", null);
++        }
+         com.google.gson.JsonArray indices = new com.google.gson.JsonArray();
+         indices.add(index);
+         return wallet.call("get_address", CairnportXmrRpc.params("account_index", account, "address_index", indices))
+@@ -721,10 +807,10 @@ public final class CairnportPaymentWatcher {
+     }
+ 
+     /** Incoming payments to one subaddress (confirmed and in the pool). */
+-    private static List<JsonObject> xmrIncoming(CairnportXmrRpc wallet, int account, int index) {
++    private static List<JsonObject> xmrIncoming(CairnportXmrRpc wallet, int account, int index, boolean refresh) {
+         com.google.gson.JsonArray indices = new com.google.gson.JsonArray();
+         indices.add(index);
+-        wallet.call("refresh", null); // review 5 M-3: no answer from an unsynced wallet
++        if (refresh) wallet.call("refresh", null); // review 5 M-3: no answer from an unsynced wallet
+         JsonObject got = wallet.call("get_transfers", CairnportXmrRpc.params("in", true, "pool", true, "account_index", account, "subaddr_indices", indices));
+         List<JsonObject> transfers = new ArrayList<>();
+         for (String kind : new String[] {"in", "pool"})
+@@ -732,10 +818,10 @@ public final class CairnportPaymentWatcher {
+         return transfers;
+     }
+ 
+-    /** What one view wallet sees at the subaddress. Time-locked or double-spend-flagged payments never count. */
++    /** What one view wallet sees at the subaddress (for the status). Time-locked or double-spend-flagged payments never count. */
+     private static Seen xmrSeenOn(CairnportXmrRpc wallet, int account, int index, long fromHeight, List<String> lines) {
+         Seen seen = new Seen();
+-        for (JsonObject t : xmrIncoming(wallet, account, index)) {
++        for (JsonObject t : xmrIncoming(wallet, account, index, false)) {
+             long amount = t.get("amount").getAsLong();
+             int confirmations = t.has("confirmations") ? t.get("confirmations").getAsInt() : 0;
+             boolean locked = t.has("unlock_time") && t.get("unlock_time").getAsLong() != 0;
+@@ -750,15 +836,101 @@ public final class CairnportPaymentWatcher {
+         return seen;
+     }
+ 
++    /**
++     * The strict amount used for release (review 6 N-2, N-3, L-1): the wallet's own received outputs at the
++     * subaddress (incoming_transfers, where the wallet keeps only one output per output key), each output key counted
++     * once, mined at or after the start height, and each transaction confirmed on every node: in a block with enough
++     * confirmations by that node's own height, the same block on every node, and no time lock.
++     */
++    private long xmrReleasableAmount(int walletIndex, int account, int index, long fromHeight, Map<String, Boolean> txChecked) {
++        CairnportXmrRpc wallet = xmrWatch.get(walletIndex);
++        com.google.gson.JsonArray indices = new com.google.gson.JsonArray();
++        indices.add(index);
++        JsonObject got = wallet.call("incoming_transfers", CairnportXmrRpc.params("transfer_type", "all", "account_index", account, "subaddr_indices", indices));
++        Map<String, Long> byOutputKey = new HashMap<>();
++        if (got.has("transfers")) {
++            for (JsonElement e : got.getAsJsonArray("transfers")) {
++                JsonObject t = e.getAsJsonObject();
++                JsonObject sub = t.getAsJsonObject("subaddr_index");
++                if (sub.get("major").getAsInt() != account || sub.get("minor").getAsInt() != index) continue;
++                if (t.get("block_height").getAsLong() < fromHeight) continue;
++                String txid = t.get("tx_hash").getAsString();
++                if (!txChecked.computeIfAbsent(txid, this::xmrConfirmedOnAllNodes)) continue;
++                byOutputKey.merge(t.get("pubkey").getAsString(), t.get("amount").getAsLong(), Math::min); // a reused output key counts once
++            }
++        }
++        return byOutputKey.values().stream().mapToLong(Long::longValue).sum();
++    }
++
++    /** True when the transaction is final on every watch node: same block, enough confirmations, no time lock. */
++    private boolean xmrConfirmedOnAllNodes(String txid) {
++        String blockHash = null;
++        for (CairnportXmrRpc daemon : xmrWatchDaemons) {
++            JsonObject tx = xmrDaemonTx(daemon, txid);
++            if (tx == null || tx.get("in_pool").getAsBoolean()) return false;
++            long blockHeight = tx.get("block_height").getAsLong();
++            long daemonHeight = daemon.call("get_info", null).get("height").getAsLong();
++            if (daemonHeight - blockHeight < xmrReleaseConfirmations) return false;
++            if (xmrUnlockTime(tx) != 0 || xmrHasDuplicateOutputKeys(tx)) {
++                log.warn("Cairnport: Monero tx {} is time-locked or has duplicate output keys; never counted", txid);
++                return false;
++            }
++            String hash = daemon.call("get_block_header_by_height", CairnportXmrRpc.params("height", blockHeight)).getAsJsonObject("block_header").get("hash").getAsString();
++            if (blockHash != null && !blockHash.equals(hash)) return false; // the nodes disagree on the chain
++            blockHash = hash;
++        }
++        return blockHash != null;
++    }
++
++    /** The transaction as a node knows it (get_transactions with decode_as_json), or null when the node does not know it. */
++    static JsonObject xmrDaemonTx(CairnportXmrRpc daemon, String txid) {
++        if (!txid.matches("[0-9a-f]{64}")) throw new IllegalStateException("not a Monero txid: " + txid);
++        com.google.gson.JsonArray hashes = new com.google.gson.JsonArray();
++        hashes.add(txid);
++        JsonObject reply = daemon.post("/get_transactions", CairnportXmrRpc.params("txs_hashes", hashes, "decode_as_json", true));
++        if (!"OK".equals(reply.has("status") ? reply.get("status").getAsString() : "")) throw new IllegalStateException("Monero node " + daemon.getUrl() + " get_transactions failed");
++        if (!reply.has("txs")) return null;
++        for (JsonElement e : reply.getAsJsonArray("txs")) {
++            JsonObject tx = e.getAsJsonObject();
++            if (txid.equals(tx.get("tx_hash").getAsString())) {
++                tx.add("decoded", JsonParser.parseString(tx.get("as_json").getAsString()));
++                return tx;
++            }
++        }
++        return null;
++    }
++
++    static long xmrUnlockTime(JsonObject tx) {
++        JsonElement u = tx.getAsJsonObject("decoded").get("unlock_time");
++        if (u == null) throw new IllegalStateException("Monero transaction without unlock_time");
++        return u.getAsLong();
++    }
++
++    /** Review 6 N-2 / L-1: an output key that appears twice in one transaction marks a burn attempt. */
++    static boolean xmrHasDuplicateOutputKeys(JsonObject tx) {
++        Set<String> keys = new HashSet<>();
++        for (JsonElement e : tx.getAsJsonObject("decoded").getAsJsonArray("vout")) {
++            JsonObject target = e.getAsJsonObject().getAsJsonObject("target");
++            JsonElement key = target.has("tagged_key") ? target.getAsJsonObject("tagged_key").get("key") : target.get("key");
++            if (key == null) throw new IllegalStateException("Monero transaction output without a key");
++            if (!keys.add(key.getAsString())) return true;
++        }
++        return false;
++    }
++
+     private void pollSellerXmr(TradeManager tradeManager, Trade trade) {
+         if (xmrWatch.isEmpty()) return;
+         JsonObject trades = readState().getAsJsonObject("trades");
+         JsonObject entry = trades.getAsJsonObject(trade.getId());
+         if (entry == null || !XMR.equals(entry.has("coin") ? entry.get("coin").getAsString() : "")) return; // confirmed by hand
++        if (!entry.has("account") || !entry.has("height")) { // review 6 N-10: made before the dedicated account; release by hand
++            statusByTrade.put(trade.getId(), Status.ERROR.name() + ": trade from an older version; confirm the payment by hand");
++            return;
++        }
+         String address = entry.get("address").getAsString();
+         int index = entry.get("index").getAsInt();
+-        int account = entry.has("account") ? entry.get("account").getAsInt() : 0;
+-        long fromHeight = entry.has("height") ? entry.get("height").getAsLong() : 0;
++        int account = entry.get("account").getAsInt();
++        long fromHeight = entry.get("height").getAsLong();
+         PaymentAccountPayload own = trade.getSelf().getPaymentAccountPayload();
+         if (!(own instanceof AssetAccountPayload) || !address.equals(((AssetAccountPayload) own).getAddress()))
+             throw new IllegalStateException("the contract's payment address is not this trade's watched subaddress");
+@@ -770,8 +942,10 @@ public final class CairnportPaymentWatcher {
+             return;
+         }
+         List<Seen> perWallet = new ArrayList<>();
+-        for (CairnportXmrRpc wallet : xmrWatch) {
+-            if (!address.equals(xmrSubaddress(wallet, account, index))) throw new IllegalStateException("watch wallet " + wallet.getUrl() + " no longer derives the trade subaddress");
++        for (int i = 0; i < xmrWatch.size(); i++) {
++            CairnportXmrRpc wallet = xmrWatch.get(i);
++            xmrBindAndCheckSync(i, false);
++            if (!address.equals(xmrSubaddress(wallet, account, index, false))) throw new IllegalStateException("watch wallet " + wallet.getUrl() + " no longer derives the trade subaddress");
+             perWallet.add(xmrSeenOn(wallet, account, index, fromHeight, null));
+         }
+         Seen seen = Seen.all(perWallet);
+@@ -784,8 +958,26 @@ public final class CairnportPaymentWatcher {
+             return;
+         }
+         if (!mayAct(trade)) return;
+-        log.info("Cairnport: trade {} Monero payment of {} pico confirmed ({}+ confirmations in {} view wallet(s)), confirming receipt",
+-                trade.getShortId(), seen.atLeast(xmrReleaseConfirmations), xmrReleaseConfirmations, xmrWatch.size());
++        long releasable = Long.MAX_VALUE;
++        try {
++            // strict check right before release: own nodes re-bound, wallets still view-only, every counted tx final on every node
++            Map<String, Boolean> txChecked = new HashMap<>();
++            for (int i = 0; i < xmrWatch.size(); i++) {
++                if (!xmrWatch.get(i).isViewOnly()) throw new IllegalStateException("Monero watch wallet " + xmrWatch.get(i).getUrl() + " can spend now");
++                xmrBindAndCheckSync(i, true);
++                releasable = Math.min(releasable, xmrReleasableAmount(i, account, index, fromHeight, txChecked));
++            }
++        } catch (RuntimeException e) {
++            actionInFlight.remove(trade.getId());
++            throw e;
++        }
++        if (releasable < due) {
++            actionInFlight.remove(trade.getId());
++            statusByTrade.put(trade.getId(), Status.CONFIRMING.name() + ": " + releasable + " of " + due + " pico final on every node");
++            return;
++        }
++        log.info("Cairnport: trade {} Monero payment of {} pico confirmed ({}+ confirmations, final on {} node(s)), confirming receipt",
++                trade.getShortId(), releasable, xmrReleaseConfirmations, xmrWatchDaemons.size());
+         ((SellerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentReceived(
+                 () -> actionInFlight.remove(trade.getId()),
+                 error -> {
+@@ -871,11 +1063,36 @@ public final class CairnportPaymentWatcher {
+                     boolean good = r.get("good").getAsBoolean();
+                     long received = good ? r.get("received").getAsLong() : 0;
+                     long confirmations = good ? r.get("confirmations").getAsLong() : 0;
+-                    String verdict = good && received >= due && confirmations >= xmrReleaseConfirmations ? "PASS" : "FAIL";
++                    boolean proofOk = good && received >= due && confirmations >= xmrReleaseConfirmations;
++                    // review 6 N-2: the proof alone says nothing about a time lock or reused output keys; a node does
++                    String chain;
++                    boolean chainOk = false;
++                    JsonObject checkInfo = xmrCheckDaemon == null ? null : xmrCheckDaemon.call("get_info", null);
++                    if (checkInfo != null && !(checkInfo.has("synchronized") && checkInfo.get("synchronized").getAsBoolean())) {
++                        chain = "the arbitrator's Monero node is not synced";
++                    } else if (xmrCheckDaemon == null) {
++                        chain = "UNVERIFIED: no Monero node is set for the arbitrator (cairnport.xmrCheckDaemon), so the time lock and output keys were not checked";
++                    } else {
++                        JsonObject tx = xmrDaemonTx(xmrCheckDaemon, txid);
++                        if (tx == null || tx.get("in_pool").getAsBoolean()) {
++                            chain = "the arbitrator's Monero node has the tx " + (tx == null ? "NOT AT ALL" : "only in the pool");
++                        } else {
++                            long unlockTime = xmrUnlockTime(tx);
++                            boolean duplicateKeys = xmrHasDuplicateOutputKeys(tx);
++                            long blockTime = xmrCheckDaemon.call("get_block_header_by_height", CairnportXmrRpc.params("height", tx.get("block_height").getAsLong()))
++                                    .getAsJsonObject("block_header").get("timestamp").getAsLong();
++                            boolean beforeTrade = blockTime + CLOCK_SKEW_SECONDS < trade.getDate().getTime() / 1000;
++                            chainOk = unlockTime == 0 && !duplicateKeys && !beforeTrade;
++                            chain = "node check: unlock_time " + unlockTime + (unlockTime == 0 ? " (none)" : " (TIME-LOCKED)")
++                                    + (duplicateKeys ? ", DUPLICATE OUTPUT KEYS (burn attempt)" : ", output keys unique")
++                                    + (beforeTrade ? ", MINED BEFORE THE TRADE STARTED" : ", mined after the trade started");
++                        }
++                    }
++                    String verdict = !proofOk ? "FAIL" : xmrCheckDaemon == null ? "UNVERIFIED" : chainOk ? "PASS" : "FAIL";
+                     note = "ARBITRATOR MONERO CHECK " + verdict + ": signed proof for tx " + txid + " is " + (good ? "valid" : "INVALID") + "; it pays "
+                             + received + " pico to " + address + " with " + confirmations + " confirmations"
+                             + (good && r.get("in_pool").getAsBoolean() ? " (in pool)" : "") + "; the trade needs " + due + " pico with "
+-                            + xmrReleaseConfirmations + "+ confirmations. A time-locked payment is not detected by this check.";
++                            + xmrReleaseConfirmations + "+ confirmations; " + chain + ". Only this one tx is proven; a payment split over several txs needs the seller's view.";
+                 }
+             } catch (RuntimeException e) {
+                 note = "ARBITRATOR MONERO CHECK FAILED: " + e.getMessage();
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java
+index 301aa8ef6..4f28a5e1f 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java
+@@ -42,21 +42,43 @@ public final class CairnportXmrRpc {
+     private final String url;
+     private final String user;
+     private final String password;
++    private final boolean loginRequired;
+ 
+-    /** monero-wallet-rpc with {@code --rpc-login user:password} (HTTP digest); a wallet without a login is refused. */
++    /**
++     * monero-wallet-rpc with {@code --rpc-login user:password} (HTTP digest). Review 6 N-1: a wallet that answers
++     * without first asking for the login is refused, so a wallet still started with --disable-rpc-login is never used.
++     */
+     public CairnportXmrRpc(String url, String user, String password) {
++        this(url, user, password, true);
++    }
++
++    private CairnportXmrRpc(String url, String user, String password, boolean loginRequired) {
++        URI uri = URI.create(url);
++        if (uri.getUserInfo() != null) throw new IllegalStateException("put no user or password in the Monero RPC URL; use cairnport.xmrRpcUser and the password file");
++        if (uri.getRawPath() != null && !uri.getRawPath().isEmpty() && !uri.getRawPath().equals("/"))
++            throw new IllegalStateException("the Monero RPC URL must be scheme://host:port without a path");
+         this.url = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+-        if (user == null || user.isEmpty() || password == null || password.isEmpty())
++        this.loginRequired = loginRequired;
++        if (loginRequired && (user == null || user.isEmpty() || password == null || password.isEmpty()))
+             throw new IllegalStateException("Monero wallet RPC " + url + " needs a login (monero-wallet-rpc --rpc-login); set cairnport.xmrRpcUser and cairnport.xmrRpcPasswordFile");
+         this.user = user;
+         this.password = password;
+     }
+ 
+     public static CairnportXmrRpc fromPasswordFile(String url, String user, String passwordFile) {
++        return new CairnportXmrRpc(url, user, readPassword(passwordFile));
++    }
++
++    /** A Monero node (monerod), used read-only to confirm what the view wallets report. Its RPC login is optional. */
++    public static CairnportXmrRpc daemon(String url, String user, String passwordFile) {
++        return new CairnportXmrRpc(url, user, passwordFile == null || passwordFile.isEmpty() ? null : readPassword(passwordFile), false);
++    }
++
++    private static String readPassword(String passwordFile) {
+         try {
+-            return new CairnportXmrRpc(url, user, java.nio.file.Files.readString(java.nio.file.Path.of(passwordFile)).trim());
+-        } catch (IOException e) {
+-            throw new IllegalStateException("cannot read the Monero wallet RPC password file " + passwordFile, e);
++            return java.nio.file.Files.readString(java.nio.file.Path.of(passwordFile)).trim();
++        } catch (IOException | RuntimeException e) {
++            throw new IllegalStateException("cannot read the Monero RPC password file '" + passwordFile + "'");
+         }
+     }
+ 
+@@ -70,38 +92,71 @@ public final class CairnportXmrRpc {
+         body.addProperty("id", "cairnport");
+         body.addProperty("method", method);
+         body.add("params", params == null ? new JsonObject() : params);
++        JsonObject reply = post("/json_rpc", body);
++        if (reply.has("error") && !reply.get("error").isJsonNull()) {
++            JsonObject error = reply.getAsJsonObject("error");
++            throw new RpcError(error.has("code") ? error.get("code").getAsInt() : 0, error.has("message") ? error.get("message").getAsString() : error.toString());
++        }
++        JsonElement result = reply.get("result");
++        return result == null || result.isJsonNull() ? new JsonObject() : result.getAsJsonObject();
++    }
++
++    /**
++     * Posts to an RPC path and returns the JSON reply. Calls to one wallet are serialised (review 6 N-5), because
++     * the wallet ties its login challenge to the connection.
++     */
++    public synchronized JsonObject post(String path, JsonObject body) {
+         HttpResponse<String> response;
+         try {
+-            response = send(body.toString(), null);
+-            if (response.statusCode() == 401) {
+-                String challenge = response.headers().allValues("WWW-Authenticate").stream()
+-                        .filter(h -> h.regionMatches(true, 0, "Digest", 0, 6)).findFirst()
+-                        .orElseThrow(() -> new IllegalStateException("Monero wallet " + url + " asked for an unknown login method"));
+-                response = send(body.toString(), digest(challenge));
++            if (loginRequired && !askedForLogin(path)) throw new IllegalStateException("Monero wallet " + url + " has no RPC login (started with --disable-rpc-login?); Cairnport refuses it");
++            response = send(path, body.toString(), null);
++            if (loginRequired && response.statusCode() != 401) { // the wallet lost its login since the first check
++                loginChecked = false;
++                throw new IllegalStateException("Monero wallet " + url + " answered without asking for its RPC login; Cairnport refuses it");
+             }
+-            if (response.statusCode() == 401) throw new IllegalStateException("Monero wallet " + url + " refused the login");
++            for (int attempt = 0; attempt < 3 && response.statusCode() == 401; attempt++) {
++                if (user == null || password == null) throw new IllegalStateException("Monero RPC " + url + " asks for a login, but none is set");
++                response = send(path, body.toString(), digest(path, challenge(response)));
++            }
++            if (response.statusCode() == 401) throw new IllegalStateException("Monero RPC " + url + " refused the login");
+         } catch (IOException e) {
+-            throw new IllegalStateException("Cairnport: Monero wallet " + url + " unreachable: " + e.getMessage(), e);
++            throw new IllegalStateException("Cairnport: Monero RPC " + url + " unreachable: " + e.getMessage(), e);
+         } catch (InterruptedException e) {
+             Thread.currentThread().interrupt();
+             throw new IllegalStateException("interrupted", e);
+         }
+-        JsonObject reply;
+         try {
+-            reply = JsonParser.parseString(response.body()).getAsJsonObject();
++            return JsonParser.parseString(response.body()).getAsJsonObject();
+         } catch (RuntimeException e) {
+-            throw new IllegalStateException("Cairnport: Monero wallet " + url + " answered HTTP " + response.statusCode() + " without JSON");
++            throw new IllegalStateException("Cairnport: Monero RPC " + url + " answered HTTP " + response.statusCode() + " without JSON");
+         }
+-        if (reply.has("error") && !reply.get("error").isJsonNull()) {
+-            JsonObject error = reply.getAsJsonObject("error");
+-            throw new RpcError(error.has("code") ? error.get("code").getAsInt() : 0, error.has("message") ? error.get("message").getAsString() : error.toString());
++    }
++
++    private boolean loginChecked;
++
++    /** True once the wallet has answered an empty request without credentials with a login challenge (401); probed before the first real request. */
++    private boolean askedForLogin(String path) throws IOException, InterruptedException {
++        if (loginChecked) return true;
++        int status = send(path, "{}", null).statusCode();
++        loginChecked = status == 401;
++        return loginChecked;
++    }
++
++    /** Picks the plain MD5 digest challenge (review 6 N-5); monero-wallet-rpc also offers MD5-sess. */
++    private String challenge(HttpResponse<String> response) {
++        String any = null;
++        for (String h : response.headers().allValues("WWW-Authenticate")) {
++            if (!h.regionMatches(true, 0, "Digest", 0, 6)) continue;
++            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)algorithm=\"?([\\w-]+)").matcher(h);
++            String algorithm = m.find() ? m.group(1) : null;
++            if (algorithm == null || algorithm.equalsIgnoreCase("MD5")) return h;
++            any = h;
+         }
+-        JsonElement result = reply.get("result");
+-        return result == null || result.isJsonNull() ? new JsonObject() : result.getAsJsonObject();
++        throw new IllegalStateException("Monero RPC " + url + (any == null ? " asked for an unknown login method" : " offers no plain MD5 digest login"));
+     }
+ 
+-    private HttpResponse<String> send(String body, String authorization) throws IOException, InterruptedException {
+-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url + "/json_rpc"))
++    private HttpResponse<String> send(String path, String body, String authorization) throws IOException, InterruptedException {
++        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url + path))
+                 .timeout(Duration.ofSeconds(120))
+                 .header("Content-Type", "application/json")
+                 .POST(HttpRequest.BodyPublishers.ofString(body));
+@@ -110,14 +165,13 @@ public final class CairnportXmrRpc {
+     }
+ 
+     /** RFC 2617 digest answer (MD5, qop=auth), as monero-wallet-rpc's --rpc-login expects. */
+-    private String digest(String challenge) {
++    private String digest(String uri, String challenge) {
+         java.util.Map<String, String> p = new java.util.HashMap<>();
+         java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\w+)=(?:\"([^\"]*)\"|([^,\\s]*))").matcher(challenge.substring(6));
+         while (m.find()) p.put(m.group(1).toLowerCase(java.util.Locale.ROOT), m.group(2) != null ? m.group(2) : m.group(3));
+         String realm = p.getOrDefault("realm", "");
+         String nonce = p.get("nonce");
+         if (nonce == null) throw new IllegalStateException("Monero wallet " + url + " sent a login challenge without a nonce");
+-        String uri = "/json_rpc";
+         String cnonce = String.format("%016x", RANDOM.nextLong());
+         String nc = "00000001";
+         String ha1 = md5(user + ":" + realm + ":" + password);
+@@ -165,6 +219,7 @@ public final class CairnportXmrRpc {
+         try {
+             signature = call("sign", params("data", data, "signature_type", "spend")).get("signature").getAsString();
+         } catch (RpcError e) {
++            if (e.code == -29) return true; // WALLET_RPC_ERROR_CODE_WATCH_ONLY
+             String msg = e.getMessage().toLowerCase(java.util.Locale.ROOT);
+             if (msg.contains("watch-only") || msg.contains("watch only") || msg.contains("view-only")) return true;
+             throw new IllegalStateException("cannot tell whether Monero wallet " + url + " is view-only: " + e.getMessage());
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentSentMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentSentMessage.java
+index 4bdf70f01..945a11c08 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentSentMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentSentMessage.java
+@@ -52,8 +52,15 @@ public class ProcessPaymentSentMessage extends TradeTask {
+             String counterCurrencyTxId = message.getCounterCurrencyTxId();
+             if (counterCurrencyTxId != null && counterCurrencyTxId.length() < 100) trade.setCounterCurrencyTxId(counterCurrencyTxId);
+             String counterCurrencyExtraData = message.getCounterCurrencyExtraData();
+-            int extraDataLimit = haveno.core.trade.cairnport.CairnportMarkets.active() ? 2000 : 100; // cairnport: room for a Monero payment proof
+-            if (counterCurrencyExtraData != null && counterCurrencyExtraData.length() < extraDataLimit) trade.setCounterCurrencyExtraData(counterCurrencyExtraData);
++            // cairnport (review 6 N-9): a Monero trade carries the buyer's payment proof (OutProofV2, base58), up to 2300 characters
++            boolean xmrProof = haveno.core.trade.cairnport.CairnportMarkets.active() && haveno.core.trade.cairnport.CairnportPaymentWatcher.isXmrTrade(trade);
++            if (counterCurrencyExtraData != null) {
++                boolean ok = xmrProof
++                        ? counterCurrencyExtraData.length() <= 2300 && counterCurrencyExtraData.matches("OutProofV2[1-9A-HJ-NP-Za-km-z]+")
++                        : counterCurrencyExtraData.length() < 100;
++                if (ok) trade.setCounterCurrencyExtraData(counterCurrencyExtraData);
++                else log.warn("Dropped the buyer's payment extra data for trade {} ({} characters, {})", trade.getShortId(), counterCurrencyExtraData.length(), xmrProof ? "not a Monero payment proof" : "too long");
++            }
+ 
+             // if seller, decrypt buyer's payment account payload
+             if (trade.isSeller()) trade.decryptPeerPaymentAccountPayload(message.getPaymentAccountKey());
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index aa406cb88..e17ea9739 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -1,9 +1,18 @@
+ package haveno.core.trade.cairnport;
+ 
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import com.sun.net.httpserver.HttpServer;
+ import haveno.core.offer.Offer;
++import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.Test;
+ 
++import java.io.OutputStream;
+ import java.math.BigInteger;
++import java.net.InetSocketAddress;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.concurrent.CopyOnWriteArrayList;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+@@ -131,4 +140,93 @@ public class CairnportSecurityPassTest {
+         assertEquals(expected * 115 / 100, CairnportDepositRecovery.hardFeeLimit(expected));
+         assertEquals(200_000_000_000L, CairnportDepositRecovery.hardFeeLimit(1_000_000_000_000L));
+     }
++
++    // stage 3, review 6: Monero wallet login, digest challenge choice, and the node-side transaction checks
++
++    private HttpServer server;
++
++    @AfterEach
++    public void stopServer() {
++        if (server != null) server.stop(0);
++        server = null;
++        authorizations.clear();
++    }
++    private final List<String> authorizations = new CopyOnWriteArrayList<>();
++
++    private String serve(boolean login) throws Exception {
++        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        server.createContext("/", exchange -> {
++            String auth = exchange.getRequestHeaders().getFirst("Authorization");
++            byte[] body;
++            if (login && auth == null) {
++                // monero-wallet-rpc offers MD5-sess first, then MD5
++                exchange.getResponseHeaders().add("WWW-Authenticate", "Digest qop=\"auth\",algorithm=MD5-sess,realm=\"monero-rpc\",nonce=\"abc\",stale=false");
++                exchange.getResponseHeaders().add("WWW-Authenticate", "Digest qop=\"auth\",algorithm=MD5,realm=\"monero-rpc\",nonce=\"abc\",stale=false");
++                exchange.sendResponseHeaders(401, -1);
++                exchange.close();
++                return;
++            }
++            if (auth != null) authorizations.add(auth);
++            body = "{\"jsonrpc\":\"2.0\",\"id\":\"cairnport\",\"result\":{\"height\":7}}".getBytes(StandardCharsets.UTF_8);
++            exchange.sendResponseHeaders(200, body.length);
++            try (OutputStream out = exchange.getResponseBody()) {
++                out.write(body);
++            }
++        });
++        server.start();
++        return "http://127.0.0.1:" + server.getAddress().getPort();
++    }
++
++
++    @Test
++    public void walletWithoutLoginIsRefused() throws Exception {
++        CairnportXmrRpc rpc = new CairnportXmrRpc(serve(false), "cairnport", "secret");
++        IllegalStateException e = assertThrows(IllegalStateException.class, () -> rpc.call("get_height", null));
++        assertTrue(e.getMessage().contains("no RPC login"), e.getMessage());
++    }
++
++    @Test
++    public void walletWithLoginAnswersWithPlainMd5() throws Exception {
++        CairnportXmrRpc rpc = new CairnportXmrRpc(serve(true), "cairnport", "secret");
++        assertEquals(7, rpc.call("get_height", null).get("height").getAsInt());
++        assertEquals(7, rpc.call("get_height", null).get("height").getAsInt());
++        assertEquals(2, authorizations.size());
++        for (String a : authorizations) {
++            assertTrue(a.contains("algorithm=MD5,"), a);
++            assertFalse(a.contains("MD5-sess"), a);
++            assertTrue(a.contains("uri=\"/json_rpc\""), a);
++        }
++    }
++
++    @Test
++    public void nodeWithoutLoginIsAllowed() throws Exception {
++        CairnportXmrRpc daemon = CairnportXmrRpc.daemon(serve(false), "", "");
++        assertEquals(7, daemon.call("get_info", null).get("height").getAsInt());
++    }
++
++    @Test
++    public void urlsWithUserOrPathAreRefused() {
++        assertThrows(IllegalStateException.class, () -> new CairnportXmrRpc("http://u:p@127.0.0.1:1", "cairnport", "secret"));
++        assertThrows(IllegalStateException.class, () -> new CairnportXmrRpc("http://127.0.0.1:1/wallet", "cairnport", "secret"));
++        assertThrows(IllegalStateException.class, () -> new CairnportXmrRpc("http://127.0.0.1:1", "cairnport", ""));
++    }
++
++    private static JsonObject tx(long unlockTime, String... keys) {
++        StringBuilder vout = new StringBuilder();
++        for (String k : keys) {
++            if (vout.length() > 0) vout.append(',');
++            vout.append("{\"amount\":0,\"target\":{\"tagged_key\":{\"key\":\"").append(k).append("\",\"view_tag\":\"49\"}}}");
++        }
++        JsonObject tx = new JsonObject();
++        tx.add("decoded", JsonParser.parseString("{\"version\":2,\"unlock_time\":" + unlockTime + ",\"vout\":[" + vout + "]}"));
++        return tx;
++    }
++
++    @Test
++    public void nodeTransactionChecks() {
++        assertEquals(0, CairnportPaymentWatcher.xmrUnlockTime(tx(0, "aa", "bb")));
++        assertEquals(5000, CairnportPaymentWatcher.xmrUnlockTime(tx(5000, "aa", "bb")));
++        assertFalse(CairnportPaymentWatcher.xmrHasDuplicateOutputKeys(tx(0, "aa", "bb")));
++        assertTrue(CairnportPaymentWatcher.xmrHasDuplicateOutputKeys(tx(0, "aa", "aa")));
++    }
+ }
+-- 
+2.43.0
+

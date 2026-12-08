@@ -1,0 +1,356 @@
+From 09756794a5915198c26c57c2363a0abfb827f07f Mon Sep 17 00:00:00 2001
+From: Cairnport <dev@cairnport.invalid>
+Date: Mon, 7 Dec 2026 21:59:05 +0000
+Subject: [PATCH] Cairnport crypto payments stage 1: review 1 fixes
+
+- Fail closed on every VEY network (M-1), refuse market-based prices until stage 4 (M-4)
+- Check both traders' payment accounts: method matches the offer, crypto address valid for the coin and network (M-2/M-3)
+- Buyer is told not to pay when the seller's account fails the check
+- Offer book and offer edits run the market rules (L-1/L-2)
+- Desktop shows VEY instead of the internal XMR code in more places (L-4)
+- Unit test for the market and payment-account rules (I-2)
+---
+ .../haveno/core/offer/OfferBookService.java   |  7 +++
+ .../haveno/core/offer/OpenOfferManager.java   |  9 +++
+ .../main/java/haveno/core/trade/Trade.java    | 13 +++++
+ .../trade/cairnport/CairnportMarkets.java     | 49 ++++++++++++++--
+ .../tasks/MaybeSendSignContractRequest.java   |  1 +
+ .../core/offer/OpenOfferManagerTest.java      | 57 ++++++++++++++++++-
+ .../main/funds/withdrawal/WithdrawalView.java |  4 +-
+ .../main/market/trades/TradesChartsView.java  |  2 +-
+ .../windows/PaymentConfirmationWindow.java    |  2 +-
+ .../windows/PaymentInstructionsWindow.java    |  2 +-
+ .../overlays/windows/RemoveOfferWindow.java   |  2 +-
+ gradle/verification-metadata.xml              |  4 +-
+ 12 files changed, 139 insertions(+), 13 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/offer/OfferBookService.java b/core/src/main/java/haveno/core/offer/OfferBookService.java
+index d123ce997..92dbb6747 100644
+--- a/core/src/main/java/haveno/core/offer/OfferBookService.java
++++ b/core/src/main/java/haveno/core/offer/OfferBookService.java
+@@ -479,6 +479,13 @@ public class OfferBookService {
+ 
+     private boolean validateOfferPayload(OfferPayload offerPayload, Map<NodeAddress, Arbitrator> arbitrators) {
+ 
++        // cairnport: offers outside the Bitcoin and Monero payment markets never enter the book
++        try {
++            haveno.core.trade.cairnport.CairnportMarkets.checkOffer(new Offer(offerPayload));
++        } catch (haveno.core.trade.cairnport.CairnportTradeSafety.Refused e) {
++            throw new IllegalArgumentException(e.getMessage());
++        }
++
+         // only arbitrator-verified offers may claim an id or reserve key images in the book
+         if (offerPayload.getArbitratorSigner() == null || offerPayload.getArbitratorSignature() == null) {
+             throw new IllegalArgumentException("Offer has no arbitrator signature");
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index 267eadaed..0024b1021 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -927,6 +927,15 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+         ThreadUtils.execute(() -> {
+             Optional<OpenOffer> openOfferOptional = getOpenOffer(editedOffer.getId());
+ 
++            // cairnport: an edit can change the payment method, account and price, so the edited offer must pass the
++            // market rules again (amount and deposits cannot change in an edit, so the size cap checked at placement holds)
++            try {
++                haveno.core.trade.cairnport.CairnportMarkets.checkOffer(editedOffer);
++            } catch (Exception e) {
++                errorMessageHandler.handleErrorMessage(e.getMessage());
++                return;
++            }
++
+             // check that trigger price is not set for fixed price offers
+             boolean isFixedPrice = editedOffer.getOfferPayload().getPrice() != 0;
+             if (triggerPrice != 0 && isFixedPrice) {
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index d9b334dfb..b8c353431 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -2528,6 +2528,19 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             byte[] peerPaymentAccountPayloadHash = this instanceof MakerTrade ? getContract().getTakerPaymentAccountPayloadHash() : getContract().getMakerPaymentAccountPayloadHash();
+             HavenoUtils.verifyPaymentAccountPayloadHash(paymentAccountPayload, peerPaymentAccountPayloadHash, "peer");
+ 
++            // cairnport: the seller's payment account (where the buyer pays) must be a valid address for this market;
++            // otherwise the buyer is not shown it (nothing to pay to) and the trade is flagged for a dispute. The buyer's
++            // own account is never paid to, so a bad one is only logged (no way for a buyer to block a seller)
++            try {
++                haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(getOffer(), paymentAccountPayload);
++            } catch (haveno.core.trade.cairnport.CairnportTradeSafety.Refused e) {
++                log.warn("{} {}: peer payment account refused: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
++                if (isBuyer()) {
++                    setErrorMessage(e.getMessage() + ". Do not pay. Open a dispute so the arbitrator can settle the trade.");
++                    return;
++                }
++            }
++
+             // set payment account payload
+             getTradePeer().setPaymentAccountPayload(paymentAccountPayload);
+             processModel.getPaymentAccountDecryptedProperty().set(true);
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java
+index 46e409b01..cbffb3537 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java
+@@ -19,7 +19,11 @@ package haveno.core.trade.cairnport;
+ 
+ import haveno.common.config.BaseCurrencyNetwork;
+ import haveno.common.config.Config;
++import haveno.asset.AssetRegistry;
+ import haveno.core.offer.Offer;
++import haveno.core.locale.CurrencyUtil;
++import haveno.core.payment.payload.AssetAccountPayload;
++import haveno.core.payment.payload.PaymentAccountPayload;
+ import haveno.core.payment.payload.PaymentMethod;
+ 
+ import java.util.Set;
+@@ -44,13 +48,18 @@ public final class CairnportMarkets {
+     private CairnportMarkets() {
+     }
+ 
+-    /** True on the networks Cairnport runs (VEY). Upstream Monero networks keep their own markets. */
++    /**
++     * True on every network Cairnport runs: any network whose escrow coin is VEY, so a future VEY mainnet network is
++     * restricted too (fails closed). Upstream Monero networks keep their own markets.
++     */
++    private static final AssetRegistry ASSETS = new AssetRegistry();
++
+     public static boolean active() {
+         return active(Config.baseCurrencyNetwork());
+     }
+ 
+     public static boolean active(BaseCurrencyNetwork network) {
+-        return network != null && network.isVeyTestnet();
++        return network != null && (network.isVeyTestnet() || "VEY".equals(network.getDisplayCode()));
+     }
+ 
+     public static boolean isPaymentCoin(String code) {
+@@ -74,15 +83,45 @@ public final class CairnportMarkets {
+         String counter = offer.getOfferPayload().getCounterCurrencyCode();
+         // one side is the escrow coin (internal code XMR, VEY on Cairnport), the other a payment coin
+         String paymentCoin = "XMR".equals(base) ? counter : "XMR".equals(counter) ? base : null;
+-        if (paymentCoin == null) throw new CairnportTradeSafety.Refused("Cairnport: an offer must trade the escrow coin; refused " + base + "/" + counter);
++        if (paymentCoin == null) throw new CairnportTradeSafety.Refused("Cairnport: an offer must trade VEY; refused " + displayCode(base) + "/" + displayCode(counter));
+         checkMarket(paymentCoin, offer.getPaymentMethodId());
+-        if (offer.isTraditionalOffer()) throw new CairnportTradeSafety.Refused("Cairnport: only Bitcoin and Monero payments are allowed; this offer is for " + paymentCoin);
++        // review 1 (M-4): a market-based price would come from Monero's own price feeds (XMR/BTC, XMR/XMR), which are not
++        // VEY prices. Only fixed-price offers until the operator price source (crypto payments stage 4) supplies them.
++        if (offer.getOfferPayload().isUseMarketBasedPrice())
++            throw new CairnportTradeSafety.Refused("Cairnport: market-based prices are not available yet; use a fixed price");
++    }
++
++    /**
++     * The payment account a trader puts into a trade (the address the buyer pays to) must be a direct crypto account,
++     * with the offer's payment method and an address that is valid for the offer's payment coin. Checked on the
++     * trader's own account before the contract is signed, and on the peer's account when it is decrypted.
++     */
++    public static void checkPaymentAccount(Offer offer, PaymentAccountPayload payload) {
++        if (!active()) return;
++        if (payload == null) throw new CairnportTradeSafety.Refused("Cairnport: no payment account");
++        String coin = offer.getOfferPayload().getCurrencyCode();
++        checkMarket(coin, payload.getPaymentMethodId());
++        if (!payload.getPaymentMethodId().equals(offer.getPaymentMethodId()))
++            throw new CairnportTradeSafety.Refused("Cairnport: payment method " + payload.getPaymentMethodId() + " does not match the offer's " + offer.getPaymentMethodId());
++        if (!(payload instanceof AssetAccountPayload))
++            throw new CairnportTradeSafety.Refused("Cairnport: the payment account is not a crypto address account");
++        String address = ((AssetAccountPayload) payload).getAddress();
++        // validate with the asset itself (not the UI validator, which also builds translated messages)
++        boolean valid;
++        try {
++            valid = address != null && !address.isEmpty() && CurrencyUtil.findAsset(ASSETS, coin, Config.baseCurrencyNetwork())
++                    .map(asset -> asset.validateAddress(address).isValid()).orElse(false);
++        } catch (RuntimeException e) {
++            valid = false; // fail closed
++        }
++        if (!valid)
++            throw new CairnportTradeSafety.Refused("Cairnport: the payment address is not a valid " + displayCode(coin) + " address for this network");
+     }
+ 
+     public static void checkMarket(String currencyCode, String paymentMethodId) {
+         if (!active()) return;
+         if (!isPaymentCoin(currencyCode))
+-            throw new CairnportTradeSafety.Refused("Cairnport: only Bitcoin and Monero payments are allowed; refused currency " + currencyCode);
++            throw new CairnportTradeSafety.Refused("Cairnport: only Bitcoin and Monero payments are allowed; refused currency " + displayCode(currencyCode));
+         if (!isPaymentMethod(paymentMethodId))
+             throw new CairnportTradeSafety.Refused("Cairnport: only direct crypto payments are allowed; refused payment method " + paymentMethodId);
+     }
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java
+index d5a21dcb7..c8d03c2ae 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/MaybeSendSignContractRequest.java
+@@ -153,6 +153,7 @@ public class MaybeSendSignContractRequest extends TradeTask {
+             // update trade state
+             trade.getSelf().setPayoutAddressString(trade.getXmrWalletService().getOrCreateAddressEntry(trade.getOffer().getId(), XmrAddressEntry.Context.TRADE_PAYOUT).getAddressString()); // TODO (woodser): allow custom payout address?
+             trade.getSelf().setPaymentAccountPayload(trade.getProcessModel().getPaymentAccountPayload(trade.getSelf().getPaymentAccountId()));
++            haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(trade.getOffer(), trade.getSelf().getPaymentAccountPayload()); // cairnport: own account valid for this market
+             trade.getSelf().setPaymentAccountPayloadHash(trade.getSelf().getPaymentAccountPayload().getHash());
+             BigInteger securityDeposit = trade instanceof BuyerTrade ? trade.getBuyerSecurityDepositBeforeMiningFee() : trade.getSellerSecurityDepositBeforeMiningFee();
+             if (depositTx == null) {
+diff --git a/core/src/test/java/haveno/core/offer/OpenOfferManagerTest.java b/core/src/test/java/haveno/core/offer/OpenOfferManagerTest.java
+index 4a1f14fde..15a52c6be 100644
+--- a/core/src/test/java/haveno/core/offer/OpenOfferManagerTest.java
++++ b/core/src/test/java/haveno/core/offer/OpenOfferManagerTest.java
+@@ -126,6 +126,52 @@ public class OpenOfferManagerTest {
+     private KeyRing keyRing;
+     private FilterManager filterManager;
+ 
++    // cairnport: only VEY against Bitcoin or Monero with direct crypto payment methods, fixed prices, and payment
++    // accounts whose address is valid for the offer's coin
++    @Test
++    public void testCairnportMarketsRefuseOtherMarketsAndBadPaymentAccounts() throws Exception {
++        setBaseCurrencyNetwork(haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET);
++        assertTrue(haveno.core.trade.cairnport.CairnportMarkets.active());
++        assertDoesNotThrow(() -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("XMR", "BTC", PaymentMethod.BLOCK_CHAINS_ID, false)));
++        assertDoesNotThrow(() -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("XMRM", "XMR", PaymentMethod.BLOCK_CHAINS_INSTANT_ID, false)));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("XMR", "USD", PaymentMethod.SEPA_ID, false)));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("XMR", "LTC", PaymentMethod.BLOCK_CHAINS_ID, false)));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("XMR", "BTC", PaymentMethod.SEPA_ID, false)));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("XMR", "XMR", PaymentMethod.BLOCK_CHAINS_ID, false)));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("BTC", "XMRM", PaymentMethod.BLOCK_CHAINS_ID, false)));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkOffer(cairnportOffer("XMR", "BTC", PaymentMethod.BLOCK_CHAINS_ID, true)));
++
++        Offer btcOffer = cairnportOffer("XMR", "BTC", PaymentMethod.BLOCK_CHAINS_ID, false);
++        Offer xmrOffer = cairnportOffer("XMR", "XMRM", PaymentMethod.BLOCK_CHAINS_ID, false);
++        assertDoesNotThrow(() -> haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(btcOffer, cryptoAccount(PaymentMethod.BLOCK_CHAINS_ID, "bcrt1qqqqsyqcyq5rqwzqfpg9scrgwpugpzysnard0ew")));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(btcOffer, cryptoAccount(PaymentMethod.BLOCK_CHAINS_ID, "bc1qqqqsyqcyq5rqwzqfpg9scrgwpugpzysn4v0345")));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(btcOffer, cryptoAccount(PaymentMethod.BLOCK_CHAINS_INSTANT_ID, "bcrt1qqqqsyqcyq5rqwzqfpg9scrgwpugpzysnard0ew")));
++        assertDoesNotThrow(() -> haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(xmrOffer, cryptoAccount(PaymentMethod.BLOCK_CHAINS_ID, "4AuUM6PedofLWKfRCX1fP3SoNZUzq6FSAbpevHRR6tVuMpZc3HznVeudmNGkEB75apjE7WKVgZZh1YvPVxZoHFN88NCdmWw")));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(xmrOffer, cryptoAccount(PaymentMethod.BLOCK_CHAINS_ID, "MFWhM5GYQfxX5xRMFeGr5s9FdPcvW1NMLUUpnftSjEXDGRS8qLUD7nLKmUbmoQYJECJJACRfCJnC7LNiUuhSib6tDmg4JVn")));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(xmrOffer, cryptoAccount(PaymentMethod.BLOCK_CHAINS_ID, "bcrt1qqqqsyqcyq5rqwzqfpg9scrgwpugpzysnard0ew")));
++        assertThrows(haveno.core.trade.cairnport.CairnportTradeSafety.Refused.class, () -> haveno.core.trade.cairnport.CairnportMarkets.checkPaymentAccount(xmrOffer, new haveno.core.payment.payload.SepaAccountPayload(PaymentMethod.BLOCK_CHAINS_ID, "id", java.util.List.of())));
++        assertTrue(haveno.core.trade.cairnport.CairnportMarkets.displayCode("XMRM").equals("XMR"));
++    }
++
++    private static Offer cairnportOffer(String base, String counter, String paymentMethodId, boolean marketBased) {
++        Offer offer = mock(Offer.class);
++        OfferPayload payload = mock(OfferPayload.class);
++        when(offer.getOfferPayload()).thenReturn(payload);
++        when(offer.getPaymentMethodId()).thenReturn(paymentMethodId);
++        when(payload.getBaseCurrencyCode()).thenReturn(base);
++        when(payload.getCounterCurrencyCode()).thenReturn(counter);
++        when(payload.getCurrencyCode()).thenReturn("XMR".equals(base) ? counter : base);
++        when(payload.getPaymentMethodId()).thenReturn(paymentMethodId);
++        when(payload.isUseMarketBasedPrice()).thenReturn(marketBased);
++        return offer;
++    }
++
++    private static haveno.core.payment.payload.CryptoCurrencyAccountPayload cryptoAccount(String paymentMethodId, String address) {
++        haveno.core.payment.payload.CryptoCurrencyAccountPayload payload = new haveno.core.payment.payload.CryptoCurrencyAccountPayload(paymentMethodId, "id");
++        payload.setAddress(address);
++        return payload;
++    }
++
+     // extra data follows the edited payment account, so a restriction the edit no longer sets must not survive the merge
+     @Test
+     public void testEditedOfferTakesExtraDataFromEditedPayload() {
+@@ -191,10 +237,19 @@ public class OpenOfferManagerTest {
+         coreContext = new CoreContext();
+         filterManager = mock(FilterManager.class);
+         when(filterManager.filterProperty()).thenReturn(new SimpleObjectProperty<>());
++        // the generic offer tests below use XMR/USD offers, which the Cairnport market rules refuse on VEY networks
++        setBaseCurrencyNetwork(haveno.common.config.BaseCurrencyNetwork.XMR_LOCAL);
++    }
++
++    private static void setBaseCurrencyNetwork(haveno.common.config.BaseCurrencyNetwork network) throws Exception {
++        java.lang.reflect.Field field = haveno.common.config.Config.class.getDeclaredField("BASE_CURRENCY_NETWORK_VALUE");
++        field.setAccessible(true);
++        field.set(null, network);
+     }
+ 
+     @AfterEach
+-    public void tearDown() {
++    public void tearDown() throws Exception {
++        setBaseCurrencyNetwork(haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET);
+         persistenceManager.shutdown();
+         signedOfferPersistenceManager.shutdown();
+     }
+diff --git a/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java b/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java
+index 439040e33..865de1097 100644
+--- a/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java
++++ b/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java
+@@ -204,7 +204,7 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
+         amountField = new InputTextField();
+         amountField.setLabelFloat(false);
+         HBox.setHgrow(amountField, Priority.ALWAYS);
+-        currencyToggle = new AutoTooltipLabel("XMR");
++        currencyToggle = new AutoTooltipLabel(haveno.core.locale.Res.getBaseCurrencyDisplayCode()); // cairnport: VEY, not "XMR"
+         currencyToggle.getStyleClass().add("send-currency-toggle");
+         currencyToggle.setCursor(Cursor.HAND);
+         currencyToggle.setOnMouseClicked(e -> toggleCurrency());
+@@ -354,7 +354,7 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
+     private void setAmountCurrency(boolean inFiat) {
+         amountInFiat = inFiat;
+         TradeCurrency currency = preferences.getPreferredTradeCurrency();
+-        currencyToggle.setText(inFiat && currency != null ? CurrencyUtil.getCurrencyCodeBase(currency.getCode()) : "XMR");
++        currencyToggle.setText(inFiat && currency != null ? CurrencyUtil.getCurrencyCodeBase(currency.getCode()) : haveno.core.locale.Res.getBaseCurrencyDisplayCode()); // cairnport: VEY, not "XMR"
+         updateCurrencyToggle();
+         sendMax = false;
+         amountField.setText("");
+diff --git a/desktop/src/main/java/haveno/desktop/main/market/trades/TradesChartsView.java b/desktop/src/main/java/haveno/desktop/main/market/trades/TradesChartsView.java
+index 7f8b02ccf..9dad2e1b1 100644
+--- a/desktop/src/main/java/haveno/desktop/main/market/trades/TradesChartsView.java
++++ b/desktop/src/main/java/haveno/desktop/main/market/trades/TradesChartsView.java
+@@ -558,7 +558,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
+ 
+         volumeAxisX = new NumberAxis(0, MAX_TICKS + 1, 1);
+         volumeAxisY = new NumberAxis();
+-        volumeChart = getVolumeChart(volumeAxisX, volumeAxisY, volumeSeries, "XMR");
++        volumeChart = getVolumeChart(volumeAxisX, volumeAxisY, volumeSeries, haveno.core.locale.Res.getBaseCurrencyDisplayCode()); // cairnport: VEY, not "XMR"
+ 
+         volumeInUsdAxisX = new NumberAxis(0, MAX_TICKS + 1, 1);
+         NumberAxis volumeInUsdAxisY = new NumberAxis();
+diff --git a/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentConfirmationWindow.java b/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentConfirmationWindow.java
+index 9407475c3..83c217cc9 100644
+--- a/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentConfirmationWindow.java
++++ b/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentConfirmationWindow.java
+@@ -95,7 +95,7 @@ public class PaymentConfirmationWindow extends ConfirmationWindow<PaymentConfirm
+                     value = new VBox(3, selectableLabel(sepa.getHolderName(), "confirm-send-row-value", true), selectableLabel(sepa.getIban(), "review-mono", true));
+                     recipient = sepa.getHolderName() + "\n" + sepa.getIban();
+                 } else if (account instanceof AssetAccountPayload asset) {
+-                    value = new VBox(3, selectableLabel(Res.get("portfolio.pending.step2_buyer.sellersAddress", trade.getOffer().getCounterCurrencyCode()), "confirm-send-row-value", true),
++                    value = new VBox(3, selectableLabel(Res.get("portfolio.pending.step2_buyer.sellersAddress", haveno.core.trade.cairnport.CairnportMarkets.displayCode(trade.getOffer().getCounterCurrencyCode())), "confirm-send-row-value", true),
+                             selectableLabel(asset.getAddress(), "review-mono", true));
+                     recipient = asset.getAddress();
+                 } else {
+diff --git a/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentInstructionsWindow.java b/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentInstructionsWindow.java
+index 31bea7e22..ac2cb5bde 100644
+--- a/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentInstructionsWindow.java
++++ b/desktop/src/main/java/haveno/desktop/main/overlays/windows/PaymentInstructionsWindow.java
+@@ -93,7 +93,7 @@ public class PaymentInstructionsWindow extends ReviewInfoWindow<PaymentInstructi
+             deadline.setGraphic(HeroWindowComponents.icon(MaterialDesignIcon.CALENDAR_CLOCK, "14", "glyph-icon"));
+             rightValue = deadline;
+         } else {
+-            rightValue = HeroWindowComponents.amount(HavenoUtils.formatXmr(trade.getAmount()), "XMR", "review-small-amount", false);
++            rightValue = HeroWindowComponents.amount(HavenoUtils.formatXmr(trade.getAmount()), haveno.core.locale.Res.getBaseCurrencyDisplayCode(), "review-small-amount", false);
+         }
+         VBox right = new VBox(3, rightLabel, rightValue);
+         right.setAlignment(Pos.TOP_RIGHT);
+diff --git a/desktop/src/main/java/haveno/desktop/main/overlays/windows/RemoveOfferWindow.java b/desktop/src/main/java/haveno/desktop/main/overlays/windows/RemoveOfferWindow.java
+index deec33dae..00a7cdc97 100644
+--- a/desktop/src/main/java/haveno/desktop/main/overlays/windows/RemoveOfferWindow.java
++++ b/desktop/src/main/java/haveno/desktop/main/overlays/windows/RemoveOfferWindow.java
+@@ -78,7 +78,7 @@ public class RemoveOfferWindow extends ConfirmationWindow<RemoveOfferWindow> {
+     protected void addContent() {
+         String price = offer.getPrice() == null ? Res.get("shared.na") : FormattingUtils.formatPrice(offer.getPrice()) + " " + haveno.core.trade.cairnport.CairnportMarkets.displayCode(offer.getCounterCurrencyCode()) + "/" + haveno.core.locale.Res.getBaseCurrencyDisplayCode(); // cairnport: display codes
+         VBox header = hero(MaterialDesignIcon.DELETE, "confirm-send-icon", headLine,
+-                HeroWindowComponents.amount(HavenoUtils.formatXmr(offer.getAmount()), "XMR", "review-hero-amount", true),
++                HeroWindowComponents.amount(HavenoUtils.formatXmr(offer.getAmount()), haveno.core.locale.Res.getBaseCurrencyDisplayCode(), "review-hero-amount", true),
+                 Res.get("popup.removeOffer.subtitle", StringUtils.capitalize(Res.get(offer.getDirection() == OfferDirection.BUY ? "shared.buy" : "shared.sell")),
+                         price, Res.get(offer.getPaymentMethod().getId())));
+         header.getStyleClass().add("hero-accent-red");
+diff --git a/gradle/verification-metadata.xml b/gradle/verification-metadata.xml
+index 57ce0ae42..4689dcc2c 100644
+--- a/gradle/verification-metadata.xml
++++ b/gradle/verification-metadata.xml
+@@ -99,7 +99,9 @@
+       </component>
+       <component group="com.github.bisq-network" name="bitcoinj" version="23ce3ee46df2fa3297dcceea98d93ed5ca028ade">
+          <artifact name="bitcoinj-23ce3ee46df2fa3297dcceea98d93ed5ca028ade.jar">
+-            <sha256 value="1c079d9d92eaccf04747ed978d5205a33db99fe414ec124ca1c08a69923d73b2" origin="Cairnport: rebuilt from pinned source commit (jitpack.io blocked) with OpenJDK 21.0.13.1; see scripts/build-jitpack-deps.sh. Earlier build (other JDK) was 12dd3fa53e35d733b35d7aa3dd2233ed648800fdacc4efd76bc0a0d9c81bec2a"/>
++            <sha256 value="1c079d9d92eaccf04747ed978d5205a33db99fe414ec124ca1c08a69923d73b2" origin="Cairnport: rebuilt from pinned source commit (jitpack.io blocked) with OpenJDK 21.0.13.1; see the Cairnport repository's scripts/build-jitpack-deps.sh">
++               <also-trust value="12dd3fa53e35d733b35d7aa3dd2233ed648800fdacc4efd76bc0a0d9c81bec2a"/>
++            </sha256>
+          </artifact>
+       </component>
+       <component group="com.github.bisq-network" name="jsocks" version="8bfc68c58d443b0ea03a8e8ec352e120fd020127">
+-- 
+2.43.0
+
