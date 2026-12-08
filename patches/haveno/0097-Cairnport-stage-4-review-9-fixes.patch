@@ -1,0 +1,155 @@
+From d59b19bb7bf0c03e7ba4d2851dfb5f031c1d837f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 15:34:19 +0000
+Subject: [PATCH 97/97] Cairnport stage 4: review 9 fixes
+
+N-1 policy change rescans the network's offers; N-2 book-side policy mismatches are retried, not dropped;
+N-3 rules count as loaded only after network data arrives from a peer; N-4 offer book starts the admin watch
+too; I-5 listeners run only when the loaded state or a policy record changes; low-price warning once.
+---
+ .../haveno/core/offer/OfferBookService.java   | 15 +++++++
+ .../cairnport/CairnportPolicyPricing.java     | 40 +++++++++++++++++--
+ .../cairnport/CairnportSecurityPassTest.java  |  4 +-
+ 3 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/offer/OfferBookService.java b/core/src/main/java/haveno/core/offer/OfferBookService.java
+index 5b86299e8..e2e0b662e 100644
+--- a/core/src/main/java/haveno/core/offer/OfferBookService.java
++++ b/core/src/main/java/haveno/core/offer/OfferBookService.java
+@@ -188,10 +188,25 @@ public class OfferBookService {
+         haveno.core.trade.cairnport.CairnportPolicyPricing.addPolicyListener(() -> ThreadUtils.execute(() -> {
+             Map<NodeAddress, Arbitrator> arbitrators = arbitratorManager.getVerifiedDisputeAgents();
+             recheckCairnportOffers();
++            // review 9 N-1: rescan the network's offers too, since offers set aside earlier may have timed out
++            p2PService.getDataMap().values().forEach(entry -> addStoredOffer(entry, arbitrators, true));
+             synchronized (validOffers) {
+                 refreshInvalidOffers(arbitrators);
+             }
+         }, OfferBookService.class.getSimpleName()));
++        // review 9 N-4: nodes without an OpenOfferManager start-up (e.g. the statistics node) follow the rules too
++        p2PService.addP2PServiceListener(new BootstrapListener() {
++            @Override
++            public void onDataReceived() {
++                haveno.core.trade.cairnport.CairnportPolicyPricing.watchAdmin(haveno.core.cairnport.admin.CairnportAdminService.getInstance());
++                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived();
++            }
++
++            @Override
++            public void onUpdatedDataReceived() {
++                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived();
++            }
++        });
+ 
+         // retry stored offers when their signing arbitrator is unbanned
+         filterManager.filterProperty().addListener((observable, oldValue, newValue) -> ThreadUtils.execute(() -> {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+index e1b1e00c3..10c75b2ff 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+@@ -76,6 +76,9 @@ public final class CairnportPolicyPricing {
+ 
+     private static final AtomicReference<CairnportAdminService> watched = new AtomicReference<>();
+     private static volatile boolean adminLoaded;
++    private static volatile boolean networkDataReceived;
++    private static volatile String lastSignature;
++    private static final java.util.Set<String> warnedLowPrice = java.util.concurrent.ConcurrentHashMap.newKeySet();
+     private static final List<Runnable> policyListeners = new CopyOnWriteArrayList<>();
+     /** Unit tests only: replaces the admin state lookup (and counts the rules as loaded). */
+     static volatile Function<String, CairnportAdminState.MarketPolicy> policyForTest;
+@@ -89,6 +92,14 @@ public final class CairnportPolicyPricing {
+         if (admin == null || !watched.compareAndSet(null, admin)) return;
+         admin.addListener(state -> {
+             adminLoaded = true;
++            // review 9 I-5: listeners run only when the loaded state or a market's policy record changes
++            String signature = isLoaded() + "|" + java.util.stream.Stream.of(CairnportPaymentWatcher.BTC, CairnportPaymentWatcher.XMR)
++                    .map(m -> {
++                        CairnportAdminState.MarketPolicy p = state.getMarketPolicy(m);
++                        return m + "=" + (p == null ? "-" : p.getRecordHash());
++                    }).collect(java.util.stream.Collectors.joining(","));
++            if (signature.equals(lastSignature)) return;
++            lastSignature = signature;
+             policyListeners.forEach(l -> {
+                 try {
+                     l.run();
+@@ -100,13 +111,23 @@ public final class CairnportPolicyPricing {
+         admin.recompute();
+     }
+ 
++    /**
++     * Review 9 N-3: called when this node has received the network's data from a peer (not on the "no seed node"
++     * path), so admin records from the network are in; the rules count as loaded only after that.
++     */
++    public static void onNetworkDataReceived() {
++        networkDataReceived = true;
++        CairnportAdminService admin = watched.get();
++        if (admin != null) admin.recompute();
++    }
++
+     /** Runs after every recount of the admin state (price changes, new or revoked admins). */
+     public static void addPolicyListener(Runnable listener) {
+         policyListeners.add(listener);
+     }
+ 
+     static boolean isLoaded() {
+-        return policyForTest != null || adminLoaded;
++        return policyForTest != null || (adminLoaded && networkDataReceived);
+     }
+ 
+     private CairnportPolicyPricing() {
+@@ -156,9 +177,20 @@ public final class CairnportPolicyPricing {
+             return;
+         }
+         CairnportAdminState.MarketPolicy current = currentPolicy(market);
++        if (!strict) {
++            // review 9 N-2: in the book, a policy mismatch may only mean this node is behind; keep the offer aside and retry
++            try {
++                checkLoadedPolicy(offer, current, hash);
++            } catch (CairnportTradeSafety.Refused e) {
++                throw new PolicyNotYetKnown(e.getMessage());
++            }
++            return;
++        }
++        checkLoadedPolicy(offer, current, hash);
++    }
++
++    private static void checkLoadedPolicy(Offer offer, @Nullable CairnportAdminState.MarketPolicy current, @Nullable String hash) {
+         boolean marketBased = offer.getOfferPayload().isUseMarketBasedPrice();
+-        if (!strict && hash != null && (current == null || current.getMode() != CairnportAdminState.Mode.FIXED || !hash.equals(current.getRecordHash())))
+-            throw new PolicyNotYetKnown("offer names a price record this node does not count as current");
+         if (current != null && current.getMode() == CairnportAdminState.Mode.FIXED) {
+             if (hash == null)
+                 throw new CairnportTradeSafety.Refused("Cairnport: this market has a fixed price of $" + current.getUsdPrice().toPlainString() + "; this offer has its own price and has expired");
+@@ -202,7 +234,7 @@ public final class CairnportPolicyPricing {
+         long value = priceValue(current.getUsdPrice(), coinUsd);
+         if (value <= 0) return null;
+         if (value < MIN_PRICE_UNITS) {
+-            log.warn("Cairnport: the {} market's fixed price ${} is too low to price against the coin (under {} units); no offers can be priced", market, current.getUsdPrice().toPlainString(), MIN_PRICE_UNITS);
++            if (warnedLowPrice.add(current.getRecordHash())) log.warn("Cairnport: the {} market's fixed price ${} is too low to price against the coin (under {} units); no offers can be priced", market, current.getUsdPrice().toPlainString(), MIN_PRICE_UNITS);
+             return null;
+         }
+         return Price.valueOf(market, value);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 3ea369a27..4559a7b33 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -322,7 +322,7 @@ public class CairnportSecurityPassTest {
+         try {
+             // not loaded: strict refuses, the book keeps policy offers aside and lets others in for a later recheck
+             CairnportPolicyPricing.policyForTest = null;
+-            if (!CairnportPolicyPricing.isLoaded()) {
++            if (!CairnportPolicyPricing.isLoaded()) { // not loaded in a plain unit test run
+                 assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportPolicyPricing.checkOfferPolicy(ownPrice, true));
+                 assertThrows(CairnportPolicyPricing.PolicyNotYetKnown.class, () -> CairnportPolicyPricing.checkOfferPolicy(good, false));
+                 CairnportPolicyPricing.checkOfferPolicy(ownPrice, false);
+@@ -335,7 +335,7 @@ public class CairnportSecurityPassTest {
+             assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportPolicyPricing.checkOfferPolicy(oldHash, true));
+             assertThrows(CairnportPolicyPricing.PolicyNotYetKnown.class, () -> CairnportPolicyPricing.checkOfferPolicy(oldHash, false));
+             assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportPolicyPricing.checkOfferPolicy(ownPrice, true));
+-            assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportPolicyPricing.checkOfferPolicy(ownPrice, false));
++            assertThrows(CairnportPolicyPricing.PolicyNotYetKnown.class, () -> CairnportPolicyPricing.checkOfferPolicy(ownPrice, false)); // review 9 N-2: retried, not dropped
+             assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportPolicyPricing.checkOfferPolicy(margin, true));
+             assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportPolicyPricing.checkOfferPolicy(fixedPriceWithHash, true));
+             assertFalse(CairnportPolicyPricing.isExpired(good));
+-- 
+2.43.0
+

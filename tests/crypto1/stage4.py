@@ -40,6 +40,53 @@ def feed(values):
     time.sleep(70)  # Haveno asks the feed about once a minute
 
 
+E2E_DIR = os.environ.get("E2E_DIR", "/mnt/project-files/admin-user/stage2/e2e")
+
+
+class StatusWatch:
+    """Polls the 0065 GetPaymentStatus gRPC on buyer, seller and arbitrator (empty id and this trade's id) and records
+    every change, so the admin thread sees the statuses at AWAITING_PAYMENT, CONFIRMING and RELEASED."""
+
+    def __init__(self, case, tid):
+        import threading
+        n = flow.nodes()
+        self.case, self.tid, self.seen, self.rows, self.stop = case, tid, {}, [], False
+        self.nodes = {k: n[k] for k in ("alice", "bob", "arbitrator") if k in n}
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _poll(self):
+        for name, node in self.nodes.items():
+            stub = rpc.CairnportUserStub(node.ch)
+            for q in ("", self.tid):
+                try:
+                    r = stub.GetPaymentStatus(pb.GetPaymentStatusRequest(trade_id=q), metadata=node.md, timeout=30)
+                    got = [(t.trade_id, t.code, t.text) for t in r.trades if t.trade_id == self.tid]
+                    val = {"found": bool(got), "code": got[0][1] if got else None, "text": got[0][2] if got else None, "listed": len(r.trades)}
+                except Exception as e:  # noqa: BLE001
+                    val = {"error": str(e)[:200]}
+                key = (name, q or "*")
+                if self.seen.get(key) != val:
+                    self.seen[key] = val
+                    self.rows.append({"t": time.strftime("%H:%M:%SZ", time.gmtime()), "node": name, "query": q or "(empty)", **val})
+
+    def _run(self):
+        while not self.stop:
+            self._poll()
+            time.sleep(4)
+
+    def finish(self):
+        self.stop = True
+        self.t.join(timeout=60)
+        self._poll()
+        os.makedirs(E2E_DIR, exist_ok=True)
+        with open(os.path.join(E2E_DIR, f"{self.case}-{self.tid[:8]}.jsonl"), "w") as f:
+            for r in self.rows:
+                f.write(json.dumps({"case": self.case, "trade": self.tid, **r}) + "\n")
+        codes = {r["node"]: [x.get("code") for x in self.rows if x["node"] == r["node"] and x.get("query") != "(empty)"] for r in self.rows}
+        hv.log(self.case, "payment status (0065 gRPC) seen on each node", all(codes.values()), codes)
+
+
 def admin_stub():
     return rpc.CairnportAdminStub(flow.nodes()["arbitrator"].ch)
 
@@ -156,6 +203,8 @@ def _fixed_trade(code, usd, amount_vey, case):
     tb = bob.call("trades", "GetTrade", pb.GetTradeRequest(trade_id=tid)).trade
     hv.log(case, f"trade priced from ${usd} per VEY at the feed's coin price", Decimal(t.price) == want and Decimal(tb.price) == want,
            {"buyer": t.price, "seller": tb.price}, str(want))
+    watch = StatusWatch(case, tid)
+    time.sleep(10)  # AWAITING_PAYMENT before paying
     pay_to = t.contract.maker_payment_account_payload.crypto_currency_account_payload.address
     if code == "BTC":
         atomic = int(round(Decimal(t.trade_volume) * SAT))
@@ -165,6 +214,8 @@ def _fixed_trade(code, usd, amount_vey, case):
         atomic = int(round(Decimal(t.trade_volume) * stage3.PICO))
         txid = paychains.pay(code, pay_to, atomic)
         stage3._wait_auto(case, alice, bob, tid, txid=txid)
+    time.sleep(15)  # RELEASED
+    watch.finish()
     return tid
 
 
@@ -234,10 +285,54 @@ def nofeed():
     bob = n["bob"]
     policy("BTC", "FIXED", "10")
     feed({"USD": FEED["USD"]})  # no Bitcoin price
-    time.sleep(1800 // 30)
+    time.sleep(200)  # the client keeps the last BTC entry; the 2-minute USD/BTC skew rule refuses it after that
     err = refused(lambda: post(bob, "BTC", 55.25, True))
     hv.log(case, "no Bitcoin price in the feed: no fixed-price offer can be made", err is not None, err)
     feed(FEED)
+
+
+def _tier_trade(code, amount_vey, price, need, case):
+    """Open-market trade sized into a higher confirmation tier: the seller's node must wait for `need` confirmations."""
+    n = flow.nodes()
+    alice, bob = n["alice"], n["bob"]
+    policy(code, "MARKET")
+    offer = post(bob, code, amount_vey, False, price)
+    tid = take(alice, code, offer, amount_vey)
+    t = flow.until(alice, tid, "is_deposits_unlocked", "deposits unlocked", timeout=1800)
+    watch = StatusWatch(case, tid)
+    pay_to = t.contract.maker_payment_account_payload.crypto_currency_account_payload.address
+    btc = code == "BTC"
+    atomic = int(round(Decimal(t.trade_volume) * (SAT if btc else stage3.PICO)))
+    paychains.pay(code, pay_to, atomic)
+    mine_to = paychains.btc("getnewaddress", wallet="alice") if btc else None
+    blocks, released, paid = 0, None, None
+    end = time.time() + 2400
+    while time.time() < end:
+        ta = alice.call("trades", "GetTrade", pb.GetTradeRequest(trade_id=tid)).trade
+        tb = bob.call("trades", "GetTrade", pb.GetTradeRequest(trade_id=tid)).trade
+        if paid is None and ta.is_payment_sent:
+            paid = blocks
+        if tb.is_payout_published:
+            released = blocks
+            break
+        if blocks < need + 6:
+            if btc:
+                paychains.btc("generatetoaddress", 1, mine_to)
+            else:
+                stage3.mine(1)
+            blocks += 1
+        time.sleep(12 if btc else 10)
+    hv.log(case, f"{atomic} atomic {'sat' if btc else 'pico'} payment: no release before {need} confirmations",
+           released is not None and released >= need, {"released_after_blocks": released, "paid_after": paid}, f">= {need}")
+    time.sleep(15)
+    watch.finish()
+
+
+def tiers():
+    # 30 VEY at 0.002 BTC = 0.06 BTC: over 0.05 BTC, so 6 confirmations (default tiers)
+    _tier_trade("BTC", 30.25, "0.002", 6, "c4-tier-btc")
+    # 30 VEY at 0.2 XMR = 6 XMR: over 5 XMR, so 15 confirmations
+    _tier_trade("XMRM", 30.75, "0.2", 15, "c4-tier-xmr")
 
 
 if __name__ == "__main__":
