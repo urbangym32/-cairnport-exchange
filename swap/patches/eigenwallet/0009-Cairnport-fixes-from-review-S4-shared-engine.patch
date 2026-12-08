@@ -1,0 +1,509 @@
+From 26569f5b5b4c78a9551f9d40f59b299c22208f4c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 02:30:58 +0000
+Subject: [PATCH] Cairnport: fixes from review S4 (shared engine)
+
+- Buyer refuses a lock transaction with unlock_time != 0 (verify_transfer and
+  wait_for_incoming_transfer read it from the daemon's blob). VEY consensus already
+  rejects it; Monero does not. New attack mode time_lock (feature-gated).
+- Own data folders (cairnport-vey-swap*) and a CAIRNPORT_CHAIN marker checked at start
+- Regtest shortcuts on a mainnet-format wallet only when the daemon reports fakechain
+- Seed RPC only with CAIRNPORT_ALLOW_SEED_RPC=1; event file O_NOFOLLOW
+- Price file: dir fsync after rename, validated on load, sequence < u64::MAX,
+  warning when the config price differs from the saved admin price
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevkPQr1xG63vQSHn2g
+---
+ Cargo.lock                         |  2 +
+ monero-sys/Cargo.toml              |  4 ++
+ monero-sys/src/lib.rs              | 54 +++++++++++++++++++++---
+ monero-wallet/src/wallets.rs       | 66 +++++++++++++++++++++++++++++-
+ swap-asb/Cargo.toml                |  1 +
+ swap-asb/src/main.rs               |  4 ++
+ swap-feed/src/rate.rs              | 23 +++++++++--
+ swap-fs/src/lib.rs                 | 49 +++++++++++++++++++---
+ swap/Cargo.toml                    |  3 +-
+ swap/src/asb/rpc/server.rs         |  7 +++-
+ swap/src/attack_tests.rs           |  3 +-
+ swap/src/cli/api.rs                |  1 +
+ swap/src/cli/api/tauri_bindings.rs |  3 +-
+ 13 files changed, 199 insertions(+), 21 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 5082196..af2d318 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9603,6 +9603,7 @@ dependencies = [
+  "hyper 1.8.1",
+  "hyper-util",
+  "jsonrpsee",
++ "libc",
+  "libp2p",
+  "libp2p-tor",
+  "mockito",
+@@ -9694,6 +9695,7 @@ dependencies = [
+  "swap",
+  "swap-env",
+  "swap-feed",
++ "swap-fs",
+  "swap-machine",
+  "swap-serde",
+  "thiserror 1.0.69",
+diff --git a/monero-sys/Cargo.toml b/monero-sys/Cargo.toml
+index 019620f..cfaae62 100644
+--- a/monero-sys/Cargo.toml
++++ b/monero-sys/Cargo.toml
+@@ -3,6 +3,10 @@ name = "monero-sys"
+ version = "0.1.0"
+ edition = "2024"
+ 
++[features]
++# Cairnport: test-only cheating seller (see swap/src/attack_tests.rs). Never in a release.
++cairnport-attack-tests = []
++
+ [dependencies]
+ anyhow = { workspace = true }
+ digest_auth = { version = "0.3", default-features = false }
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index f82a8de..d85b959 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -342,10 +342,41 @@ fn write_private_file(path: &Path, contents: &str) -> Result<()> {
+ }
+ 
+ /// Checks the wallet-rpc binary against `CAIRNPORT_VEY_WALLET_RPC_SHA256` (required on mainnet).
+-fn check_wallet_rpc_binary(network: monero_address::Network) -> Result<()> {
++/// Debug test builds on the private regtest setup only.
++fn test_regtest() -> bool {
++    cfg!(debug_assertions) && std::env::var("CAIRNPORT_SWAP_REGTEST").is_ok_and(|v| v == "1")
++}
++
++/// A mainnet-format wallet may use regtest shortcuts only against a daemon that itself reports a
++/// fake chain, so a leftover CAIRNPORT_SWAP_REGTEST can never weaken a real mainnet run.
++async fn regtest_mainnet_verified(daemon: &Daemon, network: monero_address::Network) -> Result<bool> {
++    if !(test_regtest() && network == monero_address::Network::Mainnet) {
++        return Ok(false);
++    }
++    let client = reqwest::Client::builder()
++        .timeout(Duration::from_secs(30))
++        .no_proxy()
++        .redirect(reqwest::redirect::Policy::none())
++        .build()?;
++    let info: Value = client
++        .get(format!("{}/get_info", daemon.to_url_string()))
++        .send()
++        .await
++        .context("Regtest check: daemon get_info failed")?
++        .json()
++        .await
++        .context("Regtest check: daemon get_info returned invalid JSON")?;
++    let nettype = info["nettype"].as_str().unwrap_or_default();
++    if nettype != "fakechain" {
++        bail!("CAIRNPORT_SWAP_REGTEST is set but the daemon reports nettype {nettype:?}, not fakechain; refusing");
++    }
++    Ok(true)
++}
++
++fn check_wallet_rpc_binary(network: monero_address::Network, regtest_verified: bool) -> Result<()> {
+     let expected = std::env::var("CAIRNPORT_VEY_WALLET_RPC_SHA256").ok();
+     let Some(expected) = expected else {
+-        if network == monero_address::Network::Mainnet {
++        if network == monero_address::Network::Mainnet && !regtest_verified {
+             bail!("CAIRNPORT_VEY_WALLET_RPC_SHA256 must be set on mainnet (pin the wallet-rpc build)");
+         }
+         return Ok(());
+@@ -491,7 +522,8 @@ impl WalletHandle {
+         let (dir, name) = split_path(&path)?;
+         std::fs::create_dir_all(&dir).context("Failed to create wallet directory")?;
+         reap_orphaned_wallet_rpc(&dir, &name).await;
+-        check_wallet_rpc_binary(network)?;
++        let regtest_verified = regtest_mainnet_verified(&daemon, network).await?;
++        check_wallet_rpc_binary(network, regtest_verified)?;
+         let runtime_dir = private_runtime_dir(&dir)?;
+         let login = ("cairnport".to_string(), random_secret());
+         let login_file = runtime_dir.join(format!("{name}.{}.login", uuid::Uuid::new_v4().simple()));
+@@ -1072,8 +1104,20 @@ impl WalletHandle {
+         let r = self
+             .rpc(
+                 "transfer",
+-                json!({"destinations": dests, "get_tx_key": true, "get_tx_hex": true,
+-                       "do_not_relay": !relay, "priority": 0}),
++                {
++                    let mut params = json!({"destinations": dests, "get_tx_key": true, "get_tx_hex": true,
++                           "do_not_relay": !relay, "priority": 0});
++                    // Attack test only (debug build, private regtest, CAIRNPORT_ATTACK=time_lock):
++                    // lock with an unlock_time far in the future; the buyer must refuse it.
++                    if cfg!(all(debug_assertions, feature = "cairnport-attack-tests"))
++                        && std::env::var("CAIRNPORT_SWAP_REGTEST").is_ok_and(|v| v == "1")
++                        && std::env::var("CAIRNPORT_ATTACK").is_ok_and(|v| v == "time_lock")
++                    {
++                        tracing::warn!("ATTACK TEST: locking with unlock_time 3000000");
++                        params["unlock_time"] = json!(3_000_000u64);
++                    }
++                    params
++                },
+             )
+             .await?;
+         let txid = r["tx_hash"]
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 0088e4b..aa8c069 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -119,6 +119,26 @@ impl VeyDaemonRpc {
+         })
+     }
+ 
++    /// The transaction's `unlock_time`, read from its full blob as the daemon serves it
++    /// (mined or in the pool). `None` if the daemon does not know the transaction.
++    pub async fn tx_unlock_time(&self, tx_hash: &[u8; 32]) -> Result<Option<u64>> {
++        let r = self
++            .post(
++                "get_transactions",
++                json!({"txs_hashes": [hex::encode(tx_hash)], "decode_as_json": false, "prune": false}),
++            )
++            .await?;
++        let Some(tx) = r["txs"].as_array().and_then(|t| t.first()) else {
++            return Ok(None);
++        };
++        let hex_blob = tx["as_hex"]
++            .as_str()
++            .filter(|h| !h.is_empty())
++            .ok_or_else(|| anyhow!("Daemon returned no transaction blob for {}", hex::encode(tx_hash)))?;
++        let blob = hex::decode(hex_blob).context("Invalid transaction hex from daemon")?;
++        Ok(Some(parse_unlock_time(&blob)?))
++    }
++
+     pub async fn tx_block_height(&self, tx_hash: &[u8; 32]) -> Result<Option<u64>> {
+         let r = self
+             .post(
+@@ -735,6 +755,11 @@ impl Wallets {
+         private_view_key: PrivateViewKey,
+         expected_amount: Amount,
+     ) -> Result<bool> {
++        // A time-locked lock output would let the seller take the BTC while the buyer cannot
++        // spend the coins for years. VEY consensus rejects unlock_time, Monero does not: check it.
++        if !self.lock_has_no_unlock_time(tx_hash).await? {
++            return Ok(false);
++        }
+         let amounts = self
+             .received_amounts(tx_hash, public_spend_key, &private_view_key)
+             .await
+@@ -742,6 +767,20 @@ impl Wallets {
+         Ok(amounts.contains(&expected_amount.as_pico()))
+     }
+ 
++    /// True if the daemon serves `tx_hash` with `unlock_time == 0`. A transaction the daemon
++    /// does not know yet is an error (the caller retries), never a pass.
++    async fn lock_has_no_unlock_time(&self, tx_hash: &TxHash) -> Result<bool> {
++        let id = tx_hash_to_bytes(tx_hash)?;
++        match self.rpc_client().await?.tx_unlock_time(&id).await? {
++            Some(0) => Ok(true),
++            Some(t) => {
++                tracing::warn!(txid = %tx_hash.0, unlock_time = t, "Lock transaction carries an unlock_time; refusing it");
++                Ok(false)
++            }
++            None => bail!("Daemon does not know transaction {}", tx_hash.0),
++        }
++    }
++
+     pub async fn largest_received_utxo(
+         &self,
+         tx_hash: &TxHash,
+@@ -813,7 +852,16 @@ impl Wallets {
+                             .is_some_and(|a| a.iter().any(|x| x.as_u64() == Some(expected_amount.as_pico())));
+                         if single {
+                             if let Some(txid) = t["txid"].as_str() {
+-                                return Ok::<_, anyhow::Error>(TxHash(txid.to_string()));
++                                let candidate = TxHash(txid.to_string());
++                                // Never accept a time-locked lock output (see verify_transfer).
++                                match self.lock_has_no_unlock_time(&candidate).await {
++                                    Ok(true) => return Ok::<_, anyhow::Error>(candidate),
++                                    Ok(false) => continue,
++                                    Err(e) => {
++                                        tracing::debug!(error = ?e, "Cannot read lock candidate yet, retrying");
++                                        continue;
++                                    }
++                                }
+                             }
+                         }
+                     }
+@@ -874,6 +922,13 @@ fn read_varint(b: &[u8], pos: &mut usize) -> Result<u64> {
+     bail!("Varint too long")
+ }
+ 
++/// `unlock_time` from the transaction prefix (version, unlock_time, ...).
++pub fn parse_unlock_time(blob: &[u8]) -> Result<u64> {
++    let mut pos = 0;
++    let _version = read_varint(blob, &mut pos)?;
++    read_varint(blob, &mut pos)
++}
++
+ /// Key images of the `txin_to_key` inputs, read from the transaction prefix
+ /// (version, unlock_time, inputs). FCMP++ keeps this prefix layout; the inputs carry no ring offsets.
+ pub fn parse_key_images(blob: &[u8]) -> Result<Vec<[u8; 32]>> {
+@@ -923,6 +978,15 @@ fn any_confirmed_spent(statuses: &[KeyImageSpentStatus]) -> bool {
+ mod tests {
+     use super::{KeyImageSpentStatus, any_confirmed_spent};
+ 
++    #[test]
++    fn unlock_time_is_read_from_the_prefix() {
++        // version 2, unlock_time 0
++        assert_eq!(super::parse_unlock_time(&[0x02, 0x00, 0x01]).unwrap(), 0);
++        // version 2, unlock_time 3_000_000 (varint 0xc0 0x8d 0xb7 0x01)
++        assert_eq!(super::parse_unlock_time(&[0x02, 0xc0, 0x8d, 0xb7, 0x01]).unwrap(), 3_000_000);
++        assert!(super::parse_unlock_time(&[0x02]).is_err());
++    }
++
+     #[test]
+     fn no_statuses_is_not_a_confirmed_spend() {
+         assert!(!any_confirmed_spent(&[]));
+diff --git a/swap-asb/Cargo.toml b/swap-asb/Cargo.toml
+index 3125efb..246142f 100644
+--- a/swap-asb/Cargo.toml
++++ b/swap-asb/Cargo.toml
+@@ -28,6 +28,7 @@ monero-rpc-pool = { path = "../monero-rpc-pool" }
+ monero-sys = { path = "../monero-sys" }
+ swap = { path = "../swap" }
+ swap-env = { path = "../swap-env" }
++swap-fs = { path = "../swap-fs" }
+ swap-feed = { path = "../swap-feed" }
+ swap-machine = { path = "../swap-machine" }
+ swap-serde = { path = "../swap-serde" }
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index d1d5379..71e183e 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -154,6 +154,7 @@ pub async fn main() -> Result<()> {
+ 
+     // Cairnport: seed, database and wallets must not be readable by other local users.
+     monero_sys::harden_data_dir(Some(&config.data.dir));
++    swap_fs::check_chain_marker(&config.data.dir)?;
+     let seed = Seed::from_file_or_generate(&config.data.dir)
+         .await
+         .expect("Could not retrieve/initialize seed");
+@@ -233,6 +234,9 @@ pub async fn main() -> Result<()> {
+                 let price_file = config.data.dir.join("cairnport-fixed-price.json");
+                 let price = match swap_feed::load_operator_price(&price_file)? {
+                     Some(saved) => {
++                        if saved.ask_sat != fixed.to_sat() {
++                            tracing::warn!(config_sat = fixed.to_sat(), saved_sat = saved.ask_sat, "Config fixed price differs from the last admin price change; the admin price stays in force (delete cairnport-fixed-price.json to go back to the config price)");
++                        }
+                         tracing::info!(price_sat = saved.ask_sat, sequence = saved.sequence, policy_hash = %saved.policy_hash, "Cairnport operator fixed price from last admin change; market feeds off");
+                         saved
+                     }
+diff --git a/swap-feed/src/rate.rs b/swap-feed/src/rate.rs
+index fe602cc..34ec285 100644
+--- a/swap-feed/src/rate.rs
++++ b/swap-feed/src/rate.rs
+@@ -27,10 +27,19 @@ pub type OperatorPriceHandle = Arc<RwLock<OperatorPrice>>;
+ /// Cairnport: loads the persisted operator price, if any.
+ pub fn load_operator_price(path: &std::path::Path) -> Result<Option<OperatorPrice>> {
+     match std::fs::read(path) {
+-        Ok(bytes) => Ok(Some(
+-            serde_json::from_slice(&bytes)
+-                .with_context(|| format!("Malformed operator price file {}", path.display()))?,
+-        )),
++        Ok(bytes) => {
++            let price: OperatorPrice = serde_json::from_slice(&bytes)
++                .with_context(|| format!("Malformed operator price file {}", path.display()))?;
++            let hash_ok = price.policy_hash.is_empty()
++                || (price.policy_hash.len() == 64
++                    && price.policy_hash.bytes().all(|b| b.is_ascii_hexdigit()));
++            anyhow::ensure!(
++                (1..=100_000_000).contains(&price.ask_sat) && hash_ok,
++                "Operator price file {} holds an invalid price or hash",
++                path.display()
++            );
++            Ok(Some(price))
++        }
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+         Err(e) => Err(e).with_context(|| format!("Cannot read {}", path.display())),
+     }
+@@ -54,6 +63,12 @@ pub fn persist_operator_price(path: &std::path::Path, price: &OperatorPrice) ->
+     f.sync_all()?;
+     std::fs::rename(&tmp, path)
+         .with_context(|| format!("Cannot replace {}", path.display()))?;
++    // Make the rename itself durable, so a power loss cannot bring back an older price.
++    if let Some(dir) = path.parent() {
++        std::fs::File::open(dir)
++            .and_then(|d| d.sync_all())
++            .with_context(|| format!("Cannot sync {}", dir.display()))?;
++    }
+     Ok(())
+ }
+ 
+diff --git a/swap-fs/src/lib.rs b/swap-fs/src/lib.rs
+index 6df7908..87c5fa0 100644
+--- a/swap-fs/src/lib.rs
++++ b/swap-fs/src/lib.rs
+@@ -2,11 +2,48 @@ use anyhow::{Context, Result};
+ use directories_next::ProjectDirs;
+ use std::path::{Path, PathBuf};
+ 
++/// Cairnport: which coin this build swaps against BTC. Data directories are per coin, and a
++/// marker file stops a directory made by one build from being opened by another.
++pub const CHAIN: &str = "VEY";
++/// Cairnport: own folder name, so upstream eigenwallet / xmr-btc-swap data is never touched.
++const APP_DIR: &str = "cairnport-vey-swap";
++
++/// Writes `<dir>/CAIRNPORT_CHAIN` on first use; refuses a directory made for another coin.
++pub fn check_chain_marker(dir: &Path) -> Result<()> {
++    std::fs::create_dir_all(dir)
++        .with_context(|| format!("Cannot create data directory {}", dir.display()))?;
++    let marker = dir.join("CAIRNPORT_CHAIN");
++    match std::fs::read_to_string(&marker) {
++        Ok(found) if found.trim() == CHAIN => Ok(()),
++        Ok(found) => anyhow::bail!(
++            "Data directory {} belongs to the Cairnport {} swap build, not {}; use another --data-base-dir / [data] dir",
++            dir.display(),
++            found.trim(),
++            CHAIN
++        ),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++            // Refuse to adopt a non-empty directory with no marker: it may hold another coin's swaps.
++            let has_swaps = dir.join("sqlite").exists() || dir.join("seed.pem").exists();
++            if has_swaps {
++                anyhow::bail!(
++                    "Data directory {} has swap data but no CAIRNPORT_CHAIN marker; if it is a Cairnport {} directory, create the file with the text {}",
++                    dir.display(),
++                    CHAIN,
++                    CHAIN
++                );
++            }
++            std::fs::write(&marker, CHAIN)
++                .with_context(|| format!("Cannot write {}", marker.display()))
++        }
++        Err(e) => Err(e).with_context(|| format!("Cannot read {}", marker.display())),
++    }
++}
++
+ /// This is the default location for the overall config-dir specific by system
+-// Linux: /home/<user>/.config/xmr-btc-swap/
++// Linux: /home/<user>/.config/cairnport-vey-swap/ (upstream: xmr-btc-swap)
+ // OSX: /Users/<user>/Library/Application Support/xmr-btc-swap/
+ pub fn system_config_dir() -> Result<PathBuf> {
+-    ProjectDirs::from("", "", "xmr-btc-swap")
++    ProjectDirs::from("", "", APP_DIR)
+         .map(|proj_dirs| proj_dirs.config_dir().to_path_buf())
+         .context("Could not generate default system configuration dir path")
+ }
+@@ -15,18 +52,18 @@ pub fn system_config_dir() -> Result<PathBuf> {
+ // Linux: /home/<user>/.local/share/xmr-btc-swap/
+ // OSX: /Users/<user>/Library/Application Support/xmr-btc-swap/
+ pub fn system_data_dir() -> Result<PathBuf> {
+-    ProjectDirs::from("", "", "xmr-btc-swap")
++    ProjectDirs::from("", "", APP_DIR)
+         .map(|proj_dirs| proj_dirs.data_dir().to_path_buf())
+         .context("Could not generate default system data-dir dir path")
+ }
+ 
+ pub fn system_data_dir_eigenwallet(testnet: bool) -> Result<PathBuf> {
+     let application_directory = match testnet {
+-        true => "eigenwallet-testnet",
+-        false => "eigenwallet",
++        true => format!("{APP_DIR}-wallet-testnet"),
++        false => format!("{APP_DIR}-wallet"),
+     };
+ 
+-    ProjectDirs::from("", "", application_directory)
++    ProjectDirs::from("", "", &application_directory)
+         .map(|proj_dirs| proj_dirs.data_dir().to_path_buf())
+         .context("Could not generate default system data-dir dir path")
+ }
+diff --git a/swap/Cargo.toml b/swap/Cargo.toml
+index 343495f..75e3ecf 100644
+--- a/swap/Cargo.toml
++++ b/swap/Cargo.toml
+@@ -11,7 +11,7 @@ name = "swap"
+ [features]
+ tauri = ["dep:tauri"]
+ # Cairnport: test-only misbehaving seller for attack tests. Never enable in a release.
+-cairnport-attack-tests = []
++cairnport-attack-tests = ["monero-sys/cairnport-attack-tests"]
+ 
+ [dependencies]
+ # Bitcoin Dev Kit
+@@ -79,6 +79,7 @@ swap-db = { path = "../swap-db" }
+ swap-env = { path = "../swap-env" }
+ swap-feed = { path = "../swap-feed" }
+ swap-fs = { path = "../swap-fs" }
++libc = "0.2"
+ swap-machine = { path = "../swap-machine" }
+ swap-p2p = { path = "../swap-p2p" }
+ swap-proptest = { path = "../swap-proptest" }
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index 25c3ce9..4c41ec7 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -141,7 +141,7 @@ impl AsbApiServer for RpcImpl {
+     async fn bitcoin_seed(&self) -> Result<BitcoinSeedResponse, ErrorObjectOwned> {
+         // Cairnport: never hand wallet secrets out over RPC. Back up the
+         // seller's data directory offline instead.
+-        if std::env::var_os("CAIRNPORT_ALLOW_SEED_RPC").is_none() {
++        if std::env::var("CAIRNPORT_ALLOW_SEED_RPC").as_deref() != Ok("1") {
+             return Err(ErrorObjectOwned::owned(
+                 -32601,
+                 "bitcoin_seed is disabled in Cairnport (set CAIRNPORT_ALLOW_SEED_RPC=1 to enable)",
+@@ -183,7 +183,7 @@ impl AsbApiServer for RpcImpl {
+     async fn monero_seed(&self) -> Result<MoneroSeedResponse, ErrorObjectOwned> {
+         // Cairnport: never hand wallet secrets out over RPC. Back up the
+         // seller's data directory offline instead.
+-        if std::env::var_os("CAIRNPORT_ALLOW_SEED_RPC").is_none() {
++        if std::env::var("CAIRNPORT_ALLOW_SEED_RPC").as_deref() != Ok("1") {
+             return Err(ErrorObjectOwned::owned(
+                 -32601,
+                 "monero_seed is disabled in Cairnport (set CAIRNPORT_ALLOW_SEED_RPC=1 to enable)",
+@@ -497,6 +497,9 @@ impl AsbApiServer for RpcImpl {
+         // One change at a time, so the sequence check and the file write agree.
+         let _guard = self.price_lock.lock().await;
+         let current = handle.read().unwrap_or_else(|p| p.into_inner()).clone();
++        if sequence == u64::MAX {
++            return Err(price_error("sequence must be below u64::MAX"));
++        }
+         if sequence <= current.sequence {
+             return Err(price_error(format!(
+                 "sequence {sequence} is not higher than the one in force ({})",
+diff --git a/swap/src/attack_tests.rs b/swap/src/attack_tests.rs
+index 6963956..8e7ca0c 100644
+--- a/swap/src/attack_tests.rs
++++ b/swap/src/attack_tests.rs
+@@ -2,7 +2,8 @@
+ //! that the buyer refuses it. Compiled only with the `cairnport-attack-tests` feature.
+ //! Mode comes from CAIRNPORT_ATTACK: `short_lock` (1 atomic unit less than agreed),
+ //! `wrong_address` (lock to CAIRNPORT_ATTACK_ADDR instead of the shared address),
+-//! `wrong_txid` (lock correctly but send the buyer CAIRNPORT_ATTACK_TXID as the proof).
++//! `wrong_txid` (lock correctly but send the buyer CAIRNPORT_ATTACK_TXID as the proof),
++//! `time_lock` (lock with a far-future unlock_time; handled in monero-sys transfer).
+ 
+ #[cfg(not(debug_assertions))]
+ compile_error!("cairnport-attack-tests must never be built in release mode");
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index 9ac4a33..47a872b 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -581,6 +581,7 @@ mod builder {
+             let eigenwallet_data_dir = &eigenwallet_data::new(self.is_testnet)?;
+             let base_data_dir = &data::data_dir_from(self.data, self.is_testnet)?;
+             // Cairnport: seed, database and wallets must not be readable by other local users.
++            swap_fs::check_chain_marker(base_data_dir)?;
+             monero_sys::harden_data_dir(Some(base_data_dir));
+             monero_sys::harden_data_dir(Some(eigenwallet_data_dir));
+             let log_dir = base_data_dir.join("logs");
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index 3ce2caf..607d4cc 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -1487,7 +1487,8 @@ pub mod cairnport_events {
+         #[cfg(unix)]
+         {
+             use std::os::unix::fs::OpenOptionsExt;
+-            opts.mode(0o600);
++            // Never follow a symlink planted at the path.
++            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+         }
+         match opts.open(&path) {
+             Ok(mut f) => {
+-- 
+2.43.0
+

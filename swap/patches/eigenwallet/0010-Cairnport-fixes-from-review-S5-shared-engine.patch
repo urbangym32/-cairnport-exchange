@@ -1,0 +1,243 @@
+From afe6e257934ce8d87e64afe4c54599505b1516f4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 03:14:30 +0000
+Subject: [PATCH] Cairnport: fixes from review S5 (shared engine)
+
+- N1/N2: refuse a time-locked Monero lock using the scratch wallet's own
+  get_transfers unlock_time (bound to the txid the wallet computed), not a
+  daemon lookup; wait_for_incoming_transfer only returns a candidate
+- L2: price sequence may rise by at most 1,000,000 per change
+- L1: refuse any non-empty data folder without a chain marker
+---
+ monero-wallet/src/wallets.rs | 95 ++++++++++--------------------------
+ swap-fs/src/lib.rs           |  9 +++-
+ swap/src/asb/rpc/server.rs   | 10 ++++
+ 3 files changed, 44 insertions(+), 70 deletions(-)
+
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index aa8c069..c274bd7 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -119,26 +119,6 @@ impl VeyDaemonRpc {
+         })
+     }
+ 
+-    /// The transaction's `unlock_time`, read from its full blob as the daemon serves it
+-    /// (mined or in the pool). `None` if the daemon does not know the transaction.
+-    pub async fn tx_unlock_time(&self, tx_hash: &[u8; 32]) -> Result<Option<u64>> {
+-        let r = self
+-            .post(
+-                "get_transactions",
+-                json!({"txs_hashes": [hex::encode(tx_hash)], "decode_as_json": false, "prune": false}),
+-            )
+-            .await?;
+-        let Some(tx) = r["txs"].as_array().and_then(|t| t.first()) else {
+-            return Ok(None);
+-        };
+-        let hex_blob = tx["as_hex"]
+-            .as_str()
+-            .filter(|h| !h.is_empty())
+-            .ok_or_else(|| anyhow!("Daemon returned no transaction blob for {}", hex::encode(tx_hash)))?;
+-        let blob = hex::decode(hex_blob).context("Invalid transaction hex from daemon")?;
+-        Ok(Some(parse_unlock_time(&blob)?))
+-    }
+-
+     pub async fn tx_block_height(&self, tx_hash: &[u8; 32]) -> Result<Option<u64>> {
+         let r = self
+             .post(
+@@ -706,7 +686,7 @@ impl Wallets {
+         tx_hash: &TxHash,
+         public_spend_key: monero_oxide_ext::PublicKey,
+         private_view_key: &PrivateViewKey,
+-    ) -> Result<Vec<u64>> {
++    ) -> Result<ReceivedOutputs> {
+         let restore = self.lock_restore_height(tx_hash).await?;
+         let scratch = self
+             .scratch_view_only(public_spend_key, private_view_key, restore)
+@@ -726,11 +706,19 @@ impl Wallets {
+                 .call_rpc("get_transfers", json!({"in": true, "pool": true}))
+                 .await?;
+             let mut amounts = Vec::new();
++            let mut timelocked = false;
+             for key in ["in", "pool"] {
+                 for t in r[key].as_array().cloned().unwrap_or_default() {
+                     if t["txid"].as_str() != Some(tx_hash.0.as_str()) {
+                         continue;
+                     }
++                    // The wallet computes the txid itself from the transaction it scanned, so this
++                    // unlock_time is bound to tx_hash (a lying daemon cannot swap it) and is
++                    // present for old transactions on pruned nodes too. Missing = refuse.
++                    match t["unlock_time"].as_u64() {
++                        Some(0) => {}
++                        Some(_) | None => timelocked = true,
++                    }
+                     // One entry per transaction: list the individual outputs when given.
+                     match t["amounts"].as_array() {
+                         Some(list) if !list.is_empty() => {
+@@ -740,7 +728,7 @@ impl Wallets {
+                     }
+                 }
+             }
+-            Ok::<_, anyhow::Error>(amounts)
++            Ok::<_, anyhow::Error>(ReceivedOutputs { amounts, timelocked })
+         }
+         .await;
+         scratch.finish().await;
+@@ -755,30 +743,17 @@ impl Wallets {
+         private_view_key: PrivateViewKey,
+         expected_amount: Amount,
+     ) -> Result<bool> {
+-        // A time-locked lock output would let the seller take the BTC while the buyer cannot
+-        // spend the coins for years. VEY consensus rejects unlock_time, Monero does not: check it.
+-        if !self.lock_has_no_unlock_time(tx_hash).await? {
+-            return Ok(false);
+-        }
+-        let amounts = self
++        let received = self
+             .received_amounts(tx_hash, public_spend_key, &private_view_key)
+             .await
+             .context("Failed to verify transfer")?;
+-        Ok(amounts.contains(&expected_amount.as_pico()))
+-    }
+-
+-    /// True if the daemon serves `tx_hash` with `unlock_time == 0`. A transaction the daemon
+-    /// does not know yet is an error (the caller retries), never a pass.
+-    async fn lock_has_no_unlock_time(&self, tx_hash: &TxHash) -> Result<bool> {
+-        let id = tx_hash_to_bytes(tx_hash)?;
+-        match self.rpc_client().await?.tx_unlock_time(&id).await? {
+-            Some(0) => Ok(true),
+-            Some(t) => {
+-                tracing::warn!(txid = %tx_hash.0, unlock_time = t, "Lock transaction carries an unlock_time; refusing it");
+-                Ok(false)
+-            }
+-            None => bail!("Daemon does not know transaction {}", tx_hash.0),
++        // A time-locked lock output would let the seller take the BTC while the buyer cannot
++        // spend the coins for years. VEY consensus rejects unlock_time, Monero does not.
++        if received.timelocked {
++            tracing::warn!(txid = %tx_hash.0, "Lock transaction carries a non-zero unlock_time; refusing it");
++            return Ok(false);
+         }
++        Ok(received.amounts.contains(&expected_amount.as_pico()))
+     }
+ 
+     pub async fn largest_received_utxo(
+@@ -787,11 +762,11 @@ impl Wallets {
+         public_spend_key: monero_oxide_ext::PublicKey,
+         private_view_key: PrivateViewKey,
+     ) -> Result<Option<Amount>> {
+-        let amounts = self
++        let received = self
+             .received_amounts(tx_hash, public_spend_key, &private_view_key)
+             .await
+             .context("Failed to scan transaction for received amount")?;
+-        Ok(amounts.into_iter().max().map(Amount::from_pico))
++        Ok(received.amounts.into_iter().max().map(Amount::from_pico))
+     }
+ 
+     pub async fn wait_until_confirmed(
+@@ -852,16 +827,9 @@ impl Wallets {
+                             .is_some_and(|a| a.iter().any(|x| x.as_u64() == Some(expected_amount.as_pico())));
+                         if single {
+                             if let Some(txid) = t["txid"].as_str() {
+-                                let candidate = TxHash(txid.to_string());
+-                                // Never accept a time-locked lock output (see verify_transfer).
+-                                match self.lock_has_no_unlock_time(&candidate).await {
+-                                    Ok(true) => return Ok::<_, anyhow::Error>(candidate),
+-                                    Ok(false) => continue,
+-                                    Err(e) => {
+-                                        tracing::debug!(error = ?e, "Cannot read lock candidate yet, retrying");
+-                                        continue;
+-                                    }
+-                                }
++                                // Returned as a candidate only: verify_transfer then checks the amount
++                                // and refuses a time-locked lock before the buyer commits.
++                                return Ok::<_, anyhow::Error>(TxHash(txid.to_string()));
+                             }
+                         }
+                     }
+@@ -922,11 +890,11 @@ fn read_varint(b: &[u8], pos: &mut usize) -> Result<u64> {
+     bail!("Varint too long")
+ }
+ 
+-/// `unlock_time` from the transaction prefix (version, unlock_time, ...).
+-pub fn parse_unlock_time(blob: &[u8]) -> Result<u64> {
+-    let mut pos = 0;
+-    let _version = read_varint(blob, &mut pos)?;
+-    read_varint(blob, &mut pos)
++/// Outputs a scanned transaction paid to the watched address.
++struct ReceivedOutputs {
++    amounts: Vec<u64>,
++    /// True if the wallet reported a non-zero (or missing) unlock_time for the transaction.
++    timelocked: bool,
+ }
+ 
+ /// Key images of the `txin_to_key` inputs, read from the transaction prefix
+@@ -978,15 +946,6 @@ fn any_confirmed_spent(statuses: &[KeyImageSpentStatus]) -> bool {
+ mod tests {
+     use super::{KeyImageSpentStatus, any_confirmed_spent};
+ 
+-    #[test]
+-    fn unlock_time_is_read_from_the_prefix() {
+-        // version 2, unlock_time 0
+-        assert_eq!(super::parse_unlock_time(&[0x02, 0x00, 0x01]).unwrap(), 0);
+-        // version 2, unlock_time 3_000_000 (varint 0xc0 0x8d 0xb7 0x01)
+-        assert_eq!(super::parse_unlock_time(&[0x02, 0xc0, 0x8d, 0xb7, 0x01]).unwrap(), 3_000_000);
+-        assert!(super::parse_unlock_time(&[0x02]).is_err());
+-    }
+-
+     #[test]
+     fn no_statuses_is_not_a_confirmed_spend() {
+         assert!(!any_confirmed_spent(&[]));
+diff --git a/swap-fs/src/lib.rs b/swap-fs/src/lib.rs
+index 87c5fa0..01817c0 100644
+--- a/swap-fs/src/lib.rs
++++ b/swap-fs/src/lib.rs
+@@ -23,10 +23,15 @@ pub fn check_chain_marker(dir: &Path) -> Result<()> {
+         ),
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+             // Refuse to adopt a non-empty directory with no marker: it may hold another coin's swaps.
+-            let has_swaps = dir.join("sqlite").exists() || dir.join("seed.pem").exists();
++            // Any existing content counts (sqlite, seed.pem, identities/*/sqlite, wallets...).
++            let has_swaps = std::fs::read_dir(dir)
++                .with_context(|| format!("Cannot list {}", dir.display()))?
++                .filter_map(|e| e.ok())
++                // Log files may be written before this check runs; they hold no swaps.
++                .any(|e| e.file_name() != "logs");
+             if has_swaps {
+                 anyhow::bail!(
+-                    "Data directory {} has swap data but no CAIRNPORT_CHAIN marker; if it is a Cairnport {} directory, create the file with the text {}",
++                    "Data directory {} is not empty but has no CAIRNPORT_CHAIN marker; if it is a Cairnport {} directory, create the file with the text {}",
+                     dir.display(),
+                     CHAIN,
+                     CHAIN
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index 4c41ec7..4f9afd7 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -111,6 +111,8 @@ pub struct RpcImpl {
+ }
+ 
+ /// Cairnport: highest accepted fixed price, 1 BTC per VEY (sanity bound).
++/// Largest allowed jump between the price sequence in force and a new one.
++const MAX_SEQUENCE_STEP: u64 = 1_000_000;
+ const MAX_FIXED_PRICE_SAT: u64 = 100_000_000;
+ 
+ fn price_error(msg: impl Into<String>) -> ErrorObjectOwned {
+@@ -506,6 +508,14 @@ impl AsbApiServer for RpcImpl {
+                 current.sequence
+             )));
+         }
++        // Bounded step: one bad call with a huge sequence must not lock out
++        // every later price change.
++        if sequence - current.sequence > MAX_SEQUENCE_STEP {
++            return Err(price_error(format!(
++                "sequence {sequence} jumps more than {MAX_SEQUENCE_STEP} above the one in force ({})",
++                current.sequence
++            )));
++        }
+         let new = swap_feed::OperatorPrice {
+             ask_sat: btc_per_vey_sat,
+             policy_hash,
+-- 
+2.43.0
+

@@ -64,3 +64,73 @@ Patch 0006 renames things and adds the event file and the RPC limits. It does no
 | Buyer with the old `--max-price 0.0001` | PASS: refused ("above --max-price") |
 | Buyer with `--max-price 0.00013` (swap 7a7e03b7) | PASS: VEY redeemed at rate 0.00012 |
 | Unit tests: swap-feed (49) | PASS |
+
+## Round 5: BTC <-> XMR build, reviews S4-S7 fixes, 2026-12-08
+
+Private test chains: Bitcoin regtest + official Monero v0.18.4.6 (built from source, commit dbcc7d21)
+in regtest mode, and the private VEY FCMP++ testnet. Builds: eigenwallet patches 0001-0012 (VEY) and
+0001-0012 + eigenwallet-xmr 0001-0004 (XMR).
+
+### BTC <-> XMR (final build)
+
+| Test | Result |
+|---|---|
+| S1 happy path | PASS: XMR redeemed |
+| S2 buyer vanishes, returns after cancel | PASS: BTC refunded; seller published its XMR refund |
+| S3 buyer vanishes past punish | PASS: seller punished, then cooperative XMR redeem for the buyer |
+| S4 seller crashes after BTC lock | PASS: XMR redeemed after restart |
+| S5 seller offline after BTC lock | PASS: BTC refunded |
+| Price limit (seller above `--max-price`) | PASS: refused |
+| A1 short lock (too little XMR) | PASS: lock refused, BTC refunded |
+| A2 lock to the seller's own address | PASS: lock refused, BTC refunded |
+| A3 fake transaction id as proof | PASS: BTC refunded |
+| A4 extra deposit to the shared address | PASS: XMR redeemed (extra output ignored) |
+| A5 time-locked lock (unlock_time 3,000,000, mined at height 766, tx d282f4e8…) | PASS: buyer refused it ("hash-checked lock transaction lacks the expected unlocked output"), BTC refunded |
+
+A5 needed two test-only Monero builds: official monero-wallet-rpc 0.18.4 cannot make a time-locked
+transfer, and official monerod refuses to relay one (pool rule, not consensus). The test monerod skips
+that pool rule to stand in for a seller who mines or bribes a miner. On a normal Monero node the
+attack cannot even be published; the buyer's own check is the second line of defence.
+
+### BTC <-> VEY regression (final build)
+
+| Test | Result |
+|---|---|
+| S1 happy path | PASS: VEY redeemed |
+| S2 buyer vanishes, returns after cancel | PASS: BTC refunded; seller published its VEY refund |
+| S3 buyer vanishes past punish | PASS: punished, then cooperative VEY redeem |
+| S4 seller crash after BTC lock | PASS: VEY redeemed |
+| S5 seller offline after BTC lock | PASS: BTC refunded |
+| Price limit | PASS: refused |
+| A1 short lock, A2 own address, A3 fake txid | PASS: lock refused, BTC refunded |
+| A5 time-locked lock | PASS: the VEY wallet refuses to build it ("cannot have non-zero unlock time"; VEY consensus rejects it too); seller gave the buyer an early BTC refund |
+| A4 extra deposit | PASS: VEY redeemed |
+
+### Two-step XMR -> BTC -> VEY route (`swap/e2e-route/xmr-to-vey.sh`)
+
+| Step | Result |
+|---|---|
+| User's temporary XMR seller, funded with 0.5 XMR | PASS |
+| `set_external_bitcoin_redeem_address` = the deposit address of the user's VEY buyer | PASS |
+| Leg 1: liquidity bot buys the user's XMR (swap ea749e44, 0.001988 BTC at 0.004 BTC/XMR) | PASS: XMR redeemed by the bot; the BTC went straight to the VEY buyer |
+| Leg 2: user's VEY buyer buys VEY from the Cairnport VEY seller (swap d9bfa807, 0.0001 BTC/VEY) | PASS: VEY redeemed to the user's address |
+| User never held BTC in an outside wallet | PASS |
+
+### Fixes since round 4
+- Time-locked lock refused (S4 critical). The final rule (S7-1) decides amount and timelock on the
+  daemon's transaction re-hashed against the txid, so a lying Monero node cannot fake either; the
+  wallet's own view must also agree.
+- VEY build: `buy-vey` and `resume` require `--monero-node-address` (your own VEY node), because
+  FCMP++ transactions cannot be re-hashed in the engine yet. VEY consensus rejects unlock_time.
+- Separate data folders per build with a CAIRNPORT_CHAIN marker; a non-empty folder without a marker
+  is refused.
+- Regtest shortcuts only on a debug build, with CAIRNPORT_SWAP_REGTEST=1, against a daemon that
+  reports nettype fakechain.
+- monero-oxide pinned (Cargo.toml + Cargo.lock), seed RPC flag must be exactly "1", event file opened
+  with O_NOFOLLOW, price file fsync + validation, price sequence may rise by at most 1,000,000 per change.
+
+### Still open
+- VEY: a hash-checked VEY lock check (until then the buyer must use their own VEY node).
+- S1 F9 (stored redeem/refund tx after a deep reorg), Linux only, no outside audit.
+- S7-2/S7-3/S7-4 (low/info): new daemon client per check, more unit tests, self-signed https node
+  fails safe with a refund.

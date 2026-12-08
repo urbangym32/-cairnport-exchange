@@ -105,7 +105,7 @@ The JSON-RPC 2.0 methods (`swap-controller-api`) are:
 
 The admin section converts its signed USD policy record to BTC per VEY and calls `set_fixed_price [btc_per_vey_sat, policy_hash, sequence]` on each seller node.
 
-- **Checks.** The price must be 1 to 100,000,000 sat. `policy_hash` must be 64 hex characters (stored in lower case). `sequence` must be higher than the one in force, so a replayed or older record is refused.
+- **Checks.** The price must be 1 to 100,000,000 sat. `policy_hash` must be 64 hex characters (stored in lower case). `sequence` must be higher than the one in force, so a replayed or older record is refused. It may rise by at most 1,000,000 per change, so one mistaken huge sequence cannot block every later change.
 - **Persistence.** The new price is first written to `<data dir>/cairnport-fixed-price.json`, atomically and with mode 0600. Only then does it come into force. On restart that file wins over `cairnport_fixed_price_btc_per_vey` in the config. The config value is used only on first start, with sequence 0 and an empty hash.
 - **What changes.** New quotes and swap setups use the new price at once, because the cached quotes are cleared. Swaps already agreed keep the price they were set up with.
 - **If a quote was already given.** A buyer may hold an older quote. If the price went up, that buyer's CLI refuses the setup, because the amount no longer matches the accepted quote. No BTC is locked in that case.

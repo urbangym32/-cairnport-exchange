@@ -1,0 +1,136 @@
+From fb76a402a057fe877739a2804bec99484260b054 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 03:45:42 +0000
+Subject: [PATCH 4/4] Cairnport XMR: lock amount and timelock decided on the
+ hash-checked transaction (monero-wallet-ng verify), wallet view must agree;
+ largest_received_utxo from the hash-checked copy (review S7-1)
+
+---
+ Cargo.lock                   |  1 +
+ monero-wallet/Cargo.toml     |  1 +
+ monero-wallet/src/wallets.rs | 62 +++++++++++++++++++++---------------
+ 3 files changed, 39 insertions(+), 25 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 9e96958..b5c7453 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6044,6 +6044,7 @@ dependencies = [
+  "monero-simple-request-rpc",
+  "monero-sys",
+  "monero-wallet 0.1.0 (git+https://github.com/kayabaNerve/monero-oxide.git?rev=c8be5d3d1287669946a83fbfcb296ce2a8852e47)",
++ "monero-wallet-ng",
+  "reqwest 0.12.28",
+  "serde_json",
+  "swap-core",
+diff --git a/monero-wallet/Cargo.toml b/monero-wallet/Cargo.toml
+index 6f78b82..6742d26 100644
+--- a/monero-wallet/Cargo.toml
++++ b/monero-wallet/Cargo.toml
+@@ -12,6 +12,7 @@ backoff = { workspace = true }
+ monero-address = { workspace = true }
+ monero-oxide-ext = { path = "../monero-oxide-ext" }
+ monero-sys = { path = "../monero-sys" }
++monero-wallet-ng = { path = "../monero-wallet-ng" }
+ swap-core = { path = "../swap-core" }
+ throttle = { path = "../throttle" }
+ uuid = { workspace = true }
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 4b37755..499d458 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -712,20 +712,16 @@ impl Wallets {
+         result
+     }
+ 
+-    /// True if the daemon's hash-verified copy of `tx_hash` has an additional timelock.
+-    async fn daemon_copy_timelocked(&self, tx_hash: &TxHash) -> Result<bool> {
+-        use monero_oxide_wallet::interface::ProvidesTransactions;
+-        use monero_oxide_wallet::transaction::Timelock;
+-        let id = tx_hash_to_bytes(tx_hash)?;
++    /// A monero-oxide daemon client. Its transaction fetches are hash-checked: the returned
++    /// transaction must hash to the requested txid, so the daemon cannot substitute outputs,
++    /// amounts or unlock_time (wallet2 does not re-hash block transactions; see review S6/S7).
++    async fn hash_checked_daemon(
++        &self,
++    ) -> Result<monero_daemon_rpc::MoneroDaemon<monero_simple_request_rpc::SimpleRequestTransport>> {
+         let url = self.daemon.read().await.to_url_string();
+-        let daemon = monero_simple_request_rpc::SimpleRequestTransport::new(url)
++        monero_simple_request_rpc::SimpleRequestTransport::new(url)
+             .await
+-            .map_err(|e| anyhow!("Monero daemon connection failed: {e:?}"))?;
+-        let tx = daemon
+-            .pruned_transaction(id)
+-            .await
+-            .map_err(|e| anyhow!("Could not fetch a hash-checked copy of {}: {e:?}", tx_hash.0))?;
+-        Ok(!matches!(tx.prefix().additional_timelock, Timelock::None))
++            .map_err(|e| anyhow!("Monero daemon connection failed: {e:?}"))
+     }
+ 
+     /// True if `tx_hash` has a single output to the shared address of exactly `expected_amount`.
+@@ -736,6 +732,24 @@ impl Wallets {
+         private_view_key: PrivateViewKey,
+         expected_amount: Amount,
+     ) -> Result<bool> {
++        // Cairnport XMR: first the hash-checked copy, scanned with the view key: the expected
++        // amount in an output without an additional timelock. This alone decides against a
++        // lying daemon; errors are retried by callers, never treated as a pass.
++        let daemon = self.hash_checked_daemon().await?;
++        let checked = monero_wallet_ng::verify::verify_transfer(
++            &daemon,
++            tx_hash_to_bytes(tx_hash)?,
++            public_spend_key.decompress(),
++            zeroize::Zeroizing::new(private_view_key.0.scalar),
++            expected_amount.as_pico(),
++        )
++        .await
++        .context("Failed to verify transfer against the hash-checked transaction")?;
++        if !checked {
++            tracing::warn!(txid = %tx_hash.0, "Hash-checked lock transaction lacks the expected unlocked output; refusing it");
++            return Ok(false);
++        }
++        // Then the wallet's own view must agree as well.
+         let received = self
+             .received_amounts(tx_hash, public_spend_key, &private_view_key)
+             .await
+@@ -746,14 +760,6 @@ impl Wallets {
+             tracing::warn!(txid = %tx_hash.0, "Lock transaction carries a non-zero unlock_time; refusing it");
+             return Ok(false);
+         }
+-        // Cairnport XMR: wallet2 takes the hashes of block transactions from the daemon without
+-        // re-hashing them, so a lying daemon could pair this txid with an unlocked look-alike.
+-        // Fetch the daemon's copy too; monero-oxide re-hashes it (works on pruned nodes) and the
+-        // prefix, which carries unlock_time, is bound to the hash. Errors are retried by callers.
+-        if self.daemon_copy_timelocked(tx_hash).await? {
+-            tracing::warn!(txid = %tx_hash.0, "Lock transaction carries a non-zero unlock_time (hash-checked daemon copy); refusing it");
+-            return Ok(false);
+-        }
+         Ok(received.amounts.contains(&expected_amount.as_pico()))
+     }
+ 
+@@ -763,11 +769,17 @@ impl Wallets {
+         public_spend_key: monero_oxide_ext::PublicKey,
+         private_view_key: PrivateViewKey,
+     ) -> Result<Option<Amount>> {
+-        let received = self
+-            .received_amounts(tx_hash, public_spend_key, &private_view_key)
+-            .await
+-            .context("Failed to scan transaction for received amount")?;
+-        Ok(received.amounts.into_iter().max().map(Amount::from_pico))
++        // Cairnport XMR: from the hash-checked copy (a lying daemon cannot inflate it).
++        let daemon = self.hash_checked_daemon().await?;
++        let amount = monero_wallet_ng::verify::largest_received_utxo(
++            &daemon,
++            tx_hash_to_bytes(tx_hash)?,
++            public_spend_key.decompress(),
++            zeroize::Zeroizing::new(private_view_key.0.scalar),
++        )
++        .await
++        .context("Failed to scan transaction for received amount")?;
++        Ok(amount.map(Amount::from_pico))
+     }
+ 
+     pub async fn wait_until_confirmed(
+-- 
+2.43.0
+
