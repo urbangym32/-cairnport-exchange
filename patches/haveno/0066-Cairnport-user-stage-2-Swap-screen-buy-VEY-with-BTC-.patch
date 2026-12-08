@@ -1,0 +1,1474 @@
+From cce3c7d194134ae2a138fd9ccd83b5479938aa5c Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 15:13:29 +0000
+Subject: [PATCH 66/67] Cairnport user stage 2: Swap screen (buy VEY with BTC,
+ guided XMR to VEY route)
+
+- CairnportSwapUserService runs the GPL swap programs as separate processes
+  (cairnport-swap buy-vey / resume / withdraw-btc, cairnport-xmr-swap-seller for the
+  route's first step), reads their events file, maps wire names to VEY, resumes
+  unfinished swaps on start and when the program stops, refuses to stop a swap whose
+  BTC is locked, warns under 12 blocks before a timelock. VEY always goes to a fresh
+  address of the user's own wallet; --max-price is the price shown (fixed USD policy
+  at the feed BTC price plus the sellers' 0.5% follow margin). Files 0700/0600.
+- Route: leg 2 buyer first; the user's XMR seller (config from the operator's
+  template, random RPC password, HMAC verifier) pays its earned BTC to leg 2's
+  deposit address via set_external_bitcoin_redeem_address, checked by reading it back.
+- Funds > Swap tab (only when the programs are installed); unit tests with a fake
+  swap program.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevoRDhkkprkwwkQffb
+---
+ .../haveno/core/app/DomainInitialisation.java |   4 +
+ .../swaps/CairnportSwapAdminService.java      |   8 +-
+ .../cairnport/swaps/CairnportSwapPricing.java |  19 +
+ .../swaps/CairnportSwapUserService.java       | 742 ++++++++++++++++++
+ .../cairnport/admin/CairnportAdminTest.java   | 108 +++
+ .../haveno/desktop/main/funds/FundsView.fxml  |   1 +
+ .../haveno/desktop/main/funds/FundsView.java  |  12 +-
+ .../desktop/main/funds/swap/SwapView.fxml     |  23 +
+ .../desktop/main/funds/swap/SwapView.java     | 362 +++++++++
+ 9 files changed, 1271 insertions(+), 8 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+ create mode 100644 desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.fxml
+ create mode 100644 desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.java
+
+diff --git a/core/src/main/java/haveno/core/app/DomainInitialisation.java b/core/src/main/java/haveno/core/app/DomainInitialisation.java
+index eb8539365..58651edf1 100644
+--- a/core/src/main/java/haveno/core/app/DomainInitialisation.java
++++ b/core/src/main/java/haveno/core/app/DomainInitialisation.java
+@@ -85,6 +85,7 @@ public class DomainInitialisation {
+     private final haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService;
+     private final haveno.core.cairnport.user.CairnportDeclarationService cairnportDeclarationService;
+     private final haveno.core.cairnport.swaps.CairnportSwapAdminService cairnportSwapAdminService;
++    private final haveno.core.cairnport.swaps.CairnportSwapUserService cairnportSwapUserService;
+     private final PriceFeedService priceFeedService;
+     private final FilterManager filterManager;
+     private final MobileNotificationService mobileNotificationService;
+@@ -120,6 +121,7 @@ public class DomainInitialisation {
+                                 haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService,
+                                 haveno.core.cairnport.user.CairnportDeclarationService cairnportDeclarationService,
+                                 haveno.core.cairnport.swaps.CairnportSwapAdminService cairnportSwapAdminService,
++                                haveno.core.cairnport.swaps.CairnportSwapUserService cairnportSwapUserService,
+                                 PriceFeedService priceFeedService,
+                                 FilterManager filterManager,
+                                 MobileNotificationService mobileNotificationService,
+@@ -153,6 +155,7 @@ public class DomainInitialisation {
+         this.cairnportAdminService = cairnportAdminService;
+         this.cairnportDeclarationService = cairnportDeclarationService;
+         this.cairnportSwapAdminService = cairnportSwapAdminService;
++        this.cairnportSwapUserService = cairnportSwapUserService;
+         this.priceFeedService = priceFeedService;
+         this.filterManager = filterManager;
+         this.mobileNotificationService = mobileNotificationService;
+@@ -187,6 +190,7 @@ public class DomainInitialisation {
+         signedWitnessService.onAllServicesInitialized();
+         cairnportAdminService.onAllServicesInitialized();
+         cairnportSwapAdminService.start(); // polls only if this node has swap sellers configured
++        cairnportSwapUserService.start(); // resumes any unfinished swap of this user
+ 
+         tradeManager.onAllServicesInitialized();
+         arbitrationManager.onAllServicesInitialized();
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
+index 7463d2f3a..a3409f9cc 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
+@@ -32,9 +32,7 @@ import haveno.core.cairnport.admin.AdminRole;
+ import haveno.core.cairnport.admin.CairnportAdminRecord;
+ import haveno.core.cairnport.admin.CairnportAdminService;
+ import haveno.core.cairnport.admin.CairnportAdminState;
+-import haveno.core.provider.price.MarketPrice;
+ import haveno.core.provider.price.PriceFeedService;
+-import haveno.core.trade.cairnport.CairnportSettings;
+ import java.io.File;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+@@ -309,11 +307,7 @@ public class CairnportSwapAdminService {
+ 
+     @Nullable
+     private Double usdPerBtc() {
+-        String test = System.getProperty("cairnport.testUsdPerBtc");
+-        if (test != null && CairnportSettings.looseningAllowed()) return Double.parseDouble(test); // isolated testnet harness only
+-        MarketPrice usd = priceFeed.getMarketPrice("USD"), btc = priceFeed.getMarketPrice("BTC");
+-        if (usd == null || btc == null || !usd.isRecentExternalPriceAvailable() || !btc.isRecentExternalPriceAvailable()) return null;
+-        return CairnportSwapPricing.usdPerBtc(usd.getPrice(), btc.getPrice());
++        return CairnportSwapPricing.usdPerBtc(priceFeed);
+     }
+ 
+     // -------------------------------------------------------------------------------------------------------------
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
+index aa099d70b..94ad1f842 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
+@@ -65,4 +65,23 @@ public final class CairnportSwapPricing {
+         double r = (double) targetSat / currentSat;
+         return r <= MAX_AUTO_STEP && r >= 1 / MAX_AUTO_STEP;
+     }
++
++    /** USD per BTC from the price feed (its "USD" and "BTC" entries for the base coin), or null if not recent. */
++    @Nullable
++    public static Double usdPerBtc(haveno.core.provider.price.PriceFeedService priceFeed) {
++        String test = System.getProperty("cairnport.testUsdPerBtc");
++        if (test != null && haveno.core.trade.cairnport.CairnportSettings.looseningAllowed()) return Double.parseDouble(test); // isolated testnet harness only
++        haveno.core.provider.price.MarketPrice usd = priceFeed.getMarketPrice("USD"), btc = priceFeed.getMarketPrice("BTC");
++        if (usd == null || btc == null || !usd.isRecentExternalPriceAvailable() || !btc.isRecentExternalPriceAvailable()) return null;
++        return usdPerBtc(usd.getPrice(), btc.getPrice());
++    }
++
++    /**
++     * The most a buyer passes as --max-price for a policy price of {@code sat}: the sellers follow the policy within
++     * {@link #FOLLOW_THRESHOLD}, so that much above it, rounded up to whole sat, in BTC.
++     */
++    public static BigDecimal maxPriceBtc(long sat) {
++        long withMargin = (long) Math.ceil(sat * (1 + FOLLOW_THRESHOLD));
++        return BigDecimal.valueOf(withMargin).movePointLeft(8);
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+new file mode 100644
+index 000000000..97adcbdfd
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+@@ -0,0 +1,742 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.swaps;
++
++import com.google.gson.Gson;
++import com.google.gson.GsonBuilder;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import com.google.gson.reflect.TypeToken;
++import com.google.inject.Inject;
++import com.google.inject.Singleton;
++import haveno.common.config.Config;
++import haveno.core.trade.cairnport.CairnportSettings;
++import java.io.File;
++import java.io.IOException;
++import java.io.RandomAccessFile;
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.attribute.PosixFilePermissions;
++import java.security.SecureRandom;
++import java.util.ArrayList;
++import java.util.HexFormat;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Consumer;
++import java.util.regex.Pattern;
++import javax.annotation.Nullable;
++import javax.crypto.Mac;
++import javax.crypto.spec.SecretKeySpec;
++import lombok.Getter;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * The user's side of Cairnport atomic swaps (docs/swaps/SWAP-API.md section 1, docs/swaps/TWO-STEP-ROUTE.md).
++ *
++ * <p>Runs the GPL swap programs as separate processes beside the app (never linked in): {@code cairnport-swap buy-vey}
++ * to buy VEY with BTC, and for the guided XMR to VEY route also the user's own {@code cairnport-xmr-swap-seller}, whose
++ * earned BTC is paid straight into the VEY buyer's deposit address. Progress comes from the events file the buyer
++ * writes. A swap that has locked BTC must be kept running or resumed until it ends (a buyer offline past the punish
++ * timelock can lose the BTC), so unfinished swaps are resumed when the app starts and when the process stops.
++ *
++ * <p>No keys or seeds pass through the app. The VEY always goes to an address of the user's own Cairnport wallet, and
++ * the price limit passed to the buyer is the price the user saw.
++ */
++@Slf4j
++@Singleton
++public class CairnportSwapUserService {
++
++    public static final String BUY_VEY = "BUY_VEY";
++    public static final String ROUTE_XMR_VEY = "ROUTE_XMR_VEY";
++    /** Warn when the swap needs the app and fewer BTC blocks than this remain before cancel or punish. */
++    public static final int WARN_BLOCKS = 12;
++    static final int MAX_EVENT_LINE = 65_536;
++    static final int MAX_RESUMES = 20;
++    private static final Pattern MULTIADDR = Pattern.compile("^/(ip4|ip6|dns|dns4|dns6|onion3)/[A-Za-z0-9.:\\-]{1,100}(/[a-z0-9\\-]{1,20}/[A-Za-z0-9.:\\-]{1,100})*/p2p/[1-9A-HJ-NP-Za-km-z]{40,60}$");
++    private static final Pattern BTC_ADDRESS = Pattern.compile("^(bc1|tb1|bcrt1)[a-z0-9]{20,90}$|^[123mn][1-9A-HJ-NP-Za-km-z]{25,40}$");
++    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
++
++    /** One swap (or one guided route) as the app tracks it. Saved in {@code <datadir>/swap/jobs.json}. */
++    @Getter
++    public static class Job {
++        public Job() {
++        }
++
++        String id;
++        String kind;
++        String seller;
++        String receiveAddress;
++        @Nullable String changeAddress;
++        String maxPrice;
++        long startedAt;
++        @Nullable String swapId;
++        long pid;
++        long eventsOffset;
++        int resumes;
++        @Nullable String lastType;
++        String text = "Starting";
++        @Nullable String depositAddress;
++        @Nullable Integer blocksLeft;
++        @Nullable String timelock;
++        boolean btcLocked;
++        boolean finished;
++        @Nullable String outcome;
++        List<String> txids = new ArrayList<>();
++        // guided route, leg 1 (the user's XMR seller)
++        @Nullable String xmrMinPrice;
++        @Nullable String xmrDepositAddress;
++        @Nullable String xmrBalance;
++        @Nullable String xmrSellerPeer;
++        @Nullable String redeemLinkedTo;
++        @Nullable String leg1;
++
++        /** True while the app must stay open (BTC locked, swap not ended). */
++        public boolean needsApp() {
++            return btcLocked && !finished;
++        }
++
++        /** The timelock warning to show, or null. */
++        @Nullable
++        public String warning() {
++            if (!needsApp() || blocksLeft == null || blocksLeft >= WARN_BLOCKS) return null;
++            return "Keep Cairnport open: " + blocksLeft + " Bitcoin blocks (about " + (blocksLeft * 10) + " minutes) left before the "
++                    + ("Punish".equalsIgnoreCase(timelock) ? "seller may keep your BTC" : "swap is cancelled and refunded") + ".";
++        }
++    }
++
++    private final File dir;
++    private final File jobsFile;
++    private final Map<String, Job> jobs = new LinkedHashMap<>();
++    private final Map<String, Process> processes = new ConcurrentHashMap<>();
++    private final List<Consumer<Job>> listeners = new ArrayList<>();
++    private ScheduledExecutorService executor;
++    @Nullable private Process xmrSeller;
++    @Nullable private CairnportSwapSellerClient xmrSellerClient;
++
++    @Inject
++    public CairnportSwapUserService(Config config) {
++        this(config.appDataDir);
++    }
++
++    public CairnportSwapUserService(File appDataDir) {
++        this.dir = new File(appDataDir, "swap");
++        this.jobsFile = new File(dir, "jobs.json");
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Settings (set by the operator's release, not by the user)
++    // -------------------------------------------------------------------------------------------------------------
++
++    /** Directory with cairnport-swap and cairnport-xmr-swap-seller ({@code -Dcairnport.swapBinDir}), or null if swaps are off. */
++    @Nullable
++    public static File binDir() {
++        String d = System.getProperty("cairnport.swapBinDir");
++        return d == null || d.isBlank() ? null : new File(d.trim());
++    }
++
++    public static boolean available() {
++        File d = binDir();
++        return d != null && new File(d, "cairnport-swap").canExecute();
++    }
++
++    /** Sellers the operator lists ({@code -Dcairnport.swapVeySellers=name=multiaddr,...}). */
++    public static Map<String, String> listedSellers() {
++        Map<String, String> out = new LinkedHashMap<>();
++        String v = System.getProperty("cairnport.swapVeySellers", "");
++        for (String part : v.split(",")) {
++            int eq = part.indexOf('=');
++            if (eq > 0 && MULTIADDR.matcher(part.substring(eq + 1).trim()).matches()) out.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
++        }
++        return out;
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Lifecycle
++    // -------------------------------------------------------------------------------------------------------------
++
++    public synchronized void start() {
++        if (executor != null) return;
++        loadJobs();
++        if (jobs.isEmpty() && !available()) return;
++        executor = Executors.newSingleThreadScheduledExecutor(r -> {
++            Thread t = new Thread(r, "cairnport-swap-user");
++            t.setDaemon(true);
++            return t;
++        });
++        executor.scheduleWithFixedDelay(this::tick, 1, 2, TimeUnit.SECONDS);
++        for (Job j : jobsSnapshot()) if (!j.finished && j.swapId != null) executor.execute(() -> ensureRunning(j));
++    }
++
++    public synchronized void shutDown() {
++        if (executor != null) executor.shutdownNow();
++        executor = null;
++        // The swap processes are left running on purpose: a swap with locked BTC must not stop with the app.
++    }
++
++    public synchronized void addListener(Consumer<Job> l) {
++        listeners.add(l);
++    }
++
++    public synchronized void removeListener(Consumer<Job> l) {
++        listeners.remove(l);
++    }
++
++    public synchronized List<Job> jobsSnapshot() {
++        return new ArrayList<>(jobs.values());
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Buy VEY with BTC
++    // -------------------------------------------------------------------------------------------------------------
++
++    /**
++     * Starts a purchase. {@code receiveAddress} must be an address of the user's own wallet (the screen takes a fresh
++     * one); {@code maxPrice} is the BTC per VEY the user saw. The buyer then shows a BTC deposit address.
++     */
++    public synchronized Job buyVey(String seller, String receiveAddress, @Nullable String changeAddress, BigDecimal maxPrice) throws IOException {
++        Job j = newJob(BUY_VEY, seller, receiveAddress, changeAddress, maxPrice);
++        launchBuyer(j, false);
++        return j;
++    }
++
++    /** Stops a swap that has not locked any BTC yet (anything sent to the deposit address stays in the swap wallet). */
++    public synchronized void stop(String jobId) {
++        Job j = require(jobId);
++        if (j.btcLocked && !j.finished) throw new IllegalStateException("Your BTC is locked in this swap; it must run to the end (done or refunded)");
++        Process p = processes.remove(jobId);
++        if (p != null) p.destroy();
++        j.pid = 0;
++        j.finished = true;
++        if (j.outcome == null) j.outcome = "STOPPED";
++        j.text = "Stopped before any BTC was locked";
++        if (ROUTE_XMR_VEY.equals(j.kind)) stopXmrSeller();
++        saveAndNotify(j);
++    }
++
++    /** Resumes a swap whose program is not running. */
++    public synchronized void resume(String jobId) throws IOException {
++        Job j = require(jobId);
++        if (j.finished) throw new IllegalStateException("This swap has ended");
++        if (j.swapId == null) throw new IllegalStateException("This swap never started; start a new one (any BTC you sent stays in the swap wallet)");
++        if (isRunning(j)) return;
++        launchBuyer(j, true);
++    }
++
++    /** Sends BTC left in the swap wallet (e.g. a deposit whose swap never started) to the user's own BTC address. */
++    public String withdrawBtc(String address) throws IOException, InterruptedException {
++        if (!BTC_ADDRESS.matcher(address.trim()).matches()) throw new IllegalArgumentException("Not a Bitcoin address");
++        List<String> cmd = base("cairnport-swap");
++        cmd.add("withdraw-btc");
++        cmd.add("--address");
++        cmd.add(address.trim());
++        addBitcoinArgs(cmd);
++        ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true);
++        env(pb);
++        Process p = pb.start();
++        byte[] out = p.getInputStream().readNBytes(MAX_EVENT_LINE);
++        if (!p.waitFor(10, TimeUnit.MINUTES)) {
++            p.destroy();
++            throw new IOException("Withdrawal timed out");
++        }
++        String text = new String(out, StandardCharsets.UTF_8);
++        if (p.exitValue() != 0) throw new IOException("Withdrawal failed: " + lastLine(text));
++        return lastLine(text);
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Guided route: XMR -> BTC -> VEY
++    // -------------------------------------------------------------------------------------------------------------
++
++    /**
++     * Starts the guided route. Leg 2 (the VEY buyer) starts first; once it shows its BTC deposit address, the user's
++     * own XMR seller is told to pay its earned BTC there. The user sends XMR to the address the screen shows; the
++     * Cairnport liquidity service then buys it. {@code xmrMinPrice} is the least BTC per XMR the user accepts.
++     */
++    public synchronized Job routeXmrToVey(String veySeller, String receiveAddress, BigDecimal maxVeyPrice, BigDecimal xmrMinPrice) throws IOException {
++        if (!new File(binDir(), "cairnport-xmr-swap-seller").canExecute()) throw new IllegalStateException("The XMR swap program is not installed");
++        if (xmrMinPrice == null || xmrMinPrice.signum() <= 0 || xmrMinPrice.compareTo(BigDecimal.ONE) > 0) throw new IllegalArgumentException("XMR price must be above 0 and at most 1 BTC");
++        for (Job o : jobs.values()) if (ROUTE_XMR_VEY.equals(o.kind) && !o.finished) throw new IllegalStateException("A route is already running; finish it first");
++        Job j = newJob(ROUTE_XMR_VEY, veySeller, receiveAddress, null, maxVeyPrice);
++        j.xmrMinPrice = xmrMinPrice.setScale(8, RoundingMode.UP).toPlainString();
++        startXmrSeller(j);
++        launchBuyer(j, false);
++        return j;
++    }
++
++    private void startXmrSeller(Job j) throws IOException {
++        if (xmrSeller != null && xmrSeller.isAlive()) return;
++        File sd = new File(dir, "xmr-seller");
++        mkdirPrivate(sd);
++        File template = new File(System.getProperty("cairnport.swapXmrSellerTemplate", new File(binDir(), "xmr-seller-template.toml").getPath()));
++        if (!template.isFile()) throw new IllegalStateException("The XMR seller settings template is missing (" + template.getName() + ")");
++        String cfg = Files.readString(template.toPath(), StandardCharsets.UTF_8)
++                .replace("${dataDir}", tomlString(new File(sd, "data").getPath()))
++                .replace("${fixedPrice}", j.xmrMinPrice);
++        File cfgFile = new File(sd, "config.toml");
++        writePrivate(cfgFile, cfg);
++        byte[] pw = new byte[32], salt = new byte[16];
++        SecureRandom rnd = new SecureRandom();
++        rnd.nextBytes(pw);
++        rnd.nextBytes(salt);
++        String password = HexFormat.of().formatHex(pw);
++        writePrivate(new File(sd, "rpc-auth.txt"), authVerifier(salt, password) + "\n");
++        int port = Integer.getInteger("cairnport.swapXmrSellerRpcPort", 9965);
++        List<String> cmd = base("cairnport-xmr-swap-seller");
++        cmd.remove(cmd.size() - 1); // the seller takes --config instead of --data-base-dir
++        cmd.remove(cmd.size() - 1);
++        cmd.addAll(List.of("--config", cfgFile.getPath(), "start", "--rpc-bind-host", "127.0.0.1", "--rpc-bind-port", String.valueOf(port),
++                "--rpc-auth-file", new File(sd, "rpc-auth.txt").getPath()));
++        ProcessBuilder pb = new ProcessBuilder(cmd).directory(sd).redirectErrorStream(true)
++                .redirectOutput(ProcessBuilder.Redirect.appendTo(new File(sd, "seller.log")));
++        env(pb);
++        xmrSeller = pb.start();
++        xmrSellerClient = new CairnportSwapSellerClient("http://127.0.0.1:" + port, password);
++        j.leg1 = "Starting your XMR swap wallet";
++        log.info("Cairnport swap: started the user's XMR seller (pid {}) for route {}", xmrSeller.pid(), j.id);
++    }
++
++    private void stopXmrSeller() {
++        if (xmrSeller != null) xmrSeller.destroy();
++        xmrSeller = null;
++        xmrSellerClient = null;
++    }
++
++    /** {@code <salt hex>:<HMAC-SHA256(key=salt, password) hex>}, the seller's verifier format. */
++    public static String authVerifier(byte[] salt, String password) {
++        try {
++            Mac mac = Mac.getInstance("HmacSHA256");
++            mac.init(new SecretKeySpec(salt, "HmacSHA256"));
++            return HexFormat.of().formatHex(salt) + ":" + HexFormat.of().formatHex(mac.doFinal(password.getBytes(StandardCharsets.UTF_8)));
++        } catch (Exception e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Processes
++    // -------------------------------------------------------------------------------------------------------------
++
++    private Job newJob(String kind, String seller, String receiveAddress, @Nullable String changeAddress, BigDecimal maxPrice) throws IOException {
++        if (!available()) throw new IllegalStateException("Swaps are not installed in this build");
++        if (seller == null || !MULTIADDR.matcher(seller.trim()).matches()) throw new IllegalArgumentException("The seller address must be a full peer address ending in /p2p/<peer id>");
++        if (receiveAddress == null || receiveAddress.isBlank()) throw new IllegalArgumentException("No receiving address");
++        if (changeAddress != null && !changeAddress.isBlank() && !BTC_ADDRESS.matcher(changeAddress.trim()).matches()) throw new IllegalArgumentException("The refund address is not a Bitcoin address");
++        if (maxPrice == null || maxPrice.signum() <= 0 || maxPrice.compareTo(BigDecimal.ONE) > 0) throw new IllegalArgumentException("The price must be above 0 and at most 1 BTC per VEY");
++        mkdirPrivate(dir);
++        Job j = new Job();
++        j.id = UUID.randomUUID().toString();
++        j.kind = kind;
++        j.seller = seller.trim();
++        j.receiveAddress = receiveAddress.trim();
++        j.changeAddress = changeAddress == null || changeAddress.isBlank() ? null : changeAddress.trim();
++        j.maxPrice = maxPrice.setScale(8, RoundingMode.DOWN).toPlainString(); // never looser than what the user saw
++        if (new BigDecimal(j.maxPrice).signum() <= 0) throw new IllegalArgumentException("The price is below 1 sat");
++        j.startedAt = System.currentTimeMillis();
++        jobs.put(j.id, j);
++        saveJobs();
++        return j;
++    }
++
++    private void launchBuyer(Job j, boolean resume) throws IOException {
++        List<String> cmd = base("cairnport-swap");
++        if (resume) {
++            cmd.addAll(List.of("resume", "--swap-id", j.swapId));
++        } else {
++            cmd.addAll(List.of("buy-vey", "--seller", j.seller, "--receive-address", j.receiveAddress, "--max-price", j.maxPrice));
++            if (j.changeAddress != null) cmd.addAll(List.of("--change-address", j.changeAddress));
++        }
++        addBitcoinArgs(cmd);
++        String node = System.getProperty("cairnport.swapVeyNode");
++        if (node != null && !node.isBlank()) cmd.addAll(List.of("--monero-node-address", node.trim()));
++        ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true)
++                .redirectOutput(ProcessBuilder.Redirect.appendTo(new File(dir, j.id + ".log")));
++        env(pb);
++        File events = eventsFile(j);
++        if (!events.exists()) Files.createFile(events.toPath(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
++        pb.environment().put("CAIRNPORT_EVENTS_FILE", events.getPath());
++        Process p = pb.start();
++        processes.put(j.id, p);
++        j.pid = p.pid();
++        j.text = resume ? "Resuming the swap" : j.text;
++        saveAndNotify(j);
++        p.onExit().thenRun(() -> onExit(j.id, p));
++        log.info("Cairnport swap: {} {} (pid {})", resume ? "resumed" : "started", j.id, p.pid());
++    }
++
++    private synchronized void onExit(String jobId, Process p) {
++        if (processes.get(jobId) == p) processes.remove(jobId);
++        Job j = jobs.get(jobId);
++        if (j == null) return;
++        readEvents(j); // the last events before the exit
++        j.pid = 0;
++        if (!j.finished && j.swapId != null && executor != null) {
++            if (j.resumes >= MAX_RESUMES) {
++                j.text = "The swap program keeps stopping. Press Resume; if it fails, contact support with the swap ID " + j.swapId;
++            } else {
++                j.resumes++;
++                long delay = Math.min(300, 10L * j.resumes);
++                executor.schedule(() -> ensureRunning(j), delay, TimeUnit.SECONDS);
++            }
++        } else if (!j.finished && j.swapId == null) {
++            j.text = "The swap program stopped before the swap started. Any BTC you sent is in the swap wallet: start again or withdraw it.";
++        }
++        saveAndNotify(j);
++    }
++
++    private synchronized void ensureRunning(Job j) {
++        if (j.finished || isRunning(j)) return;
++        try {
++            launchBuyer(j, true);
++        } catch (IOException | RuntimeException e) {
++            j.text = "Could not resume: " + e.getMessage();
++            saveAndNotify(j);
++        }
++    }
++
++    private boolean isRunning(Job j) {
++        Process p = processes.get(j.id);
++        if (p != null && p.isAlive()) return true;
++        if (j.pid <= 0) return false;
++        // a buyer started by an earlier run of the app: only if it is our program
++        Optional<ProcessHandle> h = ProcessHandle.of(j.pid);
++        return h.isPresent() && h.get().isAlive() && h.get().info().command().map(c -> c.endsWith("cairnport-swap")).orElse(false);
++    }
++
++    private List<String> base(String program) {
++        File bin = new File(binDir(), program);
++        if (!bin.canExecute()) throw new IllegalStateException("The swap program " + program + " is not installed");
++        List<String> cmd = new ArrayList<>();
++        cmd.add(bin.getPath());
++        if (Config.baseCurrencyNetwork() != null && !Config.baseCurrencyNetwork().isMainnet()) cmd.add("--testnet");
++        cmd.add("--data-base-dir");
++        cmd.add(dir.getPath());
++        return cmd;
++    }
++
++    private static void addBitcoinArgs(List<String> cmd) {
++        String electrum = System.getProperty("cairnport.swapElectrumRpc");
++        if (electrum != null && !electrum.isBlank()) cmd.addAll(List.of("--electrum-rpc", electrum.trim()));
++    }
++
++    private static void env(ProcessBuilder pb) {
++        Map<String, String> env = pb.environment();
++        env.remove("CAIRNPORT_ALLOW_SEED_RPC"); // never let a swap program serve its seed
++        String veyRpc = System.getProperty("cairnport.swapVeyWalletRpc");
++        if (veyRpc != null) env.put("CAIRNPORT_VEY_WALLET_RPC", veyRpc);
++        String xmrRpc = System.getProperty("cairnport.swapXmrWalletRpc");
++        if (xmrRpc != null) env.put("CAIRNPORT_XMR_WALLET_RPC", xmrRpc);
++        if (CairnportSettings.looseningAllowed() && Boolean.getBoolean("cairnport.swapRegtest")) env.put("CAIRNPORT_SWAP_REGTEST", "1");
++        else env.remove("CAIRNPORT_SWAP_REGTEST");
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Progress
++    // -------------------------------------------------------------------------------------------------------------
++
++    private void tick() {
++        for (Job j : jobsSnapshot()) {
++            if (j.finished) continue;
++            try {
++                synchronized (this) {
++                    if (readEvents(j)) saveAndNotify(j);
++                }
++                if (ROUTE_XMR_VEY.equals(j.kind)) routeStep(j);
++            } catch (Throwable t) {
++                log.warn("Cairnport swap: progress check for {} failed: {}", j.id, t.toString());
++            }
++        }
++    }
++
++    /** Reads new complete lines from the job's events file. True if anything changed. */
++    private boolean readEvents(Job j) {
++        File f = eventsFile(j);
++        if (!f.isFile()) return false;
++        boolean changed = false;
++        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
++            if (raf.length() < j.eventsOffset) j.eventsOffset = 0; // file replaced
++            raf.seek(j.eventsOffset);
++            byte[] buf = new byte[(int) Math.min(raf.length() - j.eventsOffset, 4_000_000)];
++            raf.readFully(buf);
++            int start = 0;
++            for (int i = 0; i < buf.length; i++) {
++                if (buf[i] != '\n') continue;
++                if (i - start <= MAX_EVENT_LINE) {
++                    String line = new String(buf, start, i - start, StandardCharsets.UTF_8).trim();
++                    if (!line.isEmpty()) {
++                        try {
++                            changed |= applyEvent(j, JsonParser.parseString(line).getAsJsonObject());
++                        } catch (RuntimeException bad) {
++                            log.warn("Cairnport swap: unreadable event line for {}", j.id);
++                        }
++                    }
++                }
++                start = i + 1;
++            }
++            j.eventsOffset += start;
++        } catch (IOException e) {
++            log.warn("Cairnport swap: cannot read events for {}: {}", j.id, e.getMessage());
++        }
++        return changed;
++    }
++
++    /** Applies one events-file line to the job, mapping wire names (Xmr, Monero) to VEY. True if the job changed. */
++    public static boolean applyEvent(Job j, JsonObject line) {
++        JsonObject ev = obj(line, "event");
++        if (ev == null) return false;
++        String channel = str(ev, "channelName");
++        JsonObject inner = obj(ev, "event");
++        if (inner == null) return false;
++        String sid = str(inner, "swap_id");
++        if (sid != null) {
++            if (j.swapId == null) j.swapId = sid;
++            else if (!j.swapId.equals(sid)) return false; // another swap's line
++        }
++        if ("TimelockChange".equals(channel)) {
++            JsonElement left = find(inner, "blocks_left");
++            JsonObject tl = obj(inner, "timelock");
++            j.timelock = tl == null ? null : str(tl, "type");
++            j.blocksLeft = left == null || !left.isJsonPrimitive() ? null : left.getAsInt();
++            return true;
++        }
++        if (!"SwapProgress".equals(channel)) return false;
++        JsonObject progress = obj(inner, "event");
++        if (progress == null) return false;
++        String type = str(progress, "type");
++        if (type == null) return false;
++        JsonObject content = obj(progress, "content");
++        j.lastType = type;
++        Integer conf = content == null ? null : intOrNull(find(content, "confirmations", "btc_lock_confirmations", "xmr_lock_tx_confirmations", "xmr_lock_confirmations"));
++        switch (type) {
++            case "ReceivedQuote": j.text = "Price received from the seller"; break;
++            case "WaitingForBtcDeposit":
++                String dep = content == null ? null : str(content, "deposit_address");
++                if (dep != null) j.depositAddress = dep;
++                j.text = ROUTE_XMR_VEY.equals(j.kind) ? "Ready for the BTC from your XMR sale" : "Send BTC to " + j.depositAddress;
++                break;
++            case "SwapSetupInflight": j.text = "Agreeing the swap with the seller"; break;
++            case "BtcLockTxInMempool":
++                j.btcLocked = true;
++                j.text = "Your BTC is locked" + (conf == null ? "" : " (" + conf + " confirmations)");
++                break;
++            case "VerifyingXmrLockTx":
++            case "XmrLockTxInMempool":
++                j.btcLocked = true;
++                j.text = "The seller has locked VEY; checking it" + (conf == null ? "" : " (" + conf + " of 10 confirmations)");
++                break;
++            case "InflightEncSig":
++            case "EncryptedSignatureSent": j.btcLocked = true; j.text = "Releasing your side to the seller"; break;
++            case "WaitingForXmrConfirmationsBeforeRedeem":
++            case "ConstructingMoneroRedeem":
++            case "PublishingMoneroRedeem": j.btcLocked = true; j.text = "Collecting your VEY"; break;
++            case "XmrRedeemPublished":
++            case "XmrRedeemed":
++                j.finished = true;
++                j.outcome = "DONE";
++                j.text = "Done: VEY sent to your wallet";
++                if (content != null) addTxids(j, find(content, "xmr_redeem_txids", "xmr_redeem_txid", "txids"));
++                break;
++            case "CancelTimelockExpired": j.text = "The seller did not finish in time; cancelling"; break;
++            case "BtcCancelled": j.text = "Swap cancelled; your BTC refund is on its way"; break;
++            case "BtcRefunded":
++                j.finished = true;
++                j.outcome = "REFUNDED";
++                j.text = "Swap cancelled, your BTC is refunded";
++                if (content != null) addTxids(j, find(content, "btc_refund_txid", "txid"));
++                break;
++            case "BtcPunished":
++                j.finished = true;
++                j.outcome = "PUNISHED";
++                j.text = "Swap failed: it was not finished in time and the seller kept the BTC";
++                break;
++            case "Released": break; // the program ended; onExit decides what happens next
++            default: j.text = type.replace("Monero", "VEY").replace("Xmr", "VEY"); break;
++        }
++        return true;
++    }
++
++    /** One step of the guided route: link leg 1's BTC to leg 2's deposit, and refresh leg 1's state. */
++    private void routeStep(Job j) {
++        CairnportSwapSellerClient c = xmrSellerClient;
++        if (c == null) {
++            if (!j.finished) {
++                synchronized (this) {
++                    try {
++                        startXmrSeller(j); // after an app restart
++                    } catch (IOException | RuntimeException e) {
++                        j.leg1 = "Your XMR swap wallet did not start: " + e.getMessage();
++                    }
++                }
++            }
++            return;
++        }
++        String before = j.leg1 + j.xmrBalance + j.redeemLinkedTo;
++        try {
++            if (j.xmrDepositAddress == null) j.xmrDepositAddress = text(c.call("monero_address"), "address");
++            if (j.xmrSellerPeer == null) j.xmrSellerPeer = text(c.call("peer_id"), "peer_id");
++            j.xmrBalance = text(c.call("monero_balance"), "balance");
++            if (j.depositAddress != null && !j.depositAddress.equals(j.redeemLinkedTo)) {
++                c.call("set_external_bitcoin_redeem_address", j.depositAddress);
++                String now = text(c.call("get_external_bitcoin_redeem_address"), "address");
++                if (!j.depositAddress.equals(now)) throw new IOException("the XMR seller did not keep the BTC address");
++                j.redeemLinkedTo = j.depositAddress;
++            }
++            JsonElement sw = c.call("get_swaps");
++            JsonArray arr = sw != null && sw.isJsonArray() ? sw.getAsJsonArray() : new JsonArray();
++            if (arr.size() == 0) {
++                j.leg1 = j.redeemLinkedTo == null ? "Preparing" : "Waiting for your XMR and for the Cairnport liquidity service to buy it";
++            } else {
++                JsonObject last = arr.get(arr.size() - 1).getAsJsonObject();
++                j.leg1 = "Selling your XMR for BTC: " + (last.has("state") ? last.get("state").getAsString() : "in progress");
++            }
++        } catch (IOException e) {
++            j.leg1 = "Your XMR swap wallet is not answering yet (" + e.getMessage() + ")";
++        }
++        if (!before.equals(j.leg1 + j.xmrBalance + j.redeemLinkedTo)) {
++            synchronized (this) {
++                saveAndNotify(j);
++            }
++        }
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Files and helpers
++    // -------------------------------------------------------------------------------------------------------------
++
++    private File eventsFile(Job j) {
++        return new File(dir, "events-" + j.id + ".jsonl");
++    }
++
++    private Job require(String id) {
++        Job j = jobs.get(id);
++        if (j == null) throw new IllegalArgumentException("No such swap");
++        return j;
++    }
++
++    private void saveAndNotify(Job j) {
++        try {
++            saveJobs();
++        } catch (IOException e) {
++            log.error("Cairnport swap: cannot save swaps: {}", e.getMessage());
++        }
++        for (Consumer<Job> l : new ArrayList<>(listeners)) l.accept(j);
++    }
++
++    private void loadJobs() {
++        if (!jobsFile.isFile()) return;
++        try {
++            List<Job> list = GSON.fromJson(Files.readString(jobsFile.toPath(), StandardCharsets.UTF_8), new TypeToken<List<Job>>() { }.getType());
++            if (list != null) for (Job j : list) jobs.put(j.id, j);
++        } catch (IOException | RuntimeException e) {
++            log.error("Cairnport swap: cannot read {}: {}", jobsFile, e.getMessage());
++        }
++    }
++
++    private void saveJobs() throws IOException {
++        mkdirPrivate(dir);
++        writePrivate(jobsFile, GSON.toJson(new ArrayList<>(jobs.values())));
++    }
++
++    private static void mkdirPrivate(File d) throws IOException {
++        if (!d.isDirectory()) Files.createDirectories(d.toPath(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
++    }
++
++    private static void writePrivate(File f, String content) throws IOException {
++        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
++        Files.deleteIfExists(tmp.toPath());
++        Files.createFile(tmp.toPath(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
++        Files.writeString(tmp.toPath(), content, StandardCharsets.UTF_8);
++        Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++    }
++
++    static String tomlString(String s) {
++        if (!s.matches("[A-Za-z0-9/._\\- :\\\\]+")) throw new IllegalArgumentException("Unusual characters in the data folder path");
++        return s.replace("\\", "\\\\");
++    }
++
++    @Nullable
++    private static JsonObject obj(JsonObject o, String k) {
++        return o.has(k) && o.get(k).isJsonObject() ? o.getAsJsonObject(k) : null;
++    }
++
++    @Nullable
++    private static String str(JsonObject o, String k) {
++        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsString() : null;
++    }
++
++    @Nullable
++    private static Integer intOrNull(@Nullable JsonElement e) {
++        try {
++            return e == null || !e.isJsonPrimitive() ? null : e.getAsInt();
++        } catch (NumberFormatException ex) {
++            return null;
++        }
++    }
++
++    /** The first value under any of these keys, searched depth first. */
++    @Nullable
++    static JsonElement find(JsonElement e, String... keys) {
++        if (e == null) return null;
++        if (e.isJsonObject()) {
++            JsonObject o = e.getAsJsonObject();
++            for (String k : keys) if (o.has(k) && !o.get(k).isJsonNull()) return o.get(k);
++            for (Map.Entry<String, JsonElement> en : o.entrySet()) {
++                JsonElement r = find(en.getValue(), keys);
++                if (r != null) return r;
++            }
++        } else if (e.isJsonArray()) {
++            for (JsonElement c : e.getAsJsonArray()) {
++                JsonElement r = find(c, keys);
++                if (r != null) return r;
++            }
++        }
++        return null;
++    }
++
++    private static void addTxids(Job j, @Nullable JsonElement e) {
++        if (e == null) return;
++        if (e.isJsonArray()) for (JsonElement c : e.getAsJsonArray()) addTxids(j, c);
++        else if (e.isJsonPrimitive() && e.getAsString().matches("[0-9a-fA-F]{64}") && !j.txids.contains(e.getAsString())) j.txids.add(e.getAsString());
++    }
++
++    @Nullable
++    private static String text(@Nullable JsonElement e, String key) {
++        if (e == null || e.isJsonNull()) return null;
++        if (e.isJsonPrimitive()) return e.getAsString();
++        if (e.isJsonObject() && e.getAsJsonObject().has(key) && !e.getAsJsonObject().get(key).isJsonNull()) return e.getAsJsonObject().get(key).getAsString();
++        return e.toString();
++    }
++
++    private static String lastLine(String s) {
++        String[] lines = s.trim().split("\n");
++        return lines.length == 0 ? "" : lines[lines.length - 1].replaceAll("\u001B\\[[0-9;]*m", "");
++    }
++}
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index ce1f28744..101c6c89f 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -27,9 +27,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
+ import com.sun.net.httpserver.HttpServer;
+ import haveno.core.cairnport.swaps.CairnportSwapPricing;
+ import haveno.core.cairnport.swaps.CairnportSwapSellerClient;
++import haveno.core.cairnport.swaps.CairnportSwapUserService;
+ import haveno.core.cairnport.user.CairnportPaymentStatus;
+ import haveno.network.p2p.storage.payload.InvalidPersistableNetworkPayloadException;
+ import java.io.File;
+@@ -566,6 +568,112 @@ public class CairnportAdminTest {
+         }
+     }
+ 
++    @Test
++    public void swapEventsMapToVeyWording() {
++        CairnportSwapUserService.Job j = new CairnportSwapUserService.Job();
++        String sid = "0b6c3a9e-1111-2222-3333-444455556666";
++        assertTrue(CairnportSwapUserService.applyEvent(j, event(sid, "WaitingForBtcDeposit", "{\"deposit_address\":\"bcrt1qdeposit\"}")));
++        assertEquals(sid, j.getSwapId());
++        assertEquals("bcrt1qdeposit", j.getDepositAddress());
++        assertFalse(j.needsApp());
++        CairnportSwapUserService.applyEvent(j, event(sid, "BtcLockTxInMempool", "{\"btc_lock_txid\":\"aa\",\"btc_lock_confirmations\":2}"));
++        assertTrue(j.needsApp());
++        assertEquals("Your BTC is locked (2 confirmations)", j.getText());
++        CairnportSwapUserService.applyEvent(j, event(sid, "XmrLockTxInMempool", "{\"xmr_lock_txid\":\"bb\",\"xmr_lock_tx_confirmations\":3}"));
++        assertTrue(j.getText().contains("VEY") && j.getText().contains("3 of 10"));
++        assertFalse(j.getText().contains("Xmr") || j.getText().contains("Monero"));
++        // timelock warning only under 12 blocks
++        CairnportSwapUserService.applyEvent(j, JsonParser.parseString("{\"v\":1,\"event\":{\"channelName\":\"TimelockChange\",\"event\":{\"swap_id\":\"" + sid
++                + "\",\"timelock\":{\"type\":\"Cancel\",\"content\":{\"blocks_left\":30}}}}}").getAsJsonObject());
++        assertNull(j.warning());
++        CairnportSwapUserService.applyEvent(j, JsonParser.parseString("{\"v\":1,\"event\":{\"channelName\":\"TimelockChange\",\"event\":{\"swap_id\":\"" + sid
++                + "\",\"timelock\":{\"type\":\"Punish\",\"content\":{\"blocks_left\":5}}}}}").getAsJsonObject());
++        assertNotNull(j.warning());
++        assertTrue(j.warning().contains("5 Bitcoin blocks") && j.warning().contains("keep your BTC"));
++        // a line for another swap is ignored
++        assertFalse(CairnportSwapUserService.applyEvent(j, event("other", "BtcPunished", "{}")));
++        assertFalse(j.isFinished());
++        String tx = "ab".repeat(32);
++        CairnportSwapUserService.applyEvent(j, event(sid, "XmrRedeemed", "{\"xmr_redeem_txids\":[\"" + tx + "\",\"not-a-txid\"]}"));
++        assertTrue(j.isFinished());
++        assertEquals("DONE", j.getOutcome());
++        assertEquals(List.of(tx), j.getTxids());
++        assertFalse(j.needsApp());
++        assertNull(j.warning());
++        CairnportSwapUserService.Job r = new CairnportSwapUserService.Job();
++        CairnportSwapUserService.applyEvent(r, event(sid, "BtcRefunded", "{\"btc_refund_txid\":\"" + tx + "\"}"));
++        assertEquals("REFUNDED", r.getOutcome());
++    }
++
++    @Test
++    public void swapSellerVerifierFormat() throws Exception {
++        byte[] salt = new byte[16];
++        Arrays.fill(salt, (byte) 1);
++        String v = CairnportSwapUserService.authVerifier(salt, "pw");
++        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
++        mac.init(new javax.crypto.spec.SecretKeySpec(salt, "HmacSHA256"));
++        assertEquals("01".repeat(16) + ":" + java.util.HexFormat.of().formatHex(mac.doFinal("pw".getBytes(StandardCharsets.UTF_8))), v);
++    }
++
++    @Test
++    public void swapBuyerRunsFakeProgram() throws Exception {
++        File data = Files.createTempDirectory("cp-swap").toFile();
++        File bin = new File(data, "bin");
++        assertTrue(bin.mkdirs());
++        File args = new File(data, "args.txt");
++        String sid = "0b6c3a9e-1111-2222-3333-444455556666";
++        String tx = "cd".repeat(32);
++        File script = new File(bin, "cairnport-swap");
++        Files.writeString(script.toPath(), "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + args.getPath() + "'\n"
++                + "[ -n \"$CAIRNPORT_ALLOW_SEED_RPC\" ] && echo SEED >> '" + args.getPath() + "'\n"
++                + "e() { echo \"{\\\"v\\\":1,\\\"event\\\":{\\\"channelName\\\":\\\"SwapProgress\\\",\\\"event\\\":{\\\"swap_id\\\":\\\"" + sid
++                + "\\\",\\\"event\\\":{\\\"type\\\":\\\"$1\\\",\\\"content\\\":$2}}}}\" >> \"$CAIRNPORT_EVENTS_FILE\"; }\n"
++                + "e WaitingForBtcDeposit '{\"deposit_address\":\"bcrt1qfake\"}'\n"
++                + "e BtcLockTxInMempool '{\"btc_lock_confirmations\":1}'\n"
++                + "e XmrRedeemed '{\"xmr_redeem_txids\":[\"" + tx + "\"]}'\n");
++        assertTrue(script.setExecutable(true, true));
++        String oldBin = System.getProperty("cairnport.swapBinDir");
++        System.setProperty("cairnport.swapBinDir", bin.getPath());
++        CairnportSwapUserService svc = new CairnportSwapUserService(data);
++        try {
++            svc.start();
++            String seller = "/ip4/127.0.0.1/tcp/9939/p2p/12D3KooWCvQ33UG4uAcfdzUdBeyXhRudC918X4DWNgs3upfsFZZL";
++            // refused before anything runs
++            assertThrows(IllegalArgumentException.class, () -> svc.buyVey("/ip4/127.0.0.1/tcp/9939; rm -rf /", "4Avey", null, new BigDecimal("0.0001")));
++            assertThrows(IllegalArgumentException.class, () -> svc.buyVey(seller, "4Avey", "not a btc address", new BigDecimal("0.0001")));
++            assertThrows(IllegalArgumentException.class, () -> svc.buyVey(seller, "4Avey", null, new BigDecimal("2")));
++            assertThrows(IllegalArgumentException.class, () -> svc.buyVey(seller, "4Avey", null, new BigDecimal("0.000000001")));
++            CairnportSwapUserService.Job j = svc.buyVey(seller, "4Avey", null, new BigDecimal("0.000123456789"));
++            long until = System.currentTimeMillis() + 20_000;
++            while (!svc.jobsSnapshot().get(0).isFinished() && System.currentTimeMillis() < until) Thread.sleep(200);
++            CairnportSwapUserService.Job done = svc.jobsSnapshot().get(0);
++            assertEquals(j.getId(), done.getId());
++            assertEquals("DONE", done.getOutcome());
++            assertEquals(sid, done.getSwapId());
++            assertEquals(List.of(tx), done.getTxids());
++            List<String> argv = Files.readAllLines(args.toPath());
++            assertTrue(argv.containsAll(List.of("buy-vey", "--seller", seller, "--receive-address", "4Avey", "--max-price", "0.00012345")), argv.toString());
++            assertFalse(argv.contains("SEED"));
++            assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(new File(data, "swap").toPath())));
++            assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(new File(data, "swap/jobs.json").toPath())));
++            // a finished swap cannot be resumed; the saved list survives a restart
++            assertThrows(IllegalStateException.class, () -> svc.resume(j.getId()));
++            CairnportSwapUserService again = new CairnportSwapUserService(data);
++            again.start();
++            assertEquals("DONE", again.jobsSnapshot().get(0).getOutcome());
++            again.shutDown();
++        } finally {
++            svc.shutDown();
++            if (oldBin == null) System.clearProperty("cairnport.swapBinDir");
++            else System.setProperty("cairnport.swapBinDir", oldBin);
++        }
++    }
++
++    static JsonObject event(String sid, String type, String content) {
++        return JsonParser.parseString("{\"v\":1,\"time\":1,\"event\":{\"channelName\":\"SwapProgress\",\"event\":{\"swap_id\":\"" + sid
++                + "\",\"event\":{\"type\":\"" + type + "\",\"content\":" + content + "}}}}").getAsJsonObject();
++    }
++
+     static CairnportAdminState.Status statusOf(CairnportAdminState s, CairnportAdminRecord r) {
+         return s.getAuditLog().stream().filter(e -> e.getRecord().equals(r)).findFirst().orElseThrow().getStatus();
+     }
+diff --git a/desktop/src/main/java/haveno/desktop/main/funds/FundsView.fxml b/desktop/src/main/java/haveno/desktop/main/funds/FundsView.fxml
+index 1c831858b..f9290e593 100644
+--- a/desktop/src/main/java/haveno/desktop/main/funds/FundsView.fxml
++++ b/desktop/src/main/java/haveno/desktop/main/funds/FundsView.fxml
+@@ -33,6 +33,7 @@
+             <Tab fx:id="depositTab" closable="false"/>
+             <Tab fx:id="withdrawalTab" closable="false"/>
+             <Tab fx:id="transactionsTab" closable="false"/>
++            <Tab fx:id="swapTab" closable="false"/>
+         </JFXTabPane>
+         <StackPane fx:id="headerControls" maxHeight="-Infinity" styleClass="funds-header-controls"/>
+         <Separator fx:id="headerSeparator" orientation="VERTICAL" maxHeight="20" styleClass="funds-header-separator"/>
+diff --git a/desktop/src/main/java/haveno/desktop/main/funds/FundsView.java b/desktop/src/main/java/haveno/desktop/main/funds/FundsView.java
+index f66556c6f..027738307 100644
+--- a/desktop/src/main/java/haveno/desktop/main/funds/FundsView.java
++++ b/desktop/src/main/java/haveno/desktop/main/funds/FundsView.java
+@@ -28,6 +28,7 @@ import haveno.desktop.common.view.View;
+ import haveno.desktop.common.view.ViewLoader;
+ import haveno.desktop.main.MainView;
+ import haveno.desktop.main.funds.deposit.DepositView;
++import haveno.desktop.main.funds.swap.SwapView;
+ import haveno.desktop.main.funds.transactions.TransactionsView;
+ import haveno.desktop.main.funds.withdrawal.WithdrawalView;
+ import javafx.beans.value.ChangeListener;
+@@ -56,7 +57,7 @@ public class FundsView extends ActivatableView<VBox, Void> {
+     @FXML
+     Separator headerSeparator;
+     @FXML
+-    Tab depositTab, withdrawalTab, transactionsTab;
++    Tab depositTab, withdrawalTab, transactionsTab, swapTab;
+ 
+     private Navigation.Listener navigationListener;
+     private ChangeListener<Tab> tabChangeListener;
+@@ -77,6 +78,9 @@ public class FundsView extends ActivatableView<VBox, Void> {
+         depositTab.setText(Res.get("funds.tab.deposit"));
+         withdrawalTab.setText(Res.get("funds.tab.withdrawal"));
+         transactionsTab.setText(Res.get("funds.tab.transactions"));
++        // Cairnport: atomic swaps (BTC to VEY, guided XMR to VEY), only when the swap programs are installed
++        swapTab.setText("Swap");
++        if (!haveno.core.cairnport.swaps.CairnportSwapUserService.available()) tabPane.getTabs().remove(swapTab);
+ 
+         // preserve the tab content's clipping when a view exceeds the available space
+         Rectangle contentClip = new Rectangle();
+@@ -114,6 +118,8 @@ public class FundsView extends ActivatableView<VBox, Void> {
+                 navigation.navigateTo(MainView.class, FundsView.class, WithdrawalView.class);
+             else if (newValue == transactionsTab)
+                 navigation.navigateTo(MainView.class, FundsView.class, TransactionsView.class);
++            else if (newValue == swapTab)
++                navigation.navigateTo(MainView.class, FundsView.class, SwapView.class);
+         };
+     }
+ 
+@@ -132,6 +138,8 @@ public class FundsView extends ActivatableView<VBox, Void> {
+             navigation.navigateTo(MainView.class, FundsView.class, WithdrawalView.class);
+         else if (tabPane.getSelectionModel().getSelectedItem() == transactionsTab)
+             navigation.navigateTo(MainView.class, FundsView.class, TransactionsView.class);
++        else if (tabPane.getSelectionModel().getSelectedItem() == swapTab)
++            navigation.navigateTo(MainView.class, FundsView.class, SwapView.class);
+     }
+ 
+     @Override
+@@ -150,6 +158,8 @@ public class FundsView extends ActivatableView<VBox, Void> {
+             currentTab = withdrawalTab;
+         else if (view instanceof TransactionsView)
+             currentTab = transactionsTab;
++        else if (view instanceof SwapView)
++            currentTab = swapTab;
+ 
+         Region controls = view instanceof TransactionsView transactionsView ? transactionsView.getHeaderControls() : null;
+         if (controls == null) headerControls.getChildren().clear();
+diff --git a/desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.fxml b/desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.fxml
+new file mode 100644
+index 000000000..19def1411
+--- /dev/null
++++ b/desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.fxml
+@@ -0,0 +1,23 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!--
++  ~ This file is part of Haveno.
++  ~
++  ~ Haveno is free software: you can redistribute it and/or modify it
++  ~ under the terms of the GNU Affero General Public License as published by
++  ~ the Free Software Foundation, either version 3 of the License, or (at
++  ~ your option) any later version.
++  ~
++  ~ Haveno is distributed in the hope that it will be useful, but WITHOUT
++  ~ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++  ~ FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++  ~ License for more details.
++  ~
++  ~ You should have received a copy of the GNU Affero General Public License
++  ~ along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++  -->
++
++<?import javafx.scene.layout.AnchorPane?>
++<AnchorPane fx:id="root" fx:controller="haveno.desktop.main.funds.swap.SwapView"
++            AnchorPane.bottomAnchor="0.0" AnchorPane.leftAnchor="0.0"
++            AnchorPane.rightAnchor="0.0" AnchorPane.topAnchor="0.0"
++            xmlns:fx="http://javafx.com/fxml"/>
+diff --git a/desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.java b/desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.java
+new file mode 100644
+index 000000000..e71a4c364
+--- /dev/null
++++ b/desktop/src/main/java/haveno/desktop/main/funds/swap/SwapView.java
+@@ -0,0 +1,362 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.desktop.main.funds.swap;
++
++import com.google.inject.Inject;
++import haveno.common.util.Utilities;
++import haveno.core.cairnport.admin.CairnportAdminService;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.cairnport.swaps.CairnportSwapPricing;
++import haveno.core.cairnport.swaps.CairnportSwapUserService;
++import haveno.core.locale.Res;
++import haveno.core.provider.price.MarketPrice;
++import haveno.core.provider.price.PriceFeedService;
++import haveno.core.xmr.wallet.XmrWalletService;
++import haveno.desktop.common.view.ActivatableView;
++import haveno.desktop.common.view.FxmlView;
++import haveno.desktop.main.overlays.popups.Popup;
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.List;
++import java.util.Map;
++import java.util.function.Consumer;
++import java.util.function.Function;
++import javafx.animation.KeyFrame;
++import javafx.animation.Timeline;
++import javafx.application.Platform;
++import javafx.beans.property.ReadOnlyObjectWrapper;
++import javafx.collections.FXCollections;
++import javafx.geometry.Insets;
++import javafx.geometry.Pos;
++import javafx.scene.Node;
++import javafx.scene.control.Button;
++import javafx.scene.control.ComboBox;
++import javafx.scene.control.Label;
++import javafx.scene.control.ScrollPane;
++import javafx.scene.control.TableColumn;
++import javafx.scene.control.TableView;
++import javafx.scene.control.TextField;
++import javafx.scene.layout.AnchorPane;
++import javafx.scene.layout.HBox;
++import javafx.scene.layout.VBox;
++import javafx.util.Duration;
++
++/**
++ * Cairnport user section: buy VEY with BTC by atomic swap, and the guided XMR to VEY route (two swaps via BTC).
++ * The swap programs run beside the app (CairnportSwapUserService); this screen starts them and shows their progress.
++ */
++@FxmlView
++public class SwapView extends ActivatableView<AnchorPane, Void> {
++
++    private final CairnportSwapUserService swaps;
++    private final CairnportAdminService admin;
++    private final PriceFeedService priceFeed;
++    private final XmrWalletService wallet;
++    private final TableView<CairnportSwapUserService.Job> table = new TableView<>();
++    private final Label priceLabel = new Label();
++    private final Label detail = new Label();
++    private final Consumer<CairnportSwapUserService.Job> listener = j -> Platform.runLater(this::refresh);
++    private Timeline timer;
++    private BigDecimal maxPrice;
++
++    @Inject
++    public SwapView(CairnportSwapUserService swaps, CairnportAdminService admin, PriceFeedService priceFeed, XmrWalletService wallet) {
++        this.swaps = swaps;
++        this.admin = admin;
++        this.priceFeed = priceFeed;
++        this.wallet = wallet;
++    }
++
++    @Override
++    public void initialize() {
++        VBox v = new VBox(14);
++        v.setPadding(new Insets(14));
++        if (!CairnportSwapUserService.available()) {
++            v.getChildren().add(section("Swaps", text("Atomic swaps are not installed in this build of Cairnport.")));
++        } else {
++            v.getChildren().addAll(buySection(), routeSection(), swapsSection());
++        }
++        ScrollPane sp = new ScrollPane(v);
++        sp.setFitToWidth(true);
++        AnchorPane.setTopAnchor(sp, 0d);
++        AnchorPane.setBottomAnchor(sp, 0d);
++        AnchorPane.setLeftAnchor(sp, 0d);
++        AnchorPane.setRightAnchor(sp, 0d);
++        root.getChildren().add(sp);
++    }
++
++    @Override
++    protected void activate() {
++        swaps.addListener(listener);
++        timer = new Timeline(new KeyFrame(Duration.seconds(3), e -> refresh()));
++        timer.setCycleCount(Timeline.INDEFINITE);
++        timer.play();
++        refresh();
++    }
++
++    @Override
++    protected void deactivate() {
++        swaps.removeListener(listener);
++        if (timer != null) timer.stop();
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Sections
++    // -------------------------------------------------------------------------------------------------------------
++
++    private Node buySection() {
++        ComboBox<String> seller = sellerBox();
++        TextField refund = new TextField();
++        refund.setPromptText("Your Bitcoin address for a refund (optional; otherwise it stays in the swap wallet)");
++        Button buy = new Button("Buy " + vey() + " with BTC");
++        buy.setOnAction(e -> {
++            BigDecimal p = maxPrice;
++            if (p == null) {
++                warn("There is no " + vey() + "/BTC price right now (no fixed price in force or no BTC price). Try again later.");
++                return;
++            }
++            String to = freshAddress();
++            confirm("Buy " + vey() + " from " + seller.getValue() + " at no more than " + p.toPlainString() + " BTC per " + vey() + "?\n\n"
++                    + "You will be shown a BTC address to send to. Your " + vey() + " goes to your Cairnport wallet (" + shortAddr(to) + ").\n\n"
++                    + "Keep Cairnport open until the swap ends. If your BTC is locked and the app stays closed too long, you can lose it.",
++                    () -> swaps.buyVey(sellerAddress(seller.getValue()), to, refund.getText(), p));
++        });
++        return section("Buy " + vey() + " with BTC", text("An atomic swap: either you get the " + vey() + ", or your BTC comes back. Nobody holds your coins in between."),
++                priceLabel, row(new Label("Seller"), seller), refund, buy);
++    }
++
++    private Node routeSection() {
++        ComboBox<String> seller = sellerBox();
++        TextField xmrPrice = new TextField();
++        xmrPrice.setPromptText("Least BTC you accept per XMR");
++        MarketPrice btc = priceFeed.getMarketPrice("BTC"); // BTC per XMR from the feed
++        if (btc != null && btc.isRecentExternalPriceAvailable())
++            xmrPrice.setText(BigDecimal.valueOf(btc.getPrice()).multiply(new BigDecimal("0.99")).setScale(8, RoundingMode.DOWN).toPlainString());
++        Button start = new Button("Start XMR to " + vey());
++        start.setOnAction(e -> {
++            BigDecimal p = maxPrice;
++            if (p == null) {
++                warn("There is no " + vey() + "/BTC price right now. Try again later.");
++                return;
++            }
++            BigDecimal min;
++            try {
++                min = new BigDecimal(xmrPrice.getText().trim());
++            } catch (NumberFormatException ex) {
++                warn("Enter the XMR price in BTC, e.g. 0.0035");
++                return;
++            }
++            String to = freshAddress();
++            confirm("Swap XMR to " + vey() + " in two steps?\n\n1. You sell XMR for BTC at no less than " + min.toPlainString() + " BTC per XMR.\n"
++                    + "2. That BTC buys " + vey() + " at no more than " + p.toPlainString() + " BTC per " + vey() + ", paid to your Cairnport wallet.\n\n"
++                    + "You will be shown an XMR address to send to. Keep Cairnport open until both steps end.",
++                    () -> swaps.routeXmrToVey(sellerAddress(seller.getValue()), to, p, min));
++        });
++        return section("XMR to " + vey() + " (two steps via BTC)", text("XMR and " + vey() + " cannot be swapped directly, so this sells your XMR for BTC and "
++                        + "uses that BTC to buy " + vey() + ". Each step is its own atomic swap: at any point you hold either your XMR, the BTC, or the " + vey() + ". "
++                        + "You never handle the BTC yourself."),
++                row(new Label(vey() + " seller"), seller), row(new Label("XMR price"), xmrPrice), start);
++    }
++
++    private Node swapsSection() {
++        col("Started", j -> date(j.getStartedAt()));
++        col("What", j -> CairnportSwapUserService.BUY_VEY.equals(j.getKind()) ? "BTC to " + vey() : "XMR to " + vey());
++        col("Status", j -> (j.warning() == null ? "" : "⚠ ") + j.getText());
++        col("Send to", j -> j.isFinished() ? "" : CairnportSwapUserService.BUY_VEY.equals(j.getKind())
++                ? (j.getDepositAddress() == null || j.isBtcLocked() ? "" : "BTC: " + j.getDepositAddress())
++                : (j.getXmrDepositAddress() == null ? "" : "XMR: " + j.getXmrDepositAddress()));
++        col("Swap ID", j -> j.getSwapId() == null ? "" : j.getSwapId());
++        table.setPrefHeight(220);
++        detail.setWrapText(true);
++        table.getSelectionModel().selectedItemProperty().addListener((o, a, b) -> refresh());
++        Button copy = new Button("Copy the address to send to");
++        copy.setOnAction(e -> withJob(j -> {
++            String a = CairnportSwapUserService.BUY_VEY.equals(j.getKind()) ? j.getDepositAddress() : j.getXmrDepositAddress();
++            if (a == null) throw new IllegalStateException("No address yet");
++            Utilities.copyToClipboard(a);
++        }));
++        Button resume = new Button("Resume");
++        resume.setOnAction(e -> withJob(j -> run(() -> swaps.resume(j.getId()))));
++        Button stop = new Button("Stop");
++        stop.setOnAction(e -> withJob(j -> confirm("Stop this swap? This is only possible before any BTC is locked. "
++                + "BTC already sent to the deposit address stays in the swap wallet; withdraw it below.", () -> swaps.stop(j.getId()))));
++        TextField withdrawTo = new TextField();
++        withdrawTo.setPromptText("Your Bitcoin address");
++        Button withdraw = new Button("Withdraw BTC left in the swap wallet");
++        withdraw.setOnAction(e -> {
++            String to = withdrawTo.getText();
++            confirm("Send all BTC in the swap wallet to " + to + "?", () -> {
++                Thread t = new Thread(() -> {
++                    try {
++                        String r = swaps.withdrawBtc(to);
++                        Platform.runLater(() -> new Popup().information("Sent. " + r).show());
++                    } catch (Exception ex) {
++                        Platform.runLater(() -> warn(ex.getMessage()));
++                    }
++                }, "cairnport-swap-withdraw");
++                t.setDaemon(true);
++                t.start();
++            });
++        });
++        return section("Your swaps", text("Unfinished swaps are resumed automatically when Cairnport starts."), table, detail,
++                row(copy, resume, stop), row(withdrawTo, withdraw));
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Refresh
++    // -------------------------------------------------------------------------------------------------------------
++
++    private void refresh() {
++        maxPrice = currentMaxPrice();
++        priceLabel.setText(maxPrice == null ? "No " + vey() + "/BTC price right now."
++                : "Price: at most " + maxPrice.toPlainString() + " BTC per " + vey() + " (the fixed USD price at today's BTC price; the seller may charge less).");
++        List<CairnportSwapUserService.Job> jobs = swaps.jobsSnapshot();
++        java.util.Collections.reverse(jobs);
++        CairnportSwapUserService.Job sel = table.getSelectionModel().getSelectedItem();
++        table.setItems(FXCollections.observableArrayList(jobs));
++        if (sel != null) jobs.stream().filter(j -> j.getId().equals(sel.getId())).findFirst().ifPresent(j -> table.getSelectionModel().select(j));
++        CairnportSwapUserService.Job j = table.getSelectionModel().getSelectedItem();
++        if (j == null) {
++            detail.setText("");
++            return;
++        }
++        StringBuilder sb = new StringBuilder(j.getText());
++        if (j.warning() != null) sb.append("\n").append(j.warning());
++        if (CairnportSwapUserService.ROUTE_XMR_VEY.equals(j.getKind())) {
++            sb.append("\nStep 1 (XMR to BTC): ").append(j.getLeg1() == null ? "starting" : j.getLeg1());
++            if (j.getXmrDepositAddress() != null) sb.append("\nSend your XMR to: ").append(j.getXmrDepositAddress());
++            if (j.getXmrBalance() != null) sb.append(" (received so far: ").append(j.getXmrBalance()).append(")");
++            sb.append("\nStep 2 (BTC to ").append(vey()).append("): ").append(j.getRedeemLinkedTo() == null ? "preparing" : "ready, BTC from step 1 goes straight to it");
++        } else if (j.getDepositAddress() != null && !j.isBtcLocked() && !j.isFinished()) {
++            sb.append("\nSend BTC to: ").append(j.getDepositAddress());
++        }
++        sb.append("\n").append(vey()).append(" goes to: ").append(j.getReceiveAddress()).append("   Price limit: ").append(j.getMaxPrice()).append(" BTC");
++        if (!j.getTxids().isEmpty()) sb.append("\nTransactions: ").append(String.join(", ", j.getTxids()));
++        detail.setText(sb.toString());
++    }
++
++    private BigDecimal currentMaxPrice() {
++        CairnportAdminState.MarketPolicy p = admin.getState().getMarketPolicy("BTC");
++        if (p == null || p.getMode() != CairnportAdminState.Mode.FIXED || p.getUsdPrice() == null) return null;
++        Double usdPerBtc = CairnportSwapPricing.usdPerBtc(priceFeed);
++        if (usdPerBtc == null) return null;
++        Long sat = CairnportSwapPricing.satPerCoin(p.getUsdPrice(), usdPerBtc);
++        return sat == null ? null : CairnportSwapPricing.maxPriceBtc(sat);
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Helpers
++    // -------------------------------------------------------------------------------------------------------------
++
++    private ComboBox<String> sellerBox() {
++        Map<String, String> listed = CairnportSwapUserService.listedSellers();
++        ComboBox<String> b = new ComboBox<>(FXCollections.observableArrayList(listed.keySet()));
++        b.setEditable(true); // a seller not in the list: paste its full peer address
++        b.setPromptText("Seller (or paste a peer address)");
++        if (!listed.isEmpty()) b.getSelectionModel().selectFirst();
++        return b;
++    }
++
++    private static String sellerAddress(String v) {
++        if (v == null) throw new IllegalArgumentException("Choose a seller");
++        String a = CairnportSwapUserService.listedSellers().get(v.trim());
++        return a != null ? a : v.trim();
++    }
++
++    private String freshAddress() {
++        return wallet.getFreshAddressEntry().getAddressString();
++    }
++
++    private static String shortAddr(String a) {
++        return a.length() <= 16 ? a : a.substring(0, 8) + "…" + a.substring(a.length() - 6);
++    }
++
++    private void col(String title, Function<CairnportSwapUserService.Job, String> f) {
++        TableColumn<CairnportSwapUserService.Job, String> c = new TableColumn<>(title);
++        c.setCellValueFactory(cd -> new ReadOnlyObjectWrapper<>(f.apply(cd.getValue())));
++        table.getColumns().add(c);
++        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY);
++    }
++
++    private void withJob(Consumer<CairnportSwapUserService.Job> c) {
++        CairnportSwapUserService.Job j = table.getSelectionModel().getSelectedItem();
++        if (j == null) {
++            warn("Select a swap first.");
++            return;
++        }
++        try {
++            c.accept(j);
++        } catch (RuntimeException e) {
++            warn(e.getMessage());
++        }
++    }
++
++    private interface Action { void run() throws Exception; }
++
++    private void run(Action a) {
++        try {
++            a.run();
++        } catch (Throwable t) {
++            warn(t.getMessage() == null ? t.toString() : t.getMessage());
++        }
++        refresh();
++    }
++
++    private void confirm(String msg, Action a) {
++        new Popup().headLine("Confirm").confirmation(msg).actionButtonText("Start").onAction(() -> run(a)).closeButtonText("Cancel").show();
++    }
++
++    private static void warn(String msg) {
++        new Popup().warning(msg == null ? "Error" : msg).show();
++    }
++
++    private static String vey() {
++        return Res.getBaseCurrencyDisplayCode();
++    }
++
++    private static String date(long ms) {
++        return new SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date(ms));
++    }
++
++    private static Label text(String s) {
++        Label l = new Label(s);
++        l.setWrapText(true);
++        return l;
++    }
++
++    private static HBox row(Node... n) {
++        HBox h = new HBox(10, n);
++        h.setAlignment(Pos.CENTER_LEFT);
++        return h;
++    }
++
++    private static VBox section(String title, Node... n) {
++        Label t = new Label(title);
++        t.getStyleClass().add("cairnport-admin-section-title");
++        VBox v = new VBox(8);
++        v.getChildren().add(t);
++        v.getChildren().addAll(n);
++        v.setPadding(new Insets(14));
++        v.getStyleClass().add("cairnport-admin-section");
++        return v;
++    }
++}
+-- 
+2.43.0
+

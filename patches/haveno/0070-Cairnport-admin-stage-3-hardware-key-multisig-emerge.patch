@@ -1,0 +1,2798 @@
+From 599cf39e96155588ca89cb18348b16eb1168ada3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 17:46:04 +0000
+Subject: [PATCH] Cairnport admin stage 3: hardware-key multisig, emergency
+ pause, confirmation tiers
+
+- 2-of-N root keys: certificates count only once two root keys approve them
+  (ROOT_APPROVE_CERT); revocation needs the same threshold.
+- Admin keys can live on a hardware wallet (Bitcoin signed-message format);
+  the node keeps only the public key.
+- High-risk records (fees, fixed/market switch, first or lowered tiers,
+  long pauses, resuming another admin's pause) wait for a second admin's
+  COSIGN within 72 hours.
+- Emergency pause (SAFETY role): one admin up to 6 hours, once per 24 hours;
+  up to 7 days with a co-signature; blocks new offers and takes.
+- Value-scaled confirmation tiers as signed policy records.
+- At most 50 bans in force per admin.
+- Independent reviews A6 to A10; all findings fixed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevoRDhkkprkwwkQffb
+---
+ .../core/cairnport/admin/AdminCrypto.java     |  53 +-
+ .../core/cairnport/admin/AdminRecordType.java |  23 +-
+ .../core/cairnport/admin/AdminRole.java       |   4 +-
+ .../cairnport/admin/CairnportAdminCert.java   |  22 +-
+ .../admin/CairnportAdminKeyStore.java         |  23 +
+ .../cairnport/admin/CairnportAdminPause.java  |  58 ++
+ .../cairnport/admin/CairnportAdminRecord.java |  10 +-
+ .../cairnport/admin/CairnportAdminRules.java  | 150 ++++-
+ .../admin/CairnportAdminService.java          | 213 ++++++-
+ .../cairnport/admin/CairnportAdminState.java  | 551 ++++++++++++++++--
+ .../cairnport/admin/CairnportAdminTool.java   | 102 +++-
+ .../haveno/core/offer/OpenOfferManager.java   |   9 +
+ .../java/haveno/core/trade/TradeManager.java  |   3 +
+ .../cairnport/admin/CairnportAdminTest.java   | 527 ++++++++++++++++-
+ .../grpc/GrpcCairnportAdminService.java       |  57 +-
+ .../main/cairnportadmin/AdminView.java        | 181 +++++-
+ proto/src/main/proto/grpc.proto               |  59 ++
+ 17 files changed, 1962 insertions(+), 83 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+index 677231c84..3868ee17a 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+@@ -22,6 +22,7 @@ package haveno.core.cairnport.admin;
+ import java.io.ByteArrayOutputStream;
+ import java.io.DataOutputStream;
+ import java.io.IOException;
++import java.math.BigInteger;
+ import java.nio.charset.StandardCharsets;
+ import java.util.Map;
+ import java.util.TreeMap;
+@@ -91,9 +92,59 @@ public final class AdminCrypto {
+         return key.sign(Sha256Hash.of(message)).encodeToDER();
+     }
+ 
+-    /** Verifies a DER signature over sha256(message); false on any malformed input. */
++    /** Length of a hardware-wallet ("Bitcoin signed message") signature: header byte, r, s. */
++    public static final int MESSAGE_SIGNATURE_LENGTH = 65;
++    private static final BigInteger HALF_CURVE_ORDER = ECKey.CURVE.getN().shiftRight(1);
++
++    /**
++     * The text a hardware wallet signs with "Sign message" for an admin certificate or record (stage 3, hardware
++     * keys): a fixed prefix and the hex SHA-256 of the canonical bytes, short enough to check on the device screen.
++     */
++    public static String hardwareMessage(byte[] message) {
++        return "Cairnport admin v1 " + hex(sha256(message));
++    }
++
++    /**
++     * The signature as it goes into a hash: a hardware signature's header byte is normalised (wallets mark the address
++     * type in it, 31-42), so two encodings of one signature never give two hashes (no forks from re-encoding).
++     */
++    public static byte[] canonicalSignature(byte[] sig) {
++        if (sig == null || sig.length != MESSAGE_SIGNATURE_LENGTH) return sig;
++        int h = sig[0] & 0xFF;
++        if (h < 27 || h > 42) return sig;
++        byte[] c = sig.clone();
++        c[0] = (byte) (31 + ((h - 27) & 3));
++        return c;
++    }
++
++    /** Signs like a hardware wallet does (tests and the offline tool's software keys). */
++    public static byte[] signAsHardware(ECKey key, byte[] message) {
++        return java.util.Base64.getDecoder().decode(key.signMessage(hardwareMessage(message)));
++    }
++
++    /** Verifies a hardware-wallet signature over {@link #hardwareMessage}: low-S, compressed key, recovers {@code pubKey}. */
++    static boolean verifyHardware(byte[] pubKey, byte[] message, byte[] sig) {
++        int h = sig[0] & 0xFF;
++        if (h < 31 || h > 42) return false; // 27-30 would mean an uncompressed key; admin keys are compressed
++        BigInteger r = new BigInteger(1, java.util.Arrays.copyOfRange(sig, 1, 33));
++        BigInteger s = new BigInteger(1, java.util.Arrays.copyOfRange(sig, 33, 65));
++        if (r.signum() == 0 || s.signum() == 0 || s.compareTo(HALF_CURVE_ORDER) > 0) return false; // low-S only
++        if (r.compareTo(ECKey.CURVE.getN()) >= 0) return false; // review A6 P12: r in range, one encoding per signature
++        try {
++            ECKey k = ECKey.signedMessageToKey(hardwareMessage(message), java.util.Base64.getEncoder().encodeToString(canonicalSignature(sig)));
++            return k != null && java.util.Arrays.equals(k.getPubKeyPoint().getEncoded(true), pubKey);
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    /**
++     * Verifies a signature over the canonical bytes: either strict low-S DER over sha256(message) (software keys), or
++     * a 65-byte hardware-wallet message signature over {@link #hardwareMessage}. False on any malformed input.
++     */
+     public static boolean verify(byte[] pubKey, byte[] message, byte[] derSignature) {
+         if (pubKey == null || derSignature == null || pubKey.length != 33 || derSignature.length == 0 || derSignature.length > 80) return false;
++        if (derSignature.length == MESSAGE_SIGNATURE_LENGTH && (derSignature[0] & 0xFF) != 0x30) return verifyHardware(pubKey, message, derSignature);
+         try {
+             ECKey.ECDSASignature sig = ECKey.ECDSASignature.decodeFromDER(derSignature);
+             // low-S and strict DER only, so nobody but the signer can turn a valid signature into a second valid one
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+index e2ce4a79b..acf6be742 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+@@ -31,6 +31,12 @@ public enum AdminRecordType {
+      * counts, or "none"), reason. Only that record and the chain behind it count; nothing the admin signs can undo it.
+      */
+     ROOT_REVOKE(null, Set.of("adminPubKey", "lastValidHash", "reason"), Set.of("adminPubKey", "lastValidHash")),
++    /**
++     * Root key: approve another root key's certificate (stage 3, root multisig). Body: adminPubKey, certHash. A
++     * certificate counts once {@link CairnportAdminRules#rootThreshold()} different root keys have signed or approved
++     * it, and only for records dated after that.
++     */
++    ROOT_APPROVE_CERT(null, Set.of("adminPubKey", "certHash"), Set.of("adminPubKey", "certHash")),
+     /** First record of an admin, published when the certificate is imported, so the appointment is in the log. */
+     ADMIN_ACTIVATED(null, Set.of("label"), Set.of()),
+     /** Fixed USD price and mode for one market. Body: market, mode (FIXED or MARKET), usdPrice (FIXED only), note. */
+@@ -48,7 +54,18 @@ public enum AdminRecordType {
+     /** Log of a stuck-trade recovery approval. */
+     RECOVERY_APPROVAL(AdminRole.RECOVERY, Set.of("tradeId", "action", "reason"), Set.of("tradeId", "action", "reason")),
+     /** A free-text note any admin may add to the log. */
+-    NOTE(null, Set.of("text"), Set.of("text"));
++    NOTE(null, Set.of("text"), Set.of("text")),
++    /**
++     * A second admin's signature on a high-risk record (stage 3, admin multisig). Body: target (record hash), reason.
++     * The co-signer needs the role the target needs; see {@link CairnportAdminRules#COSIGN_THRESHOLD}.
++     */
++    COSIGN(null, Set.of("target", "reason"), Set.of("target")),
++    /** Emergency pause of new offers and trades (with the payments patch 0100 the payment watcher also holds automatic releases). Body: scope (ALL or a market), minutes, reason. */
++    PAUSE(AdminRole.SAFETY, Set.of("scope", "minutes", "reason"), Set.of("scope", "minutes", "reason")),
++    /** Ends a pause early. Body: scope, reason. */
++    RESUME(AdminRole.SAFETY, Set.of("scope", "reason"), Set.of("scope", "reason")),
++    /** Confirmations needed before an automatic release, by trade size. Body: market, tiers ("upTo:conf,...,*:conf"), note. */
++    SET_CONFIRMATION_TIERS(AdminRole.SAFETY, Set.of("market", "tiers", "note"), Set.of("market", "tiers"));
+ 
+     public final AdminRole requiredRole;
+     public final Set<String> allowedKeys;
+@@ -61,13 +78,13 @@ public enum AdminRecordType {
+     }
+ 
+     public boolean isRootOnly() {
+-        return this == ROOT_REVOKE;
++        return this == ROOT_REVOKE || this == ROOT_APPROVE_CERT;
+     }
+ 
+     /** True if an admin holding {@code roles} may sign this type. */
+     public boolean allowedFor(java.util.Collection<AdminRole> roles) {
+         if (isRootOnly()) return false;
+-        if (this == ADMIN_ACTIVATED || this == NOTE) return !roles.isEmpty();
++        if (this == ADMIN_ACTIVATED || this == NOTE || this == COSIGN) return !roles.isEmpty(); // COSIGN: role checked against the target
+         return roles.contains(requiredRole);
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+index 00525911b..b68ae6103 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+@@ -32,7 +32,9 @@ public enum AdminRole {
+     /** Approve stuck-trade recovery. */
+     RECOVERY,
+     /** Read-only: may sign notes only. */
+-    AUDITOR;
++    AUDITOR,
++    /** Emergency pause and resume, and the payment confirmation tiers (stage 3). */
++    SAFETY;
+ 
+     public static AdminRole parse(String name) {
+         for (AdminRole r : values()) if (r.name().equals(name)) return r;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+index 443043e6d..46759d8e0 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+@@ -67,6 +67,25 @@ public final class CairnportAdminCert {
+         return new CairnportAdminCert(adminPubKey, label, names, issuedAt, expiresAt, rootPub, AdminCrypto.sign(rootKey, msg));
+     }
+ 
++    /** Identifies the certificate (root approvals name it); the same for any encoding of a hardware signature. */
++    public String getCertHashHex() {
++        return AdminCrypto.hex(AdminCrypto.sha256(new AdminCrypto.Canon("cairnport-admin-cert-hash-v1")
++                .bin(signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey))
++                .bin(AdminCrypto.canonicalSignature(rootSignature)).bytes()));
++    }
++
++    /** The bytes a root key signs for this certificate (a hardware root key signs {@link AdminCrypto#hardwareMessage} of them). */
++    public static byte[] signingBytesFor(byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt, byte[] rootPubKey) {
++        return signingBytes(adminPubKey, label, roles.stream().map(Enum::name).sorted().collect(Collectors.toList()), issuedAt, expiresAt, rootPubKey);
++    }
++
++    /** Builds a certificate from a signature made elsewhere (a hardware root key). */
++    public static CairnportAdminCert withSignature(byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt,
++                                                   byte[] rootPubKey, byte[] rootSignature) {
++        return new CairnportAdminCert(adminPubKey, label, roles.stream().map(Enum::name).sorted().collect(Collectors.toList()), issuedAt, expiresAt,
++                rootPubKey, rootSignature);
++    }
++
+     static byte[] signingBytes(byte[] adminPubKey, String label, List<String> roles, long issuedAt, long expiresAt, byte[] rootPubKey) {
+         AdminCrypto.Canon c = new AdminCrypto.Canon("cairnport-admin-cert-v1").bin(adminPubKey).str(label).num(roles.size());
+         roles.forEach(c::str);
+@@ -93,7 +112,8 @@ public final class CairnportAdminCert {
+         if (!roles.equals(roles.stream().sorted().collect(Collectors.toList()))) return "roles not sorted";
+         if (issuedAt <= 0 || expiresAt <= issuedAt || expiresAt - issuedAt > MAX_VALIDITY_MS) return "bad validity window";
+         if (rootPubKey == null || !CairnportAdminRules.isRootKey(rootPubKey)) return "not signed by a Cairnport root key";
+-        if (java.util.Arrays.equals(rootPubKey, adminPubKey)) return "a root key cannot be an admin key";
++        // review A6 P8: no root key may also be an admin key (one key, two votes)
++        if (CairnportAdminRules.isRootKey(adminPubKey)) return "a root key cannot be an admin key";
+         if (!AdminCrypto.verify(rootPubKey, signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey), rootSignature)) return "bad root signature";
+         return null;
+     }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+index c43b84305..a5f28923a 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+@@ -99,6 +99,28 @@ public final class CairnportAdminKeyStore {
+         }
+     }
+ 
++    /**
++     * Stage 3: registers an admin key that lives on a hardware wallet. Only the public key is kept; every record is
++     * signed on the device ("sign message") and pasted back. Refuses to overwrite an existing key.
++     */
++    public void createExternal(byte[] pubKey) throws IOException {
++        if (pubKey == null || pubKey.length != 33 || (pubKey[0] != 2 && pubKey[0] != 3)) throw new IllegalArgumentException("A compressed public key (66 hex characters) is needed");
++        ECKey.fromPublicOnly(pubKey); // throws if not on the curve
++        if (hasKey()) throw new IllegalStateException("An admin key already exists on this node");
++        JsonObject o = new JsonObject();
++        o.addProperty("version", 2);
++        o.addProperty("external", true);
++        o.addProperty("pubKey", AdminCrypto.hex(pubKey));
++        writePrivate(keyFile(), new Gson().toJson(o).getBytes(StandardCharsets.UTF_8));
++    }
++
++    /** True if the admin key is on a hardware wallet (no private key on this computer). */
++    public boolean isExternal() throws IOException {
++        if (!hasKey()) return false;
++        JsonObject o = read();
++        return o.has("external") && o.get("external").getAsBoolean();
++    }
++
+     public byte[] getPubKey() throws IOException {
+         JsonObject o = read();
+         return AdminCrypto.unhex(o.get("pubKey").getAsString());
+@@ -107,6 +129,7 @@ public final class CairnportAdminKeyStore {
+     /** Decrypts the key; throws {@link SecurityException} on a wrong password or a tampered file. */
+     public ECKey unlock(char[] password) throws IOException {
+         JsonObject o = read();
++        if (o.has("external") && o.get("external").getAsBoolean()) throw new SecurityException("This admin key is on a hardware wallet; sign each action on the device");
+         if (o.get("version").getAsInt() != 1 || o.get("n").getAsInt() != SCRYPT_N || o.get("r").getAsInt() != SCRYPT_R || o.get("p").getAsInt() != SCRYPT_P)
+             throw new SecurityException("Unsupported admin key file");
+         byte[] pub = AdminCrypto.unhex(o.get("pubKey").getAsString());
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java
+new file mode 100644
+index 000000000..8d3c11b64
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java
+@@ -0,0 +1,58 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.admin;
++
++import haveno.core.offer.Offer;
++import haveno.core.trade.cairnport.CairnportMarkets;
++import haveno.core.trade.cairnport.CairnportTradeSafety;
++import javax.annotation.Nullable;
++
++/**
++ * Stage 3 emergency pause: while a pause signed by a safety admin is in force for a market (or ALL), no new offer is
++ * made, signed or taken there. Trades already running go on; the payment watcher (payments patch 0100) holds their
++ * automatic release while {@link #isPaused(String)}. A pause always ends by itself ({@link CairnportAdminRules#MAX_PAUSE_MINUTES} at most).
++ */
++public final class CairnportAdminPause {
++
++    private CairnportAdminPause() {}
++
++    /** The pause in force for a market code (BTC or XMRM), or null. */
++    @Nullable
++    public static CairnportAdminState.Pause getPause(String market) {
++        CairnportAdminService admin = CairnportAdminService.getInstance();
++        return admin == null ? null : admin.getState().getPause(market);
++    }
++
++    public static boolean isPaused(String market) {
++        return getPause(market) != null;
++    }
++
++    /** Refuses {@code action} on an offer whose market is paused. */
++    public static void checkNotPaused(@Nullable Offer offer, String action) {
++        if (offer == null || !CairnportMarkets.active()) return;
++        String base = offer.getOfferPayload().getBaseCurrencyCode();
++        String counter = offer.getOfferPayload().getCounterCurrencyCode();
++        String market = "XMR".equals(base) ? counter : base;
++        CairnportAdminState.Pause p = getPause(market);
++        if (p == null) return;
++        throw new CairnportTradeSafety.Refused("Cairnport: trading in " + CairnportAdminRules.marketDisplayName(market)
++                + " is paused by the operator until " + new java.util.Date(p.getUntil()) + " (" + p.getReason() + "); cannot " + action);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 3208e252b..8e32fd74b 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -72,7 +72,7 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         this.body = Collections.unmodifiableMap(new TreeMap<>(body));
+         this.signature = signature == null ? new byte[0] : signature;
+         this.hash = AdminCrypto.sha256(new AdminCrypto.Canon("cairnport-admin-record-hash-v1")
+-                .bin(signingBytes(signerPubKey, cert, seq, this.prevHash, createdAt, type, this.body)).bin(this.signature).bytes());
++                .bin(signingBytes(signerPubKey, cert, seq, this.prevHash, createdAt, type, this.body)).bin(AdminCrypto.canonicalSignature(this.signature)).bytes());
+     }
+ 
+     /** Signs a new record with {@code key}. {@code cert} is null for a root record. */
+@@ -84,6 +84,12 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         return new CairnportAdminRecord(pub, cert, seq, prev, createdAt, type.name(), body, AdminCrypto.sign(key, msg));
+     }
+ 
++    /** The bytes a hardware key signs (as {@link AdminCrypto#hardwareMessage}) for a record built by hand. */
++    public static byte[] signingBytesFor(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, @Nullable byte[] prevHash,
++                                         long createdAt, AdminRecordType type, Map<String, String> body) {
++        return signingBytes(signerPubKey, cert, seq, prevHash == null ? new byte[0] : prevHash, createdAt, type.name(), new TreeMap<>(body));
++    }
++
+     static byte[] signingBytes(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, byte[] prevHash,
+                                long createdAt, String type, Map<String, String> body) {
+         AdminCrypto.Canon c = new AdminCrypto.Canon("cairnport-admin-record-v1").bin(signerPubKey);
+@@ -126,7 +132,7 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         } else if (seq == 1 ? prevHash.length != 0 : prevHash.length != HASH_LENGTH) return "bad prevHash";
+         if (createdAt <= 0 || createdAt > 32503680000000L) return "bad time";
+         if (cert == null) {
+-            if (!t.isRootOnly()) return "a root key signs only revocations";
++            if (!t.isRootOnly()) return "a root key signs only revocations and certificate approvals";
+             if (!CairnportAdminRules.isRootKey(signerPubKey)) return "not a root key";
+         } else {
+             if (t.isRootOnly()) return "admins cannot sign " + t;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index e5d411c5d..db81a19b6 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -43,7 +43,10 @@ public final class CairnportAdminRules {
+      * any other network no admin is trusted until one is added here.
+      */
+     public static final List<String> VEY_TESTNET_ROOT_PUB_KEYS = List.of(
+-            "035b482ab49f1f920cc6c013e06133035590b94e6e5fd1cec4994508839f2b80a6");
++            "035b482ab49f1f920cc6c013e06133035590b94e6e5fd1cec4994508839f2b80a6",
++            // stage 3 (root multisig, 2 of 3): two more testnet-only root keys
++            "020a73d263da3f44d0cf5360320341a5a45ff0159cd85e295956cc775d0198f88a",
++            "03338aa422111470808cd72ec940f8b0fec9c3d3b149a0a5aa800b599d1222a20c");
+ 
+     /** Markets an admin may set a policy for: the counter currency code (VEY is the base). */
+     public static final List<String> MARKETS = List.of("BTC", "XMRM");
+@@ -95,6 +98,118 @@ public final class CairnportAdminRules {
+         return keys;
+     }
+ 
++    // ---------------------------------------------------------------------------------------------------------------
++    // Stage 3: multisig and emergency pause
++    // ---------------------------------------------------------------------------------------------------------------
++
++    /** Signatures (the signer and co-signers, each a different admin with the role) a high-risk record needs. */
++    public static final int COSIGN_THRESHOLD = 2;
++    /** A co-signature counts only within this time after the record it signs. */
++    public static final long COSIGN_WINDOW_MS = 72L * 60 * 60 * 1000;
++    /** Longest pause one admin can start alone; longer needs a co-signer. */
++    public static final int MAX_SINGLE_PAUSE_MINUTES = 6 * 60;
++    /** Longest pause at all, even co-signed. */
++    public static final int MAX_PAUSE_MINUTES = 7 * 24 * 60;
++    /** One admin can start at most one pause in this time. */
++    public static final long PAUSE_COOLDOWN_MS = 24L * 60 * 60 * 1000;
++    public static final String SCOPE_ALL = "ALL";
++    public static final int MAX_TIERS = 10;
++    /** Bans (offers, nodes, payment addresses) one admin can have in force at once (reviews A9 N2, A10 P1). */
++    public static final int MAX_BANS_IN_FORCE_PER_ADMIN = 50;
++    public static final int MAX_CONFIRMATIONS = 100;
++
++    private static volatile Integer testRootThreshold;
++    private static volatile CairnportAdminState.Mode testDefaultMode;
++
++    /** Unit tests only (with the unit-test flag): the mode a market without a policy counts as. */
++    public static void setTestDefaultMode(CairnportAdminState.Mode m) {
++        testDefaultMode = m;
++    }
++
++    /** A market without a policy trades at the market price (review A6 P1). */
++    public static CairnportAdminState.Mode defaultMode() {
++        if (testDefaultMode != null && "true".equals(System.getProperty("cairnport.unitTest"))) return testDefaultMode;
++        return CairnportAdminState.Mode.MARKET;
++    }
++
++    /** Unit tests only (with the unit-test flag). */
++    public static void setTestRootThreshold(Integer t) {
++        testRootThreshold = t;
++    }
++
++    /**
++     * How many different root keys must sign or approve a certificate before its admin's records count. At least 2
++     * wherever there are 2 or more root keys, so one stolen root key cannot appoint an admin on its own.
++     */
++    public static int rootThreshold() {
++        if (testRootThreshold != null && "true".equals(System.getProperty("cairnport.unitTest"))) return testRootThreshold;
++        int keys = rootPubKeys().size();
++        // review A6 P9: never below 2 outside the isolated testnet; a network with fewer root keys trusts no admin
++        boolean unitTestKeys = testRootKeysOverride != null && "true".equals(System.getProperty("cairnport.unitTest"));
++        BaseCurrencyNetwork net;
++        try {
++            net = Config.baseCurrencyNetwork();
++        } catch (Exception e) {
++            net = null;
++        }
++        if (keys < 2 && !unitTestKeys && net != BaseCurrencyNetwork.VEY_TESTNET) return 2;
++        return Math.max(1, Math.min(2, keys));
++    }
++
++    /** Fewest confirmations allowed for an automatic release, per market (the payments rules: 3 BTC, 10 XMR). */
++    public static int minConfirmations(String market) {
++        return "XMRM".equals(market) ? 10 : 3;
++    }
++
++    /** Highest confirmations one admin may set alone (review A6 P5); more needs a co-signer. BTC 12 (~2 h), XMR 30 (~1 h). */
++    public static int maxSingleAdminConfirmations(String market) {
++        return "XMRM".equals(market) ? 30 : 12;
++    }
++
++    /** Parses "upTo:conf,...,*:conf"; null with the reason in {@code err[0]} if it breaks a rule. */
++    @javax.annotation.Nullable
++    public static List<CairnportAdminState.ConfirmationTier> parseTiers(String market, String text, String[] err) {
++        List<CairnportAdminState.ConfirmationTier> out = new ArrayList<>();
++        String[] parts = text == null ? new String[0] : text.split(",", -1);
++        if (parts.length == 0 || parts.length > MAX_TIERS) { err[0] = "1 to " + MAX_TIERS + " tiers"; return null; }
++        java.math.BigInteger lastUpTo = null;
++        int lastConf = 0;
++        for (int i = 0; i < parts.length; i++) {
++            String[] kv = parts[i].trim().split(":", -1);
++            if (kv.length != 2 || !kv[1].matches("[0-9]{1,3}")) { err[0] = "each tier is upTo:confirmations"; return null; }
++            int conf = Integer.parseInt(kv[1]);
++            boolean last = i == parts.length - 1;
++            java.math.BigInteger upTo;
++            if ("*".equals(kv[0])) {
++                if (!last) { err[0] = "only the last tier is open-ended (*)"; return null; }
++                upTo = null;
++            } else {
++                if (last) { err[0] = "the last tier must be open-ended (*:confirmations)"; return null; }
++                if (!kv[0].matches("[1-9][0-9]{0,29}")) { err[0] = "upTo is a whole number of sat or piconero, no leading zeros"; return null; }
++                upTo = new java.math.BigInteger(kv[0]);
++                if (upTo.signum() <= 0 || (lastUpTo != null && upTo.compareTo(lastUpTo) <= 0)) { err[0] = "upTo amounts must rise"; return null; }
++                lastUpTo = upTo;
++            }
++            if (conf < minConfirmations(market) || conf > MAX_CONFIRMATIONS) {
++                err[0] = "confirmations must be " + minConfirmations(market) + " to " + MAX_CONFIRMATIONS; return null;
++            }
++            if (i > 0 && conf <= lastConf) { err[0] = "confirmations must rise from tier to tier"; return null; }
++            lastConf = conf;
++            out.add(new CairnportAdminState.ConfirmationTier(upTo, conf));
++        }
++        return out;
++    }
++
++    /** The text form of tiers, as {@link #parseTiers} reads it. */
++    public static String formatTiers(List<CairnportAdminState.ConfirmationTier> tiers) {
++        StringBuilder b = new StringBuilder();
++        for (CairnportAdminState.ConfirmationTier t : tiers) {
++            if (b.length() > 0) b.append(',');
++            b.append(t.getUpTo() == null ? "*" : t.getUpTo().toString()).append(':').append(t.getConfirmations());
++        }
++        return b.toString();
++    }
++
+     public static boolean isRootKey(byte[] pubKey) {
+         String hex = AdminCrypto.hex(pubKey);
+         return rootPubKeys().stream().anyMatch(k -> k.equalsIgnoreCase(hex));
+@@ -176,6 +291,39 @@ public final class CairnportAdminRules {
+                 if (e2 != null) return "taker fee: " + e2;
+                 return null;
+             }
++            case ROOT_APPROVE_CERT: {
++                try {
++                    if (AdminCrypto.unhex(body.get("adminPubKey")).length != 33) return "bad admin key";
++                    if (AdminCrypto.unhex(body.get("certHash")).length != 32) return "bad certHash";
++                } catch (Exception e) {
++                    return "bad approval fields";
++                }
++                return null;
++            }
++            case COSIGN: {
++                try {
++                    return AdminCrypto.unhex(body.get("target")).length == CairnportAdminRecord.HASH_LENGTH ? null : "bad target";
++                } catch (Exception e) {
++                    return "bad target";
++                }
++            }
++            case PAUSE: {
++                String scope = body.get("scope");
++                if (!SCOPE_ALL.equals(scope) && !MARKETS.contains(scope)) return "scope must be ALL or a market";
++                if (!body.get("minutes").matches("[0-9]{1,5}")) return "minutes must be a whole number";
++                int m = Integer.parseInt(body.get("minutes"));
++                if (m < 1 || m > MAX_PAUSE_MINUTES) return "a pause lasts 1 to " + MAX_PAUSE_MINUTES + " minutes";
++                return null;
++            }
++            case RESUME: {
++                String scope = body.get("scope");
++                return SCOPE_ALL.equals(scope) || MARKETS.contains(scope) ? null : "scope must be ALL or a market";
++            }
++            case SET_CONFIRMATION_TIERS: {
++                if (!MARKETS.contains(body.get("market"))) return "unknown market";
++                String[] err = new String[1];
++                return parseTiers(body.get("market"), body.get("tiers"), err) == null ? "tiers: " + err[0] : null;
++            }
+             case ROOT_REVOKE: {
+                 try {
+                     if (AdminCrypto.unhex(body.get("adminPubKey")).length != 33) return "bad admin key";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 2c10a69b7..e5acfb3ca 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -90,6 +90,10 @@ public class CairnportAdminService {
+         @Nullable String certProblem;
+         boolean revoked;
+         Set<AdminRole> roles;
++        /** Stage 3: the key is on a hardware wallet; actions are prepared here and signed on the device. */
++        boolean external;
++        /** Stage 3: root approval of the certificate (null approvedAt = not yet enough root keys). */
++        @Nullable CairnportAdminState.CertApproval approval;
+     }
+ 
+     @Inject
+@@ -174,16 +178,17 @@ public class CairnportAdminService {
+     public Status getStatus() {
+         synchronized (keyLock) {
+             maybeIdleLock();
+-            if (!keyStore.hasKey()) return new Status(false, false, "", null, null, false, Set.of());
++            if (!keyStore.hasKey()) return new Status(false, false, "", null, null, false, Set.of(), false, null);
+             try {
+                 String pub = AdminCrypto.hex(keyStore.getPubKey());
+                 CairnportAdminCert cert = keyStore.readCert();
+                 String problem = certProblem(cert);
+                 boolean revoked = state.isRevoked(pub);
+                 Set<AdminRole> roles = problem == null && !revoked ? cert.getRoleSet() : Set.of();
+-                return new Status(true, unlockedKey != null, pub, cert, problem, revoked, roles);
++                return new Status(true, unlockedKey != null, pub, cert, problem, revoked, roles, keyStore.isExternal(),
++                        cert == null ? null : state.approvalOf(cert));
+             } catch (IOException e) {
+-                return new Status(true, false, "", null, "cannot read the admin key: " + e.getMessage(), false, Set.of());
++                return new Status(true, false, "", null, "cannot read the admin key: " + e.getMessage(), false, Set.of(), false, null);
+             }
+         }
+     }
+@@ -293,13 +298,33 @@ public class CairnportAdminService {
+         }
+     }
+ 
+-    /** Imports the root-signed certificate for this node's key and publishes the ADMIN_ACTIVATED record. */
++    /**
++     * Imports the root-signed certificate for this node's key and publishes the ADMIN_ACTIVATED record. For a hardware
++     * key only the certificate is saved (returns null); the ADMIN_ACTIVATED record is then prepared and signed on the device.
++     */
++    @Nullable
+     public CairnportAdminRecord importCert(CairnportAdminCert cert) throws IOException {
+         synchronized (keyLock) {
+             String err = cert.validate();
+             if (err != null) throw new IllegalArgumentException("Certificate refused: " + err);
+             if (!Arrays.equals(cert.getAdminPubKey(), keyStore.getPubKey())) throw new IllegalArgumentException("Certificate refused: it is for another admin key");
+             if (System.currentTimeMillis() > cert.getExpiresAt()) throw new IllegalArgumentException("Certificate refused: it has expired");
++            // review A6 P6 / A7 N6: never go back to a certificate older than the one in this key's newest record (the next
++            // record would break the chain), never take one dated ahead, and take only one enough root keys approved
++            CairnportAdminRecord last = lastRecord(keyStore.getPubKey());
++            if (last != null && last.getCert() != null && cert.getIssuedAt() < last.getCert().getIssuedAt())
++                throw new IllegalArgumentException("Certificate refused: it is older than the certificate your newest admin record uses");
++            if (cert.getIssuedAt() > System.currentTimeMillis() + CairnportAdminRules.MAX_FUTURE_SKEW_MS)
++                throw new IllegalArgumentException("Certificate refused: it is dated in the future");
++            recompute();
++            CairnportAdminState.CertApproval ap = state.approvalOf(cert);
++            if (ap.getApprovedAt() == null) throw new IllegalArgumentException("Certificate refused: not yet approved by enough root keys ("
++                    + ap.getRootKeys().size() + " of " + CairnportAdminRules.rootThreshold() + "); relay the second root key's approval first");
++            if (keyStore.isExternal()) {
++                // a hardware key signs ADMIN_ACTIVATED itself: prepare(ADMIN_ACTIVATED) next
++                keyStore.writeCert(cert);
++                return null;
++            }
+             maybeIdleLock();
+             requireUnlocked();
+             keyStore.writeCert(cert);
+@@ -334,8 +359,33 @@ public class CairnportAdminService {
+         return publish(AdminRecordType.SET_FEE_POLICY, body);
+     }
+ 
++    /**
++     * Stage 3: asks the person at this computer to sign {@code message} on their hardware wallet and returns the
++     * base64 signature, or null if they cancel. Set by the desktop admin screen.
++     */
++    public interface ExternalSigner {
++        @Nullable
++        String sign(String message, AdminRecordType type, Map<String, String> body);
++    }
++
++    @Nullable
++    private volatile ExternalSigner externalSigner;
++
++    public void setExternalSigner(@Nullable ExternalSigner signer) {
++        this.externalSigner = signer;
++    }
++
+     /** Signs and publishes one admin action. Checks the key, certificate, role, revocation and body first. */
+     public CairnportAdminRecord publish(AdminRecordType type, Map<String, String> body) throws IOException {
++        if (keyStore.hasKey() && keyStore.isExternal()) {
++            // hardware key: prepare, let the device sign, publish (the device signature is the authorisation)
++            ExternalSigner signer = externalSigner;
++            if (signer == null) throw new IllegalStateException("This admin key is on a hardware wallet; use PrepareAdminAction and SubmitSignedAdminAction");
++            Prepared p = prepare(type, body);
++            String sig = signer.sign(p.getMessage(), type, p.getBody());
++            if (sig == null || sig.isBlank()) throw new IllegalStateException("Cancelled; nothing was published");
++            return submitSigned(p.getId(), sig);
++        }
+         synchronized (keyLock) {
+             maybeIdleLock();
+             requireUnlocked();
+@@ -343,17 +393,132 @@ public class CairnportAdminService {
+         }
+     }
+ 
++    // ---------------------------------------------------------------------------------------------------------------
++    // Stage 3: co-signatures, pause, confirmation tiers, hardware keys
++    // ---------------------------------------------------------------------------------------------------------------
++
++    /** Co-signs a high-risk record of another admin that is waiting (needs the role the record needs). */
++    public CairnportAdminRecord cosign(String targetHash, @Nullable String reason) throws IOException {
++        return publish(AdminRecordType.COSIGN, cosignBody(targetHash, reason));
++    }
++
++    private Map<String, String> cosignBody(String targetHash, @Nullable String reason) {
++        String t = targetHash == null ? "" : targetHash.trim().toLowerCase();
++        CairnportAdminState.PendingRecord p = state.getPending().get(t);
++        if (p == null) throw new IllegalArgumentException("That record is not waiting for a co-signature");
++        Map<String, String> body = new HashMap<>();
++        body.put("target", t);
++        body.put("reason", reason == null || reason.isBlank() ? "co-signed" : reason);
++        return body;
++    }
++
++    public CairnportAdminRecord pause(String scope, int minutes, String reason) throws IOException {
++        return publish(AdminRecordType.PAUSE, Map.of("scope", scope, "minutes", Integer.toString(minutes), "reason", reason));
++    }
++
++    public CairnportAdminRecord resume(String scope, String reason) throws IOException {
++        return publish(AdminRecordType.RESUME, Map.of("scope", scope, "reason", reason));
++    }
++
++    public CairnportAdminRecord setConfirmationTiers(String market, String tiers, @Nullable String note) throws IOException {
++        Map<String, String> body = new HashMap<>();
++        body.put("market", market);
++        body.put("tiers", tiers);
++        if (note != null && !note.isBlank()) body.put("note", note);
++        return publish(AdminRecordType.SET_CONFIRMATION_TIERS, body);
++    }
++
++    /** Registers an admin key held on a hardware wallet (public key only). */
++    public void importExternalKey(String pubKeyHex) throws IOException {
++        synchronized (keyLock) {
++            keyStore.createExternal(AdminCrypto.unhex(pubKeyHex.trim()));
++            log.info("Cairnport: hardware admin key registered {}", pubKeyHex.trim());
++        }
++    }
++
++    public boolean isExternalKey() {
++        try {
++            return keyStore.isExternal();
++        } catch (IOException e) {
++            return false;
++        }
++    }
++
++    /** A record built for a hardware key: sign {@link #getMessage()} on the device, then {@link #submitSigned}. */
++    @Value
++    public static class Prepared {
++        String id;
++        String message;
++        AdminRecordType type;
++        Map<String, String> body;
++        long seq;
++        byte[] prevHash;
++        long createdAt;
++        long expiresAt;
++    }
++
++    /** Prepared records waiting for the device's signature, by id; they expire after {@link #PREPARED_TTL_MS}. */
++    private final Map<String, Prepared> prepared = new HashMap<>();
++    public static final long PREPARED_TTL_MS = 30 * 60 * 1000L;
++
++    /** Builds the next record for the hardware key and returns the text to sign on the device. */
++    public Prepared prepare(AdminRecordType type, Map<String, String> body) throws IOException {
++        synchronized (keyLock) {
++            if (!keyStore.isExternal()) throw new IllegalStateException("This node's admin key is not a hardware key");
++            Map<String, String> b = type == AdminRecordType.COSIGN ? cosignBody(body.get("target"), body.get("reason")) : body;
++            byte[] pub = keyStore.getPubKey();
++            CairnportAdminCert cert = checkCanAct(type, b, pub);
++            CairnportAdminRecord prev = lastRecord(pub);
++            long createdAt = nextCreatedAt(prev);
++            long seq = nextSeq(pub);
++            byte[] prevHash = prev == null ? null : prev.getHash();
++            byte[] bytes = CairnportAdminRecord.signingBytesFor(pub, cert, seq, prevHash, createdAt, type, b);
++            String message = AdminCrypto.hardwareMessage(bytes);
++            long now = System.currentTimeMillis();
++            prepared.values().removeIf(p -> p.getExpiresAt() < now);
++            Prepared p = new Prepared(AdminCrypto.hex(AdminCrypto.sha256(bytes)).substring(0, 16), message, type, Map.copyOf(b), seq,
++                    prevHash == null ? new byte[0] : prevHash, createdAt, now + PREPARED_TTL_MS);
++            prepared.put(p.getId(), p);
++            return p;
++        }
++    }
++
++    /** Publishes a prepared record with the device's signature (base64 "signed message", 65 bytes). */
++    public CairnportAdminRecord submitSigned(String id, String signatureBase64) throws IOException {
++        synchronized (keyLock) {
++            Prepared p = prepared.get(id);
++            if (p == null || p.getExpiresAt() < System.currentTimeMillis()) throw new IllegalArgumentException("No prepared admin action with that id (they expire after 30 minutes)");
++            byte[] sig;
++            try {
++                sig = java.util.Base64.getDecoder().decode(signatureBase64.trim());
++            } catch (IllegalArgumentException e) {
++                throw new IllegalArgumentException("The signature must be base64, as the device shows it");
++            }
++            byte[] pub = keyStore.getPubKey();
++            CairnportAdminCert cert = checkCanAct(p.getType(), p.getBody(), pub);
++            if (nextSeq(pub) != p.getSeq()) throw new IllegalStateException("Another admin record was published since this one was prepared; prepare it again");
++            CairnportAdminRecord r = new CairnportAdminRecord(pub, cert, p.getSeq(), p.getPrevHash(), p.getCreatedAt(), p.getType().name(), p.getBody(), sig);
++            String err = r.validate();
++            if (err != null) throw new IllegalArgumentException("Signed record refused: " + err);
++            if (!p2PService.addPersistableNetworkPayload(r, true)) throw new IllegalStateException("The network store refused the admin record");
++            prepared.remove(id);
++            log.info("Cairnport admin action {} published (hardware key): {}", p.getType(), r);
++            recompute();
++            return r;
++        }
++    }
++
+     private void requireUnlocked() {
+         if (unlockedKey == null) throw new SecurityException("The admin session is locked; unlock it with the admin password");
+     }
+ 
+-    private CairnportAdminRecord publishLocked(AdminRecordType type, Map<String, String> body) throws IOException {
++    /** Every check before this node's admin key may sign {@code type}; returns the certificate. */
++    private CairnportAdminCert checkCanAct(AdminRecordType type, Map<String, String> body, byte[] pub) throws IOException {
+         recompute();
+         CairnportAdminCert cert = keyStore.readCert();
+         String problem = certProblem(cert);
+         if (problem != null) throw new SecurityException("Admin certificate problem: " + problem);
+         if (!type.allowedFor(cert.getRoleSet())) throw new SecurityException("Your admin roles do not allow " + type);
+-        byte[] pub = unlockedKey.getPubKey();
+         if (state.getForkedSigners().contains(AdminCrypto.hex(pub))) throw new SecurityException("This admin key's record chain has a fork; ask the root key holder to revoke it and issue a new one");
+         // the next number must follow this admin's newest record; before the node has the network's records it could
+         // reuse a number and fork its own chain, which would void its later records
+@@ -361,17 +526,45 @@ public class CairnportAdminService {
+         String me = AdminCrypto.hex(pub);
+         if (state.getAuditLog().stream().anyMatch(a -> a.getRecord().getSignerHex().equals(me) && a.getStatus() == CairnportAdminState.Status.UNLINKED))
+             throw new IllegalStateException("Some of your earlier admin records are missing on this node; wait for the network to deliver them");
+-        long seq = nextSeq(pub);
+-        if (state.isRevoked(AdminCrypto.hex(pub))) throw new SecurityException("This admin key has been revoked");
++        if (state.isRevoked(me)) throw new SecurityException("This admin key has been revoked");
++        CairnportAdminState.CertApproval ap = state.approvalOf(cert);
++        if (type != AdminRecordType.ADMIN_ACTIVATED && (ap == null || ap.getApprovedAt() == null))
++            throw new SecurityException("Your certificate is not yet approved by enough root keys (" + (ap == null ? 1 : ap.getRootKeys().size())
++                    + " of " + CairnportAdminRules.rootThreshold() + ")");
+         String bodyErr = CairnportAdminRules.validateBody(type, body);
+         if (bodyErr != null) throw new IllegalArgumentException(bodyErr);
+-        CairnportAdminRecord prev = lastRecord(pub);
++        if (type == AdminRecordType.COSIGN) {
++            CairnportAdminState.PendingRecord pr = state.getPending().get(body.get("target").toLowerCase());
++            if (pr == null) throw new IllegalArgumentException("That record is not waiting for a co-signature");
++            if (pr.getSigners().contains(me)) throw new IllegalArgumentException("You already signed that record; a different admin must co-sign it");
++            if (!cert.getRoleSet().contains(pr.getRecord().getRecordType().requiredRole))
++                throw new SecurityException("Co-signing needs the " + pr.getRecord().getRecordType().requiredRole + " role");
++        }
++        if (type == AdminRecordType.PAUSE) {
++            long now = System.currentTimeMillis();
++            boolean recent = state.getAuditLog().stream().anyMatch(a -> a.getRecord().getSignerHex().equals(me)
++                    && a.getRecord().getRecordType() == AdminRecordType.PAUSE && a.getStatus() != CairnportAdminState.Status.REFUSED
++                    && now - a.getRecord().getCreatedAt() < CairnportAdminRules.PAUSE_COOLDOWN_MS);
++            if (recent) throw new IllegalArgumentException("You already started a pause in the last 24 hours; ask another safety admin");
++        }
++        return cert;
++    }
++
++    private long nextCreatedAt(@Nullable CairnportAdminRecord prev) {
+         long now = System.currentTimeMillis();
+         if (prev != null && prev.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS)
+             throw new IllegalStateException("This computer's clock is behind your last admin record (" + new java.util.Date(prev.getCreatedAt())
+                     + "); fix the clock first, or the new record would be dated in the future");
+         // each record must be dated after the previous one (chain rule); clocks can step back a little
+-        long createdAt = prev == null ? now : Math.max(now, prev.getCreatedAt() + 1);
++        return prev == null ? now : Math.max(now, prev.getCreatedAt() + 1);
++    }
++
++    private CairnportAdminRecord publishLocked(AdminRecordType type, Map<String, String> body) throws IOException {
++        byte[] pub = unlockedKey.getPubKey();
++        CairnportAdminCert cert = checkCanAct(type, body, pub);
++        long seq = nextSeq(pub);
++        CairnportAdminRecord prev = lastRecord(pub);
++        long createdAt = nextCreatedAt(prev);
+         CairnportAdminRecord r = CairnportAdminRecord.create(unlockedKey, cert, seq, prev == null ? null : prev.getHash(), createdAt, type, body);
+         String err = r.validate();
+         if (err != null) throw new IllegalStateException("Built an invalid admin record: " + err);
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index edc9968a6..1c6b54c99 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -20,6 +20,7 @@
+ package haveno.core.cairnport.admin;
+ 
+ import java.math.BigDecimal;
++import java.math.BigInteger;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collection;
+@@ -30,6 +31,7 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ import java.util.TreeMap;
++import java.util.TreeSet;
+ import javax.annotation.Nullable;
+ import lombok.Getter;
+ import lombok.Value;
+@@ -38,11 +40,15 @@ import lombok.Value;
+  * The current admin state computed from every admin record a node holds. Deterministic: the same set of records
+  * and the same clock give the same result on every node, whatever order the records arrived in.
+  *
+- * <p>Root records (signed by the root key, no certificate) stand alone: each is number 1 with no previous hash, so
++ * <p>Root records (signed by a root key, no certificate) stand alone: each is number 1 with no previous hash, so
+  * one missing or duplicate root record never affects another. A revocation names the admin's last record that keeps
+- * counting ({@code lastValidHash}, or "none"); if an admin is revoked more than once, the strictest revocation counts
+- * (the one that keeps the fewest records), so a later, stricter revocation can correct an earlier one (review A3 N1).
+- * A revocation that names a record this node does not have counts as "none" until that record arrives (fails closed).
++ * counting ({@code lastValidHash}, or "none"). A revocation takes effect only when {@link CairnportAdminRules#rootThreshold()}
++ * root keys back it: the strictest rollback that enough root keys back counts (a key naming the same record, or one
++ * before it on the chain, backs it). Until then it only ends one-admin pauses of that admin (review A8: one root key
++ * cannot undo anything, since its dates cannot be trusted). A rollback keeps records past a fork only if enough root keys
++ * named that exact record. A revocation
++ * that names a record this node does
++ * not have counts as "none" until that record arrives (fails closed).
+  *
+  * <p>An admin record takes effect only if all of these hold, else it stays in the audit log with the reason:
+  * <ul>
+@@ -54,13 +60,19 @@ import lombok.Value;
+  *   <li>if the signer is revoked, it is on the chain that ends at the revocation's last valid record
+  *       ({@link Status#REVOKED}); forks or later records of a revoked admin never undo its earlier records;</li>
+  *   <li>it is not dated in the future ({@link Status#FUTURE});</li>
+- *   <li>it is within the limits that depend on earlier records, e.g. the price step ({@link Status#REFUSED}).</li>
++ *   <li>it is within the limits that depend on earlier records, e.g. the price step ({@link Status#REFUSED});</li>
++ *   <li>its signer's certificate was approved by enough root keys before it was made ({@link Status#UNAPPROVED},
++ *       stage 3 root multisig: {@link CairnportAdminRules#rootThreshold()});</li>
++ *   <li>if it is high risk (fees, a fixed/market switch, lower or first confirmation tiers, a pause longer than
++ *       {@link CairnportAdminRules#MAX_SINGLE_PAUSE_MINUTES} minutes, ending a co-signed pause), a second admin with
++ *       the same role has co-signed it within {@link CairnportAdminRules#COSIGN_WINDOW_MS}; it takes effect at the
++ *       co-signature ({@link Status#PENDING} until then).</li>
+  * </ul>
+  */
+ @Getter
+ public final class CairnportAdminState {
+ 
+-    public enum Status { APPLIED, LOGGED, UNLINKED, FORKED, REVOKED, FUTURE, REFUSED }
++    public enum Status { APPLIED, LOGGED, UNLINKED, FORKED, REVOKED, FUTURE, REFUSED, PENDING, UNAPPROVED }
+ 
+     public enum Mode { FIXED, MARKET }
+ 
+@@ -88,6 +100,49 @@ public final class CairnportAdminState {
+         String adminLabel;
+     }
+ 
++    /** Confirmations needed for trades up to {@code upTo} (sat or piconero); null upTo = every larger trade. */
++    @Value
++    public static class ConfirmationTier {
++        @Nullable BigInteger upTo;
++        int confirmations;
++    }
++
++    @Value
++    public static class TierPolicy {
++        String market;
++        List<ConfirmationTier> tiers;
++        long effectiveAt;
++        String recordHash;
++        String adminLabel;
++    }
++
++    /** A pause in force: new offers and trades stop in its scope until {@code until} (with the payments patch 0100, the payment watcher also holds automatic releases). */
++    @Value
++    public static class Pause {
++        String scope;
++        String reason;
++        long from;
++        long until;
++        List<String> signers;
++        String recordHash;
++        boolean cosigned;
++    }
++
++    /** A high-risk record waiting for co-signatures. */
++    @Value
++    public static class PendingRecord {
++        CairnportAdminRecord record;
++        List<String> signers;
++        long expiresAt;
++    }
++
++    /** Root approvals of one certificate: the root keys so far, and when it reached the threshold (null = not yet). */
++    @Value
++    public static class CertApproval {
++        List<String> rootKeys;
++        @Nullable Long approvedAt;
++    }
++
+     @Value
+     public static class AuditEntry {
+         CairnportAdminRecord record;
+@@ -118,6 +173,27 @@ public final class CairnportAdminState {
+     private final List<AuditEntry> auditLog = new ArrayList<>();
+     /** Signers whose chain has a fork (two records with one number). */
+     private final Set<String> forkedSigners = new HashSet<>();
++    private final Map<String, TierPolicy> tierPolicies = new TreeMap<>();
++    /** Pauses applied and not ended by a resume (expired ones too; see {@link #getPause}). */
++    private final List<Pause> pauses = new ArrayList<>();
++    /** High-risk records waiting for a co-signature, by record hash. */
++    private final Map<String, PendingRecord> pending = new TreeMap<>();
++    /** Root approvals by certificate hash. */
++    private final Map<String, CertApproval> certApprovals = new HashMap<>();
++    private final transient Map<String, Long> lastPauseBySigner = new HashMap<>();
++    private final transient Map<String, CairnportAdminRecord> pendingRecords = new HashMap<>();
++    private final transient Map<String, List<String>> pendingSigners = new HashMap<>();
++    private long computedAt;
++    /** Admins named by a root revocation that fewer than rootThreshold() root keys back yet (no effect on the state). */
++    private final Set<String> revocationPending = new HashSet<>();
++    private final transient Set<String> rollbackPastFork = new HashSet<>();
++    /** Who made each ban in force ("O:offer", "N:node", "A:address" to admin key), for the per-admin cap (A9 N2, A10 P1). */
++    private final transient Map<String, String> banOwner = new HashMap<>();
++    /** Root approvals (not dated in the future) by certificate hash. */
++    private final transient Map<String, List<CairnportAdminRecord>> approvals = new HashMap<>();
++    private final transient Set<CairnportAdminRecord> forkedRecords = new HashSet<>();
++    /** Applied fixed prices for the step check, oldest first ([price, time]). */
++    private final transient Map<String, List<BigDecimal[]>> stepHistory = new HashMap<>();
+ 
+     private CairnportAdminState() {}
+ 
+@@ -132,7 +208,7 @@ public final class CairnportAdminState {
+         long horizon = now + CairnportAdminRules.MAX_FUTURE_SKEW_MS;
+         Set<CairnportAdminRecord> linked = new HashSet<>();
+ 
+-        // 1. root records stand alone; the earliest revocation (not dated in the future) of each admin counts
++        // 1. root records stand alone; revocations count once enough root keys back them (see the class comment)
+         List<CairnportAdminRecord> roots = new ArrayList<>();
+         Map<String, List<CairnportAdminRecord>> bySigner = new TreeMap<>();
+         for (CairnportAdminRecord r : records) {
+@@ -142,36 +218,124 @@ public final class CairnportAdminState {
+         roots.sort(APPLY_ORDER);
+         Map<String, CairnportAdminRecord> byHashAll = new HashMap<>();
+         for (CairnportAdminRecord r : records) byHashAll.put(r.getHashHex(), r);
+-        Map<String, CairnportAdminRecord> countingRevocation = new HashMap<>();
++        // Revocations (review A6 P2): undoing an admin's earlier records needs rootThreshold() different root keys.
++        // The rollback that counts is the strictest one that enough root keys back: a root key naming a stricter
++        // (or the same) last valid record backs it. Fewer root keys change nothing but one-admin pauses (review A8).
++        Map<String, List<CairnportAdminRecord>> revokesByAdmin = new TreeMap<>();
+         for (CairnportAdminRecord r : roots) {
+             linked.add(r);
+             if (r.getRecordType() != AdminRecordType.ROOT_REVOKE || r.getCreatedAt() > horizon) continue;
+-            String key = r.getBody().get("adminPubKey").toLowerCase();
+-            CairnportAdminRecord cur = countingRevocation.get(key);
+-            if (cur == null || keptSeq(r, key, byHashAll) < keptSeq(cur, key, byHashAll)) countingRevocation.put(key, r);
++            revokesByAdmin.computeIfAbsent(r.getBody().get("adminPubKey").toLowerCase(), k -> new ArrayList<>()).add(r);
++        }
++        int rootThreshold = CairnportAdminRules.rootThreshold();
++        Map<String, CairnportAdminRecord> countingRevocation = new HashMap<>();
++        for (Map.Entry<String, List<CairnportAdminRecord>> e : revokesByAdmin.entrySet()) {
++            String key = e.getKey();
++            List<CairnportAdminRecord> revs = e.getValue();
++            s.revocationPending.add(key);
++            CairnportAdminRecord best = null;
++            for (CairnportAdminRecord cand : revs) {
++                long k = keptSeq(cand, key, byHashAll);
++                Set<String> backers = new HashSet<>();
++                // review A7 N5: a root key backs a rollback if it names the same record or one on the same chain before it
++                for (CairnportAdminRecord o : revs) {
++                    if (isAncestorOrSame(o.getBody().get("lastValidHash").toLowerCase(), cand.getBody().get("lastValidHash").toLowerCase(), byHashAll))
++                        backers.add(o.getSignerHex());
++                }
++                if (backers.size() < rootThreshold) continue;
++                if (best == null || k < keptSeq(best, key, byHashAll)
++                        || (k == keptSeq(best, key, byHashAll) && APPLY_ORDER.compare(cand, best) < 0)) best = cand;
++            }
++            if (best != null) {
++                // review A8 M5: records past a fork are kept only if enough root keys named that exact record
++                Set<String> exact = new HashSet<>();
++                for (CairnportAdminRecord o : revs) if (o.getBody().get("lastValidHash").equalsIgnoreCase(best.getBody().get("lastValidHash"))) exact.add(o.getSignerHex());
++                if (exact.size() >= rootThreshold) s.rollbackPastFork.add(key);
++                countingRevocation.put(key, best);
++                s.revocations.put(key, best.getBody().get("lastValidHash").toLowerCase());
++                s.revocationPending.remove(key);
++            }
+         }
+-        countingRevocation.forEach((key, r) -> s.revocations.put(key, r.getBody().get("lastValidHash").toLowerCase()));
+ 
+         // 2. admin chains
+         for (Map.Entry<String, List<CairnportAdminRecord>> e : bySigner.entrySet()) {
+             String lastValid = s.revocations.get(e.getKey());
+-            if (lastValid != null) linkRevoked(e.getValue(), lastValid, linked, status, detail);
+-            else if (linkChain(e.getValue(), linked, status, detail)) s.forkedSigners.add(e.getKey());
++            if (lastValid != null) linkRevoked(e.getValue(), lastValid, s.rollbackPastFork.contains(e.getKey()), linked, status, detail);
++            else if (linkChain(e.getValue(), linked, status, detail, s.forkedRecords)) s.forkedSigners.add(e.getKey());
+         }
+ 
+-        // 3. apply in a fixed order, so the newest valid policy wins on every node
++        // 3. root approvals of certificates (stage 3 root multisig)
++        s.computedAt = now;
++        s.computeCertApprovals(records, roots, horizon);
++
++        // 4. apply in a fixed order, so the newest valid policy wins on every node
+         List<CairnportAdminRecord> ordered = new ArrayList<>(linked);
+         ordered.sort(APPLY_ORDER);
+         for (CairnportAdminRecord r : ordered) {
+             if (r.getCreatedAt() > horizon) { status.put(r, Status.FUTURE); detail.put(r, "dated in the future"); continue; }
+-            if (r.getRecordType() == AdminRecordType.ROOT_REVOKE
+-                    && countingRevocation.get(r.getBody().get("adminPubKey").toLowerCase()) != r) {
+-                status.put(r, Status.LOGGED); detail.put(r, "a stricter revocation of this admin counts"); continue;
++            if (r.getRecordType() == AdminRecordType.ROOT_REVOKE) {
++                CairnportAdminRecord counting = countingRevocation.get(r.getBody().get("adminPubKey").toLowerCase());
++                if (counting == null) {
++                    status.put(r, Status.APPLIED);
++                    detail.put(r, "waiting for more root keys: revoking an admin needs " + rootThreshold + " root keys");
++                } else if (counting == r) {
++                    status.put(r, Status.APPLIED);
++                } else {
++                    status.put(r, Status.LOGGED);
++                    detail.put(r, "a stricter revocation of this admin counts");
++                }
++                continue;
++            }
++            if (!r.isRootRecord()) {
++                CertApproval ap = s.certApprovals.get(r.getCert().getCertHashHex());
++                if (ap == null || ap.getApprovedAt() == null || r.getCreatedAt() < ap.getApprovedAt()) {
++                    status.put(r, Status.UNAPPROVED);
++                    detail.put(r, "made before enough root keys approved this admin (" + (ap == null ? 0 : ap.getRootKeys().size())
++                            + " of " + CairnportAdminRules.rootThreshold() + ")");
++                    continue;
++                }
++            }
++            boolean forkedRecord = s.forkedRecords.contains(r);
++            if (forkedRecord) {
++                // review A8 M4 / A9 N1: a fork-branch record may not use a role that a newer certificate of the same admin,
++                // root-approved by the record's date, no longer grants (an old certificate cannot bring back a role)
++                String lost = s.roleLostOnFork(r, bySigner.get(r.getSignerHex()), byHashAll);
++                if (lost != null) { status.put(r, Status.FORKED); detail.put(r, lost); continue; }
++            }
++            if (r.getRecordType() == AdminRecordType.COSIGN) { s.cosign(r, status, detail); continue; }
++            if (r.getRecordType() == AdminRecordType.PAUSE) {
++                Long last = s.lastPauseBySigner.get(r.getSignerHex());
++                if (last != null && r.getCreatedAt() - last < CairnportAdminRules.PAUSE_COOLDOWN_MS) {
++                    status.put(r, Status.REFUSED); detail.put(r, "this admin already started a pause in the last 24 hours"); continue;
++                }
++                s.lastPauseBySigner.put(r.getSignerHex(), r.getCreatedAt());
+             }
+-            String refused = s.apply(r);
++            String risk = s.highRisk(r);
++            // review A8 M3: after a fork the admin's own one-admin records stop counting, except higher confirmations
++            if (forkedRecord && risk == null && r.getRecordType() != AdminRecordType.SET_CONFIRMATION_TIERS) {
++                status.put(r, Status.FORKED); detail.put(r, "this admin's chain has a fork; only co-signed records still count"); continue;
++            }
++            if (risk != null && r.getRecordType() == AdminRecordType.SET_MARKET_POLICY && r.getBody().get("usdPrice") != null) {
++                // a price that is already outside the step never waits for a co-signer (checked again when co-signed)
++                String step = s.checkPriceStep(r.getBody().get("market"), new BigDecimal(r.getBody().get("usdPrice")), r.getCreatedAt());
++                if (step != null) { status.put(r, Status.REFUSED); detail.put(r, step); continue; }
++            }
++            if (risk != null) {
++                s.pendingRecords.put(r.getHashHex(), r);
++                s.pendingSigners.put(r.getHashHex(), new ArrayList<>(List.of(r.getSignerHex())));
++                status.put(r, Status.PENDING);
++                detail.put(r, risk + ": needs a second admin's co-signature");
++                continue;
++            }
++            String refused = s.apply(r, r.getCreatedAt(), List.of(r.getSignerHex()));
+             if (refused != null) { status.put(r, Status.REFUSED); detail.put(r, refused); continue; }
+             status.put(r, isPolicyChange(r.getRecordType()) ? Status.APPLIED : Status.LOGGED);
+         }
++        for (CairnportAdminRecord r : s.pendingRecords.values()) {
++            long expires = r.getCreatedAt() + CairnportAdminRules.COSIGN_WINDOW_MS;
++            if (now > expires) { status.put(r, Status.REFUSED); detail.put(r, "not co-signed within 72 hours"); continue; }
++            s.pending.put(r.getHashHex(), new PendingRecord(r, List.copyOf(s.pendingSigners.get(r.getHashHex())), expires));
++        }
+ 
+         for (CairnportAdminRecord r : records) {
+             s.auditLog.add(new AuditEntry(r, status.getOrDefault(r, Status.UNLINKED), detail.getOrDefault(r, "")));
+@@ -182,7 +346,8 @@ public final class CairnportAdminState {
+ 
+     /** Links the chain of a signer that is not revoked. Returns true if the chain has a fork. */
+     private static boolean linkChain(List<CairnportAdminRecord> chain, Set<CairnportAdminRecord> linked,
+-                                     Map<CairnportAdminRecord, Status> status, Map<CairnportAdminRecord, String> detail) {
++                                     Map<CairnportAdminRecord, Status> status, Map<CairnportAdminRecord, String> detail,
++                                     Set<CairnportAdminRecord> forkedRecords) {
+         TreeMap<Long, List<CairnportAdminRecord>> bySeq = new TreeMap<>();
+         for (CairnportAdminRecord r : chain) bySeq.computeIfAbsent(r.getSeq(), k -> new ArrayList<>()).add(r);
+         long forkAt = Long.MAX_VALUE;
+@@ -192,26 +357,114 @@ public final class CairnportAdminState {
+         CairnportAdminRecord prev = null;
+         boolean broken = false;
+         long expected = 1;
++        // records a fork branch may chain to: the last common record, then each branch's own linked records
++        Map<String, CairnportAdminRecord> branch = new HashMap<>();
+         // only the numbers that exist are visited (numbers are capped at MAX_SEQ by validation)
+         for (Map.Entry<Long, List<CairnportAdminRecord>> q : bySeq.entrySet()) {
+             long seq = q.getKey();
+             if (seq != expected) broken = true;
+             expected = seq + 1;
+             for (CairnportAdminRecord r : q.getValue()) {
+-                if (seq >= forkAt) { status.put(r, Status.FORKED); detail.put(r, "two records with number " + forkAt + " from this admin"); continue; }
++                if (seq >= forkAt) {
++                    // review A7 N1 / A8 M4: a fork voids the admin's own one-admin records from the fork on, but never what
++                    // other admins took part in: co-signatures and records that need a co-signer still go through the
++                    // rules, if they chain on their own branch back to the common records (roles: roleLostOnFork)
++                    CairnportAdminRecord p = branch.get(AdminCrypto.hex(r.getPrevHash()));
++                    boolean chainOk = r.getSeq() == 1 ? chainedTo(null, r) : p != null && chainedTo(p, r);
++                    if (!broken && survivesFork(r.getRecordType()) && chainOk) {
++                        linked.add(r);
++                        forkedRecords.add(r);
++                        branch.put(r.getHashHex(), r);
++                        continue;
++                    }
++                    if (!broken && chainOk) branch.put(r.getHashHex(), r); // keeps the branch walkable
++                    status.put(r, Status.FORKED); detail.put(r, "two records with number " + forkAt + " from this admin"); continue;
++                }
+                 if (broken || !chainedTo(prev, r)) { status.put(r, Status.UNLINKED); detail.put(r, "earlier record missing or not chained"); broken = true; continue; }
+                 linked.add(r);
+             }
+-            if (!broken && seq < forkAt) prev = q.getValue().get(0);
++            if (!broken && seq < forkAt) {
++                prev = q.getValue().get(0);
++                if (seq == forkAt - 1) branch.put(prev.getHashHex(), prev);
++            }
+         }
+         return forkAt != Long.MAX_VALUE;
+     }
+ 
++    @Nullable
++    private String roleLostOnFork(CairnportAdminRecord r, List<CairnportAdminRecord> signerRecords, Map<String, CairnportAdminRecord> byHash) {
++        AdminRole used = r.getRecordType().requiredRole;
++        if (r.getRecordType() == AdminRecordType.COSIGN) {
++            CairnportAdminRecord t = byHash.get(r.getBody().get("target").toLowerCase());
++            if (t == null || t.getRecordType() == null) return null; // the co-signature is refused anyway
++            used = t.getRecordType().requiredRole;
++        }
++        if (used == null) return null;
++        for (CairnportAdminRecord o : signerRecords) {
++            CairnportAdminCert c = o.getCert();
++            if (c == null || c.getIssuedAt() <= r.getCert().getIssuedAt() || c.getRoleSet().contains(used)) continue;
++            CertApproval ap = certApprovals.get(c.getCertHashHex());
++            if (ap != null && ap.getApprovedAt() != null && ap.getApprovedAt() <= r.getCreatedAt())
++                return "fork record uses the " + used + " role, which a newer certificate of this admin removed";
++        }
++        return null;
++    }
++
++    /** Types that can only take effect with a second admin, or are a second admin's signature. */
++    private static boolean survivesFork(AdminRecordType t) {
++        switch (t) {
++            case COSIGN: case SET_FEE_POLICY: case SET_MARKET_POLICY: case SET_CONFIRMATION_TIERS: case PAUSE: case RESUME:
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    /**
++     * Review A10 P1: one admin can have at most {@link CairnportAdminRules#MAX_BANS_IN_FORCE_PER_ADMIN} bans in force at
++     * once (counted by what is in force, not by dates, which the signer chooses); other admins, or an unban, make room.
++     */
++    @Nullable
++    private String ban(Set<String> set, String kind, String item, String signer) {
++        if (set.contains(item)) return null;
++        long mine = banOwner.values().stream().filter(signer::equals).count();
++        if (mine >= CairnportAdminRules.MAX_BANS_IN_FORCE_PER_ADMIN)
++            return "this admin already has " + CairnportAdminRules.MAX_BANS_IN_FORCE_PER_ADMIN + " bans in force; unban some or ask another admin";
++        set.add(item);
++        banOwner.put(kind + item, signer);
++        return null;
++    }
++
++    @Nullable
++    private String unban(Set<String> set, String kind, String item) {
++        set.remove(item);
++        banOwner.remove(kind + item);
++        return null;
++    }
++
++    /** True if record {@code a} ("none" = before everything) is {@code b} or on b's chain before it. */
++    private static boolean isAncestorOrSame(String a, String b, Map<String, CairnportAdminRecord> byHash) {
++        if ("none".equals(a) || a.equals(b)) return true;
++        CairnportAdminRecord cur = byHash.get(b);
++        for (int steps = 0; cur != null && steps <= byHash.size(); steps++) {
++            if (cur.getSeq() <= 1) return false;
++            String prev = AdminCrypto.hex(cur.getPrevHash());
++            if (prev.equals(a)) return true;
++            cur = byHash.get(prev);
++        }
++        return false;
++    }
++
+     /** Links a revoked signer: only the chain that ends at its last valid record counts, whatever else it signed. */
+-    private static void linkRevoked(List<CairnportAdminRecord> chain, String lastValidHash, Set<CairnportAdminRecord> linked,
++    private static void linkRevoked(List<CairnportAdminRecord> chain, String lastValidHash, boolean keepPastFork, Set<CairnportAdminRecord> linked,
+                                     Map<CairnportAdminRecord, Status> status, Map<CairnportAdminRecord, String> detail) {
+         Map<String, CairnportAdminRecord> byHash = new HashMap<>();
+         for (CairnportAdminRecord r : chain) byHash.put(r.getHashHex(), r);
++        // review A8 M5: a rollback keeps records at or past a fork only if enough root keys named that branch's record
++        Map<Long, Integer> perSeq = new HashMap<>();
++        for (CairnportAdminRecord r : chain) perSeq.merge(r.getSeq(), 1, Integer::sum);
++        long forkAt = Long.MAX_VALUE;
++        for (Map.Entry<Long, Integer> e : perSeq.entrySet()) if (e.getValue() > 1) forkAt = Math.min(forkAt, e.getKey());
+         Set<CairnportAdminRecord> valid = new HashSet<>();
+         boolean complete = false;
+         CairnportAdminRecord cur = "none".equals(lastValidHash) ? null : byHash.get(lastValidHash);
+@@ -223,6 +476,7 @@ public final class CairnportAdminState {
+             cur = prev;
+         }
+         for (CairnportAdminRecord r : chain) {
++            if (r.getSeq() >= forkAt && !keepPastFork) { status.put(r, Status.FORKED); detail.put(r, "admin revoked; records from a fork on never count"); continue; }
+             if (valid.contains(r) && complete) linked.add(r);
+             else if (valid.contains(r)) { status.put(r, Status.UNLINKED); detail.put(r, "earlier record missing or not chained"); }
+             else { status.put(r, Status.REVOKED); detail.put(r, "admin revoked; not part of the records that still count"); }
+@@ -245,16 +499,166 @@ public final class CairnportAdminState {
+     private static boolean isPolicyChange(AdminRecordType t) {
+         switch (t) {
+             case SET_MARKET_POLICY: case SET_FEE_POLICY: case BAN_OFFER: case UNBAN_OFFER: case BAN_NODE: case UNBAN_NODE:
+-            case BAN_PAYMENT_ADDRESS: case UNBAN_PAYMENT_ADDRESS: case ROOT_REVOKE:
++            case BAN_PAYMENT_ADDRESS: case UNBAN_PAYMENT_ADDRESS: case ROOT_REVOKE: case ROOT_APPROVE_CERT:
++            case PAUSE: case RESUME: case SET_CONFIRMATION_TIERS:
+                 return true;
+             default:
+                 return false;
+         }
+     }
+ 
+-    /** Applies one record; returns why it was refused, or null. */
++    /**
++     * Root approvals: a certificate counts from the time {@link CairnportAdminRules#rootThreshold()} different root keys
++     * have signed (the issuing key, at the issue time) or approved it (at the approval's time).
++     */
++    private void computeCertApprovals(Collection<CairnportAdminRecord> records, List<CairnportAdminRecord> roots, long horizon) {
++        Map<String, CairnportAdminCert> certs = new HashMap<>();
++        for (CairnportAdminRecord r : records) if (r.getCert() != null) certs.putIfAbsent(r.getCert().getCertHashHex(), r.getCert());
++        approvals.clear();
++        for (CairnportAdminRecord r : roots) {
++            if (r.getRecordType() != AdminRecordType.ROOT_APPROVE_CERT || r.getCreatedAt() > horizon) continue;
++            approvals.computeIfAbsent(r.getBody().get("certHash").toLowerCase(), k -> new ArrayList<>()).add(r);
++        }
++        for (Map.Entry<String, CairnportAdminCert> e : certs.entrySet()) certApprovals.put(e.getKey(), approvalOf(e.getValue()));
++    }
++
++    /** Root approvals of any certificate, including one no record carries yet (an import check, review A7 N6). */
++    public CertApproval approvalOf(CairnportAdminCert cert) {
++        int threshold = CairnportAdminRules.rootThreshold();
++        String certHash = cert.getCertHashHex();
++        {
++            TreeMap<Long, List<String>> byTime = new TreeMap<>();
++            byTime.computeIfAbsent(cert.getIssuedAt(), k -> new ArrayList<>()).add(AdminCrypto.hex(cert.getRootPubKey()));
++            for (CairnportAdminRecord a : approvals.getOrDefault(certHash, List.of())) {
++                if (!a.getBody().get("adminPubKey").equalsIgnoreCase(cert.getAdminPubKeyHex())) continue;
++                byTime.computeIfAbsent(a.getCreatedAt(), k -> new ArrayList<>()).add(a.getSignerHex());
++            }
++            List<String> keys = new ArrayList<>();
++            Long approvedAt = null;
++            for (Map.Entry<Long, List<String>> t : byTime.entrySet()) {
++                for (String k : t.getValue()) {
++                    if (keys.contains(k)) continue;
++                    keys.add(k);
++                    if (approvedAt == null && keys.size() >= threshold) approvedAt = Math.max(t.getKey(), cert.getIssuedAt());
++                }
++            }
++            return new CertApproval(List.copyOf(keys), approvedAt);
++        }
++    }
++
++    /** Why a record needs a co-signature in the current state, or null if one admin may make it alone. */
++    @Nullable
++    private String highRisk(CairnportAdminRecord r) {
++        Map<String, String> b = r.getBody();
++        switch (r.getRecordType()) {
++            case SET_FEE_POLICY:
++                return "fee change";
++            case SET_MARKET_POLICY: {
++                MarketPolicy cur = marketPolicies.get(b.get("market"));
++                Mode mode = Mode.valueOf(b.get("mode"));
++                // review A6 P1: a market without a policy trades at the market price, so the first fixed price is a switch
++                Mode curMode = cur == null ? CairnportAdminRules.defaultMode() : cur.getMode();
++                return curMode != mode ? "switch between fixed and market price" : null;
++            }
++            case SET_CONFIRMATION_TIERS: {
++                TierPolicy cur = tierPolicies.get(b.get("market"));
++                if (cur == null) return "first confirmation tiers for this market";
++                List<ConfirmationTier> next = CairnportAdminRules.parseTiers(b.get("market"), b.get("tiers"), new String[1]);
++                if (next == null) return null;
++                if (lowersAny(cur.getTiers(), next)) return "fewer confirmations for some trades";
++                // review A6 P5: one admin may raise confirmations only up to a ceiling (a stolen key cannot stall releases)
++                int max = CairnportAdminRules.maxSingleAdminConfirmations(b.get("market"));
++                for (ConfirmationTier t : next) if (t.getConfirmations() > max) return "more than " + max + " confirmations";
++                return null;
++            }
++            case PAUSE:
++                return Integer.parseInt(b.get("minutes")) > CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES
++                        ? "pause longer than " + (CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES / 60) + " hours" : null;
++            case RESUME: {
++                for (Pause p : pausesEndedBy(b.get("scope"), r.getCreatedAt())) {
++                    if (p.isCosigned()) return "ending a co-signed pause";
++                    // review A6 P4: one admin can end only their own pause
++                    if (!p.getSigners().contains(r.getSignerHex())) return "ending another admin's pause";
++                }
++                return null;
++            }
++            default:
++                return null;
++        }
++    }
++
++    /** Handles a co-signature: when the target has enough signatures it takes effect now. */
++    private void cosign(CairnportAdminRecord c, Map<CairnportAdminRecord, Status> status, Map<CairnportAdminRecord, String> detail) {
++        String target = c.getBody().get("target").toLowerCase();
++        CairnportAdminRecord t = pendingRecords.get(target);
++        String refused = null;
++        if (t == null) refused = "the target is not waiting for a co-signature";
++        else if (c.getCreatedAt() <= t.getCreatedAt() || c.getCreatedAt() > t.getCreatedAt() + CairnportAdminRules.COSIGN_WINDOW_MS)
++            refused = "co-signature not within 72 hours after the record";
++        else if (pendingSigners.get(target).contains(c.getSignerHex())) refused = "this admin already signed it";
++        else if (!c.getCert().getRoleSet().contains(t.getRecordType().requiredRole)) refused = "co-signer lacks the " + t.getRecordType().requiredRole + " role";
++        if (refused != null) { status.put(c, Status.REFUSED); detail.put(c, refused); return; }
++        List<String> signers = pendingSigners.get(target);
++        signers.add(c.getSignerHex());
++        status.put(c, Status.LOGGED);
++        detail.put(c, "co-signs " + target.substring(0, 12));
++        if (signers.size() < CairnportAdminRules.COSIGN_THRESHOLD) return;
++        pendingRecords.remove(target);
++        pendingSigners.remove(target);
++        String err = apply(t, c.getCreatedAt(), signers);
++        if (err != null) { status.put(t, Status.REFUSED); detail.put(t, err); }
++        else { status.put(t, Status.APPLIED); detail.put(t, "co-signed by " + c.getCert().getLabel()); }
++    }
++
++    /** Pauses a resume with {@code scope} at {@code at} would end: ALL ends every pause, a market ends only that market's. */
++    private List<Pause> pausesEndedBy(String scope, long at) {
++        List<Pause> out = new ArrayList<>();
++        for (Pause p : pauses) {
++            if (p.getUntil() <= at || isVoided(p)) continue;
++            if (CairnportAdminRules.SCOPE_ALL.equals(scope) || scope.equals(p.getScope())) out.add(p);
++        }
++        return out;
++    }
++
++    /** A pause by a revoked admin (any signer) no longer counts. */
++    private boolean isVoided(Pause p) {
++        // a one-admin pause ends as soon as any root key moves to revoke its signer (ending a pause is the safe
++        // direction: the answer to a rogue pause); a co-signed pause only when every signer is revoked, which needs
++        // rootThreshold() root keys (reviews A6 P2, A7 N2, A8 M1)
++        if (p.getSigners().size() < 2) return revocations.containsKey(p.getSigners().get(0)) || revocationPending.contains(p.getSigners().get(0));
++        for (String k : p.getSigners()) if (!revocations.containsKey(k)) return false;
++        return true;
++    }
++
++    /** True if some root key has moved to revoke the admin but not enough root keys back it yet. */
++    public boolean isRevocationPending(String adminPubKeyHex) {
++        return revocationPending.contains(adminPubKeyHex.toLowerCase());
++    }
++
++    /** True if, for some trade size, {@code next} asks for fewer confirmations than {@code cur}. */
++    static boolean lowersAny(List<ConfirmationTier> cur, List<ConfirmationTier> next) {
++        Set<BigInteger> points = new TreeSet<>();
++        points.add(BigInteger.ONE);
++        for (List<ConfirmationTier> l : List.of(cur, next)) {
++            for (ConfirmationTier t : l) {
++                if (t.getUpTo() == null) continue;
++                points.add(t.getUpTo());
++                points.add(t.getUpTo().add(BigInteger.ONE));
++            }
++        }
++        for (BigInteger p : points) if (confirmationsFor(next, p) < confirmationsFor(cur, p)) return true;
++        return false;
++    }
++
++    /** Confirmations the tiers ask for a trade of {@code amount} (sat or piconero). */
++    public static int confirmationsFor(List<ConfirmationTier> tiers, BigInteger amount) {
++        for (ConfirmationTier t : tiers) if (t.getUpTo() == null || amount.compareTo(t.getUpTo()) <= 0) return t.getConfirmations();
++        return tiers.get(tiers.size() - 1).getConfirmations();
++    }
++
++    /** Applies one record taking effect at {@code at}, signed by {@code signers}; returns why it was refused, or null. */
+     @Nullable
+-    private String apply(CairnportAdminRecord r) {
++    private String apply(CairnportAdminRecord r, long at, List<String> signers) {
+         Map<String, String> b = r.getBody();
+         String label = r.getCert() == null ? "root" : r.getCert().getLabel();
+         switch (r.getRecordType()) {
+@@ -263,10 +667,11 @@ public final class CairnportAdminState {
+                 Mode mode = Mode.valueOf(b.get("mode"));
+                 BigDecimal price = mode == Mode.FIXED ? new BigDecimal(b.get("usdPrice")) : null;
+                 if (price != null) {
+-                    String refused = checkPriceStep(market, price, r.getCreatedAt());
++                    String refused = checkPriceStep(market, price, at);
+                     if (refused != null) return refused;
+                 }
+-                MarketPolicy p = new MarketPolicy(market, mode, price, r.getCreatedAt(), r.getHashHex(), label, r.getSignerHex());
++                MarketPolicy p = new MarketPolicy(market, mode, price, at, r.getHashHex(), label, r.getSignerHex());
++                if (price != null) stepHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(new BigDecimal[]{price, BigDecimal.valueOf(at)});
+                 marketPolicies.put(market, p);
+                 marketHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(p);
+                 return null;
+@@ -274,17 +679,34 @@ public final class CairnportAdminState {
+             case SET_FEE_POLICY: {
+                 String market = b.get("market");
+                 FeePolicy f = new FeePolicy(market, Double.parseDouble(b.get("makerFeePct")), Double.parseDouble(b.get("takerFeePct")),
+-                        r.getCreatedAt(), r.getHashHex(), label);
++                        at, r.getHashHex(), label);
+                 feePolicies.put(market, f);
+                 feeHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(f);
+                 return null;
+             }
+-            case BAN_OFFER: bannedOfferIds.add(b.get("offerId")); return null;
+-            case UNBAN_OFFER: bannedOfferIds.remove(b.get("offerId")); return null;
+-            case BAN_NODE: bannedNodes.add(b.get("nodeAddress")); return null;
+-            case UNBAN_NODE: bannedNodes.remove(b.get("nodeAddress")); return null;
+-            case BAN_PAYMENT_ADDRESS: bannedPaymentAddresses.add(CairnportAdminRules.normalizeAddress(b.get("address"))); return null;
+-            case UNBAN_PAYMENT_ADDRESS: bannedPaymentAddresses.remove(CairnportAdminRules.normalizeAddress(b.get("address"))); return null;
++            case BAN_OFFER: return ban(bannedOfferIds, "O:", b.get("offerId"), r.getSignerHex());
++            case UNBAN_OFFER: return unban(bannedOfferIds, "O:", b.get("offerId"));
++            case BAN_NODE: return ban(bannedNodes, "N:", b.get("nodeAddress"), r.getSignerHex());
++            case UNBAN_NODE: return unban(bannedNodes, "N:", b.get("nodeAddress"));
++            case BAN_PAYMENT_ADDRESS: return ban(bannedPaymentAddresses, "A:", CairnportAdminRules.normalizeAddress(b.get("address")), r.getSignerHex());
++            case UNBAN_PAYMENT_ADDRESS: return unban(bannedPaymentAddresses, "A:", CairnportAdminRules.normalizeAddress(b.get("address")));
++            case SET_CONFIRMATION_TIERS: {
++                List<ConfirmationTier> tiers = CairnportAdminRules.parseTiers(b.get("market"), b.get("tiers"), new String[1]);
++                if (tiers == null) return "bad tiers";
++                tierPolicies.put(b.get("market"), new TierPolicy(b.get("market"), List.copyOf(tiers), at, r.getHashHex(), label));
++                return null;
++            }
++            case PAUSE: {
++                long until = at + Integer.parseInt(b.get("minutes")) * 60_000L;
++                pauses.add(new Pause(b.get("scope"), b.get("reason"), at, until, List.copyOf(signers), r.getHashHex(), signers.size() > 1));
++                return null;
++            }
++            case RESUME: {
++                List<Pause> ended = pausesEndedBy(b.get("scope"), at);
++                if (ended.isEmpty()) return "no pause in force for " + b.get("scope");
++                pauses.removeAll(ended);
++                return null;
++            }
+             default:
+                 return null;
+         }
+@@ -293,13 +715,11 @@ public final class CairnportAdminState {
+     /** The fixed prices a new price at {@code at} must stay within the step of: all from the last hour, and the last one before it. */
+     private List<BigDecimal> recentFixedPrices(String market, long at) {
+         List<BigDecimal> out = new ArrayList<>();
+-        List<MarketPolicy> h = marketHistory.get(market);
++        List<BigDecimal[]> h = stepHistory.get(market);
+         if (h == null) return out;
+         for (int i = h.size() - 1; i >= 0; i--) {
+-            BigDecimal p = h.get(i).getUsdPrice();
+-            if (p == null) continue;
+-            out.add(p);
+-            if (h.get(i).getEffectiveAt() < at - PRICE_STEP_WINDOW_MS) break;
++            out.add(h.get(i)[0]);
++            if (h.get(i)[1].longValue() < at - PRICE_STEP_WINDOW_MS) break;
+         }
+         return out;
+     }
+@@ -329,6 +749,57 @@ public final class CairnportAdminState {
+         return feePolicies.get(market);
+     }
+ 
++    /** Confirmation tiers for a market (BTC or XMRM), or null if no admin has set any. */
++    @Nullable
++    public List<ConfirmationTier> getConfirmationTiers(String market) {
++        TierPolicy p = tierPolicies.get(market);
++        return p == null ? null : p.getTiers();
++    }
++
++    @Nullable
++    public TierPolicy getTierPolicy(String market) {
++        return tierPolicies.get(market);
++    }
++
++    /** The pause in force for a market (or for every market with {@code ALL}) now, or null. */
++    @Nullable
++    public Pause getPause(String market) {
++        return getPause(market, System.currentTimeMillis());
++    }
++
++    /** The pause in force at {@code now} that ends last, covering {@code market} (a market code, or ALL for an ALL pause only). */
++    @Nullable
++    public Pause getPause(String market, long now) {
++        Pause best = null;
++        for (Pause p : pauses) {
++            if (now < p.getFrom() || now >= p.getUntil() || isVoided(p)) continue;
++            if (!CairnportAdminRules.SCOPE_ALL.equals(p.getScope()) && !p.getScope().equals(market)) continue;
++            if (best == null || p.getUntil() > best.getUntil()) best = p;
++        }
++        return best;
++    }
++
++    public boolean isPaused(String market) {
++        return getPause(market) != null;
++    }
++
++    /** Every pause in force now, for the admin screen. */
++    public List<Pause> getActivePauses() {
++        long now = System.currentTimeMillis();
++        List<Pause> out = new ArrayList<>();
++        for (Pause p : pauses) if (now >= p.getFrom() && now < p.getUntil() && !isVoided(p)) out.add(p);
++        return out;
++    }
++
++    public List<PendingRecord> getPendingRecords() {
++        return new ArrayList<>(pending.values());
++    }
++
++    @Nullable
++    public CertApproval getCertApproval(CairnportAdminCert cert) {
++        return certApprovals.get(cert.getCertHashHex());
++    }
++
+     /** True if the admin key has been revoked by the root key (its new records never count). */
+     public boolean isRevoked(String adminPubKeyHex) {
+         return revocations.containsKey(adminPubKeyHex.toLowerCase());
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+index 4031e13fe..449c26de2 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -39,13 +39,20 @@ import org.bitcoinj.core.ECKey;
+  *        --label "Dave (pricing)" --roles PRICING,FEES --days 90
+  *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool revoke --dir ROOT_DIR --admin-pub HEX \
+  *        --last-valid-hash HASH|none --reason "lost laptop"
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --dir ROOT_DIR --cert BASE64
+  * </pre>
+  *
++ * Stage 3 (root multisig): where the network has two or more root keys, a certificate counts only once a second root
++ * key has approved it (approve-cert prints a record to relay), and only for records made after that. A root key on a
++ * hardware wallet: give --root-pub HEX instead of --dir. The tool prints a line to sign with "Sign message" on the
++ * device; run the same command again with the printed --at and --signature BASE64 to get the certificate or record.
++ *
+  * The root key is stored encrypted like an admin key (password asked on the console, or CAIRNPORT_ROOT_PASSWORD for
+  * scripted test runs). issue-cert prints a certificate for the admin to import; revoke prints a record for any node
+  * to relay (RelayAdminRecord). --last-valid-hash is the hash (from the audit log) of the admin's last record that should
+- * keep counting; "none" voids every record of that admin. Each root record stands alone; if one admin is revoked twice,
+- * the earliest revocation counts.
++ * keep counting; "none" voids every record of that admin. Each root record stands alone. Where the network has two or
++ * more root keys, a revocation counts only when enough root keys back it (each runs revoke with the same or a stricter
++ * --last-valid-hash); the strictest backed one counts.
+  */
+ public final class CairnportAdminTool {
+ 
+@@ -60,10 +67,14 @@ public final class CairnportAdminTool {
+             if (!args[i].startsWith("--") || i + 1 >= args.length) usage();
+             o.put(args[i].substring(2), args[i + 1]);
+         }
+-        File dir = new File(req(o, "dir"));
+-        CairnportAdminKeyStore store = new CairnportAdminKeyStore(dir);
++        // stage 3 hardware root keys: --root-pub HEX instead of --dir; without --signature the tool prints the text to
++        // sign on the device and the time to pass back as --at; with --signature it prints the finished certificate/record
++        boolean hardware = o.containsKey("root-pub");
++        CairnportAdminKeyStore store = hardware ? null : new CairnportAdminKeyStore(new File(req(o, "dir")));
++        long at = o.containsKey("at") ? Long.parseLong(o.get("at")) : System.currentTimeMillis();
+         switch (args[0]) {
+             case "keygen": {
++                if (hardware) usage();
+                 char[] pw = password(true);
+                 String pub = AdminCrypto.hex(store.create(pw));
+                 Arrays.fill(pw, ' ');
+@@ -71,7 +82,6 @@ public final class CairnportAdminTool {
+                 break;
+             }
+             case "issue-cert": {
+-                ECKey root = unlock(store);
+                 byte[] adminPub = AdminCrypto.unhex(req(o, "admin-pub"));
+                 Set<AdminRole> roles = EnumSet.noneOf(AdminRole.class);
+                 for (String r : req(o, "roles").split(",")) {
+@@ -80,26 +90,44 @@ public final class CairnportAdminTool {
+                     roles.add(role);
+                 }
+                 int days = Integer.parseInt(o.getOrDefault("days", "90"));
+-                long now = System.currentTimeMillis();
+-                CairnportAdminCert cert = CairnportAdminCert.issue(root, adminPub, req(o, "label"), roles, now, now + days * 24L * 60 * 60 * 1000);
+-                String err = cert.validate();
+-                if (Arrays.equals(adminPub, root.getPubKey())) throw new IllegalArgumentException("The admin key must not be the root key");
+-                if (err != null && !err.contains("root key")) throw new IllegalStateException(err); // membership is checked by the nodes
++                long expires = at + days * 24L * 60 * 60 * 1000;
++                CairnportAdminCert cert;
++                if (hardware) {
++                    byte[] rootPub = AdminCrypto.unhex(req(o, "root-pub"));
++                    byte[] bytes = CairnportAdminCert.signingBytesFor(adminPub, req(o, "label"), roles, at, expires, rootPub);
++                    if (!o.containsKey("signature")) { printToSign(bytes, at); break; }
++                    cert = CairnportAdminCert.withSignature(adminPub, req(o, "label"), roles, at, expires, rootPub,
++                            Base64.getDecoder().decode(o.get("signature").trim()));
++                } else {
++                    ECKey root = unlock(store);
++                    if (Arrays.equals(adminPub, root.getPubKey())) throw new IllegalArgumentException("The admin key must not be the root key");
++                    cert = CairnportAdminCert.issue(root, adminPub, req(o, "label"), roles, at, expires);
++                }
++                checkCertOffline(cert);
+                 System.out.println(Base64.getEncoder().encodeToString(cert.toProto().toByteArray()));
++                System.err.println("Certificate hash (for approve-cert by another root key): " + cert.getCertHashHex());
+                 break;
+             }
+             case "revoke": {
+-                ECKey root = unlock(store);
+                 Map<String, String> body = new HashMap<>();
+                 body.put("adminPubKey", req(o, "admin-pub").toLowerCase());
+                 // The admin's records up to and including this hash keep counting; "none" voids them all.
+                 body.put("lastValidHash", req(o, "last-valid-hash").toLowerCase());
+                 body.put("reason", o.getOrDefault("reason", ""));
+-                String bad = CairnportAdminRules.validateBody(AdminRecordType.ROOT_REVOKE, body);
+-                if (bad != null) throw new IllegalArgumentException(bad);
+-                // Root records stand alone: always number 1, no previous hash.
+-                CairnportAdminRecord r = CairnportAdminRecord.create(root, null, 1, null, System.currentTimeMillis(), AdminRecordType.ROOT_REVOKE, body);
+-                System.out.println(Base64.getEncoder().encodeToString(r.toProtoRecord().toByteArray()));
++                rootRecord(store, o, at, AdminRecordType.ROOT_REVOKE, body);
++                break;
++            }
++            case "approve-cert": {
++                // a second root key approves a certificate another root key issued (root multisig)
++                CairnportAdminCert cert = CairnportAdminCert.fromProto(protobuf.CairnportAdminCert.parseFrom(Base64.getDecoder().decode(req(o, "cert").trim())));
++                checkCertOffline(cert);
++                System.err.println("Approving " + cert.getLabel() + " " + cert.getAdminPubKeyHex() + " roles " + cert.getRoles()
++                        + " issued " + new java.util.Date(cert.getIssuedAt()) + " until " + new java.util.Date(cert.getExpiresAt())
++                        + " by root key " + AdminCrypto.hex(cert.getRootPubKey()));
++                Map<String, String> body = new HashMap<>();
++                body.put("adminPubKey", cert.getAdminPubKeyHex());
++                body.put("certHash", cert.getCertHashHex());
++                rootRecord(store, o, at, AdminRecordType.ROOT_APPROVE_CERT, body);
+                 break;
+             }
+             default:
+@@ -107,6 +135,46 @@ public final class CairnportAdminTool {
+         }
+     }
+ 
++    /** Builds a root record: signed here with the stored root key, or (with --root-pub) by a hardware wallet. */
++    private static void rootRecord(CairnportAdminKeyStore store, Map<String, String> o, long at, AdminRecordType type,
++                                   Map<String, String> body) throws Exception {
++        String bad = CairnportAdminRules.validateBody(type, body);
++        if (bad != null) throw new IllegalArgumentException(bad);
++        CairnportAdminRecord r;
++        // Root records stand alone: always number 1, no previous hash.
++        if (store == null) {
++            byte[] rootPub = AdminCrypto.unhex(req(o, "root-pub"));
++            byte[] bytes = CairnportAdminRecord.signingBytesFor(rootPub, null, 1, null, at, type, body);
++            if (!o.containsKey("signature")) { printToSign(bytes, at); return; }
++            r = new CairnportAdminRecord(rootPub, null, 1, null, at, type.name(), body, Base64.getDecoder().decode(o.get("signature").trim()));
++            String err = r.validate();
++            if (err != null && !err.equals("not a root key")) throw new IllegalStateException("Signed record refused: " + err);
++        } else {
++            r = CairnportAdminRecord.create(unlock(store), null, 1, null, at, type, body);
++        }
++        System.out.println(Base64.getEncoder().encodeToString(r.toProtoRecord().toByteArray()));
++    }
++
++    /**
++     * Every certificate check the tool can make without knowing the network's root list (review A6 P7, A7 N10): the
++     * nodes check that the signing key is one of their root keys; here the signature and the admin key are checked.
++     */
++    private static void checkCertOffline(CairnportAdminCert cert) {
++        String err = cert.validate();
++        if (err == null) return;
++        if (!err.startsWith("not signed by a Cairnport root key")) throw new IllegalStateException("Certificate: " + err);
++        if (java.util.Arrays.equals(cert.getAdminPubKey(), cert.getRootPubKey())) throw new IllegalStateException("Certificate: the admin key is the root key");
++        if (!AdminCrypto.verify(cert.getRootPubKey(), CairnportAdminCert.signingBytes(cert.getAdminPubKey(), cert.getLabel(), cert.getRoles(),
++                cert.getIssuedAt(), cert.getExpiresAt(), cert.getRootPubKey()), cert.getRootSignature()))
++            throw new IllegalStateException("Certificate: bad root signature");
++    }
++
++    private static void printToSign(byte[] bytes, long at) {
++        System.out.println(AdminCrypto.hardwareMessage(bytes));
++        System.err.println("Sign the line above with the root key's hardware wallet (\"Sign message\"), then run the same command again with --at "
++                + at + " --signature BASE64");
++    }
++
+     private static ECKey unlock(CairnportAdminKeyStore store) throws Exception {
+         char[] pw = password(false);
+         try {
+@@ -136,7 +204,7 @@ public final class CairnportAdminTool {
+     }
+ 
+     private static void usage() {
+-        System.err.println("usage: CairnportAdminTool keygen|issue-cert|revoke --dir ROOT_DIR [options]; see the class comment");
++        System.err.println("usage: CairnportAdminTool keygen|issue-cert|revoke|approve-cert --dir ROOT_DIR|--root-pub HEX [options]; see the class comment");
+         System.exit(2);
+     }
+ }
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index c503aa832..3c800a4ae 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -591,6 +591,14 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+                            ErrorMessageHandler errorMessageHandler) {
+         ThreadUtils.execute(() -> {
+ 
++            // Cairnport admin stage 3: no new offers while an emergency pause covers this market
++            try {
++                haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "make an offer");
++            } catch (Exception e) {
++                errorMessageHandler.handleErrorMessage(e.getMessage());
++                return;
++            }
++
+             // Cairnport security pass (SEC-A4 M2): the confirmation cap applies to every offer, not only gRPC ones
+             try {
+                 haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(offer.getAmount(), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
+@@ -1990,6 +1998,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+             // cairnport: the arbitrator signs only Bitcoin and Monero payment offers
+             try {
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer);
++                haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "sign a new offer"); // admin stage 3: emergency pause
+             } catch (Exception e) {
+                 errorMessage = e.getMessage();
+                 log.warn(errorMessage);
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index 0d72a9a8c..fccea92b7 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -880,6 +880,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                 // Cairnport security pass (SEC-A4 M2): maker side of the confirmation cap
+                 haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
++                haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+                 haveno.core.cairnport.user.CairnportDeclarationService.requireAccepted(); // 0062 (A2-05): maker side needs the declaration too
+             } catch (Exception e) {
+                 log.warn("Rejecting InitTradeRequest to maker, tradeId={}, error={}", request.getOfferId(), e.getMessage());
+@@ -1011,6 +1012,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+             try {
+                 haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
++                haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+             } catch (Exception e) {
+                 log.warn("Rejecting InitTradeRequest to arbitrator, tradeId={}, error={}", request.getOfferId(), e.getMessage());
+                 sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, e.getMessage(), null);
+@@ -1170,6 +1172,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                         // Cairnport security pass (SEC-A4 M2): the confirmation cap applies to every take, not only gRPC ones
+                         haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(tradeAmount, offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
+                         haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
++                        haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+ 
+                         // check that trade is not already open
+                         Optional<Trade> tradeOptional = getOpenTrade(offer.getId());
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 5663a91be..c9988efa9 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -51,6 +51,7 @@ import java.util.HexFormat;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Random;
++import java.util.Set;
+ import java.util.concurrent.atomic.AtomicReference;
+ import org.bitcoinj.core.ECKey;
+ import org.junit.jupiter.api.AfterAll;
+@@ -69,10 +70,13 @@ public class CairnportAdminTest {
+     static void setUp() {
+         System.setProperty("cairnport.unitTest", "true");
+         CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        // the stage 1 tests start from fixed-price markets; the stage 3 tests switch this off where it matters
++        CairnportAdminRules.setTestDefaultMode(CairnportAdminState.Mode.FIXED);
+     }
+ 
+     @AfterAll
+     static void tearDown() {
++        CairnportAdminRules.setTestDefaultMode(null);
+         CairnportAdminRules.setTestRootKeys(null);
+         System.clearProperty("cairnport.unitTest");
+     }
+@@ -406,8 +410,13 @@ public class CairnportAdminTest {
+         assertEquals(new BigDecimal("100"), s.getMarketPolicy("BTC").getUsdPrice());
+         // switching to market price keeps the last fixed price as the reference for the next step
+         CairnportAdminRecord r4 = a.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "BTC", "mode", "MARKET"));
++        // stage 3: a switch between fixed and market price needs a second pricing admin
++        Admin c = new Admin(AdminRole.PRICING);
++        c.time = a.time;
++        CairnportAdminRecord c1 = c.sign(AdminRecordType.COSIGN, Map.of("target", r4.getHashHex(), "reason", "ok"));
++        a.time = c.time;
+         CairnportAdminRecord r5 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "5000"));
+-        s = CairnportAdminState.compute(List.of(r1, r2, r3, r4, r5), T0 + DAY);
++        s = CairnportAdminState.compute(List.of(r1, r2, r3, r4, c1, r5), T0 + DAY);
+         assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, r5));
+         assertEquals(CairnportAdminState.Mode.MARKET, s.getMarketPolicy("BTC").getMode());
+         // dated in the future: logged but not applied until its time
+@@ -1083,4 +1092,520 @@ public class CairnportAdminTest {
+     static CairnportAdminState.Status statusOf(CairnportAdminState s, CairnportAdminRecord r) {
+         return s.getAuditLog().stream().filter(e -> e.getRecord().equals(r)).findFirst().orElseThrow().getStatus();
+     }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Stage 3: hardware keys, admin multisig, root multisig, emergency pause, confirmation tiers
++    // -------------------------------------------------------------------------------------------------------------
++
++    static CairnportAdminRecord cosign(Admin by, CairnportAdminRecord target) {
++        by.time = Math.max(by.time, target.getCreatedAt());
++        return by.sign(AdminRecordType.COSIGN, Map.of("target", target.getHashHex(), "reason", "checked"));
++    }
++
++    static CairnportAdminRecord signHw(Admin a, AdminRecordType t, Map<String, String> body, int headerOffset) {
++        a.time += 1000;
++        byte[] bytes = CairnportAdminRecord.signingBytesFor(a.key.getPubKey(), a.cert, ++a.seq, a.prev, a.time, t, body);
++        byte[] sig = AdminCrypto.signAsHardware(a.key, bytes);
++        sig[0] = (byte) ((sig[0] & 0xFF) + headerOffset);
++        CairnportAdminRecord r = new CairnportAdminRecord(a.key.getPubKey(), a.cert, a.seq, a.prev, a.time, t.name(), body, sig);
++        a.prev = r.getHash();
++        return r;
++    }
++
++    @Test
++    public void s3HardwareSignaturesVerifyAndHashCanonically() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r = signHw(a, AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"), 0);
++        assertEquals(65, r.getSignature().length);
++        assertNull(r.validate());
++        assertEquals(r, roundTrip(r));
++        // a segwit-style header (+4, wallets mark the address type) is the same signature and gives the same hash
++        byte[] seg = r.getSignature().clone();
++        seg[0] = (byte) ((seg[0] & 0xFF) + 4);
++        CairnportAdminRecord r2 = new CairnportAdminRecord(r.getSignerPubKey(), r.getCert(), r.getSeq(), r.getPrevHash(), r.getCreatedAt(),
++                r.getType(), r.getBody(), seg);
++        assertNull(r2.validate());
++        assertEquals(r.getHashHex(), r2.getHashHex());
++        // uncompressed-key header, high-S and a changed body are refused
++        byte[] unc = r.getSignature().clone();
++        unc[0] = (byte) ((unc[0] & 0xFF) - 4);
++        assertNotNull(new CairnportAdminRecord(r.getSignerPubKey(), r.getCert(), r.getSeq(), r.getPrevHash(), r.getCreatedAt(), r.getType(), r.getBody(), unc).validate());
++        byte[] hi = r.getSignature().clone();
++        java.math.BigInteger sv = new java.math.BigInteger(1, Arrays.copyOfRange(hi, 33, 65));
++        byte[] highS = ECKey.CURVE.getN().subtract(sv).toByteArray();
++        byte[] pad = new byte[32];
++        System.arraycopy(highS, Math.max(0, highS.length - 32), pad, 32 - Math.min(32, highS.length), Math.min(32, highS.length));
++        System.arraycopy(pad, 0, hi, 33, 32);
++        hi[0] = (byte) (31 + (((hi[0] & 0xFF) - 31) ^ 1));
++        assertNotNull(new CairnportAdminRecord(r.getSignerPubKey(), r.getCert(), r.getSeq(), r.getPrevHash(), r.getCreatedAt(), r.getType(), r.getBody(), hi).validate());
++        assertNotNull(new CairnportAdminRecord(r.getSignerPubKey(), r.getCert(), r.getSeq(), r.getPrevHash(), r.getCreatedAt(), r.getType(),
++                price("BTC", "11"), r.getSignature()).validate());
++        // a hardware root key can issue a certificate
++        ECKey adminKey = new ECKey();
++        Set<AdminRole> roles = EnumSet.of(AdminRole.SAFETY);
++        byte[] cb = CairnportAdminCert.signingBytesFor(adminKey.getPubKey(), "hw", roles, T0, T0 + DAY, root.getPubKey());
++        CairnportAdminCert c = CairnportAdminCert.withSignature(adminKey.getPubKey(), "hw", roles, T0, T0 + DAY, root.getPubKey(),
++                AdminCrypto.signAsHardware(root, cb));
++        assertNull(c.validate());
++        assertEquals(c.getCertHashHex(), CairnportAdminCert.fromProto(c.toProto()).getCertHashHex());
++        // the text a device shows is short and fixed
++        assertTrue(AdminCrypto.hardwareMessage(cb).matches("Cairnport admin v1 [0-9a-f]{64}"));
++    }
++
++    @Test
++    public void s3HighRiskRecordsNeedASecondAdmin() {
++        Admin f1 = new Admin(AdminRole.FEES);
++        Admin f2 = new Admin(AdminRole.FEES);
++        Admin p1 = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord fee = f1.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.002", "takerFeePct", "0.003"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(fee), T0 + 2000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, fee));
++        assertNull(s.getFeePolicy("BTC"));
++        assertEquals(1, s.getPendingRecords().size());
++        // the same admin again, and an admin without the role, do not count
++        f1.time += 5000;
++        CairnportAdminRecord self = f1.sign(AdminRecordType.COSIGN, Map.of("target", fee.getHashHex(), "reason", "me"));
++        CairnportAdminRecord noRole = cosign(p1, fee);
++        s = CairnportAdminState.compute(List.of(fee, self, noRole), T0 + DAY);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, self));
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, noRole));
++        assertNull(s.getFeePolicy("BTC"));
++        // a second fees admin: applies, effective at the co-signature
++        f2.time = fee.getCreatedAt() + 60_000;
++        CairnportAdminRecord ok = cosign(f2, fee);
++        s = CairnportAdminState.compute(List.of(fee, self, noRole, ok), T0 + DAY);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, fee));
++        assertEquals(ok.getCreatedAt(), s.getFeePolicy("BTC").getEffectiveAt());
++        assertTrue(s.getPendingRecords().isEmpty());
++        // too late: not within 72 hours
++        Admin f3 = new Admin(AdminRole.FEES);
++        CairnportAdminRecord fee2 = f1.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "XMRM", "makerFeePct", "0.001", "takerFeePct", "0.001"));
++        f3.time = fee2.getCreatedAt() + CairnportAdminRules.COSIGN_WINDOW_MS + 1000;
++        CairnportAdminRecord late = f3.sign(AdminRecordType.COSIGN, Map.of("target", fee2.getHashHex(), "reason", "late"));
++        s = CairnportAdminState.compute(List.of(fee, self, noRole, ok, fee2, late), f3.time + 1000);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, late));
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, fee2)); // expired unsigned
++        assertNull(s.getFeePolicy("XMRM"));
++        // a fixed price change stays a one-admin action; the first switch to market needs two
++        CairnportAdminRecord fixed = p1.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        CairnportAdminRecord fixed2 = p1.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "12"));
++        CairnportAdminRecord mkt = p1.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "XMRM", "mode", "MARKET"));
++        s = CairnportAdminState.compute(List.of(noRole, fixed, fixed2, mkt), p1.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, fixed2));
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, mkt));
++        // a co-signature of a record that is not waiting is refused
++        Admin p2 = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord stray = cosign(p2, fixed2);
++        s = CairnportAdminState.compute(List.of(noRole, fixed, fixed2, mkt, stray), p2.time + 1000);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, stray));
++    }
++
++    @Test
++    public void s3ConfirmationTiers() {
++        Admin a = new Admin(AdminRole.SAFETY);
++        Admin b = new Admin(AdminRole.SAFETY);
++        String[] err = new String[1];
++        assertNull(CairnportAdminRules.parseTiers("BTC", "1000000:2,*:6", err)); // below the BTC minimum of 3
++        assertNull(CairnportAdminRules.parseTiers("BTC", "1000000:6,*:4", err)); // must rise
++        assertNull(CairnportAdminRules.parseTiers("BTC", "*:6,1000:7", err));    // open-ended last only
++        assertNull(CairnportAdminRules.parseTiers("BTC", "1000:3,1000:4,*:5", err)); // amounts must rise
++        assertNull(CairnportAdminRules.parseTiers("XMRM", "*:9", err));        // below the Monero minimum of 10
++        assertNull(CairnportAdminRules.parseTiers("BTC", "*:101", err));
++        assertNotNull(CairnportAdminRules.parseTiers("BTC", "*:3", err));
++        List<CairnportAdminState.ConfirmationTier> t = CairnportAdminRules.parseTiers("BTC", "1000000:3,10000000:6,*:12", err);
++        assertEquals(3, CairnportAdminState.confirmationsFor(t, java.math.BigInteger.valueOf(1000000)));
++        assertEquals(6, CairnportAdminState.confirmationsFor(t, java.math.BigInteger.valueOf(1000001)));
++        assertEquals(12, CairnportAdminState.confirmationsFor(t, java.math.BigInteger.TEN.pow(20)));
++        // the first tiers need two admins
++        CairnportAdminRecord first = a.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "1000000:3,10000000:6,*:12"));
++        CairnportAdminRecord co = cosign(b, first);
++        a.time = b.time;
++        // raising alone is fine; lowering any trade size needs two
++        CairnportAdminRecord raise = a.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "1000000:4,10000000:6,*:12"));
++        CairnportAdminRecord lower = a.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "2000000:4,10000000:6,*:12"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(first, co, raise, lower), a.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, first));
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, raise));
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, lower)); // 1000001-2000000 would drop from 6 to 4
++        assertEquals(4, CairnportAdminState.confirmationsFor(s.getConfirmationTiers("BTC"), java.math.BigInteger.ONE));
++        assertNull(s.getConfirmationTiers("XMRM"));
++        assertFalse(CairnportAdminState.lowersAny(t, CairnportAdminRules.parseTiers("BTC", "500000:3,10000000:6,*:12", err)));
++        assertTrue(CairnportAdminState.lowersAny(t, CairnportAdminRules.parseTiers("BTC", "1000000:3,10000000:6,*:11", err)));
++        assertTrue(CairnportAdminState.lowersAny(t, CairnportAdminRules.parseTiers("BTC", "1000000:3,20000000:6,*:12", err)));
++    }
++
++    @Test
++    public void s3EmergencyPauseLimits() {
++        Admin a = new Admin(AdminRole.SAFETY);
++        Admin b = new Admin(AdminRole.SAFETY);
++        Admin p = new Admin(AdminRole.PRICING);
++        assertNotNull(p.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "60", "reason", "x")).validate()); // needs SAFETY
++        assertNotNull(a.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "0", "reason", "x")).validate());
++        assertNotNull(a.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "10081", "reason", "x")).validate());
++        assertNotNull(a.sign(AdminRecordType.PAUSE, Map.of("scope", "VEY", "minutes", "60", "reason", "x")).validate());
++        a = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord pz = a.sign(AdminRecordType.PAUSE, Map.of("scope", "BTC", "minutes", "60", "reason", "bad node"));
++        long at = pz.getCreatedAt();
++        CairnportAdminState s = CairnportAdminState.compute(List.of(pz), at + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, pz));
++        assertNotNull(s.getPause("BTC", at + 1000));
++        assertNull(s.getPause("XMRM", at + 1000));
++        assertNull(s.getPause("BTC", at + 60 * 60_000L)); // ends by itself
++        // one pause per admin per day
++        CairnportAdminRecord again = a.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "60", "reason", "again"));
++        s = CairnportAdminState.compute(List.of(pz, again), again.getCreatedAt() + 1000);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, again));
++        // longer than 6 hours: waits for a second safety admin, then counts from the co-signature
++        Admin c = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord longP = c.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "1440", "reason", "incident"));
++        s = CairnportAdminState.compute(List.of(longP), longP.getCreatedAt() + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, longP));
++        assertNull(s.getPause("BTC", longP.getCreatedAt() + 1000));
++        b.time = longP.getCreatedAt() + 60_000;
++        CairnportAdminRecord co = cosign(b, longP);
++        s = CairnportAdminState.compute(List.of(longP, co), co.getCreatedAt() + 1000);
++        CairnportAdminState.Pause pause = s.getPause("XMRM", co.getCreatedAt() + 1000);
++        assertNotNull(pause);
++        assertTrue(pause.isCosigned());
++        assertEquals(co.getCreatedAt() + 1440 * 60_000L, pause.getUntil());
++        // one admin cannot end a co-signed pause
++        Admin d = new Admin(AdminRole.SAFETY);
++        d.time = co.getCreatedAt() + 60_000;
++        CairnportAdminRecord res = d.sign(AdminRecordType.RESUME, Map.of("scope", "ALL", "reason", "over"));
++        s = CairnportAdminState.compute(List.of(longP, co, res), res.getCreatedAt() + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, res));
++        assertNotNull(s.getPause("BTC", res.getCreatedAt() + 1000));
++        CairnportAdminRecord res2 = cosign(c, res);
++        s = CairnportAdminState.compute(List.of(longP, co, res, res2), res2.getCreatedAt() + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, res));
++        assertNull(s.getPause("BTC", res2.getCreatedAt() + 1000));
++        // a one-admin pause can be ended by one admin; a market resume does not end an ALL pause
++        Admin e = new Admin(AdminRole.SAFETY);
++        Admin g = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord pe = e.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "120", "reason", "check"));
++        g.time = e.time;
++        CairnportAdminRecord rm = g.sign(AdminRecordType.RESUME, Map.of("scope", "BTC", "reason", "only btc"));
++        s = CairnportAdminState.compute(List.of(pe, rm), g.time + 1000);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, rm));
++        CairnportAdminRecord ra = g.sign(AdminRecordType.RESUME, Map.of("scope", "ALL", "reason", "all clear"));
++        s = CairnportAdminState.compute(List.of(pe, rm, ra), g.time + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, ra)); // A6 P4: not g's own pause
++        e.time = g.time;
++        CairnportAdminRecord own = e.sign(AdminRecordType.RESUME, Map.of("scope", "ALL", "reason", "my pause, all clear"));
++        s = CairnportAdminState.compute(List.of(pe, rm, ra, own), e.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, own));
++        assertNull(s.getPause("BTC", e.time + 1000));
++        // revoking the admin voids their pause
++        Admin h = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord ph = h.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "300", "reason", "rogue"));
++        CairnportAdminRecord rev = CairnportAdminRecord.create(root, null, 1, null, h.time + 5000, AdminRecordType.ROOT_REVOKE,
++                Map.of("adminPubKey", h.key.getPublicKeyAsHex(), "lastValidHash", ph.getHashHex(), "reason", "stolen"));
++        assertNotNull(CairnportAdminState.compute(List.of(ph), h.time + 1000).getPause("BTC", h.time + 1000));
++        assertNull(CairnportAdminState.compute(List.of(ph, rev), h.time + 10_000).getPause("BTC", h.time + 10_000));
++    }
++
++    @Test
++    public void s3RootMultisigGatesNewAdmins() {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            assertEquals(2, CairnportAdminRules.rootThreshold());
++            Admin a = new Admin(AdminRole.PRICING); // issued by root alone
++            CairnportAdminRecord early = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++            CairnportAdminState s = CairnportAdminState.compute(List.of(early), T0 + DAY);
++            assertEquals(CairnportAdminState.Status.UNAPPROVED, statusOf(s, early));
++            assertNull(s.getMarketPolicy("BTC"));
++            Map<String, String> body = Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex());
++            // the issuing root key approving its own certificate does not count twice
++            CairnportAdminRecord selfApp = CairnportAdminRecord.create(root, null, 1, null, a.time + 1000, AdminRecordType.ROOT_APPROVE_CERT, body);
++            CairnportAdminRecord app = CairnportAdminRecord.create(otherRoot, null, 1, null, a.time + 2000, AdminRecordType.ROOT_APPROVE_CERT, body);
++            assertNull(app.validate());
++            assertNotNull(a.sign(AdminRecordType.ROOT_APPROVE_CERT, body).validate()); // admins cannot approve
++            a.seq--;
++            a.prev = early.getHash();
++            s = CairnportAdminState.compute(List.of(early, selfApp), T0 + DAY);
++            assertNull(s.getCertApproval(a.cert).getApprovedAt());
++            a.time = app.getCreatedAt();
++            CairnportAdminRecord later = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "11"));
++            s = CairnportAdminState.compute(List.of(early, selfApp, app, later), T0 + DAY);
++            assertEquals(CairnportAdminState.Status.UNAPPROVED, statusOf(s, early)); // made before the approval
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, later));
++            assertEquals(app.getCreatedAt(), s.getCertApproval(a.cert).getApprovedAt());
++            // an approval for another certificate of the same key does not carry over
++            Map<String, String> wrong = Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", "00".repeat(32));
++            CairnportAdminRecord other = CairnportAdminRecord.create(otherRoot, null, 1, null, a.time + 5000, AdminRecordType.ROOT_APPROVE_CERT, wrong);
++            Admin b = new Admin(AdminRole.PRICING);
++            CairnportAdminRecord rb = b.sign(AdminRecordType.SET_MARKET_POLICY, price("XMRM", "5"));
++            assertEquals(CairnportAdminState.Status.UNAPPROVED, statusOf(CairnportAdminState.compute(List.of(other, rb), T0 + DAY), rb));
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++        assertEquals(1, CairnportAdminRules.rootThreshold());
++    }
++
++    @Test
++    public void s3OrderOfArrivalDoesNotMatter() {
++        Admin a = new Admin(AdminRole.SAFETY, AdminRole.FEES, AdminRole.PRICING);
++        Admin b = new Admin(AdminRole.SAFETY, AdminRole.FEES, AdminRole.PRICING);
++        List<CairnportAdminRecord> all = new ArrayList<>();
++        for (int i = 0; i < 6; i++) {
++            CairnportAdminRecord f = a.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.00" + (i + 1), "takerFeePct", "0.003"));
++            all.add(f);
++            if (i % 2 == 0) all.add(cosign(b, f));
++            a.time = Math.max(a.time, b.time);
++            all.add(a.sign(AdminRecordType.SET_MARKET_POLICY, i % 2 == 0 ? Map.of("market", "XMRM", "mode", "MARKET") : price("XMRM", "7")));
++            CairnportAdminRecord t = b.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", (1000 + i) + ":3,*:" + (6 + i % 3)));
++            all.add(t);
++            all.add(cosign(a, t));
++            b.time = Math.max(a.time, b.time);
++        }
++        all.add(a.sign(AdminRecordType.PAUSE, Map.of("scope", "BTC", "minutes", "30", "reason", "x")));
++        CairnportAdminState ref = CairnportAdminState.compute(all, a.time + 1000);
++        Random rnd = new Random(3);
++        for (int k = 0; k < 10; k++) {
++            List<CairnportAdminRecord> sh = new ArrayList<>(all);
++            Collections.shuffle(sh, rnd);
++            CairnportAdminState s = CairnportAdminState.compute(sh, a.time + 1000);
++            assertEquals(ref.getFeePolicies(), s.getFeePolicies());
++            assertEquals(ref.getMarketPolicies(), s.getMarketPolicies());
++            assertEquals(ref.getTierPolicies(), s.getTierPolicies());
++            assertEquals(ref.getPauses(), s.getPauses());
++            assertEquals(ref.getPending().keySet(), s.getPending().keySet());
++        }
++    }
++
++    @Test
++    public void s3HardwareKeyStoreKeepsOnlyThePublicKey() throws Exception {
++        File dir = Files.createTempDirectory("cp-hw").toFile();
++        CairnportAdminKeyStore ks = new CairnportAdminKeyStore(dir);
++        assertThrows(IllegalArgumentException.class, () -> ks.createExternal(new byte[33]));
++        ECKey k = new ECKey();
++        ks.createExternal(k.getPubKey());
++        assertTrue(ks.isExternal());
++        assertTrue(Arrays.equals(k.getPubKey(), ks.getPubKey()));
++        assertThrows(SecurityException.class, () -> ks.unlock("whatever-password".toCharArray()));
++        assertThrows(IllegalStateException.class, () -> ks.createExternal(k.getPubKey()));
++        assertFalse(new String(Files.readAllBytes(new File(dir, "admin-key.json").toPath()), StandardCharsets.UTF_8).contains("ciphertext"));
++    }
++
++    @Test
++    public void a6FirstFixedPriceAndHighTiersNeedTwoAdmins() {
++        CairnportAdminRules.setTestDefaultMode(null); // as in production: no policy = market price
++        try {
++            Admin a = new Admin(AdminRole.PRICING, AdminRole.SAFETY);
++            CairnportAdminRecord fixed = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "0.00000001"));
++            CairnportAdminRecord mkt = a.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "XMRM", "mode", "MARKET"));
++            CairnportAdminState s = CairnportAdminState.compute(List.of(fixed, mkt), a.time + 1000);
++            assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, fixed));
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, mkt));
++            assertNull(s.getMarketPolicy("BTC"));
++        } finally {
++            CairnportAdminRules.setTestDefaultMode(CairnportAdminState.Mode.FIXED);
++        }
++        Admin a = new Admin(AdminRole.SAFETY);
++        Admin b = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord first = a.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "*:6"));
++        CairnportAdminRecord co = cosign(b, first);
++        a.time = b.time;
++        CairnportAdminRecord up = a.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "*:12"));
++        CairnportAdminRecord tooHigh = a.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "*:100"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(first, co, up, tooHigh), a.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, up));
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, tooHigh));
++        String[] err = new String[1];
++        assertNull(CairnportAdminRules.parseTiers("BTC", "1000:3,*:6,", err));
++        assertNull(CairnportAdminRules.parseTiers("BTC", "01000:3,*:6", err));
++        assertNull(CairnportAdminRules.parseTiers("BTC", "1000:3:,*:6", err));
++        // a root key can never also be an admin key
++        assertNotNull(CairnportAdminCert.issue(root, root.getPubKey(), "x", EnumSet.of(AdminRole.SAFETY), T0, T0 + DAY).validate());
++    }
++
++    /** Two root keys; both admins approved by the second root key. */
++    static List<CairnportAdminRecord> approveAll(Admin... admins) {
++        List<CairnportAdminRecord> out = new ArrayList<>();
++        for (Admin x : admins) {
++            out.add(CairnportAdminRecord.create(otherRoot, null, 1, null, T0 - DAY, AdminRecordType.ROOT_APPROVE_CERT,
++                    Map.of("adminPubKey", x.key.getPublicKeyAsHex(), "certHash", x.cert.getCertHashHex())));
++        }
++        return out;
++    }
++
++    static CairnportAdminRecord revoke(ECKey by, Admin a, String lastValid, long at) {
++        return CairnportAdminRecord.create(by, null, 1, null, at, AdminRecordType.ROOT_REVOKE,
++                Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "lastValidHash", lastValid, "reason", "r"));
++    }
++
++    @Test
++    public void a8OneRootKeyChangesNothingButOneAdminPauses() {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            Admin f1 = new Admin(AdminRole.FEES, AdminRole.MODERATION, AdminRole.SAFETY);
++            Admin f2 = new Admin(AdminRole.FEES, AdminRole.SAFETY);
++            List<CairnportAdminRecord> all = approveAll(f1, f2);
++            CairnportAdminRecord fee = f1.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.002", "takerFeePct", "0.003"));
++            CairnportAdminRecord co = cosign(f2, fee);
++            f1.time = f2.time;
++            CairnportAdminRecord ban = f1.sign(AdminRecordType.BAN_OFFER, Map.of("offerId", "o1", "reason", "spam"));
++            CairnportAdminRecord shortPause = f1.sign(AdminRecordType.PAUSE, Map.of("scope", "BTC", "minutes", "300", "reason", "check"));
++            CairnportAdminRecord longPause = f2.sign(AdminRecordType.PAUSE, Map.of("scope", "XMRM", "minutes", "600", "reason", "incident"));
++            CairnportAdminRecord co2 = cosign(f1, longPause);
++            all.addAll(List.of(fee, co, ban, shortPause, longPause, co2));
++            long now = Math.max(f1.time, f2.time) + 1000;
++            CairnportAdminState s = CairnportAdminState.compute(all, now);
++            assertNotNull(s.getPause("BTC", now));
++            assertNotNull(s.getPause("XMRM", now));
++            // a stolen root key revokes both admins with "none", back-dated: only the one-admin pause ends
++            List<CairnportAdminRecord> one = new ArrayList<>(all);
++            one.add(revoke(root, f1, "none", T0 - DAY));
++            one.add(revoke(root, f2, "none", T0 - DAY));
++            s = CairnportAdminState.compute(one, now);
++            assertNotNull(s.getFeePolicy("BTC"));
++            assertTrue(s.getBannedOfferIds().contains("o1"));
++            assertNull(s.getPause("BTC", now));
++            assertNotNull(s.getPause("XMRM", now));
++            assertFalse(s.isRevoked(f1.key.getPublicKeyAsHex()));
++            assertTrue(s.isRevocationPending(f1.key.getPublicKeyAsHex()));
++            // the second root key backing it undoes f1's records; the co-signed pause stays while f2 is not revoked
++            one.add(revoke(otherRoot, f1, ban.getHashHex(), now - 10));
++            s = CairnportAdminState.compute(one, now);
++            assertNotNull(s.getFeePolicy("BTC")); // the strictest backed rollback keeps up to the ban
++            assertTrue(s.getBannedOfferIds().contains("o1"));
++            assertTrue(s.isRevoked(f1.key.getPublicKeyAsHex()));
++            one.add(revoke(otherRoot, f2, "none", now - 5));
++            one.add(revoke(otherRoot, f1, "none", now - 4));
++            s = CairnportAdminState.compute(one, now);
++            assertNull(s.getFeePolicy("BTC"));
++            assertNull(s.getPause("XMRM", now));
++            for (int k = 0; k < 5; k++) {
++                List<CairnportAdminRecord> sh = new ArrayList<>(one);
++                Collections.shuffle(sh, new Random(k));
++                CairnportAdminState t = CairnportAdminState.compute(sh, now);
++                assertEquals(s.getFeePolicies(), t.getFeePolicies());
++                assertEquals(s.getPauses(), t.getPauses());
++                assertEquals(s.getBannedOfferIds(), t.getBannedOfferIds());
++            }
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++    }
++
++    @Test
++    public void a8ForksCannotUndoCoSignedWorkOrRaisedTiers() {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            Admin f1 = new Admin(AdminRole.FEES, AdminRole.SAFETY, AdminRole.PRICING);
++            Admin f2 = new Admin(AdminRole.FEES, AdminRole.SAFETY);
++            List<CairnportAdminRecord> all = approveAll(f1, f2);
++            CairnportAdminRecord fee = f1.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.002", "takerFeePct", "0.003"));
++            CairnportAdminRecord co = cosign(f2, fee); // f2 seq 1
++            f1.time = f2.time;
++            CairnportAdminRecord tiers = f1.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "*:6"));
++            CairnportAdminRecord coT = cosign(f2, tiers);
++            f1.time = f2.time;
++            CairnportAdminRecord raise = f1.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "BTC", "tiers", "*:12"));
++            all.addAll(List.of(fee, co, tiers, coT, raise));
++            long now = f1.time + 1000;
++            // N1: f2 forks at its first record; M3: f1 forks at its tier raise
++            CairnportAdminRecord fork2 = CairnportAdminRecord.create(f2.key, f2.cert, 1, null, co.getCreatedAt(), AdminRecordType.NOTE, Map.of("text", "fork"));
++            CairnportAdminRecord fork1 = CairnportAdminRecord.create(f1.key, f1.cert, raise.getSeq(), tiers.getHash(), raise.getCreatedAt(),
++                    AdminRecordType.NOTE, Map.of("text", "fork"));
++            List<CairnportAdminRecord> forked = new ArrayList<>(all);
++            forked.addAll(List.of(fork1, fork2));
++            CairnportAdminState s = CairnportAdminState.compute(forked, now);
++            assertTrue(s.getForkedSigners().contains(f1.key.getPublicKeyAsHex()));
++            assertTrue(s.getForkedSigners().contains(f2.key.getPublicKeyAsHex()));
++            assertNotNull(s.getFeePolicy("BTC"));
++            assertEquals(12, CairnportAdminState.confirmationsFor(s.getConfirmationTiers("BTC"), java.math.BigInteger.ONE));
++            // M4: a fork-branch co-signature that does not chain, or uses an older certificate, does not count
++            CairnportAdminRecord fee2 = f1.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "XMRM", "makerFeePct", "0.001", "takerFeePct", "0.001"));
++            CairnportAdminCert old = CairnportAdminCert.issue(root, f2.key.getPubKey(), "old", EnumSet.of(AdminRole.FEES), T0 - 2 * DAY, T0 + 30 * DAY);
++            CairnportAdminRecord oldCo = CairnportAdminRecord.create(f2.key, old, 1, null, fee2.getCreatedAt() + 10, AdminRecordType.COSIGN,
++                    Map.of("target", fee2.getHashHex(), "reason", "old cert"));
++            CairnportAdminRecord loose = CairnportAdminRecord.create(f2.key, f2.cert, 7, new byte[32], fee2.getCreatedAt() + 20, AdminRecordType.COSIGN,
++                    Map.of("target", fee2.getHashHex(), "reason", "no chain"));
++            List<CairnportAdminRecord> m4 = new ArrayList<>(forked);
++            m4.addAll(List.of(fee2, loose));
++            s = CairnportAdminState.compute(m4, fee2.getCreatedAt() + 1000);
++            assertNull(s.getFeePolicy("XMRM")); // a branch record that does not chain never counts
++            // an older certificate is fine while the admin still holds the role (A9 N1: no age rule; see a9 test for a lost role)
++            m4.add(oldCo);
++            m4.add(CairnportAdminRecord.create(otherRoot, null, 1, null, T0 - DAY, AdminRecordType.ROOT_APPROVE_CERT,
++                    Map.of("adminPubKey", f2.key.getPublicKeyAsHex(), "certHash", old.getCertHashHex())));
++            s = CairnportAdminState.compute(m4, fee2.getCreatedAt() + 1000);
++            assertNotNull(s.getFeePolicy("XMRM"));
++            // M5: a rollback naming a fork-branch record never keeps the branch
++            List<CairnportAdminRecord> m5 = new ArrayList<>(forked);
++            m5.add(revoke(root, f1, fork1.getHashHex(), now - 20));
++            m5.add(revoke(otherRoot, f1, "none", now - 10));
++            s = CairnportAdminState.compute(m5, now);
++            assertEquals(CairnportAdminState.Status.FORKED, statusOf(s, fork1));
++            assertEquals(CairnportAdminState.Status.FORKED, statusOf(s, raise));
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++    }
++
++    @Test
++    public void a9RenewedCertificateAndForkKeepCoSignedWork() {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            Admin f1 = new Admin(AdminRole.FEES, AdminRole.SAFETY);
++            Admin f2 = new Admin(AdminRole.FEES, AdminRole.SAFETY);
++            List<CairnportAdminRecord> all = approveAll(f1, f2);
++            CairnportAdminRecord fee = f1.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.002", "takerFeePct", "0.003"));
++            CairnportAdminRecord co = cosign(f2, fee);
++            all.addAll(List.of(fee, co));
++            // the roots renew f2's certificate (same roles) and f2 uses it
++            CairnportAdminCert renewed = CairnportAdminCert.issue(root, f2.key.getPubKey(), "f2 renewed", EnumSet.of(AdminRole.FEES, AdminRole.SAFETY),
++                    co.getCreatedAt() + 1000, co.getCreatedAt() + 30 * DAY);
++            all.add(CairnportAdminRecord.create(otherRoot, null, 1, null, co.getCreatedAt() + 2000, AdminRecordType.ROOT_APPROVE_CERT,
++                    Map.of("adminPubKey", f2.key.getPublicKeyAsHex(), "certHash", renewed.getCertHashHex())));
++            CairnportAdminRecord note = CairnportAdminRecord.create(f2.key, renewed, 2, co.getHash(), co.getCreatedAt() + 3000, AdminRecordType.NOTE, Map.of("text", "renewed"));
++            all.add(note);
++            // a thief with f2's key forks at number 1
++            CairnportAdminRecord fork = CairnportAdminRecord.create(f2.key, f2.cert, 1, null, co.getCreatedAt(), AdminRecordType.NOTE, Map.of("text", "fork"));
++            all.add(fork);
++            long now = co.getCreatedAt() + 4 * DAY;
++            CairnportAdminState s = CairnportAdminState.compute(all, now);
++            assertTrue(s.getForkedSigners().contains(f2.key.getPublicKeyAsHex()));
++            assertNotNull(s.getFeePolicy("BTC"));
++            // a newer approved certificate without FEES stops fork-branch co-signatures that need FEES
++            Admin f3 = new Admin(AdminRole.FEES);
++            List<CairnportAdminRecord> b = approveAll(f1, f3);
++            CairnportAdminRecord fee2 = f1.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "XMRM", "makerFeePct", "0.001", "takerFeePct", "0.001"));
++            CairnportAdminCert noFees = CairnportAdminCert.issue(root, f3.key.getPubKey(), "f3 safety only", EnumSet.of(AdminRole.SAFETY), T0 - DAY + 1, T0 + 30 * DAY);
++            b.add(CairnportAdminRecord.create(otherRoot, null, 1, null, T0 - DAY + 2, AdminRecordType.ROOT_APPROVE_CERT,
++                    Map.of("adminPubKey", f3.key.getPublicKeyAsHex(), "certHash", noFees.getCertHashHex())));
++            CairnportAdminRecord f3a = CairnportAdminRecord.create(f3.key, noFees, 1, null, fee2.getCreatedAt() - 500, AdminRecordType.NOTE, Map.of("text", "x"));
++            CairnportAdminRecord f3fork = CairnportAdminRecord.create(f3.key, f3.cert, 1, null, fee2.getCreatedAt() + 10, AdminRecordType.COSIGN,
++                    Map.of("target", fee2.getHashHex(), "reason", "old role"));
++            b.addAll(List.of(fee2, f3a, f3fork));
++            s = CairnportAdminState.compute(b, fee2.getCreatedAt() + 1000);
++            assertNull(s.getFeePolicy("XMRM"));
++            assertEquals(CairnportAdminState.Status.FORKED, statusOf(s, f3fork));
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++    }
++
++    @Test
++    public void a9BansAreRateLimited() {
++        Admin m = new Admin(AdminRole.MODERATION);
++        List<CairnportAdminRecord> all = new ArrayList<>();
++        int max = CairnportAdminRules.MAX_BANS_IN_FORCE_PER_ADMIN;
++        for (int i = 0; i < max + 5; i++) {
++            m.time += 30 * 60_000L; // spread over days (A10 P1: dates do not reset the cap)
++            all.add(m.sign(i % 2 == 0 ? AdminRecordType.BAN_OFFER : AdminRecordType.BAN_NODE,
++                    i % 2 == 0 ? Map.of("offerId", "o" + i, "reason", "r") : Map.of("nodeAddress", "n" + i + ".onion:9999", "reason", "r")));
++        }
++        CairnportAdminState s = CairnportAdminState.compute(all, m.time + 1000);
++        assertEquals(max, s.getBannedOfferIds().size() + s.getBannedNodes().size());
++        all.add(m.sign(AdminRecordType.UNBAN_OFFER, Map.of("offerId", "o0", "reason", "r")));
++        all.add(m.sign(AdminRecordType.BAN_OFFER, Map.of("offerId", "room", "reason", "r")));
++        s = CairnportAdminState.compute(all, m.time + 1000);
++        assertTrue(s.getBannedOfferIds().contains("room"));
++        Admin other = new Admin(AdminRole.MODERATION);
++        other.time = m.time;
++        all.add(other.sign(AdminRecordType.BAN_OFFER, Map.of("offerId", "by-other", "reason", "r")));
++        assertTrue(CairnportAdminState.compute(all, other.time + 1000).getBannedOfferIds().contains("by-other"));
++    }
+ }
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+index 723763514..9a06697e5 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+@@ -41,6 +41,16 @@ import static haveno.proto.grpc.CairnportAdminGrpc.getImportAdminCertMethod;
+ import static haveno.proto.grpc.CairnportAdminGrpc.getSetMarketPolicyMethod;
+ import static haveno.proto.grpc.CairnportAdminGrpc.getSetFeePolicyMethod;
+ import static haveno.proto.grpc.CairnportAdminGrpc.getAdminActionMethod;
++import static haveno.proto.grpc.CairnportAdminGrpc.getImportHardwareAdminKeyMethod;
++import static haveno.proto.grpc.CairnportAdminGrpc.getPrepareAdminActionMethod;
++import static haveno.proto.grpc.CairnportAdminGrpc.getSubmitSignedAdminActionMethod;
++import haveno.proto.grpc.AdminPause;
++import haveno.proto.grpc.AdminPendingRecord;
++import haveno.proto.grpc.AdminTierPolicy;
++import haveno.proto.grpc.ImportHardwareAdminKeyRequest;
++import haveno.proto.grpc.PrepareAdminActionReply;
++import haveno.proto.grpc.PrepareAdminActionRequest;
++import haveno.proto.grpc.SubmitSignedAdminActionRequest;
+ import haveno.proto.grpc.CreateAdminKeyReply;
+ import haveno.proto.grpc.CreateAdminKeyRequest;
+ import haveno.proto.grpc.GetAdminPoliciesReply;
+@@ -116,6 +126,11 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+                     .setCertProblem(s.getCertProblem() == null ? "" : s.getCertProblem());
+             s.getRoles().forEach(r -> b.addRoles(r.name()));
+             if (s.getCert() != null) b.setLabel(s.getCert().getLabel()).setCertExpiresAt(s.getCert().getExpiresAt());
++            b.setHardwareKey(s.isExternal()).setRootThreshold(haveno.core.cairnport.admin.CairnportAdminRules.rootThreshold());
++            if (s.getApproval() != null) {
++                b.addAllCertRootKeys(s.getApproval().getRootKeys());
++                if (s.getApproval().getApprovedAt() != null) b.setCertApprovedAt(s.getApproval().getApprovedAt());
++            }
+             return b.build();
+         });
+     }
+@@ -144,10 +159,12 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+     @Override
+     public void importAdminCert(ImportAdminCertRequest req, StreamObserver<ImportAdminCertReply> obs) {
+         reply(obs, () -> {
+-            admin.confirmPassword(req.getAdminPassword().toCharArray());
++            // a hardware key only saves the certificate here (it must match the key and a root signature); the device
++            // then signs ADMIN_ACTIVATED through PrepareAdminAction
++            if (!admin.isExternalKey()) admin.confirmPassword(req.getAdminPassword().toCharArray());
+             CairnportAdminCert cert = CairnportAdminCert.fromProto(protobuf.CairnportAdminCert.parseFrom(Base64.getDecoder().decode(req.getCertBase64().trim())));
+             CairnportAdminRecord r = admin.importCert(cert);
+-            return ImportAdminCertReply.newBuilder().setRecord(actionReply(r).getRecord()).build();
++            return r == null ? ImportAdminCertReply.newBuilder().build() : ImportAdminCertReply.newBuilder().setRecord(actionReply(r).getRecord()).build();
+         });
+     }
+ 
+@@ -178,6 +195,29 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+         });
+     }
+ 
++    @Override
++    public void importHardwareAdminKey(ImportHardwareAdminKeyRequest req, StreamObserver<CreateAdminKeyReply> obs) {
++        reply(obs, () -> {
++            admin.importExternalKey(req.getPubKey());
++            return CreateAdminKeyReply.newBuilder().setPubKey(req.getPubKey().trim().toLowerCase()).build();
++        });
++    }
++
++    @Override
++    public void prepareAdminAction(PrepareAdminActionRequest req, StreamObserver<PrepareAdminActionReply> obs) {
++        reply(obs, () -> {
++            AdminRecordType t = AdminRecordType.parse(req.getType());
++            if (t == null) throw new IllegalArgumentException("Unknown admin action " + req.getType());
++            CairnportAdminService.Prepared p = admin.prepare(t, new HashMap<>(req.getBodyMap()));
++            return PrepareAdminActionReply.newBuilder().setId(p.getId()).setMessage(p.getMessage()).setExpiresAt(p.getExpiresAt()).build();
++        });
++    }
++
++    @Override
++    public void submitSignedAdminAction(SubmitSignedAdminActionRequest req, StreamObserver<AdminActionReply> obs) {
++        reply(obs, () -> actionReply(admin.submitSigned(req.getId(), req.getSignature())));
++    }
++
+     @Override
+     public void relayAdminRecord(RelayAdminRecordRequest req, StreamObserver<AdminActionReply> obs) {
+         reply(obs, () -> {
+@@ -199,6 +239,16 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+                     .setRecordHash(f.getRecordHash()).setAdminLabel(f.getAdminLabel())));
+             b.addAllBannedOfferIds(s.getBannedOfferIds()).addAllBannedNodes(s.getBannedNodes())
+                     .addAllBannedPaymentAddresses(s.getBannedPaymentAddresses()).addAllForkedAdmins(s.getForkedSigners());
++            s.getActivePauses().forEach(p -> b.addPauses(AdminPause.newBuilder().setScope(p.getScope()).setReason(p.getReason())
++                    .setFrom(p.getFrom()).setUntil(p.getUntil()).addAllSigners(p.getSigners()).setRecordHash(p.getRecordHash()).setCosigned(p.isCosigned())));
++            s.getTierPolicies().values().forEach(t -> b.addTiers(AdminTierPolicy.newBuilder().setMarket(t.getMarket())
++                    .setTiers(haveno.core.cairnport.admin.CairnportAdminRules.formatTiers(t.getTiers())).setEffectiveAt(t.getEffectiveAt())
++                    .setRecordHash(t.getRecordHash()).setAdminLabel(t.getAdminLabel())));
++            for (CairnportAdminState.PendingRecord p : s.getPendingRecords()) {
++                CairnportAdminState.AuditEntry e = s.getAuditLog().stream().filter(a -> a.getRecord().equals(p.getRecord())).findFirst()
++                        .orElse(new CairnportAdminState.AuditEntry(p.getRecord(), CairnportAdminState.Status.PENDING, ""));
++                b.addPending(AdminPendingRecord.newBuilder().setRecord(toProto(e)).addAllSigners(p.getSigners()).setExpiresAt(p.getExpiresAt()));
++            }
+             return b.build();
+         });
+     }
+@@ -223,6 +273,9 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+                             put(getSetMarketPolicyMethod().getFullMethodName(), new GrpcCallRateMeter(20, MINUTES));
+                             put(getSetFeePolicyMethod().getFullMethodName(), new GrpcCallRateMeter(20, MINUTES));
+                             put(getAdminActionMethod().getFullMethodName(), new GrpcCallRateMeter(30, MINUTES));
++                            put(getImportHardwareAdminKeyMethod().getFullMethodName(), new GrpcCallRateMeter(2, MINUTES));
++                            put(getPrepareAdminActionMethod().getFullMethodName(), new GrpcCallRateMeter(30, MINUTES));
++                            put(getSubmitSignedAdminActionMethod().getFullMethodName(), new GrpcCallRateMeter(30, MINUTES));
+                         }}
+                 )));
+         return rateMeteringInterceptor.map(i -> new ServerInterceptor[]{i}).orElseGet(() -> new ServerInterceptor[0]);
+diff --git a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+index 5f63af89a..cf8a3104e 100644
+--- a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
++++ b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+@@ -90,6 +90,8 @@ import javafx.scene.layout.Priority;
+ import javafx.scene.layout.Region;
+ import javafx.scene.layout.StackPane;
+ import javafx.scene.layout.VBox;
++import javafx.scene.control.ButtonType;
++import javafx.scene.control.Dialog;
+ import javafx.stage.FileChooser;
+ import javafx.util.Duration;
+ import javafx.util.StringConverter;
+@@ -165,6 +167,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+     @Override
+     protected void activate() {
+         admin.addListener(stateListener);
++        admin.setExternalSigner(this::askDeviceSignature);
+         timer = new Timeline(new KeyFrame(Duration.seconds(5), e -> refresh()));
+         timer.setCycleCount(Timeline.INDEFINITE);
+         timer.play();
+@@ -174,6 +177,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+     @Override
+     protected void deactivate() {
+         admin.removeListener(stateListener);
++        admin.setExternalSigner(null);
+         if (timer != null) timer.stop();
+     }
+ 
+@@ -181,7 +185,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+         CairnportAdminService.Status s = admin.getStatus();
+         String mode;
+         if (!s.isHasKey()) mode = "nokey";
+-        else if (!s.isUnlocked()) mode = "locked";
++        else if (!s.isUnlocked() && !s.isExternal()) mode = "locked";
+         else if (s.getCertProblem() != null || s.isRevoked()) mode = "nocert";
+         else mode = "ready";
+         lockButton.setVisible(s.isUnlocked());
+@@ -189,7 +193,9 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+         else {
+             String who = s.getCert() == null ? "no certificate" : s.getCert().getLabel() + " · roles " + s.getRoles().stream().map(Enum::name).sorted().collect(Collectors.joining(", "))
+                     + " · certificate valid until " + date(s.getCert().getExpiresAt());
+-            statusLabel.setText((s.isUnlocked() ? "Unlocked" : "Locked") + " · key " + s.getPubKeyHex().substring(0, 12) + "… · " + who
++            String approval = s.getApproval() == null ? "" : s.getApproval().getApprovedAt() != null ? ""
++                    : " · waiting for root approval (" + s.getApproval().getRootKeys().size() + " of " + CairnportAdminRules.rootThreshold() + ")";
++            statusLabel.setText((s.isExternal() ? "Hardware key" : s.isUnlocked() ? "Unlocked" : "Locked") + " · key " + s.getPubKeyHex().substring(0, 12) + "… · " + who + approval
+                     + (s.isRevoked() ? " · REVOKED" : "") + (s.getCertProblem() != null ? " · " + s.getCertProblem() : ""));
+         }
+         if (!mode.equals(shownMode)) {
+@@ -227,9 +233,19 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+             create.setDisable(true);
+             runAsync(() -> admin.createAdminKey(a), pub -> pubOut.setText(pub), () -> create.setDisable(false));
+         });
++        TextField hwPub = new TextField();
++        hwPub.setPromptText("Public key from your hardware wallet (66 hex characters)");
++        Button useHw = new Button("Use this hardware wallet key");
++        useHw.setOnAction(e -> run(() -> {
++            admin.importExternalKey(hwPub.getText());
++            info("Hardware wallet key registered. Send it to the root key holder and import the certificate they return.");
++        }));
+         return card("Become a Cairnport admin",
+                 text("An admin key lives only on this computer, encrypted with your admin password. After creating it, send the public key below to the root key holder. They return a certificate that names your roles; import it after unlocking."),
+-                p1, p2, create, new Label("Your admin public key:"), pubOut);
++                p1, p2, create, new Label("Your admin public key:"), pubOut,
++                text("Or keep the admin key on a hardware wallet (recommended): copy the public key of one of its Bitcoin addresses here. "
++                        + "No private key is stored on this computer; you sign each admin action on the device with \"Sign message\"."),
++                hwPub, useHw);
+     }
+ 
+     private Node unlockPane() {
+@@ -261,6 +277,8 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+         imp.setOnAction(e -> run(() -> {
+             CairnportAdminCert cert = CairnportAdminCert.fromProto(protobuf.CairnportAdminCert.parseFrom(Base64.getDecoder().decode(certIn.getText().trim())));
+             CairnportAdminRecord r = admin.importCert(cert);
++            // a hardware key saved the certificate only; it signs its appointment record on the device
++            if (r == null) r = admin.publish(AdminRecordType.ADMIN_ACTIVATED, Map.of("label", cert.getLabel()));
+             certIn.clear();
+             info("Certificate imported. Your appointment is now in the audit log (record " + r.getHashHex().substring(0, 12) + "…).");
+             refresh();
+@@ -285,6 +303,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                 tab("Disputes", disputesTab()),
+                 tab("Recovery", recoveryTab()),
+                 tab("Users and offers", moderationTab()),
++                tab("Safety", safetyTab()),
+                 tab("Admins", adminsTab()),
+                 tab("Audit log", auditTab()),
+                 tab("Swaps", swapsTab()));
+@@ -493,7 +512,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+ 
+     private Node adminsTab() {
+         TableView<Map<String, String>> table = new TableView<>();
+-        for (String c : List.of("Admin", "Key", "Roles", "Certificate until", "Records", "Last action", "State")) col(table, c, m -> m.get(c));
++        for (String c : List.of("Admin", "Key", "Roles", "Certificate until", "Root approval", "Records", "Last action", "State")) col(table, c, m -> m.get(c));
+         table.setPrefHeight(220);
+         TextArea relay = new TextArea();
+         relay.setPromptText("Paste a record made with the root key tool (e.g. a revocation) to send it to the network");
+@@ -517,9 +536,13 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                     x.put("Key", k.substring(0, 12) + "…");
+                     x.put("Roles", r.getCert() == null ? "root key" : String.join(", ", r.getCert().getRoles()));
+                     x.put("Certificate until", r.getCert() == null ? "" : date(r.getCert().getExpiresAt()));
++                    CairnportAdminState.CertApproval ap = r.getCert() == null ? null : s.getCertApproval(r.getCert());
++                    x.put("Root approval", r.getCert() == null ? "" : ap == null || ap.getApprovedAt() == null
++                            ? "waiting (" + (ap == null ? 1 : ap.getRootKeys().size()) + " of " + CairnportAdminRules.rootThreshold() + ")" : "since " + date(ap.getApprovedAt()));
+                     x.put("Last action", date(r.getCreatedAt()));
+                     x.put("Records", "0");
+                     x.put("State", s.getForkedSigners().contains(k) ? "CHAIN FORK" : s.isRevoked(k) ? "revoked"
++                            : s.isRevocationPending(k) ? "revocation waiting for another root key"
+                             : r.getCert() != null && r.getCert().getExpiresAt() < System.currentTimeMillis() ? "EXPIRED, NOT REVOKED: revoke this key" : "active");
+                     return x;
+                 });
+@@ -531,6 +554,154 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                 section("Send a root record", relay, send));
+     }
+ 
++    private Node safetyTab() {
++        Label pausedNow = text("");
++        ComboBox<String> scope = new ComboBox<>(FXCollections.observableArrayList(CairnportAdminRules.SCOPE_ALL, "BTC", "XMRM"));
++        scope.setConverter(scopeConverter());
++        scope.getSelectionModel().selectFirst();
++        TextField minutes = new TextField("60"), reason = new TextField();
++        minutes.setPromptText("Minutes");
++        reason.setPromptText("Reason (shown to users and kept in the audit log)");
++        Button pause = new Button("Pause trading");
++        pause.setOnAction(e -> {
++            int m;
++            try {
++                m = Integer.parseInt(minutes.getText().trim());
++            } catch (NumberFormatException x) {
++                new Popup().warning("Enter the pause length in minutes").show();
++                return;
++            }
++            confirm("Pause new offers and new trades in " + scopeName(scope.getValue()) + " for " + m + " minutes.\n\n"
++                    + (m > CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES ? "Longer than " + CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES / 60
++                    + " hours: it starts only when a second safety admin co-signs it.\n\n" : "")
++                    + "You can start one pause per 24 hours. Running trades stay safe in escrow; the pause ends by itself.",
++                    () -> {
++                        info(done(admin.pause(scope.getValue(), m, reason.getText().trim())));
++                        reason.clear();
++                    });
++        });
++        ComboBox<String> rScope = new ComboBox<>(FXCollections.observableArrayList(CairnportAdminRules.SCOPE_ALL, "BTC", "XMRM"));
++        rScope.setConverter(scopeConverter());
++        rScope.getSelectionModel().selectFirst();
++        TextField rReason = new TextField();
++        rReason.setPromptText("Reason");
++        Button resume = new Button("End pause");
++        resume.setOnAction(e -> confirm("End the pause for " + scopeName(rScope.getValue()) + " now. A co-signed pause needs a second safety admin to end it early.",
++                () -> {
++                    info(done(admin.resume(rScope.getValue(), rReason.getText().trim().isEmpty() ? "resumed" : rReason.getText().trim())));
++                    rReason.clear();
++                }));
++
++        TableView<CairnportAdminState.TierPolicy> tiers = new TableView<>();
++        col(tiers, "Market", t -> CairnportAdminRules.marketDisplayName(t.getMarket()));
++        col(tiers, "Tiers (amount up to : confirmations)", t -> CairnportAdminRules.formatTiers(t.getTiers()));
++        col(tiers, "Since", t -> date(t.getEffectiveAt()));
++        col(tiers, "Set by", CairnportAdminState.TierPolicy::getAdminLabel);
++        tiers.setPrefHeight(110);
++        ComboBox<String> tMarket = marketBox();
++        TextField tText = new TextField(), tNote = new TextField();
++        tText.setPromptText("e.g. 10000000:3,100000000:6,*:12 (amounts in sat, or piconero for XMR)");
++        tNote.setPromptText("Reason (kept in the audit log)");
++        Button setTiers = new Button("Publish tiers");
++        setTiers.setOnAction(e -> confirm("Confirmations before an automatic release in " + CairnportAdminRules.marketDisplayName(tMarket.getValue()) + ": "
++                + tText.getText().trim() + ".\n\nRaising confirmations takes effect at once. The first tiers of a market, and any change that lowers "
++                + "confirmations for some trade size, wait for a second safety admin's co-signature.", () -> {
++                    info(done(admin.setConfirmationTiers(tMarket.getValue(), tText.getText().trim(), tNote.getText().trim())));
++                    tText.clear();
++                    tNote.clear();
++                }));
++
++        TableView<CairnportAdminState.PendingRecord> pending = new TableView<>();
++        col(pending, "Action", p -> p.getRecord().getType());
++        col(pending, "Details", p -> p.getRecord().getBody().entrySet().stream().map(x -> x.getKey() + "=" + x.getValue()).collect(Collectors.joining(", ")));
++        col(pending, "By", p -> p.getRecord().getCert() == null ? "root" : p.getRecord().getCert().getLabel());
++        col(pending, "Needs role", p -> String.valueOf(p.getRecord().getRecordType().requiredRole));
++        col(pending, "Made", p -> date(p.getRecord().getCreatedAt()));
++        col(pending, "Co-sign before", p -> date(p.getExpiresAt()));
++        pending.setPrefHeight(160);
++        TextField cReason = new TextField();
++        cReason.setPromptText("Why you agree (kept in the audit log)");
++        Button cosign = new Button("Co-sign selected");
++        cosign.setOnAction(e -> {
++            CairnportAdminState.PendingRecord p = pending.getSelectionModel().getSelectedItem();
++            if (p == null) {
++                new Popup().warning("Select a record first").show();
++                return;
++            }
++            confirm("Co-sign " + p.getRecord().getType() + " by " + (p.getRecord().getCert() == null ? "root" : p.getRecord().getCert().getLabel())
++                    + ":\n" + p.getRecord().getBody() + "\n\nIt takes effect when you publish this co-signature.", () -> {
++                        info(done(admin.cosign(p.getRecord().getHashHex(), cReason.getText().trim())));
++                        cReason.clear();
++                    });
++        });
++        role(AdminRole.SAFETY, scope, minutes, reason, pause, rScope, rReason, resume, tMarket, tText, tNote, setTiers);
++        refreshers.add(() -> {
++            CairnportAdminState st = admin.getState();
++            List<CairnportAdminState.Pause> active = st.getActivePauses();
++            pausedNow.setText(active.isEmpty() ? "No pause in force. Trading runs normally."
++                    : active.stream().map(p -> "PAUSED: " + scopeName(p.getScope()) + " until " + date(p.getUntil()) + " - " + p.getReason()
++                    + (p.isCosigned() ? " (co-signed)" : "")).collect(Collectors.joining("\n")));
++            setKeep(tiers, new ArrayList<>(st.getTierPolicies().values()));
++            setKeep(pending, st.getPendingRecords());
++        });
++        return page(section("Emergency pause", pausedNow,
++                        text("A pause stops new offers and new trades in that market. Trades already running stay in escrow. "
++                                + "One safety admin can pause for up to " + CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES / 60 + " hours, once per 24 hours; up to "
++                                + CairnportAdminRules.MAX_PAUSE_MINUTES / 1440 + " days needs a second safety admin. Every pause ends by itself."),
++                        row(new Label("Where"), scope, new Label("Minutes"), minutes), reason, pause,
++                        row(new Label("End a pause"), rScope), rReason, resume),
++                section("Confirmations by trade size (Safety role)",
++                        text("How many " + "BTC or XMR confirmations a payment needs before the escrow is released automatically. The last tier (*) covers every larger trade. "
++                                + "At least " + CairnportAdminRules.minConfirmations("BTC") + " for BTC and " + CairnportAdminRules.minConfirmations("XMRM") + " for XMR."),
++                        tiers, row(new Label("Market"), tMarket), tText, tNote, setTiers),
++                section("Waiting for a second admin",
++                        text("Fee changes, switching a market between fixed and market price, the first or fewer confirmations (or more than "
++                                + CairnportAdminRules.maxSingleAdminConfirmations("BTC") + " BTC / " + CairnportAdminRules.maxSingleAdminConfirmations("XMRM")
++                                + " XMR), long pauses and ending another admin's pause need two admins with the same role. "
++                                + "Co-sign only within 72 hours. A co-signature dated within that time still counts later, so never co-sign a record you disagree with."),
++                        pending, cReason, cosign));
++    }
++
++    private static StringConverter<String> scopeConverter() {
++        return new StringConverter<>() {
++            @Override public String toString(String m) { return m == null ? "" : scopeName(m); }
++            @Override public String fromString(String s) { return s; }
++        };
++    }
++
++    private static String scopeName(String scope) {
++        return CairnportAdminRules.SCOPE_ALL.equals(scope) ? "all markets" : CairnportAdminRules.marketDisplayName(scope);
++    }
++
++    /** Hardware key: shows the text to sign on the device and waits for the pasted signature (null = cancelled). */
++    private String askDeviceSignature(String message, AdminRecordType type, Map<String, String> body) {
++        if (!javafx.application.Platform.isFxApplicationThread()) {
++            java.util.concurrent.FutureTask<String> task = new java.util.concurrent.FutureTask<>(() -> askDeviceSignature(message, type, body));
++            javafx.application.Platform.runLater(task);
++            try {
++                return task.get();
++            } catch (Exception e) {
++                return null;
++            }
++        }
++        Dialog<String> d = new Dialog<>();
++        d.setTitle("Sign on your hardware wallet");
++        TextField msg = new TextField(message);
++        msg.setEditable(false);
++        TextArea sig = new TextArea();
++        sig.setPromptText("Paste the signature (base64) the device shows");
++        sig.setPrefRowCount(3);
++        sig.setWrapText(true);
++        VBox box = new VBox(8, text("Action: " + type + "\n" + body), text("1. In your wallet, choose \"Sign message\" with the admin key's address.\n"
++                + "2. Sign exactly this line (check the device shows the same text):"), msg, text("3. Paste the signature here:"), sig);
++        box.setPadding(new Insets(12));
++        box.setPrefWidth(560);
++        d.getDialogPane().setContent(box);
++        d.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
++        d.setResultConverter(b -> b == ButtonType.OK ? sig.getText().trim() : null);
++        return d.showAndWait().orElse(null);
++    }
++
+     private Node auditTab() {
+         TableView<CairnportAdminState.AuditEntry> table = new TableView<>();
+         col(table, "Time", e -> date(e.getRecord().getCreatedAt()));
+@@ -806,6 +977,8 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+     }
+ 
+     private void confirm(String msg, Action a) {
++        // a hardware key waits for the device in a modal dialog (its own event loop, so the screen stays live); the
++        // record work itself is the same short work as for a software key (review A6 P13, accepted)
+         new Popup().headLine("Confirm admin action").confirmation(msg).actionButtonText("Sign and publish")
+                 .onAction(() -> run(a)).closeButtonText("Cancel").show();
+     }
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index eb5c12a57..dd3130c51 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -1269,6 +1269,34 @@ service CairnportAdmin {
+     }
+     rpc GetAuditLog (GetAuditLogRequest) returns (GetAuditLogReply) {
+     }
++    // admin stage 3 (0070): admin keys on a hardware wallet. The node prepares the record, the device signs the text
++    // ("Sign message"), the node publishes it. The device signature is the authorisation; no admin password is involved.
++    rpc ImportHardwareAdminKey (ImportHardwareAdminKeyRequest) returns (CreateAdminKeyReply) {
++    }
++    rpc PrepareAdminAction (PrepareAdminActionRequest) returns (PrepareAdminActionReply) {
++    }
++    rpc SubmitSignedAdminAction (SubmitSignedAdminActionRequest) returns (AdminActionReply) {
++    }
++}
++
++message ImportHardwareAdminKeyRequest {
++    string pub_key = 1; // compressed public key, hex
++}
++
++message PrepareAdminActionRequest {
++    string type = 1;
++    map<string, string> body = 2;
++}
++
++message PrepareAdminActionReply {
++    string id = 1;
++    string message = 2; // sign this exact text on the device
++    int64 expires_at = 3;
++}
++
++message SubmitSignedAdminActionRequest {
++    string id = 1;
++    string signature = 2; // base64, as the device shows it (65 bytes)
+ }
+ 
+ message GetAdminStatusRequest {
+@@ -1283,6 +1311,10 @@ message GetAdminStatusReply {
+     int64 cert_expires_at = 6;
+     string cert_problem = 7;
+     bool revoked = 8;
++    bool hardware_key = 9;         // admin stage 3: the key is on a hardware wallet
++    int64 cert_approved_at = 10;   // 0 = not yet approved by enough root keys
++    repeated string cert_root_keys = 11;
++    int32 root_threshold = 12;
+ }
+ 
+ message CreateAdminKeyRequest {
+@@ -1373,6 +1405,33 @@ message GetAdminPoliciesReply {
+     repeated string banned_nodes = 4;
+     repeated string banned_payment_addresses = 5;
+     repeated string forked_admins = 6;
++    repeated AdminPause pauses = 7;          // admin stage 3: pauses in force now
++    repeated AdminTierPolicy tiers = 8;
++    repeated AdminPendingRecord pending = 9; // high-risk records waiting for a co-signature
++}
++
++message AdminPause {
++    string scope = 1;
++    string reason = 2;
++    int64 from = 3;
++    int64 until = 4;
++    repeated string signers = 5;
++    string record_hash = 6;
++    bool cosigned = 7;
++}
++
++message AdminTierPolicy {
++    string market = 1;
++    string tiers = 2; // upTo:confirmations,...,*:confirmations
++    int64 effective_at = 3;
++    string record_hash = 4;
++    string admin_label = 5;
++}
++
++message AdminPendingRecord {
++    AdminAuditEntry record = 1;
++    repeated string signers = 2;
++    int64 expires_at = 3;
+ }
+ 
+ message GetAuditLogRequest {
+-- 
+2.43.0
+
