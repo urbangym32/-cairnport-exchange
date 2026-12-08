@@ -51,3 +51,16 @@ Scenarios 1-5 and A1-A3 all passed; found and fixed the crash-leftover wallet lo
 | Unit tests: swap-asb (21), swap cli::command (8) | PASS |
 
 Patch 0006 renames things and adds the event file and the RPC limits. It does not change swap logic or the checks on the seller's lock. Attack tests A1–A4 were not re-run on it.
+
+## Round 4: live operator price (patch 0007), 2026-12-08
+
+| Test | Result |
+|---|---|
+| `get_fixed_price` on first start | PASS: config price 10000 sat, sequence 0 |
+| `set_fixed_price` with price 0, price over 1 BTC, a bad hash, or sequence not higher | PASS: all refused (-32602) |
+| `set_fixed_price` 12000 sat, sequence 1 | PASS: `get_current_quote` shows 12000 at once; file written with mode 0600 |
+| Replay of sequence 1 | PASS: refused |
+| Seller restart | PASS: still 12000, sequence 1 (the persisted file beats the config) |
+| Buyer with the old `--max-price 0.0001` | PASS: refused ("above --max-price") |
+| Buyer with `--max-price 0.00013` (swap 7a7e03b7) | PASS: VEY redeemed at rate 0.00012 |
+| Unit tests: swap-feed (49) | PASS |

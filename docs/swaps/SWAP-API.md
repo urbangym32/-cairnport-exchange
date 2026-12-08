@@ -97,11 +97,19 @@ The JSON-RPC 2.0 methods (`swap-controller-api`) are:
 | `withdraw_btc {amount?, address}` | move earned BTC out |
 | `set/clear/get_external_bitcoin_redeem_address` | send earned BTC straight to a cold address |
 | `set_burn_on_refund`, `grant_mercy` | dispute tools for refund deposits (only if deposits are turned on; default is off) |
+| `get_fixed_price` | the price in force: `{btc_per_vey_sat, policy_hash, sequence, set_at}` |
+| `set_fixed_price [btc_per_vey_sat, policy_hash, sequence]` | live price change from a signed admin policy (see section 3) |
 | `bitcoin_seed`, `monero_seed` | **disabled**: they return error -32601 unless `CAIRNPORT_ALLOW_SEED_RPC=1` is set. Back up the seller's data directory offline instead. |
 
 ## 3. Pricing link (admin thread)
 
-The admin section's signed price record (market id, FIXED, USD price, sequence) is converted to BTC per VEY when the price is published. The admin side then writes it to `cairnport_fixed_price_btc_per_vey` and restarts the seller. Swaps already agreed keep their price. A live reload over RPC (`set_fixed_price`) is not built yet; it can be added if the admin section needs it.
+The admin section converts its signed USD policy record to BTC per VEY and calls `set_fixed_price [btc_per_vey_sat, policy_hash, sequence]` on each seller node.
+
+- **Checks.** The price must be 1 to 100,000,000 sat. `policy_hash` must be 64 hex characters (stored in lower case). `sequence` must be higher than the one in force, so a replayed or older record is refused.
+- **Persistence.** The new price is first written to `<data dir>/cairnport-fixed-price.json`, atomically and with mode 0600. Only then does it come into force. On restart that file wins over `cairnport_fixed_price_btc_per_vey` in the config. The config value is used only on first start, with sequence 0 and an empty hash.
+- **What changes.** New quotes and swap setups use the new price at once, because the cached quotes are cleared. Swaps already agreed keep the price they were set up with.
+- **If a quote was already given.** A buyer may hold an older quote. If the price went up, that buyer's CLI refuses the setup, because the amount no longer matches the accepted quote. No BTC is locked in that case.
+- **Oversight.** Each change is logged with the old price, the new price, the hash and the sequence. `get_swaps` shows the `exchange_rate` used on each swap. To see which admin record was in force for a swap, match its start time against the logged changes.
 
 ## Not covered yet
 
