@@ -1,0 +1,270 @@
+From 2dea41c5550f1eac1a130394da203114e60f45c9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 00:40:34 +0000
+Subject: [PATCH 5/5] Cairnport: re-review S3 fixes and test findings
+
+- wallet-rpc client: no proxy, no redirects, HTTP/1 single connection; auth probe so the body is
+  only sent authenticated; refuse servers that do not ask for auth; port ownership re-checked per
+  call; answer fresh digest challenges (epee nonces are per connection)
+- --untrusted-daemon always, set_daemon untrusted; refresh-then-scan only for pool txs
+- PR_SET_PDEATHSIG = SIGTERM (wallet stored); verify_wallet_password mainnet only with pinned
+  binary; pin path must be absolute
+- seller: reserve proofs off (Carrot unverified, kept wallet busy); quote computation times out
+  after 45 s instead of hanging
+- buy-vey: price-limit warning logged once
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevkPQr1xG63vQSHn2g
+---
+ monero-sys/src/lib.rs              | 59 ++++++++++++++++++++++++++----
+ monero-wallet/src/wallets.rs       | 10 ++++-
+ swap/src/asb/event_loop.rs         | 28 ++++++++++----
+ swap/src/cli/api/tauri_bindings.rs |  3 ++
+ 4 files changed, 83 insertions(+), 17 deletions(-)
+
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index ea01a77..f82a8de 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -236,6 +236,8 @@ struct Inner {
+     call_lock: Mutex<()>,
+     /// Random digest-auth credentials of this wallet-rpc process.
+     login: (String, String),
++    pid: u32,
++    port: u16,
+     path: String,
+     network: monero_address::Network,
+     daemon: Mutex<Daemon>,
+@@ -349,7 +351,7 @@ fn check_wallet_rpc_binary(network: monero_address::Network) -> Result<()> {
+         return Ok(());
+     };
+     let bin = wallet_rpc_binary();
+-    let path = if bin.contains('/') {
++    let path = if bin.starts_with('/') {
+         PathBuf::from(&bin)
+     } else {
+         bail!("CAIRNPORT_VEY_WALLET_RPC must be an absolute path when a hash is pinned");
+@@ -519,7 +521,8 @@ impl WalletHandle {
+             // SAFETY: only async-signal-safe calls between fork and exec.
+             unsafe {
+                 cmd.pre_exec(move || {
+-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
++                    // SIGTERM: wallet-rpc stores the wallet, then exits.
++                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                         return Err(std::io::Error::last_os_error());
+                     }
+                     // The parent may have died before prctl took effect.
+@@ -533,7 +536,9 @@ impl WalletHandle {
+         if let Some(flag) = network_flag(network)? {
+             cmd.arg(flag);
+         }
+-        // Never --trusted-daemon: the daemon may be a local proxy to public nodes.
++        // Never trust the daemon (it may be a local proxy to public nodes); wallet2 would otherwise
++        // trust any loopback daemon by default.
++        cmd.arg("--untrusted-daemon");
+         let child = spawn_child(cmd)
+             .with_context(|| format!("Failed to start {}", wallet_rpc_binary()))?;
+         let child_pid = child.id();
+@@ -545,13 +550,21 @@ impl WalletHandle {
+         let handle = WalletHandle {
+             inner: Arc::new(Inner {
+                 url: format!("http://127.0.0.1:{port}"),
++                // Loopback only: never through HTTP(S)_PROXY/ALL_PROXY (bodies carry keys and
++                // passwords), never follow redirects.
+                 client: reqwest::Client::builder()
+                     .timeout(Duration::from_secs(600))
++                    .no_proxy()
++                    .http1_only()
++                    .pool_max_idle_per_host(1)
++                    .redirect(reqwest::redirect::Policy::none())
+                     .build()
+                     .context("Failed to build HTTP client")?,
+                 process: Mutex::new(Some(child)),
+                 call_lock: Mutex::new(()),
+                 login,
++                pid: child_pid,
++                port,
+                 path: path.clone(),
+                 network,
+                 daemon: Mutex::new(daemon),
+@@ -647,7 +660,9 @@ impl WalletHandle {
+     }
+ 
+     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
++        let waited = std::time::Instant::now();
+         let _serial = self.inner.call_lock.lock().await;
++        tracing::debug!(method, port = self.inner.port, waited_ms = waited.elapsed().as_millis() as u64, "wallet-rpc call");
+         let body = serde_json::to_vec(
+             &json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params}),
+         )?;
+@@ -664,10 +679,34 @@ impl WalletHandle {
+             }
+             req.send()
+         };
+-        let mut resp = send(None)
++        // The port must still belong to our child (it may have died and the port been taken).
++        if !port_owned_by(self.inner.pid, self.inner.port) {
++            bail!("wallet-rpc port {} is no longer held by our process", self.inner.port);
++        }
++        // Get a challenge with a harmless body first, so the real body (which may hold keys or
++        // passwords) is only ever sent authenticated, and refuse a server that does not ask for
++        // authentication (it is not our wallet-rpc).
++        let probe = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 0, "method": "get_version"}))?;
++        let challenge_resp = self
++            .inner
++            .client
++            .post(&url)
++            .header("Content-Type", "application/json")
++            .body(probe)
++            .send()
+             .await
+             .with_context(|| format!("wallet-rpc `{method}` request failed"))?;
+-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
++        if challenge_resp.status() != reqwest::StatusCode::UNAUTHORIZED {
++            bail!("wallet-rpc did not require authentication (HTTP {}); refusing", challenge_resp.status());
++        }
++        let mut resp = challenge_resp;
++        // epee keeps digest nonces per TCP connection; if the pool used another connection for
++        // the authenticated request, that request gets a fresh 401 with a new challenge. Answer it
++        // (up to 5 times). A 401 means the call was not executed, so retrying is safe.
++        for _attempt in 0..5 {
++            if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
++                break;
++            }
+             let challenge = resp
+                 .headers()
+                 .get_all("WWW-Authenticate")
+@@ -795,7 +834,7 @@ impl WalletHandle {
+     pub async fn set_daemon(&self, daemon: &Daemon) -> Result<()> {
+         self.rpc(
+             "set_daemon",
+-            json!({"address": daemon.host_port(), "trusted": daemon.hostname == "127.0.0.1"}),
++            json!({"address": daemon.host_port(), "trusted": false}),
+         )
+         .await?;
+         *self.inner.daemon.lock().await = daemon.clone();
+@@ -1364,7 +1403,13 @@ impl WalletHandle {
+         }
+         std::thread::spawn(move || {
+             rt.block_on(async move {
+-                for network in [monero_address::Network::Mainnet, monero_address::Network::Testnet] {
++                // Mainnet only with a pinned wallet-rpc binary: the password goes to that process.
++                let networks: Vec<_> = if std::env::var("CAIRNPORT_VEY_WALLET_RPC_SHA256").is_ok() {
++                    vec![monero_address::Network::Mainnet, monero_address::Network::Testnet]
++                } else {
++                    vec![monero_address::Network::Testnet]
++                };
++                for network in networks {
+                     let handle = WalletHandle::launch(
+                         path.clone(),
+                         password.clone(),
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 29ee15f..0088e4b 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -406,7 +406,8 @@ impl Wallets {
+             daemon,
+         )
+         .await?;
+-        wallet.scan_transaction(tx_lock_id.0.clone()).await?;
++        // Restored just below the lock block: a refresh finds it (scan_tx would be refused for a
++        // mined tx above the synced height, and for re-processing with an untrusted daemon).
+         wallet.refresh_blocking().await?;
+         Ok(Arc::new(wallet))
+     }
+@@ -695,7 +696,12 @@ impl Wallets {
+             // Sync first (a mined tx above the synced height is refused by scan_tx); scan_tx then
+             // also picks the transaction up while it is still in the pool.
+             w.refresh_blocking().await?;
+-            w.call_rpc("scan_tx", json!({"txids": [tx_hash.0]})).await?;
++            // A mined lock is found by the refresh (restored just below its block). Only a pool
++            // transaction needs scan_tx (allowed: no re-processing, nothing above the synced height).
++            let id = tx_hash_to_bytes(tx_hash)?;
++            if matches!(self.rpc_client().await?.tx_presence(&id).await?, TxPresence::InPool) {
++                w.call_rpc("scan_tx", json!({"txids": [tx_hash.0]})).await?;
++            }
+             let r = w
+                 .call_rpc("get_transfers", json!({"in": true, "pool": true}))
+                 .await?;
+diff --git a/swap/src/asb/event_loop.rs b/swap/src/asb/event_loop.rs
+index c5c9421..6661892 100644
+--- a/swap/src/asb/event_loop.rs
++++ b/swap/src/asb/event_loop.rs
+@@ -969,10 +969,12 @@ where
+                 bitcoin_health_check_with_retry(bitcoin_wallet)
+                     .await
+                     .context("Bitcoin wallet health check failed")?;
++                tracing::debug!("quote: bitcoin healthy");
+                 monero_wallet_for_health
+                     .rpc_health_check()
+                     .await
+                     .context("Monero daemon RPC health check failed")?;
++                tracing::debug!("quote: monero daemon healthy");
+                 let (_, fee_rate) = proposed_swap_fee_rate(
+                     bitcoin_wallet_for_fee_rate.as_ref(),
+                     btc_swap_fee_rate_multiplier,
+@@ -989,7 +991,11 @@ where
+                 ))
+             };
+ 
+-            let result = match prepare.await {
++            tracing::debug!("quote: preparing");
++            // Cairnport: never let a stalled backend call hang the quote (a hung quote is never
++            // answered and never retried). Give up after 45 s; the next request computes anew.
++            let result = match tokio::time::timeout(std::time::Duration::from_secs(45), async {
++            match prepare.await {
+                 Ok(minimum_swap_amount) => {
+                     make_quote(
+                         min_buy,
+@@ -1005,6 +1011,15 @@ where
+                     .await
+                 }
+                 Err(err) => Err(Arc::new(err)),
++            }
++            })
++            .await
++            {
++                Ok(result) => result,
++                Err(_) => {
++                    tracing::error!("quote: timed out after 45 s (stalled wallet or node call)");
++                    Err(Arc::new(anyhow!("Quote computation timed out")))
++                }
+             };
+ 
+             // Insert the computed quote into the cache
+@@ -2023,13 +2038,10 @@ mod quote {
+             .map_err(|e| Arc::new(e.context("Failed to compute asking price")))?;
+ 
+         // Get reserve proof, if it fails, we simply omit the proof from the quote
+-        let reserve_proof = match get_reserve_proof().await {
+-            Ok(proof) => Some(proof),
+-            Err(err) => {
+-                tracing::warn!(?err, "Failed to generate reserve proof for quote");
+-                None
+-            }
+-        };
++        // Cairnport: no reserve proofs on VEY. Carrot reserve proofs are unverified, and generating
++        // one keeps the (serialised) wallet busy for minutes, which stalls quotes and swaps.
++        drop(get_reserve_proof);
++        let reserve_proof: Option<ReserveProofWithAddress> = None;
+ 
+         // Get the unlocked balance
+         let unlocked_balance = get_unlocked_balance()
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index 3667abc..86e3220 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -829,7 +829,10 @@ impl TauriEmitter for Option<TauriHandle> {
+                         return Ok(false);
+                     }
+                     if quote.price > accept.max_price {
++                        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                         tracing::warn!(price = %quote.price, max = %accept.max_price, "Seller's price is above --max-price; not accepting");
++                        }
+                         return Ok(false);
+                     }
+                     if deposit > accept.max_refund_deposit {
+-- 
+2.43.0
+

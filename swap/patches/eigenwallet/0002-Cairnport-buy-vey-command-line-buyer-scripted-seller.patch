@@ -1,0 +1,625 @@
+From 72116a499f86d61ec56a2840d8cf71608f10264a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 21:45:41 +0000
+Subject: [PATCH 2/5] Cairnport: buy-vey command-line buyer, scripted seller
+ acceptance, reap wallet-rpc left by a crashed run
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevkPQr1xG63vQSHn2g
+---
+ Cargo.lock                         |   2 +
+ monero-sys/src/lib.rs              |  64 ++++++++++
+ swap-asb/Cargo.toml                |   2 +
+ swap-asb/src/main.rs               | 197 +++++++++++++++--------------
+ swap-env/src/config.rs             |   7 +-
+ swap-env/src/env.rs                |  13 +-
+ swap-feed/src/rate.rs              |  20 +++
+ swap-orchestrator/src/main.rs      |   1 +
+ swap/src/cli/api.rs                |   2 +-
+ swap/src/cli/api/tauri_bindings.rs |  10 +-
+ swap/src/cli/command.rs            |  64 +++++++++-
+ 11 files changed, 280 insertions(+), 102 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 84777ce..93f46ce 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9675,10 +9675,12 @@ dependencies = [
+  "bitcoin 0.32.8",
+  "bitcoin-wallet",
+  "comfy-table",
++ "curve25519-dalek",
+  "libp2p",
+  "monero-address",
+  "monero-rpc-pool",
+  "monero-sys",
++ "monero-wallet 0.1.1",
+  "reqwest 0.12.28",
+  "rust_decimal",
+  "rustls 0.23.37",
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index 583b925..b29e74c 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -340,6 +340,7 @@ impl WalletHandle {
+     ) -> Result<Self> {
+         let (dir, name) = split_path(&path)?;
+         std::fs::create_dir_all(&dir).context("Failed to create wallet directory")?;
++        reap_orphaned_wallet_rpc(&dir, &name).await;
+         let port = free_port()?;
+         let mut cmd = Command::new(wallet_rpc_binary());
+         cmd.arg("--daemon-address")
+@@ -366,6 +367,9 @@ impl WalletHandle {
+         let child = cmd
+             .spawn()
+             .with_context(|| format!("Failed to start {}", wallet_rpc_binary()))?;
++        if let Some(pid) = child.id() {
++            let _ = std::fs::write(rpc_pid_file(&dir, &name), pid.to_string());
++        }
+ 
+         let handle = WalletHandle {
+             inner: Arc::new(Inner {
+@@ -1236,3 +1240,63 @@ pub mod monero_serde {
+         Ok(Amount::from_pico(u64::deserialize(deserializer)?))
+     }
+ }
++
++
++fn rpc_pid_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
++    dir.join(format!("{name}.cairnport-rpc.pid"))
++}
++
++/// Cairnport: if an earlier run of this program crashed (abort, OOM, kill -9),
++/// its wallet-rpc child keeps running and keeps the wallet file locked, so the
++/// next run cannot open the wallet. Stop such a leftover process, but only when
++/// it is ours (pid file), it is a wallet-rpc for this wallet directory, and the
++/// process that started it is gone (its parent is no longer this program's binary).
++async fn reap_orphaned_wallet_rpc(dir: &std::path::Path, name: &str) {
++    #[cfg(target_os = "linux")]
++    {
++        let pid_file = rpc_pid_file(dir, name);
++        let Ok(pid) = std::fs::read_to_string(&pid_file) else { return };
++        let Ok(pid) = pid.trim().parse::<u32>() else { return };
++        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
++            let _ = std::fs::remove_file(&pid_file);
++            return;
++        };
++        let args: Vec<String> = cmdline
++            .split(|b| *b == 0)
++            .map(|a| String::from_utf8_lossy(a).into_owned())
++            .collect();
++        let is_wallet_rpc = args.first().is_some_and(|a| a.ends_with("wallet-rpc"));
++        let same_dir = args
++            .windows(2)
++            .any(|w| w[0] == "--wallet-dir" && std::path::Path::new(&w[1]) == dir);
++        let same_log = args
++            .iter()
++            .any(|a| a.ends_with(&format!("/{name}.wallet-rpc.log")));
++        if !(is_wallet_rpc && same_dir && same_log) {
++            return;
++        }
++        let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
++            .ok()
++            .and_then(|s| s.rsplit(')').next().map(str::to_owned))
++            .and_then(|rest| rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()));
++        let parent_exe = ppid.and_then(|p| std::fs::read_link(format!("/proc/{p}/exe")).ok());
++        let our_exe = std::env::current_exe().ok();
++        if parent_exe.is_some() && parent_exe == our_exe {
++            // A live copy of this program still owns it: leave it alone.
++            return;
++        }
++        tracing::warn!(pid, wallet = name, "Stopping wallet-rpc left over from a crashed run");
++        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
++        for _ in 0..100 {
++            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(100)).await;
++        }
++        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
++            let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
++            tokio::time::sleep(Duration::from_millis(500)).await;
++        }
++        let _ = std::fs::remove_file(&pid_file);
++    }
++}
+diff --git a/swap-asb/Cargo.toml b/swap-asb/Cargo.toml
+index 564baab..522c199 100644
+--- a/swap-asb/Cargo.toml
++++ b/swap-asb/Cargo.toml
+@@ -37,6 +37,8 @@ comfy-table = "7.1"
+ libp2p = { workspace = true, features = ["tcp", "yamux", "dns", "noise", "request-response", "ping", "rendezvous", "identify", "macros", "cbor", "json", "tokio", "serde", "rsa", "websocket"] }
+ reqwest = { workspace = true, features = ["http2", "rustls-tls-native-roots", "stream", "socks"] }
+ rust_decimal = { workspace = true, features = ["serde-float"] }
++curve25519-dalek = { workspace = true }
++monero-oxide-wallet = { workspace = true }
+ rustls = { version = "0.23", default-features = false, features = ["ring"] }
+ serde_json = { workspace = true }
+ structopt = "0.3"
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index 96756a8..a003b7f 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -224,83 +224,94 @@ pub async fn main() -> Result<()> {
+             let bitcoin_balance = bitcoin_wallet.balance().await?;
+             tracing::info!(%bitcoin_balance, "Bitcoin wallet balance");
+ 
+-            // Connect to each enabled price feed. Each source is
+-            // independently toggleable via config; Exolix additionally
+-            // requires an API key.
+-            let kraken_price_updates = if config.maker.price_ticker_source_kraken_enabled {
+-                Some(swap_feed::connect_kraken(
+-                    config.maker.price_ticker_ws_url_kraken.clone(),
+-                )?)
+-            } else {
+-                None
+-            };
+-            let bitfinex_price_updates = if config.maker.price_ticker_source_bitfinex_enabled {
+-                Some(swap_feed::connect_bitfinex(
+-                    config.maker.price_ticker_ws_url_bitfinex.clone(),
+-                )?)
+-            } else {
+-                None
+-            };
+-            let htx_price_updates = if config.maker.price_ticker_source_htx_enabled {
+-                Some(swap_feed::connect_htx(
+-                    config.maker.price_ticker_rest_url_htx.clone(),
+-                    reqwest::Client::new(),
+-                )?)
+-            } else {
+-                None
+-            };
+-            let hyperliquid_price_updates = if config.maker.price_ticker_source_hyperliquid_enabled
+-            {
+-                Some(swap_feed::connect_hyperliquid(
+-                    config.maker.price_ticker_rest_url_hyperliquid.clone(),
+-                    reqwest::Client::new(),
+-                )?)
++            let kraken_rate = if let Some(fixed) = config.maker.cairnport_fixed_price_btc_per_vey {
++                tracing::info!(price_btc_per_vey = %fixed, "Cairnport operator fixed price; market feeds off");
++                ExchangeRate::operator_fixed(fixed, config.maker.ask_spread)
+             } else {
+-                None
+-            };
+-            let exolix_poll_interval = std::time::Duration::from_secs(
+-                config.maker.price_ticker_rest_poll_interval_exolix_secs,
+-            );
+-            let exolix_price_updates = config
+-                .maker
+-                .price_ticker_source_exolix_api_key
+-                .as_ref()
+-                .map(|api_key| {
+-                    swap_feed::connect_exolix(
+-                        config.maker.price_ticker_rest_url_exolix.clone(),
+-                        api_key.clone(),
+-                        exolix_poll_interval,
++            // Connect to each enabled price feed. Each source is
++                // independently toggleable via config; Exolix additionally
++                // requires an API key.
++                let kraken_price_updates = if config.maker.price_ticker_source_kraken_enabled {
++                    Some(swap_feed::connect_kraken(
++                        config.maker.price_ticker_ws_url_kraken.clone(),
++                    )?)
++                } else {
++                    None
++                };
++                let bitfinex_price_updates = if config.maker.price_ticker_source_bitfinex_enabled {
++                    Some(swap_feed::connect_bitfinex(
++                        config.maker.price_ticker_ws_url_bitfinex.clone(),
++                    )?)
++                } else {
++                    None
++                };
++                let htx_price_updates = if config.maker.price_ticker_source_htx_enabled {
++                    Some(swap_feed::connect_htx(
++                        config.maker.price_ticker_rest_url_htx.clone(),
+                         reqwest::Client::new(),
+-                    )
+-                })
+-                .transpose()?;
+-            tracing::info!(
+-                kraken = kraken_price_updates.is_some(),
+-                bitfinex = bitfinex_price_updates.is_some(),
+-                exolix = exolix_price_updates.is_some(),
+-                htx = htx_price_updates.is_some(),
+-                hyperliquid = hyperliquid_price_updates.is_some(),
+-                "Price feed sources",
+-            );
+-
+-            let price_validity_duration =
+-                std::time::Duration::from_secs(config.maker.price_ticker_validity_duration_secs);
+-            let kraken_rate = ExchangeRate::new(
+-                config.maker.ask_spread,
+-                kraken_price_updates,
+-                bitfinex_price_updates,
+-                exolix_price_updates,
+-                htx_price_updates,
+-                hyperliquid_price_updates,
+-                price_validity_duration,
+-            )
+-            .context("Invalid price feed configuration")?;
++                    )?)
++                } else {
++                    None
++                };
++                let hyperliquid_price_updates = if config.maker.price_ticker_source_hyperliquid_enabled
++                {
++                    Some(swap_feed::connect_hyperliquid(
++                        config.maker.price_ticker_rest_url_hyperliquid.clone(),
++                        reqwest::Client::new(),
++                    )?)
++                } else {
++                    None
++                };
++                let exolix_poll_interval = std::time::Duration::from_secs(
++                    config.maker.price_ticker_rest_poll_interval_exolix_secs,
++                );
++                let exolix_price_updates = config
++                    .maker
++                    .price_ticker_source_exolix_api_key
++                    .as_ref()
++                    .map(|api_key| {
++                        swap_feed::connect_exolix(
++                            config.maker.price_ticker_rest_url_exolix.clone(),
++                            api_key.clone(),
++                            exolix_poll_interval,
++                            reqwest::Client::new(),
++                        )
++                    })
++                    .transpose()?;
++                tracing::info!(
++                    kraken = kraken_price_updates.is_some(),
++                    bitfinex = bitfinex_price_updates.is_some(),
++                    exolix = exolix_price_updates.is_some(),
++                    htx = htx_price_updates.is_some(),
++                    hyperliquid = hyperliquid_price_updates.is_some(),
++                    "Price feed sources",
++                );
++    
++                let price_validity_duration =
++                    std::time::Duration::from_secs(config.maker.price_ticker_validity_duration_secs);
++                let kraken_rate = ExchangeRate::new(
++                    config.maker.ask_spread,
++                    kraken_price_updates,
++                    bitfinex_price_updates,
++                    exolix_price_updates,
++                    htx_price_updates,
++                    hyperliquid_price_updates,
++                    price_validity_duration,
++                )
++                .context("Invalid price feed configuration")?;
++                kraken_rate
++            };
+             let namespace = XmrBtcNamespace::from_is_testnet(testnet);
+ 
+             // Initialize and bootstrap Tor client
+-            let tor_client = create_tor_client(&config.data.dir).await?;
+-            bootstrap_tor_client(tor_client.clone(), None).await?;
+-            let tor_client = tor_client.into();
++            // Cairnport: the private test setup runs without Tor (loopback only).
++            let tor_client = if swap_env::env::cairnport_regtest() {
++                None
++            } else {
++                let tor_client = create_tor_client(&config.data.dir).await?;
++                bootstrap_tor_client(tor_client.clone(), None).await?;
++                Some(tor_client)
++            };
+ 
+             let mut metrics_registry = config
+                 .network
+@@ -360,34 +371,28 @@ pub async fn main() -> Result<()> {
+                 swarm.add_external_address(external_address.clone());
+             }
+ 
+-            let tip_config = {
+-                let tip_address = monero_address::MoneroAddress::from_str_with_unchecked_network(
+-                    match env_config.monero_network {
+-                        monero::Network::Mainnet => {
+-                            swap_env::defaults::DEFAULT_DEVELOPER_TIP_ADDRESS_MAINNET
+-                        }
+-                        monero::Network::Stagenet => {
+-                            swap_env::defaults::DEFAULT_DEVELOPER_TIP_ADDRESS_STAGENET
+-                        }
+-                        monero::Network::Testnet => panic!("Testnet is not supported"),
+-                    },
+-                )
+-                .expect("Hardcoded developer tip address to be valid");
+-
+-                assert_eq!(
+-                    tip_address.network(),
++            // Cairnport: no developer tip (VEY has no upstream tip address, and a tip output would
++            // add a second destination to the lock transaction). The address below is never paid.
++            if config.maker.developer_tip > Decimal::ZERO {
++                tracing::warn!("Ignoring maker.developer_tip: tips are disabled in Cairnport VEY swaps");
++            }
++            let tip_config = TipConfig {
++                ratio: Decimal::ZERO,
++                address: monero_address::MoneroAddress::new(
+                     env_config.monero_network,
+-                    "Developer tip address must be on the correct Monero network"
+-                );
+-
+-                TipConfig {
+-                    ratio: config.maker.developer_tip,
+-                    address: tip_address,
+-                }
++                    monero_address::AddressType::Legacy,
++                    monero_oxide_wallet::ed25519::Point::from(
++                        curve25519_dalek::constants::ED25519_BASEPOINT_POINT,
++                    ),
++                    monero_oxide_wallet::ed25519::Point::from(
++                        curve25519_dalek::constants::ED25519_BASEPOINT_POINT,
++                    ),
++                ),
+             };
+ 
+             let hermes_funding_policy = HermesFundingPolicy {
+-                enabled: config.maker.hermes_enabled,
++                // Cairnport: Hermes (encrypted signature in a VEY transaction) is unavailable on VEY.
++                enabled: false,
+                 amount: monero::Amount::from_pico(config.maker.hermes_funding_amount_piconero),
+                 min_swap_amount: config.maker.hermes_min_swap_amount,
+             };
+diff --git a/swap-env/src/config.rs b/swap-env/src/config.rs
+index 3eaab03..707fe73 100644
+--- a/swap-env/src/config.rs
++++ b/swap-env/src/config.rs
+@@ -244,6 +244,10 @@ pub struct Maker {
+         default = "default_hermes_min_swap_amount"
+     )]
+     pub hermes_min_swap_amount: bitcoin::Amount,
++    /// Cairnport: operator-set fixed price, in BTC per 1 VEY. When set, no market price feeds are
++    /// used and every quote is made at this price (plus `ask_spread`).
++    #[serde(default, with = "::bitcoin::amount::serde::as_btc::opt", skip_serializing_if = "Option::is_none")]
++    pub cairnport_fixed_price_btc_per_vey: Option<bitcoin::Amount>,
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+@@ -565,6 +569,7 @@ pub fn query_user_for_initial_config_with_network(
+             hermes_funding_amount_piconero: default_hermes_funding_amount_piconero(),
+             hermes_enabled: default_hermes_enabled(),
+             hermes_min_swap_amount: default_hermes_min_swap_amount(),
++            cairnport_fixed_price_btc_per_vey: None,
+             refund_policy: defaults.refund_policy,
+         },
+     })
+@@ -573,7 +578,7 @@ pub fn query_user_for_initial_config_with_network(
+ pub fn query_user_for_initial_config(testnet: bool) -> Result<Config> {
+     let (bitcoin_network, monero_network) = if testnet {
+         let bitcoin_network = bitcoin::Network::Testnet;
+-        let monero_network = monero_address::Network::Stagenet;
++        let monero_network = monero_address::Network::Testnet; // Cairnport: VEY has no stagenet
+         (bitcoin_network, monero_network)
+     } else {
+         let bitcoin_network = bitcoin::Network::Bitcoin;
+diff --git a/swap-env/src/env.rs b/swap-env/src/env.rs
+index da603ad..63b43fa 100644
+--- a/swap-env/src/env.rs
++++ b/swap-env/src/env.rs
+@@ -88,8 +88,17 @@ impl GetConfig for Mainnet {
+     }
+ }
+ 
++/// Cairnport: `CAIRNPORT_SWAP_REGTEST=1` makes the "testnet" network mean Bitcoin regtest plus a
++/// private VEY test chain, with the short regtest timelocks. Test use only.
++pub fn cairnport_regtest() -> bool {
++    std::env::var("CAIRNPORT_SWAP_REGTEST").is_ok_and(|v| v == "1")
++}
++
+ impl GetConfig for Testnet {
+     fn get_config() -> Config {
++        if cairnport_regtest() {
++            return Regtest::get_config();
++        }
+         Config {
+             bitcoin_lock_mempool_timeout: 10.std_minutes(),
+             bitcoin_lock_confirmed_timeout: 1.std_hours(),
+@@ -108,7 +117,7 @@ impl GetConfig for Testnet {
+             monero_double_spend_safe_confirmations: 10,
+             monero_trusted_daemon: false,
+             monero_lock_rebuild_confirmations: 15,
+-            monero_network: monero_address::Network::Stagenet,
++            monero_network: monero_address::Network::Testnet, // Cairnport: VEY testnet
+         }
+     }
+ }
+@@ -133,7 +142,7 @@ impl GetConfig for Regtest {
+             monero_double_spend_safe_confirmations: 10,
+             monero_trusted_daemon: false,
+             monero_lock_rebuild_confirmations: 15,
+-            monero_network: monero_address::Network::Mainnet, // yes this is strange
++            monero_network: monero_address::Network::Testnet, // Cairnport: private VEY test chain
+         }
+     }
+ }
+diff --git a/swap-feed/src/rate.rs b/swap-feed/src/rate.rs
+index e3f6672..b02cb6c 100644
+--- a/swap-feed/src/rate.rs
++++ b/swap-feed/src/rate.rs
+@@ -123,6 +123,8 @@ pub struct ExchangeRate {
+     htx_price_updates: Option<crate::htx::PriceUpdates>,
+     hyperliquid_price_updates: Option<crate::hyperliquid::PriceUpdates>,
+     validity_duration: Duration,
++    /// Cairnport: operator-set fixed ask (BTC per 1 VEY). Overrides all feeds when set.
++    fixed_ask: Option<bitcoin::Amount>,
+ }
+ 
+ #[derive(Debug, thiserror::Error)]
+@@ -155,8 +157,23 @@ impl ExchangeRate {
+             htx_price_updates,
+             hyperliquid_price_updates,
+             validity_duration,
++            fixed_ask: None,
+         })
+     }
++
++    /// Cairnport: quotes at an operator-set fixed price (BTC per 1 VEY) plus `ask_spread`.
++    pub fn operator_fixed(ask: bitcoin::Amount, ask_spread: Decimal) -> Self {
++        Self {
++            ask_spread,
++            kraken_price_updates: None,
++            bitfinex_price_updates: None,
++            exolix_price_updates: None,
++            htx_price_updates: None,
++            hyperliquid_price_updates: None,
++            validity_duration: Duration::ZERO,
++            fixed_ask: Some(ask),
++        }
++    }
+ }
+ 
+ #[derive(PartialEq, Clone, Debug, thiserror::Error)]
+@@ -195,6 +212,9 @@ impl crate::traits::LatestRate for ExchangeRate {
+     type Error = Error;
+ 
+     fn latest_rate(&mut self) -> Result<Rate, Self::Error> {
++        if let Some(ask) = self.fixed_ask {
++            return Ok(Rate::new(ask, self.ask_spread));
++        }
+         let kraken_update = self
+             .kraken_price_updates
+             .as_mut()
+diff --git a/swap-orchestrator/src/main.rs b/swap-orchestrator/src/main.rs
+index fa2f558..929d70d 100644
+--- a/swap-orchestrator/src/main.rs
++++ b/swap-orchestrator/src/main.rs
+@@ -386,6 +386,7 @@ fn main() {
+                     swap_env::config::default_hermes_funding_amount_piconero(),
+                 hermes_enabled: swap_env::config::default_hermes_enabled(),
+                 hermes_min_swap_amount: swap_env::config::default_hermes_min_swap_amount(),
++                cairnport_fixed_price_btc_per_vey: None,
+                 price_ticker_ws_url_kraken: defaults.price_ticker_ws_url_kraken,
+                 price_ticker_ws_url_bitfinex: defaults.price_ticker_ws_url_bitfinex,
+                 price_ticker_rest_url_exolix: defaults.price_ticker_rest_url_exolix,
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index 46c860b..c0e9caf 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -655,7 +655,7 @@ mod builder {
+                                     None
+                                 },
+                                 match self.is_testnet {
+-                                    true => monero::Network::Stagenet,
++                                    true => monero::Network::Testnet,
+                                     false => monero::Network::Mainnet,
+                                 },
+                             ),
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index f99a12c..412037c 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -8,6 +8,9 @@ use crate::protocol::bob::HermesProgress;
+ use crate::protocol::bob::apollo::ApolloStatus;
+ use crate::{monero, network::quote::BidQuote};
+ use anyhow::{Context, Result, anyhow, bail};
++
++/// Cairnport scripted buyer: the one seller `buy-vey --seller` named.
++pub static CAIRNPORT_ACCEPT_SELLER: std::sync::OnceLock<libp2p::PeerId> = std::sync::OnceLock::new();
+ use async_trait::async_trait;
+ use bitcoin::Txid;
+ use libp2p::PeerId;
+@@ -807,7 +810,12 @@ impl TauriEmitter for Option<TauriHandle> {
+     ) -> Result<bool> {
+         match self {
+             Some(tauri) => tauri.request_maker_selection(details, timeout_secs).await,
+-            None => bail!("No Tauri handle available"),
++            // Cairnport scripted buyer: accept only the seller the user named
++            // on the command line (buy-vey --seller ...).
++            None => match CAIRNPORT_ACCEPT_SELLER.get() {
++                Some(peer) => Ok(*peer == details.maker.peer_id),
++                None => bail!("No Tauri handle available"),
++            },
+         }
+     }
+ 
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 37b338a..b9835e3 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -1,6 +1,6 @@
+ use crate::cli::api::Context;
+ use crate::cli::api::request::{
+-    BalanceArgs, CancelAndRefundArgs, ExportBitcoinWalletArgs, GetConfigArgs, GetHistoryArgs,
++    BalanceArgs, BuyXmrArgs, CancelAndRefundArgs, ExportBitcoinWalletArgs, GetConfigArgs, GetHistoryArgs,
+     MoneroRecoveryArgs, Request, ResumeSwapArgs, WithdrawBtcArgs,
+ };
+ use anyhow::Result;
+@@ -82,6 +82,50 @@ async fn apply_defaults(
+     (json, is_testnet, data): JsonTestnetData,
+ ) -> Result<()> {
+     match cli_cmd {
++        CliCommand::BuyVey {
++            seller,
++            receive_address,
++            change_address,
++            bitcoin,
++            monero,
++        } => {
++            use libp2p::multiaddr::Protocol;
++            let seller_peer_id = match seller.iter().last() {
++                Some(Protocol::P2p(peer_id)) => peer_id,
++                _ => anyhow::bail!("--seller must end in /p2p/<peer id>"),
++            };
++            let network = if is_testnet { monero_address::Network::Testnet } else { monero_address::Network::Mainnet };
++            let receive = monero_address::MoneroAddress::from_str(network, &receive_address)
++                .map_err(|e| anyhow::anyhow!("Invalid VEY receive address: {e:?}"))?;
++
++            ContextBuilder::new(is_testnet)
++                .with_tor(false)
++                .with_onion_dials(false)
++                .with_bitcoin(bitcoin)
++                .with_monero(monero)
++                .with_data_dir(data)
++                .with_json(json)
++                .build(context.clone())
++                .await?;
++
++            // Cairnport: the buyer names the seller directly (no rendezvous
++            // discovery) and the scripted path only accepts that seller.
++            {
++                let mut handle = context.try_get_event_loop_handle().await?;
++                handle.queue_peer_address(seller_peer_id, seller.clone()).await?;
++                handle.refresh().await?;
++            }
++            let _ = crate::cli::api::tauri_bindings::CAIRNPORT_ACCEPT_SELLER.set(seller_peer_id);
++
++            BuyXmrArgs {
++                bitcoin_change_address: change_address,
++                monero_receive_pool: receive.into(),
++                enable_apollo: false,
++                max_offer_difference_to_quote_percent: 1,
++            }
++            .request(context)
++            .await?;
++        }
+         CliCommand::History => {
+             ContextBuilder::new(is_testnet)
+                 .with_data_dir(data)
+@@ -240,6 +284,24 @@ struct Arguments {
+ 
+ #[derive(structopt::StructOpt, Debug, PartialEq)]
+ enum CliCommand {
++    /// Cairnport: buy VEY with BTC from one named seller, without the GUI
++    BuyVey {
++        #[structopt(long = "seller", help = "Seller multiaddr ending in /p2p/<peer id>")]
++        seller: Multiaddr,
++
++        #[structopt(long = "receive-address", help = "Your VEY address that receives the coins")]
++        receive_address: String,
++
++        #[structopt(long = "change-address", help = "Optional Bitcoin change address",
++            parse(try_from_str = bitcoin_address::parse))]
++        change_address: Option<bitcoin::Address<NetworkUnchecked>>,
++
++        #[structopt(flatten)]
++        bitcoin: Bitcoin,
++
++        #[structopt(flatten)]
++        monero: Monero,
++    },
+     /// Show a list of past, ongoing and completed swaps
+     History,
+     /// Output all logging messages that have been issued.
+-- 
+2.43.0
+

@@ -1,0 +1,406 @@
+From f0f7e9ee497355a77e41c46f75ac5e181aa842c8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 01:15:05 +0000
+Subject: [PATCH] Cairnport: live operator price change over seller RPC
+
+set_fixed_price / get_fixed_price: price 1..1e8 sat per VEY, 64-hex policy hash,
+strictly increasing sequence (replay refused), persisted atomically (0600) before it
+takes effect and preferred over the config value on restart; quote cache cleared on
+change. Agreed swaps keep their price.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevkPQr1xG63vQSHn2g
+---
+ swap-asb/src/main.rs           | 26 ++++++++++-
+ swap-controller-api/src/lib.rs | 25 +++++++++++
+ swap-feed/src/lib.rs           |  5 ++-
+ swap-feed/src/rate.rs          | 67 ++++++++++++++++++++++++---
+ swap/src/asb/event_loop.rs     | 13 ++++++
+ swap/src/asb/rpc/server.rs     | 82 +++++++++++++++++++++++++++++++++-
+ swap/tests/harness/mod.rs      |  1 +
+ 7 files changed, 210 insertions(+), 9 deletions(-)
+
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index ae08697..d1d5379 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -226,9 +226,30 @@ pub async fn main() -> Result<()> {
+             let bitcoin_balance = bitcoin_wallet.balance().await?;
+             tracing::info!(%bitcoin_balance, "Bitcoin wallet balance");
+ 
++            let mut operator_price = None;
+             let kraken_rate = if let Some(fixed) = config.maker.cairnport_fixed_price_btc_per_vey {
+-                tracing::info!(price_btc_per_vey = %fixed, "Cairnport operator fixed price; market feeds off");
+-                ExchangeRate::operator_fixed(fixed, config.maker.ask_spread)
++                // A price set later over RPC (signed admin policy) is persisted
++                // and wins over the config file value across restarts.
++                let price_file = config.data.dir.join("cairnport-fixed-price.json");
++                let price = match swap_feed::load_operator_price(&price_file)? {
++                    Some(saved) => {
++                        tracing::info!(price_sat = saved.ask_sat, sequence = saved.sequence, policy_hash = %saved.policy_hash, "Cairnport operator fixed price from last admin change; market feeds off");
++                        saved
++                    }
++                    None => {
++                        tracing::info!(price_btc_per_vey = %fixed, "Cairnport operator fixed price from config; market feeds off");
++                        swap_feed::OperatorPrice {
++                            ask_sat: fixed.to_sat(),
++                            policy_hash: String::new(),
++                            sequence: 0,
++                            set_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
++                        }
++                    }
++                };
++                let handle: swap_feed::OperatorPriceHandle =
++                    std::sync::Arc::new(std::sync::RwLock::new(price));
++                operator_price = Some((handle.clone(), price_file));
++                ExchangeRate::operator_fixed(handle, config.maker.ask_spread)
+             } else {
+             // Connect to each enabled price feed. Each source is
+                 // independently toggleable via config; Exolix additionally
+@@ -449,6 +470,7 @@ pub async fn main() -> Result<()> {
+                     monero_wallet.clone(),
+                     event_loop_service,
+                     db,
++                    operator_price,
+                 )
+                 .await?;
+ 
+diff --git a/swap-controller-api/src/lib.rs b/swap-controller-api/src/lib.rs
+index 3b2bcef..6267ef3 100644
+--- a/swap-controller-api/src/lib.rs
++++ b/swap-controller-api/src/lib.rs
+@@ -156,6 +156,19 @@ pub struct QuoteResponse {
+     pub max_quantity: bitcoin::Amount,
+ }
+ 
++/// Cairnport: the operator fixed price in force on the seller.
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
++pub struct FixedPriceResponse {
++    /// BTC per 1 VEY, in satoshis (before `ask_spread`).
++    pub btc_per_vey_sat: u64,
++    /// Hash of the signed admin policy record this price follows ("" = config file).
++    pub policy_hash: String,
++    /// Policy sequence number.
++    pub sequence: u64,
++    /// Unix time the price came into force.
++    pub set_at: i64,
++}
++
+ #[rpc(client, server)]
+ pub trait AsbApi {
+     #[method(name = "check_connection")]
+@@ -215,4 +228,16 @@ pub trait AsbApi {
+     async fn refresh_bitcoin_wallet(&self) -> Result<(), ErrorObjectOwned>;
+     #[method(name = "get_current_quote")]
+     async fn get_current_quote(&self) -> Result<QuoteResponse, ErrorObjectOwned>;
++    /// Cairnport: price in force, or an error when the seller is not on a fixed price.
++    #[method(name = "get_fixed_price")]
++    async fn get_fixed_price(&self) -> Result<FixedPriceResponse, ErrorObjectOwned>;
++    /// Cairnport: change the fixed price for new quotes. Agreed swaps keep their price.
++    /// `sequence` must be higher than the one in force; `policy_hash` is 64 hex chars.
++    #[method(name = "set_fixed_price")]
++    async fn set_fixed_price(
++        &self,
++        btc_per_vey_sat: u64,
++        policy_hash: String,
++        sequence: u64,
++    ) -> Result<FixedPriceResponse, ErrorObjectOwned>;
+ }
+diff --git a/swap-feed/src/lib.rs b/swap-feed/src/lib.rs
+index a9ba4f8..03e0515 100644
+--- a/swap-feed/src/lib.rs
++++ b/swap-feed/src/lib.rs
+@@ -8,7 +8,10 @@ pub mod traits;
+ 
+ // Re-exports for convenience
+ pub use kraken::{Error as KrakenError, PriceUpdates, connect};
+-pub use rate::{ExchangeRate, FixedRate, Rate};
++pub use rate::{
++    ExchangeRate, FixedRate, OperatorPrice, OperatorPriceHandle, Rate, load_operator_price,
++    persist_operator_price,
++};
+ pub use traits::LatestRate;
+ 
+ mod cross_rate;
+diff --git a/swap-feed/src/rate.rs b/swap-feed/src/rate.rs
+index b02cb6c..fe602cc 100644
+--- a/swap-feed/src/rate.rs
++++ b/swap-feed/src/rate.rs
+@@ -3,8 +3,60 @@ use rust_decimal::Decimal;
+ use rust_decimal::prelude::ToPrimitive;
+ use std::convert::Infallible;
+ use std::fmt::{Debug, Display, Formatter};
++use std::sync::{Arc, RwLock};
+ use std::time::{Duration, Instant};
+ 
++/// Cairnport: the operator's fixed price currently in force, with the signed
++/// admin policy record it follows. Shared between the quote path and the
++/// control RPC so a price change applies to new quotes without a restart.
++/// Swaps already agreed keep the price they were set up with.
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct OperatorPrice {
++    /// BTC per 1 VEY, in satoshis.
++    pub ask_sat: u64,
++    /// Hash of the admin policy record (hex), empty when set from the config file.
++    pub policy_hash: String,
++    /// Policy sequence number; a change must carry a higher number.
++    pub sequence: u64,
++    /// Unix time the price came into force.
++    pub set_at: i64,
++}
++
++pub type OperatorPriceHandle = Arc<RwLock<OperatorPrice>>;
++
++/// Cairnport: loads the persisted operator price, if any.
++pub fn load_operator_price(path: &std::path::Path) -> Result<Option<OperatorPrice>> {
++    match std::fs::read(path) {
++        Ok(bytes) => Ok(Some(
++            serde_json::from_slice(&bytes)
++                .with_context(|| format!("Malformed operator price file {}", path.display()))?,
++        )),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
++        Err(e) => Err(e).with_context(|| format!("Cannot read {}", path.display())),
++    }
++}
++
++/// Cairnport: writes the operator price atomically (temp file + rename), mode 0600.
++pub fn persist_operator_price(path: &std::path::Path, price: &OperatorPrice) -> Result<()> {
++    use std::io::Write;
++    let tmp = path.with_extension("json.tmp");
++    let mut opts = std::fs::OpenOptions::new();
++    opts.write(true).create(true).truncate(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        opts.mode(0o600);
++    }
++    let mut f = opts
++        .open(&tmp)
++        .with_context(|| format!("Cannot write {}", tmp.display()))?;
++    f.write_all(&serde_json::to_vec_pretty(price)?)?;
++    f.sync_all()?;
++    std::fs::rename(&tmp, path)
++        .with_context(|| format!("Cannot replace {}", path.display()))?;
++    Ok(())
++}
++
+ /// Represents the rate at which we are willing to trade 1 XMR.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Rate {
+@@ -124,7 +176,7 @@ pub struct ExchangeRate {
+     hyperliquid_price_updates: Option<crate::hyperliquid::PriceUpdates>,
+     validity_duration: Duration,
+     /// Cairnport: operator-set fixed ask (BTC per 1 VEY). Overrides all feeds when set.
+-    fixed_ask: Option<bitcoin::Amount>,
++    fixed_ask: Option<OperatorPriceHandle>,
+ }
+ 
+ #[derive(Debug, thiserror::Error)]
+@@ -162,7 +214,7 @@ impl ExchangeRate {
+     }
+ 
+     /// Cairnport: quotes at an operator-set fixed price (BTC per 1 VEY) plus `ask_spread`.
+-    pub fn operator_fixed(ask: bitcoin::Amount, ask_spread: Decimal) -> Self {
++    pub fn operator_fixed(price: OperatorPriceHandle, ask_spread: Decimal) -> Self {
+         Self {
+             ask_spread,
+             kraken_price_updates: None,
+@@ -171,7 +223,7 @@ impl ExchangeRate {
+             htx_price_updates: None,
+             hyperliquid_price_updates: None,
+             validity_duration: Duration::ZERO,
+-            fixed_ask: Some(ask),
++            fixed_ask: Some(price),
+         }
+     }
+ }
+@@ -212,8 +264,13 @@ impl crate::traits::LatestRate for ExchangeRate {
+     type Error = Error;
+ 
+     fn latest_rate(&mut self) -> Result<Rate, Self::Error> {
+-        if let Some(ask) = self.fixed_ask {
+-            return Ok(Rate::new(ask, self.ask_spread));
++        if let Some(price) = &self.fixed_ask {
++            // A poisoned lock still holds the last complete price value.
++            let ask_sat = match price.read() {
++                Ok(p) => p.ask_sat,
++                Err(poisoned) => poisoned.into_inner().ask_sat,
++            };
++            return Ok(Rate::new(bitcoin::Amount::from_sat(ask_sat), self.ask_spread));
+         }
+         let kraken_update = self
+             .kraken_price_updates
+diff --git a/swap/src/asb/event_loop.rs b/swap/src/asb/event_loop.rs
+index 6661892..900ddb2 100644
+--- a/swap/src/asb/event_loop.rs
++++ b/swap/src/asb/event_loop.rs
+@@ -852,6 +852,10 @@ where
+                             });
+                             let _ = respond_to.send(info);
+                         }
++                        EventLoopRequest::InvalidateQuoteCache => {
++                            self.quote_cache.invalidate_all();
++                            tracing::info!("Quote cache cleared after operator price change");
++                        }
+                         EventLoopRequest::GetCurrentQuote { respond_to } => {
+                             self.pending_quote_controller_responders.push(respond_to);
+                             self.ensure_quote_computation_is_inflight();
+@@ -1785,6 +1789,8 @@ mod service {
+     /// Request types for the EventLoop service with typed responders
+     #[derive(Debug)]
+     pub enum EventLoopRequest {
++        /// Cairnport: drop cached quotes after an operator price change.
++        InvalidateQuoteCache,
+         GetMultiaddresses {
+             respond_to: oneshot::Sender<(PeerId, Vec<libp2p::Multiaddr>)>,
+         },
+@@ -1913,6 +1919,13 @@ mod service {
+         /// Reuses the same cache and in-flight computation as the p2p
+         /// quote protocol, so repeated calls during a single computation
+         /// share the result.
++        /// Cairnport: drop cached quotes so the next quote uses the new operator price.
++        pub fn invalidate_quote_cache(&self) -> anyhow::Result<()> {
++            self.sender
++                .send(EventLoopRequest::InvalidateQuoteCache)
++                .map_err(|_| anyhow::anyhow!("EventLoop service is down"))
++        }
++
+         pub async fn get_current_quote(&self) -> anyhow::Result<Arc<BidQuote>> {
+             let (tx, rx) = oneshot::channel();
+             self.sender
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index 81f69d2..25c3ce9 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -13,7 +13,7 @@ use swap_controller_api::{
+     ActiveConnectionsResponse, AsbApiServer, BitcoinBalanceResponse, BitcoinSeedResponse,
+     ExternalBitcoinRedeemAddressResponse, MoneroAddressResponse, MoneroBalanceResponse,
+     MoneroSeedResponse, MultiaddressesResponse, OnionServiceStatusResponse, PeerIdResponse,
+-    QuoteResponse, RegistrationStatusItem, RegistrationStatusResponse, RendezvousConnectionStatus,
++    FixedPriceResponse, QuoteResponse, RegistrationStatusItem, RegistrationStatusResponse, RendezvousConnectionStatus,
+     RendezvousRegistrationStatus, Swap, WithdrawBtcResponse, WormholeServiceItem,
+     WormholeServicesResponse,
+ };
+@@ -35,6 +35,7 @@ impl RpcServer {
+         monero_wallet: Arc<monero::Wallets>,
+         event_loop_service: EventLoopService,
+         db: Arc<dyn Database + Send + Sync>,
++        operator_price: Option<(swap_feed::OperatorPriceHandle, std::path::PathBuf)>,
+     ) -> Result<Self> {
+         let http_middleware =
+             tower::ServiceBuilder::new().option_layer(auth_verifier.map(|verifier| {
+@@ -56,6 +57,8 @@ impl RpcServer {
+             monero_wallet,
+             event_loop_service,
+             db,
++            operator_price,
++            price_lock: Arc::new(tokio::sync::Mutex::new(())),
+         };
+         let handle = server.start(rpc_impl.into_rpc());
+ 
+@@ -102,6 +105,25 @@ pub struct RpcImpl {
+     monero_wallet: Arc<monero::Wallets>,
+     event_loop_service: EventLoopService,
+     db: Arc<dyn Database + Send + Sync>,
++    /// Cairnport: live operator price and the file it is persisted to.
++    operator_price: Option<(swap_feed::OperatorPriceHandle, std::path::PathBuf)>,
++    price_lock: Arc<tokio::sync::Mutex<()>>,
++}
++
++/// Cairnport: highest accepted fixed price, 1 BTC per VEY (sanity bound).
++const MAX_FIXED_PRICE_SAT: u64 = 100_000_000;
++
++fn price_error(msg: impl Into<String>) -> ErrorObjectOwned {
++    ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), msg.into(), None::<()>)
++}
++
++fn to_fixed_price_response(p: &swap_feed::OperatorPrice) -> FixedPriceResponse {
++    FixedPriceResponse {
++        btc_per_vey_sat: p.ask_sat,
++        policy_hash: p.policy_hash.clone(),
++        sequence: p.sequence,
++        set_at: p.set_at,
++    }
+ }
+ 
+ #[async_trait::async_trait]
+@@ -443,6 +465,64 @@ impl AsbApiServer for RpcImpl {
+         })
+     }
+ 
++    async fn get_fixed_price(&self) -> Result<FixedPriceResponse, ErrorObjectOwned> {
++        let (handle, _) = self
++            .operator_price
++            .as_ref()
++            .ok_or_else(|| price_error("seller is not on an operator fixed price"))?;
++        let current = handle.read().unwrap_or_else(|p| p.into_inner()).clone();
++        Ok(to_fixed_price_response(&current))
++    }
++
++    async fn set_fixed_price(
++        &self,
++        btc_per_vey_sat: u64,
++        policy_hash: String,
++        sequence: u64,
++    ) -> Result<FixedPriceResponse, ErrorObjectOwned> {
++        let (handle, path) = self
++            .operator_price
++            .as_ref()
++            .ok_or_else(|| price_error("seller is not on an operator fixed price"))?;
++        if btc_per_vey_sat == 0 || btc_per_vey_sat > MAX_FIXED_PRICE_SAT {
++            return Err(price_error(format!(
++                "price must be between 1 and {MAX_FIXED_PRICE_SAT} sat per VEY"
++            )));
++        }
++        if policy_hash.len() != 64 || !policy_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err(price_error("policy_hash must be 64 hex characters"));
++        }
++        let policy_hash = policy_hash.to_ascii_lowercase();
++
++        // One change at a time, so the sequence check and the file write agree.
++        let _guard = self.price_lock.lock().await;
++        let current = handle.read().unwrap_or_else(|p| p.into_inner()).clone();
++        if sequence <= current.sequence {
++            return Err(price_error(format!(
++                "sequence {sequence} is not higher than the one in force ({})",
++                current.sequence
++            )));
++        }
++        let new = swap_feed::OperatorPrice {
++            ask_sat: btc_per_vey_sat,
++            policy_hash,
++            sequence,
++            set_at: time::OffsetDateTime::now_utc().unix_timestamp(),
++        };
++        // Persist first: a restart must never fall back to an older price.
++        swap_feed::persist_operator_price(path, &new).into_json_rpc_result()?;
++        *handle.write().unwrap_or_else(|p| p.into_inner()) = new.clone();
++        let _ = self.event_loop_service.invalidate_quote_cache();
++        tracing::info!(
++            old_sat = current.ask_sat,
++            new_sat = new.ask_sat,
++            policy_hash = %new.policy_hash,
++            sequence = new.sequence,
++            "Cairnport operator price changed; new quotes and swap setups use it, agreed swaps keep theirs"
++        );
++        Ok(to_fixed_price_response(&new))
++    }
++
+     async fn get_current_quote(&self) -> Result<QuoteResponse, ErrorObjectOwned> {
+         let quote = self
+             .event_loop_service
+diff --git a/swap/tests/harness/mod.rs b/swap/tests/harness/mod.rs
+index 7858f0e..22157be 100644
+--- a/swap/tests/harness/mod.rs
++++ b/swap/tests/harness/mod.rs
+@@ -531,6 +531,7 @@ async fn start_alice(
+         monero_wallet,
+         service,
+         db,
++        None,
+     )
+     .await
+     .expect("Failed to start RPC server")
+-- 
+2.43.0
+

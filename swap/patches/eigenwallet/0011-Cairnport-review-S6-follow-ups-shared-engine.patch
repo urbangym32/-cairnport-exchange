@@ -1,0 +1,158 @@
+From 8e8378878be33e82fe2bb837669a3f3dfca23861 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 03:33:54 +0000
+Subject: [PATCH] Cairnport: review S6 follow-ups (shared engine)
+
+- unit test for the unlock_time rule (received_outputs), comment corrected:
+  wallet2 takes block tx hashes from the daemon, so the wallet view alone is
+  not proof; builds whose consensus allows unlock_time add a hash-checked
+  daemon check (XMR build)
+- chain marker check also ignores config.toml (macOS shares config/data dir)
+- doc comment placement for MAX_SEQUENCE_STEP
+---
+ monero-wallet/src/wallets.rs | 75 ++++++++++++++++++++++++------------
+ swap-fs/src/lib.rs           |  5 ++-
+ swap/src/asb/rpc/server.rs   |  2 +-
+ 3 files changed, 54 insertions(+), 28 deletions(-)
+
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index c274bd7..4ddc3e6 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -705,30 +705,7 @@ impl Wallets {
+             let r = w
+                 .call_rpc("get_transfers", json!({"in": true, "pool": true}))
+                 .await?;
+-            let mut amounts = Vec::new();
+-            let mut timelocked = false;
+-            for key in ["in", "pool"] {
+-                for t in r[key].as_array().cloned().unwrap_or_default() {
+-                    if t["txid"].as_str() != Some(tx_hash.0.as_str()) {
+-                        continue;
+-                    }
+-                    // The wallet computes the txid itself from the transaction it scanned, so this
+-                    // unlock_time is bound to tx_hash (a lying daemon cannot swap it) and is
+-                    // present for old transactions on pruned nodes too. Missing = refuse.
+-                    match t["unlock_time"].as_u64() {
+-                        Some(0) => {}
+-                        Some(_) | None => timelocked = true,
+-                    }
+-                    // One entry per transaction: list the individual outputs when given.
+-                    match t["amounts"].as_array() {
+-                        Some(list) if !list.is_empty() => {
+-                            amounts.extend(list.iter().filter_map(Value::as_u64))
+-                        }
+-                        _ => amounts.push(t["amount"].as_u64().unwrap_or(0)),
+-                    }
+-                }
+-            }
+-            Ok::<_, anyhow::Error>(ReceivedOutputs { amounts, timelocked })
++            Ok::<_, anyhow::Error>(received_outputs(&r, &tx_hash.0))
+         }
+         .await;
+         scratch.finish().await;
+@@ -890,6 +867,35 @@ fn read_varint(b: &[u8], pos: &mut usize) -> Result<u64> {
+     bail!("Varint too long")
+ }
+ 
++/// Collect what `get_transfers` (incoming + pool) says transaction `txid` paid to the wallet.
++/// A non-zero or missing `unlock_time` marks it time-locked.
++fn received_outputs(r: &Value, txid: &str) -> ReceivedOutputs {
++    let mut amounts = Vec::new();
++    let mut timelocked = false;
++    for key in ["in", "pool"] {
++        for t in r[key].as_array().cloned().unwrap_or_default() {
++            if t["txid"].as_str() != Some(txid) {
++                continue;
++            }
++            // The wallet's own view of the transaction. It is not proof against a lying daemon
++            // (wallet2 takes block tx hashes from the daemon), so builds where consensus allows
++            // unlock_time add a hash-checked daemon check in verify_transfer.
++            match t["unlock_time"].as_u64() {
++                Some(0) => {}
++                Some(_) | None => timelocked = true,
++            }
++            // One entry per transaction: list the individual outputs when given.
++            match t["amounts"].as_array() {
++                Some(list) if !list.is_empty() => {
++                    amounts.extend(list.iter().filter_map(Value::as_u64))
++                }
++                _ => amounts.push(t["amount"].as_u64().unwrap_or(0)),
++            }
++        }
++    }
++    ReceivedOutputs { amounts, timelocked }
++}
++
+ /// Outputs a scanned transaction paid to the watched address.
+ struct ReceivedOutputs {
+     amounts: Vec<u64>,
+@@ -944,7 +950,7 @@ fn any_confirmed_spent(statuses: &[KeyImageSpentStatus]) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{KeyImageSpentStatus, any_confirmed_spent};
++    use super::{KeyImageSpentStatus, any_confirmed_spent, received_outputs};
+ 
+     #[test]
+     fn no_statuses_is_not_a_confirmed_spend() {
+@@ -960,6 +966,25 @@ mod tests {
+         ]));
+     }
+ 
++    #[test]
++    fn received_outputs_flags_unlock_time() {
++        let tx = "aa".repeat(32);
++        let r = serde_json::json!({"in": [
++            {"txid": tx, "amount": 5, "unlock_time": 0},
++            {"txid": "bb", "amount": 7, "unlock_time": 9}
++        ]});
++        let o = received_outputs(&r, &tx);
++        assert_eq!(o.amounts, vec![5]);
++        assert!(!o.timelocked);
++        let r = serde_json::json!({"pool": [{"txid": tx, "amounts": [3, 4], "unlock_time": 3000000}]});
++        let o = received_outputs(&r, &tx);
++        assert_eq!(o.amounts, vec![3, 4]);
++        assert!(o.timelocked);
++        let r = serde_json::json!({"in": [{"txid": tx, "amount": 5}]});
++        assert!(received_outputs(&r, &tx).timelocked, "missing unlock_time must count as locked");
++        assert!(received_outputs(&serde_json::json!({}), &tx).amounts.is_empty());
++    }
++
+     #[test]
+     fn blockchain_spend_is_a_confirmed_spend() {
+         assert!(any_confirmed_spent(&[KeyImageSpentStatus::SpentInBlockchain]));
+diff --git a/swap-fs/src/lib.rs b/swap-fs/src/lib.rs
+index 01817c0..777472c 100644
+--- a/swap-fs/src/lib.rs
++++ b/swap-fs/src/lib.rs
+@@ -27,8 +27,9 @@ pub fn check_chain_marker(dir: &Path) -> Result<()> {
+             let has_swaps = std::fs::read_dir(dir)
+                 .with_context(|| format!("Cannot list {}", dir.display()))?
+                 .filter_map(|e| e.ok())
+-                // Log files may be written before this check runs; they hold no swaps.
+-                .any(|e| e.file_name() != "logs");
++                // Logs (and, where config and data share a folder, config.toml) may be written
++                // before this check runs; they hold no swaps.
++                .any(|e| e.file_name() != "logs" && e.file_name() != "config.toml");
+             if has_swaps {
+                 anyhow::bail!(
+                     "Data directory {} is not empty but has no CAIRNPORT_CHAIN marker; if it is a Cairnport {} directory, create the file with the text {}",
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index 4f9afd7..36eb3b9 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -111,9 +111,9 @@ pub struct RpcImpl {
+ }
+ 
+ /// Cairnport: highest accepted fixed price, 1 BTC per VEY (sanity bound).
++const MAX_FIXED_PRICE_SAT: u64 = 100_000_000;
+ /// Largest allowed jump between the price sequence in force and a new one.
+ const MAX_SEQUENCE_STEP: u64 = 1_000_000;
+-const MAX_FIXED_PRICE_SAT: u64 = 100_000_000;
+ 
+ fn price_error(msg: impl Into<String>) -> ErrorObjectOwned {
+     ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), msg.into(), None::<()>)
+-- 
+2.43.0
+

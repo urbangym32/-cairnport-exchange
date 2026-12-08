@@ -1,0 +1,440 @@
+From 65b1f71b9c443428f7d205d908f9d306aae6fd05 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 01:00:49 +0000
+Subject: [PATCH] Cairnport naming, own p2p network, locked-down seller RPC,
+ buyer event file
+
+- Binaries cairnport-swap / cairnport-swap-seller; help text says VEY
+- libp2p protocols /cairnport/vey/btc/*, rendezvous namespaces cairnport-vey-btc-*,
+  agent strings cairnport-swap*/; no public rendezvous points built in
+- Seller control RPC: loopback bind only; bitcoin_seed/monero_seed disabled
+  unless CAIRNPORT_ALLOW_SEED_RPC=1
+- Buyer: CAIRNPORT_EVENTS_FILE JSON-lines progress feed (0600) for the desktop app
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevkPQr1xG63vQSHn2g
+---
+ swap-asb/Cargo.toml                           |  2 +-
+ swap-asb/src/command.rs                       | 29 +++++++----
+ swap-env/src/defaults.rs                      | 14 ++---
+ .../cooperative_xmr_redeem_after_punish.rs    |  2 +-
+ swap-p2p/src/protocols/encrypted_signature.rs |  2 +-
+ swap-p2p/src/protocols/quote.rs               |  2 +-
+ swap-p2p/src/protocols/rendezvous.rs          |  6 +--
+ swap-p2p/src/protocols/swap_setup.rs          |  2 +-
+ swap-p2p/src/protocols/transfer_proof.rs      |  2 +-
+ swap-p2p/src/protocols/wormhole.rs            |  2 +-
+ swap/Cargo.toml                               |  2 +-
+ swap/src/asb/network.rs                       |  4 +-
+ swap/src/asb/rpc/server.rs                    | 20 +++++++
+ swap/src/bin/{swap.rs => cairnport-swap.rs}   |  0
+ swap/src/cli/api/tauri_bindings.rs            | 52 ++++++++++++++++++-
+ swap/src/cli/behaviour.rs                     |  4 +-
+ swap/src/cli/command.rs                       |  8 +--
+ 17 files changed, 114 insertions(+), 39 deletions(-)
+ rename swap/src/bin/{swap.rs => cairnport-swap.rs} (100%)
+
+diff --git a/swap-asb/Cargo.toml b/swap-asb/Cargo.toml
+index 4bb6f82..3125efb 100644
+--- a/swap-asb/Cargo.toml
++++ b/swap-asb/Cargo.toml
+@@ -6,7 +6,7 @@ edition = "2024"
+ description = "ASB (Automated Swap Backend) binary for XMR/BTC atomic swaps."
+ 
+ [[bin]]
+-name = "asb"
++name = "cairnport-swap-seller"
+ path = "src/main.rs"
+ 
+ [features]
+diff --git a/swap-asb/src/command.rs b/swap-asb/src/command.rs
+index 91368a1..ef8ac21 100644
+--- a/swap-asb/src/command.rs
++++ b/swap-asb/src/command.rs
+@@ -272,8 +272,8 @@ pub enum Command {
+ 
+ #[derive(structopt::StructOpt, Debug)]
+ #[structopt(
+-    name = "asb",
+-    about = "Automated Swap Backend for swapping XMR for BTC",
++    name = "cairnport-swap-seller",
++    about = "Cairnport Exchange swap seller: sells VEY for BTC by atomic swap",
+     author,
+     version = env!("CARGO_PKG_VERSION")
+ )]
+@@ -284,7 +284,7 @@ pub struct RawArguments {
+     #[structopt(
+         short,
+         long = "json",
+-        help = "Changes the log messages to json vs plain-text. If you run ASB as a service, it is recommended to set this to true to simplify log analyses."
++        help = "Changes the log messages to json vs plain-text. If you run the swap seller as a service, it is recommended to set this to true to simplify log analyses."
+     )]
+     pub json: bool,
+ 
+@@ -303,9 +303,9 @@ pub struct RawArguments {
+ }
+ 
+ #[derive(structopt::StructOpt, Debug)]
+-#[structopt(name = "xmr_btc-swap", about = "XMR BTC atomic swap")]
++#[structopt(name = "cairnport-swap-seller", about = "Cairnport Exchange VEY/BTC atomic swap seller")]
+ pub enum RawCommand {
+-    #[structopt(about = "Main command to run the ASB.")]
++    #[structopt(about = "Start the swap seller.")]
+     Start {
+         #[structopt(
+             long = "resume-only",
+@@ -365,7 +365,7 @@ pub enum RawCommand {
+         address: Address<NetworkUnchecked>,
+     },
+     #[structopt(
+-        about = "Prints the Bitcoin and Monero balance. Requires the monero-wallet-rpc to be running."
++        about = "Prints the Bitcoin and VEY balance."
+     )]
+     Balance,
+     #[structopt(about = "Print the internal bitcoin wallet descriptor.")]
+@@ -454,9 +454,17 @@ pub struct RecoverCommandParams {
+ fn validate_rpc_bind_args(host: &Option<String>, port: &Option<u16>) -> Result<()> {
+     match (host, port) {
+         (Some(host_str), Some(port_val)) => {
+-            let _ = (&host_str[..], *port_val)
++            let addrs: Vec<_> = (&host_str[..], *port_val)
+                 .to_socket_addrs()
+-                .context("Invalid or unknown socket address")?;
++                .context("Invalid or unknown socket address")?
++                .collect();
++            // Cairnport: the control RPC moves funds (withdraw_btc), so it may
++            // only listen on this machine. Reach it remotely through SSH/Tor.
++            if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
++                bail!(
++                    "--rpc-bind-host must be a loopback address (127.0.0.1 or ::1); got {host_str}"
++                );
++            }
+ 
+             Ok(())
+         }
+@@ -1003,7 +1011,10 @@ mod tests {
+ 
+         // Both Some should be valid with valid values
+         validate_rpc_bind_args(&Some("127.0.0.1".to_string()), &Some(9944)).unwrap();
+-        validate_rpc_bind_args(&Some("0.0.0.0".to_string()), &Some(8080)).unwrap();
++        // Cairnport: non-loopback binds are refused
++        assert!(validate_rpc_bind_args(&Some("0.0.0.0".to_string()), &Some(8080)).is_err());
++        assert!(validate_rpc_bind_args(&Some("192.168.1.5".to_string()), &Some(8080)).is_err());
++        validate_rpc_bind_args(&Some("::1".to_string()), &Some(8080)).unwrap();
+         validate_rpc_bind_args(&Some("localhost".to_string()), &Some(3000)).unwrap();
+ 
+         // One Some, one None should be invalid
+diff --git a/swap-env/src/defaults.rs b/swap-env/src/defaults.rs
+index d1b09dc..727bb3e 100644
+--- a/swap-env/src/defaults.rs
++++ b/swap-env/src/defaults.rs
+@@ -45,17 +45,11 @@ pub const EXOLIX_PRICE_TICKER_REST_URL: &str = "https://exolix.com/api/v2/rate";
+ pub const HTX_PRICE_TICKER_REST_URL: &str = "https://api.htx.com/market/detail/merged";
+ pub const HYPERLIQUID_PRICE_TICKER_REST_URL: &str = "https://api.hyperliquid.xyz/info";
+ 
++/// Cairnport sellers must not announce on the public XMR/BTC rendezvous
++/// points: VEY offers would show up to XMR buyers (and the reverse). The
++/// operator supplies Cairnport's own rendezvous points in the config.
+ pub fn default_rendezvous_points() -> Vec<Multiaddr> {
+-    vec![
+-        "/dns4/discovery.eigenwallet.org/tcp/443/wss/p2p/12D3KooWGRvf7qVQDrNR5nfYD6rKrbgeTi9x8RrbdxbmsPvxL4mw".parse().unwrap(),
+-        "/onion3/3xl2zfur4tpebogsrgn3l7l2illzkhwi3755jplmycmn4q77nxsrl6qd:8888/p2p/12D3KooWGRvf7qVQDrNR5nfYD6rKrbgeTi9x8RrbdxbmsPvxL4mw".parse().unwrap(),
+-        "/dns4/rendezvous.atomicworld.fun/tcp/443/wss/p2p/12D3KooWMc39w7bZz4RLmJKuUiK9YkbKoEHACZWcL71XNns5dPuD".parse().unwrap(),
+-        "/onion3/m2iuwp3fvdlqtlqqaz3egrzjl5uehmdhjgmzhznvjoudljl2xzjaomyd:8890/p2p/12D3KooWMc39w7bZz4RLmJKuUiK9YkbKoEHACZWcL71XNns5dPuD".parse().unwrap(),
+-        "/dns4/dht.stealthswap.ninja/tcp/443/wss/p2p/12D3KooWGjcxdpsEWspGGwkQJ9BRJQjtBQFsLk36zJxrXSBPQWov".parse().unwrap(),
+-        "/onion3/m6rboz5lv4wxldgybgox4pr4s6xci3h2exi5nogxaox762xji2gokuad:8891/p2p/12D3KooWGjcxdpsEWspGGwkQJ9BRJQjtBQFsLk36zJxrXSBPQWov".parse().unwrap(),
+-        "/dns4/discovery2.eigenwallet.org/tcp/443/wss/p2p/12D3KooWA6cnqJpVnreBVnoro8midDL9Lpzmg8oJPoAGi7YYaamE".parse().unwrap(),
+-        "/onion3/av2jauifny7dgpvzhsnhra3cwivf6ofaefxvwhhuh5y7hsolabehhaad:8888/p2p/12D3KooWA6cnqJpVnreBVnoro8midDL9Lpzmg8oJPoAGi7YYaamE".parse().unwrap(),
+-    ]
++    Vec::new()
+ }
+ 
+ pub fn default_electrum_servers_mainnet() -> Vec<Url> {
+diff --git a/swap-p2p/src/protocols/cooperative_xmr_redeem_after_punish.rs b/swap-p2p/src/protocols/cooperative_xmr_redeem_after_punish.rs
+index a791177..b626dc7 100644
+--- a/swap-p2p/src/protocols/cooperative_xmr_redeem_after_punish.rs
++++ b/swap-p2p/src/protocols/cooperative_xmr_redeem_after_punish.rs
+@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
+ use swap_core::monero::{Scalar, TransferProof};
+ use uuid::Uuid;
+ 
+-const PROTOCOL: &str = "/comit/xmr/btc/cooperative_xmr_redeem_after_punish/1.0.0";
++const PROTOCOL: &str = "/cairnport/vey/btc/cooperative_xmr_redeem_after_punish/1.0.0";
+ type OutEvent = request_response::Event<Request, Response>;
+ type Message = request_response::Message<Request, Response>;
+ 
+diff --git a/swap-p2p/src/protocols/encrypted_signature.rs b/swap-p2p/src/protocols/encrypted_signature.rs
+index ef925fb..01d7f4c 100644
+--- a/swap-p2p/src/protocols/encrypted_signature.rs
++++ b/swap-p2p/src/protocols/encrypted_signature.rs
+@@ -5,7 +5,7 @@ use libp2p::{PeerId, StreamProtocol};
+ use serde::{Deserialize, Serialize};
+ use uuid::Uuid;
+ 
+-const PROTOCOL: &str = "/comit/xmr/btc/encrypted_signature/1.0.0";
++const PROTOCOL: &str = "/cairnport/vey/btc/encrypted_signature/1.0.0";
+ type OutEvent = request_response::Event<Request, ()>;
+ type Message = request_response::Message<Request, ()>;
+ 
+diff --git a/swap-p2p/src/protocols/quote.rs b/swap-p2p/src/protocols/quote.rs
+index a88ffff..1558ca0 100644
+--- a/swap-p2p/src/protocols/quote.rs
++++ b/swap-p2p/src/protocols/quote.rs
+@@ -8,7 +8,7 @@ use swap_core::bitcoin;
+ use swap_env::config::RefundPolicy;
+ use typeshare::typeshare;
+ 
+-pub(crate) const PROTOCOL: &str = "/comit/xmr/btc/bid-quote/2.0.0";
++pub(crate) const PROTOCOL: &str = "/cairnport/vey/btc/bid-quote/2.0.0";
+ pub type OutEvent = request_response::Event<(), BidQuote>;
+ pub type Message = request_response::Message<(), BidQuote>;
+ 
+diff --git a/swap-p2p/src/protocols/rendezvous.rs b/swap-p2p/src/protocols/rendezvous.rs
+index 549eb7d..782c86a 100644
+--- a/swap-p2p/src/protocols/rendezvous.rs
++++ b/swap-p2p/src/protocols/rendezvous.rs
+@@ -8,9 +8,9 @@ pub enum XmrBtcNamespace {
+     RendezvousPoint,
+ }
+ 
+-const MAINNET: &str = "xmr-btc-swap-mainnet";
+-const TESTNET: &str = "xmr-btc-swap-testnet";
+-const RENDEZVOUS_POINT: &str = "rendezvous-point";
++const MAINNET: &str = "cairnport-vey-btc-mainnet";
++const TESTNET: &str = "cairnport-vey-btc-testnet";
++const RENDEZVOUS_POINT: &str = "cairnport-rendezvous-point";
+ 
+ impl fmt::Display for XmrBtcNamespace {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+diff --git a/swap-p2p/src/protocols/swap_setup.rs b/swap-p2p/src/protocols/swap_setup.rs
+index 51f6994..afd9134 100644
+--- a/swap-p2p/src/protocols/swap_setup.rs
++++ b/swap-p2p/src/protocols/swap_setup.rs
+@@ -27,7 +27,7 @@ pub mod protocol {
+ 
+     pub fn new() -> SwapSetup {
+         from_fn(
+-            "/comit/xmr/btc/swap_setup/5.0.0",
++            "/cairnport/vey/btc/swap_setup/5.0.0",
+             Box::new(|socket, _| future::ready(Ok(socket))),
+         )
+     }
+diff --git a/swap-p2p/src/protocols/transfer_proof.rs b/swap-p2p/src/protocols/transfer_proof.rs
+index 9b36e43..106f0f4 100644
+--- a/swap-p2p/src/protocols/transfer_proof.rs
++++ b/swap-p2p/src/protocols/transfer_proof.rs
+@@ -6,7 +6,7 @@ use uuid::Uuid;
+ use crate::out_event;
+ use crate::protocols::metered::{Metered, RequestResponseMetrics};
+ 
+-const PROTOCOL: &str = "/comit/xmr/btc/transfer_proof/1.0.0";
++const PROTOCOL: &str = "/cairnport/vey/btc/transfer_proof/1.0.0";
+ type OutEvent = request_response::Event<Request, ()>;
+ type Message = request_response::Message<Request, ()>;
+ 
+diff --git a/swap-p2p/src/protocols/wormhole.rs b/swap-p2p/src/protocols/wormhole.rs
+index 0a4fc53..a680eb5 100644
+--- a/swap-p2p/src/protocols/wormhole.rs
++++ b/swap-p2p/src/protocols/wormhole.rs
+@@ -2,7 +2,7 @@ use libp2p::request_response::{self, ProtocolSupport};
+ use libp2p::{Multiaddr, StreamProtocol};
+ use serde::{Deserialize, Serialize};
+ 
+-const PROTOCOL: &str = "/comit/xmr/btc/wormhole/1.0.0";
++const PROTOCOL: &str = "/cairnport/vey/btc/wormhole/1.0.0";
+ 
+ pub type InnerBehaviour = request_response::cbor::Behaviour<Request, ()>;
+ 
+diff --git a/swap/Cargo.toml b/swap/Cargo.toml
+index 7b837fe..343495f 100644
+--- a/swap/Cargo.toml
++++ b/swap/Cargo.toml
+@@ -3,7 +3,7 @@ name = "swap"
+ version = "5.1.0"
+ authors = ["The COMIT guys <hello@comit.network>"]
+ edition = "2024"
+-description = "XMR/BTC trustless atomic swaps."
++description = "Cairnport Exchange VEY/BTC atomic swaps (based on eigenwallet, GPL-3.0)."
+ 
+ [lib]
+ name = "swap"
+diff --git a/swap/src/asb/network.rs b/swap/src/asb/network.rs
+index 8de0f46..1238001 100644
+--- a/swap/src/asb/network.rs
++++ b/swap/src/asb/network.rs
+@@ -207,8 +207,8 @@ pub mod behaviour {
+             request_response_metrics: Option<RequestResponseMetrics>,
+         ) -> Self {
+             let (identity, namespace) = identify_params;
+-            let agent_version = format!("asb/{} ({})", env!("CARGO_PKG_VERSION"), namespace);
+-            let protocol_version = "/comit/xmr/btc/1.0.0".to_string();
++            let agent_version = format!("cairnport-swap-seller/{} ({})", env!("CARGO_PKG_VERSION"), namespace);
++            let protocol_version = "/cairnport/vey/btc/1.0.0".to_string();
+ 
+             let identifyConfig = identify::Config::new(protocol_version, identity.public())
+                 .with_agent_version(agent_version);
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index da61d92..81f69d2 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -117,6 +117,16 @@ impl AsbApiServer for RpcImpl {
+     }
+ 
+     async fn bitcoin_seed(&self) -> Result<BitcoinSeedResponse, ErrorObjectOwned> {
++        // Cairnport: never hand wallet secrets out over RPC. Back up the
++        // seller's data directory offline instead.
++        if std::env::var_os("CAIRNPORT_ALLOW_SEED_RPC").is_none() {
++            return Err(ErrorObjectOwned::owned(
++                -32601,
++                "bitcoin_seed is disabled in Cairnport (set CAIRNPORT_ALLOW_SEED_RPC=1 to enable)",
++                None::<()>,
++            ));
++        }
++
+         static EXPORT_ROLE: &str = "asb";
+ 
+         let wallet_export = self
+@@ -149,6 +159,16 @@ impl AsbApiServer for RpcImpl {
+     }
+ 
+     async fn monero_seed(&self) -> Result<MoneroSeedResponse, ErrorObjectOwned> {
++        // Cairnport: never hand wallet secrets out over RPC. Back up the
++        // seller's data directory offline instead.
++        if std::env::var_os("CAIRNPORT_ALLOW_SEED_RPC").is_none() {
++            return Err(ErrorObjectOwned::owned(
++                -32601,
++                "monero_seed is disabled in Cairnport (set CAIRNPORT_ALLOW_SEED_RPC=1 to enable)",
++                None::<()>,
++            ));
++        }
++
+         let wallet = self.monero_wallet.main_wallet().await;
+         let seed = wallet.seed().await.into_json_rpc_result()?;
+         let restore_height = wallet.get_restore_height().await.into_json_rpc_result()?;
+diff --git a/swap/src/bin/swap.rs b/swap/src/bin/cairnport-swap.rs
+similarity index 100%
+rename from swap/src/bin/swap.rs
+rename to swap/src/bin/cairnport-swap.rs
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index 86e3220..3ce2caf 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -796,7 +796,11 @@ impl TauriEmitter for Option<TauriHandle> {
+             Some(tauri) => tauri.emit_tauri_event(event, payload),
+ 
+             // If no TauriHandle is available, we just ignore the event and pretend as if it was emitted
+-            None => Ok(()),
++            // (Cairnport: unless the app asked for an event file, see cairnport_events).
++            None => {
++                cairnport_events::write(event, &payload);
++                Ok(())
++            }
+         }
+     }
+ 
+@@ -1447,3 +1451,49 @@ impl Drop for ApprovalCleanupGuard {
+         }
+     }
+ }
++
++/// Cairnport app contract: when CAIRNPORT_EVENTS_FILE is set, the CLI appends
++/// one JSON object per line for swap progress, swap state, timelock and
++/// balance events: {"v":1,"time":<unix seconds>,"event":<TauriEvent>}.
++/// The file is created 0600; log lines (CliLog) and background-progress
++/// events are not written. The desktop app tails this file.
++pub mod cairnport_events {
++    use serde::Serialize;
++    use std::io::Write;
++    use std::sync::Mutex;
++
++    static LOCK: Mutex<()> = Mutex::new(());
++
++    pub fn write<S: Serialize>(_name: &str, payload: &S) {
++        let Some(path) = std::env::var_os("CAIRNPORT_EVENTS_FILE") else {
++            return;
++        };
++        let Ok(value) = serde_json::to_value(payload) else {
++            return;
++        };
++        match value.get("channelName").and_then(|c| c.as_str()) {
++            Some("SwapProgress") | Some("SwapDatabaseStateUpdate") | Some("TimelockChange")
++            | Some("BalanceChange") => {}
++            _ => return,
++        }
++        let line = serde_json::json!({
++            "v": 1,
++            "time": time::OffsetDateTime::now_utc().unix_timestamp(),
++            "event": value,
++        });
++        let _guard = LOCK.lock();
++        let mut opts = std::fs::OpenOptions::new();
++        opts.create(true).append(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            opts.mode(0o600);
++        }
++        match opts.open(&path) {
++            Ok(mut f) => {
++                let _ = writeln!(f, "{line}");
++            }
++            Err(e) => tracing::warn!(error = %e, "Could not write Cairnport event file"),
++        }
++    }
++}
+diff --git a/swap/src/cli/behaviour.rs b/swap/src/cli/behaviour.rs
+index 665ad4f..c2c5f0b 100644
+--- a/swap/src/cli/behaviour.rs
++++ b/swap/src/cli/behaviour.rs
+@@ -16,7 +16,7 @@ use swap_env::env;
+ use swap_p2p::observe;
+ pub use swap_p2p::out_event::bob::OutEvent;
+ 
+-const PROTOCOL_VERSION: &str = "/comit/xmr/btc/1.0.0";
++const PROTOCOL_VERSION: &str = "/cairnport/vey/btc/1.0.0";
+ 
+ const INITIAL_REDIAL_INTERVAL: Duration = Duration::from_secs(1);
+ const MAX_REDIAL_INTERVAL: Duration = Duration::from_secs(30);
+@@ -97,5 +97,5 @@ impl Behaviour {
+ }
+ 
+ fn agent_version(namespace: XmrBtcNamespace) -> String {
+-    format!("cli/{} ({})", env!("CARGO_PKG_VERSION"), namespace)
++    format!("cairnport-swap/{} ({})", env!("CARGO_PKG_VERSION"), namespace)
+ }
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 8f307e3..1a66a3e 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -260,8 +260,8 @@ async fn apply_defaults(
+ 
+ #[derive(structopt::StructOpt, Debug)]
+ #[structopt(
+-    name = "swap",
+-    about = "CLI for swapping BTC for XMR",
++    name = "cairnport-swap",
++    about = "Cairnport Exchange atomic swap: buy VEY with BTC, no middleman",
+     author,
+     version = env!("CARGO_PKG_VERSION")
+ )]
+@@ -333,7 +333,7 @@ enum CliCommand {
+         )]
+         logs_dir: Option<PathBuf>,
+         #[structopt(
+-            help = "Redact swap-ids, Bitcoin and Monero addresses.",
++            help = "Redact swap-ids, Bitcoin and VEY addresses.",
+             long = "redact"
+         )]
+         redact: bool,
+@@ -409,7 +409,7 @@ enum CliCommand {
+ pub struct Monero {
+     #[structopt(
+         long = "monero-node-address",
+-        help = "Specify to connect to a monero node of your choice: <host>:<port>"
++        help = "Specify to connect to a VEY node of your choice: <host>:<port>"
+     )]
+     pub monero_node_address: Option<Url>,
+ }
+-- 
+2.43.0
+
