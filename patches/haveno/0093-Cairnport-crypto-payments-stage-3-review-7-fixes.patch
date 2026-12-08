@@ -1,0 +1,151 @@
+From b876155c5548691f8703bfa998f0724e325fd4b5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 01:43:12 +0000
+Subject: [PATCH 93/93] Cairnport crypto payments stage 3: review 7 fixes
+
+Monero node answers that come from a bootstrap daemon (untrusted, a
+bootstrap address set, or a height from another node) are refused. The
+arbitrator's check wallet is bound to the arbitrator's own node, and an
+unsynced node gives UNVERIFIED.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdey5CJd4FQyaiMztXN1
+---
+ .../cairnport/CairnportPaymentWatcher.java    | 35 +++++++++++++++----
+ .../cairnport/CairnportSecurityPassTest.java  | 21 ++++++++++-
+ 2 files changed, 49 insertions(+), 7 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 077b166e4..34b45f9e7 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -767,7 +767,7 @@ public final class CairnportPaymentWatcher {
+             xmrBoundAt.put(i, System.currentTimeMillis());
+         }
+         wallet.call("refresh", null);
+-        JsonObject info = daemon.call("get_info", null);
++        JsonObject info = xmrNodeInfo(daemon);
+         long daemonHeight = info.get("height").getAsLong();
+         long target = info.has("target_height") ? info.get("target_height").getAsLong() : 0;
+         if (!info.has("synchronized") || !info.get("synchronized").getAsBoolean() || (info.has("offline") && info.get("offline").getAsBoolean()) || target > daemonHeight)
+@@ -869,7 +869,7 @@ public final class CairnportPaymentWatcher {
+             JsonObject tx = xmrDaemonTx(daemon, txid);
+             if (tx == null || tx.get("in_pool").getAsBoolean()) return false;
+             long blockHeight = tx.get("block_height").getAsLong();
+-            long daemonHeight = daemon.call("get_info", null).get("height").getAsLong();
++            long daemonHeight = xmrNodeInfo(daemon).get("height").getAsLong();
+             if (daemonHeight - blockHeight < xmrReleaseConfirmations) return false;
+             if (xmrUnlockTime(tx) != 0 || xmrHasDuplicateOutputKeys(tx)) {
+                 log.warn("Cairnport: Monero tx {} is time-locked or has duplicate output keys; never counted", txid);
+@@ -883,12 +883,32 @@ public final class CairnportPaymentWatcher {
+     }
+ 
+     /** The transaction as a node knows it (get_transactions with decode_as_json), or null when the node does not know it. */
++    /**
++     * Review 7 R7-1: get_info from the node itself. A monerod with a bootstrap daemon passes requests on to a remote
++     * node while it is behind; such answers (untrusted, bootstrap address set, height from the bootstrap node) are refused.
++     */
++    static JsonObject xmrNodeInfo(CairnportXmrRpc daemon) {
++        JsonObject info = daemon.call("get_info", null);
++        requireOwnNodeAnswer(daemon, info);
++        String bootstrap = info.has("bootstrap_daemon_address") ? info.get("bootstrap_daemon_address").getAsString() : "";
++        if (!bootstrap.isEmpty()) throw new IllegalStateException("Monero node " + daemon.getUrl() + " runs with a bootstrap daemon; Cairnport needs a node without one");
++        if (info.has("height_without_bootstrap") && info.get("height_without_bootstrap").getAsLong() != info.get("height").getAsLong())
++            throw new IllegalStateException("Monero node " + daemon.getUrl() + " answers with another node's height");
++        return info;
++    }
++
++    private static void requireOwnNodeAnswer(CairnportXmrRpc daemon, JsonObject reply) {
++        if (reply.has("untrusted") && reply.get("untrusted").getAsBoolean())
++            throw new IllegalStateException("Monero node " + daemon.getUrl() + " answered from a bootstrap daemon (untrusted)");
++    }
++
+     static JsonObject xmrDaemonTx(CairnportXmrRpc daemon, String txid) {
+         if (!txid.matches("[0-9a-f]{64}")) throw new IllegalStateException("not a Monero txid: " + txid);
+         com.google.gson.JsonArray hashes = new com.google.gson.JsonArray();
+         hashes.add(txid);
+         JsonObject reply = daemon.post("/get_transactions", CairnportXmrRpc.params("txs_hashes", hashes, "decode_as_json", true));
+         if (!"OK".equals(reply.has("status") ? reply.get("status").getAsString() : "")) throw new IllegalStateException("Monero node " + daemon.getUrl() + " get_transactions failed");
++        requireOwnNodeAnswer(daemon, reply);
+         if (!reply.has("txs")) return null;
+         for (JsonElement e : reply.getAsJsonArray("txs")) {
+             JsonObject tx = e.getAsJsonObject();
+@@ -1059,6 +1079,8 @@ public final class CairnportPaymentWatcher {
+                 if (txid == null || proof == null) {
+                     note = "ARBITRATOR MONERO CHECK: the buyer gave no txid and payment proof; the trade needs " + due + " pico at " + address;
+                 } else {
++                    // review 7 R7-4: the check wallet reads confirmations from the arbitrator's own node
++                    if (xmrCheckDaemon != null) xmrCheck.call("set_daemon", CairnportXmrRpc.params("address", xmrCheckDaemon.getUrl(), "trusted", false));
+                     JsonObject r = xmrCheck.call("check_tx_proof", CairnportXmrRpc.params("txid", txid, "address", address, "message", trade.getId(), "signature", proof));
+                     boolean good = r.get("good").getAsBoolean();
+                     long received = good ? r.get("received").getAsLong() : 0;
+@@ -1067,9 +1089,10 @@ public final class CairnportPaymentWatcher {
+                     // review 6 N-2: the proof alone says nothing about a time lock or reused output keys; a node does
+                     String chain;
+                     boolean chainOk = false;
+-                    JsonObject checkInfo = xmrCheckDaemon == null ? null : xmrCheckDaemon.call("get_info", null);
+-                    if (checkInfo != null && !(checkInfo.has("synchronized") && checkInfo.get("synchronized").getAsBoolean())) {
+-                        chain = "the arbitrator's Monero node is not synced";
++                    JsonObject checkInfo = xmrCheckDaemon == null ? null : xmrNodeInfo(xmrCheckDaemon);
++                    boolean checkSynced = checkInfo != null && checkInfo.has("synchronized") && checkInfo.get("synchronized").getAsBoolean();
++                    if (checkInfo != null && !checkSynced) {
++                        chain = "UNVERIFIED: the arbitrator's Monero node is not synced";
+                     } else if (xmrCheckDaemon == null) {
+                         chain = "UNVERIFIED: no Monero node is set for the arbitrator (cairnport.xmrCheckDaemon), so the time lock and output keys were not checked";
+                     } else {
+@@ -1088,7 +1111,7 @@ public final class CairnportPaymentWatcher {
+                                     + (beforeTrade ? ", MINED BEFORE THE TRADE STARTED" : ", mined after the trade started");
+                         }
+                     }
+-                    String verdict = !proofOk ? "FAIL" : xmrCheckDaemon == null ? "UNVERIFIED" : chainOk ? "PASS" : "FAIL";
++                    String verdict = !proofOk ? "FAIL" : !checkSynced ? "UNVERIFIED" : chainOk ? "PASS" : "FAIL";
+                     note = "ARBITRATOR MONERO CHECK " + verdict + ": signed proof for tx " + txid + " is " + (good ? "valid" : "INVALID") + "; it pays "
+                             + received + " pico to " + address + " with " + confirmations + " confirmations"
+                             + (good && r.get("in_pool").getAsBoolean() ? " (in pool)" : "") + "; the trade needs " + due + " pico with "
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index e17ea9739..465007e8c 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -154,6 +154,10 @@ public class CairnportSecurityPassTest {
+     private final List<String> authorizations = new CopyOnWriteArrayList<>();
+ 
+     private String serve(boolean login) throws Exception {
++        return serve(login, "{\"height\":7}");
++    }
++
++    private String serve(boolean login, String result) throws Exception {
+         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+         server.createContext("/", exchange -> {
+             String auth = exchange.getRequestHeaders().getFirst("Authorization");
+@@ -167,7 +171,7 @@ public class CairnportSecurityPassTest {
+                 return;
+             }
+             if (auth != null) authorizations.add(auth);
+-            body = "{\"jsonrpc\":\"2.0\",\"id\":\"cairnport\",\"result\":{\"height\":7}}".getBytes(StandardCharsets.UTF_8);
++            body = ("{\"jsonrpc\":\"2.0\",\"id\":\"cairnport\",\"result\":" + result + "}").getBytes(StandardCharsets.UTF_8);
+             exchange.sendResponseHeaders(200, body.length);
+             try (OutputStream out = exchange.getResponseBody()) {
+                 out.write(body);
+@@ -229,4 +233,19 @@ public class CairnportSecurityPassTest {
+         assertFalse(CairnportPaymentWatcher.xmrHasDuplicateOutputKeys(tx(0, "aa", "bb")));
+         assertTrue(CairnportPaymentWatcher.xmrHasDuplicateOutputKeys(tx(0, "aa", "aa")));
+     }
++
++    @Test
++    public void bootstrapNodeAnswersAreRefused() throws Exception {
++        // review 7 R7-1: a node that forwards to a bootstrap daemon must not stand in for the seller's own node
++        String own = "{\"height\":9,\"height_without_bootstrap\":9,\"synchronized\":true,\"untrusted\":false,\"bootstrap_daemon_address\":\"\"}";
++        assertEquals(9, CairnportPaymentWatcher.xmrNodeInfo(CairnportXmrRpc.daemon(serve(false, own), "", "")).get("height").getAsInt());
++        stopServer();
++        String forwarded = "{\"height\":9,\"height_without_bootstrap\":3,\"synchronized\":true,\"untrusted\":true,\"bootstrap_daemon_address\":\"node.example:18081\"}";
++        CairnportXmrRpc daemon = CairnportXmrRpc.daemon(serve(false, forwarded), "", "");
++        assertThrows(IllegalStateException.class, () -> CairnportPaymentWatcher.xmrNodeInfo(daemon));
++        stopServer();
++        String behind = "{\"height\":9,\"height_without_bootstrap\":3,\"synchronized\":true,\"untrusted\":false,\"bootstrap_daemon_address\":\"\"}";
++        CairnportXmrRpc behindDaemon = CairnportXmrRpc.daemon(serve(false, behind), "", "");
++        assertThrows(IllegalStateException.class, () -> CairnportPaymentWatcher.xmrNodeInfo(behindDaemon));
++    }
+ }
+-- 
+2.43.0
+

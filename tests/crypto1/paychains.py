@@ -12,7 +12,8 @@ import urllib.request
 SECRETS = os.environ.get("CHAINS_SECRETS", "/home/claude/crypto1/secrets")
 BTC_URL = "http://127.0.0.1:18443"
 XMRD_URL = "http://127.0.0.1:58081"
-XMR_WALLET = {"alice": "http://127.0.0.1:58091", "bob": "http://127.0.0.1:58092"}
+XMR_WALLET = {"alice": "http://127.0.0.1:58091", "bob": "http://127.0.0.1:58092", "bobview": "http://127.0.0.1:58093",
+              "bobview2": "http://127.0.0.1:58094", "arbcheck": "http://127.0.0.1:58095"}
 SAT = 10 ** 8
 PICO = 10 ** 12
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback only, never the outside proxy
@@ -42,8 +43,46 @@ def xmrd(method, params=None):
     return _post(XMRD_URL + "/json_rpc", {"jsonrpc": "2.0", "id": "0", "method": method, "params": params or {}})
 
 
+def _digest(url, user, pw, challenges):
+    """HTTP digest answer for monero-wallet-rpc (it offers MD5 and MD5-sess; urllib picks the latter and fails)."""
+    import hashlib
+    import re
+    import secrets as _s
+    md5 = lambda x: hashlib.md5(x.encode()).hexdigest()  # noqa: E731
+    ch = next(c for c in challenges if "algorithm=MD5," in c.replace(" ", "") + "," or "algorithm=MD5\"" in c)
+    p = dict((m.group(1).lower(), m.group(2) if m.group(2) is not None else m.group(3)) for m in re.finditer(r'(\w+)=(?:"([^"]*)"|([^,\s]*))', ch[6:]))
+    cnonce, nc, uri = _s.token_hex(8), "00000001", "/json_rpc"
+    resp = md5(f"{md5(f'{user}:{p['realm']}:{pw}')}:{p['nonce']}:{nc}:{cnonce}:auth:{md5('POST:' + uri)}")
+    return (f'Digest username="{user}", realm="{p["realm"]}", nonce="{p["nonce"]}", uri="{uri}", algorithm=MD5, '
+            f'response="{resp}", qop=auth, nc={nc}, cnonce="{cnonce}"')
+
+
 def xmrw(who, method, params=None):
-    return _post(XMR_WALLET[who] + "/json_rpc", {"jsonrpc": "2.0", "id": "0", "method": method, "params": params or {}})
+    """Monero wallet RPC with the stage 3 login (HTTP digest, --rpc-login cairnport:<secrets/xmr-rpc.pw>). The
+    wallet ties its login challenge to the connection, so both requests go over one kept-alive connection."""
+    import http.client
+    from urllib.parse import urlparse
+    pw = open(os.path.join(SECRETS, "xmr-rpc.pw")).read().strip()
+    u = urlparse(XMR_WALLET[who])
+    body = json.dumps({"jsonrpc": "2.0", "id": "0", "method": method, "params": params or {}})
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=300)
+    try:
+        conn.request("POST", "/json_rpc", body, {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        data = r.read()
+        if r.status == 401:
+            auth = _digest(XMR_WALLET[who], "cairnport", pw, r.headers.get_all("WWW-authenticate") or [])
+            conn.request("POST", "/json_rpc", body, {"Content-Type": "application/json", "Authorization": auth})
+            r = conn.getresponse()
+            data = r.read()
+        if r.status != 200:
+            raise RuntimeError(f"{who} {method}: HTTP {r.status}")
+    finally:
+        conn.close()
+    out = json.loads(data)
+    if out.get("error"):
+        raise RuntimeError(f"{who} {method}: {out['error']}")
+    return out["result"]
 
 
 def setup():
