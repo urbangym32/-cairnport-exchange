@@ -1,0 +1,1272 @@
+From 1a1939b22c327847916ce132fadb2559d8f20f17 Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 15:05:26 +0000
+Subject: [PATCH 65/67] Cairnport admin stage 2: payment status on trade,
+ dispute and admin screens; swaps admin screen
+
+- CairnportPaymentStatus: watcher status in plain words; Payment column in open trades,
+  admin disputes and recovery tables; gRPC CairnportUser.GetPaymentStatus.
+- CairnportSwapSellerClient: JSON-RPC to swap sellers, loopback http only, no proxy,
+  no redirects, Bearer password, reply cap read with a bounded stream, seed methods refused.
+- CairnportSwapAdminService: sellers in <datadir>/cairnport-admin/swap-sellers.json (0600),
+  60 s checks of price, balances and swaps; VEY/BTC sellers follow the signed fixed USD
+  policy converted at the feed BTC price (no automatic change over 10x); XMR/BTC price set
+  by hand after a signed NOTE record; Pricing role required for every change.
+- Admin Swaps tab; unit tests for wording, pricing, URL checks and a mock seller.
+- Remove unused imports left by stage 1 (checkstyle).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevoRDhkkprkwwkQffb
+---
+ .../haveno/core/app/DomainInitialisation.java |   4 +
+ .../cairnport/admin/CairnportAdminRules.java  |   1 -
+ .../admin/CairnportAdminService.java          |   1 -
+ .../swaps/CairnportSwapAdminService.java      | 375 ++++++++++++++++++
+ .../cairnport/swaps/CairnportSwapPricing.java |  68 ++++
+ .../swaps/CairnportSwapSellerClient.java      | 134 +++++++
+ .../user/CairnportDeclarationService.java     |   1 -
+ .../user/CairnportPaymentStatus.java          |  70 ++++
+ .../cairnport/admin/CairnportAdminTest.java   | 105 ++++-
+ .../daemon/grpc/GrpcCairnportUserService.java |  31 +-
+ .../java/haveno/desktop/app/HavenoApp.java    |   2 -
+ .../main/cairnportadmin/AdminView.java        | 147 ++++++-
+ .../pendingtrades/PendingTradesView.java      |  20 +
+ proto/src/main/proto/grpc.proto               |  17 +
+ 14 files changed, 964 insertions(+), 12 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapSellerClient.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/user/CairnportPaymentStatus.java
+
+diff --git a/core/src/main/java/haveno/core/app/DomainInitialisation.java b/core/src/main/java/haveno/core/app/DomainInitialisation.java
+index 393abd9ea..eb8539365 100644
+--- a/core/src/main/java/haveno/core/app/DomainInitialisation.java
++++ b/core/src/main/java/haveno/core/app/DomainInitialisation.java
+@@ -84,6 +84,7 @@ public class DomainInitialisation {
+     private final SignedWitnessService signedWitnessService;
+     private final haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService;
+     private final haveno.core.cairnport.user.CairnportDeclarationService cairnportDeclarationService;
++    private final haveno.core.cairnport.swaps.CairnportSwapAdminService cairnportSwapAdminService;
+     private final PriceFeedService priceFeedService;
+     private final FilterManager filterManager;
+     private final MobileNotificationService mobileNotificationService;
+@@ -118,6 +119,7 @@ public class DomainInitialisation {
+                                 SignedWitnessService signedWitnessService,
+                                 haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService,
+                                 haveno.core.cairnport.user.CairnportDeclarationService cairnportDeclarationService,
++                                haveno.core.cairnport.swaps.CairnportSwapAdminService cairnportSwapAdminService,
+                                 PriceFeedService priceFeedService,
+                                 FilterManager filterManager,
+                                 MobileNotificationService mobileNotificationService,
+@@ -150,6 +152,7 @@ public class DomainInitialisation {
+         this.signedWitnessService = signedWitnessService;
+         this.cairnportAdminService = cairnportAdminService;
+         this.cairnportDeclarationService = cairnportDeclarationService;
++        this.cairnportSwapAdminService = cairnportSwapAdminService;
+         this.priceFeedService = priceFeedService;
+         this.filterManager = filterManager;
+         this.mobileNotificationService = mobileNotificationService;
+@@ -183,6 +186,7 @@ public class DomainInitialisation {
+         accountAgeWitnessService.onAllServicesInitialized();
+         signedWitnessService.onAllServicesInitialized();
+         cairnportAdminService.onAllServicesInitialized();
++        cairnportSwapAdminService.start(); // polls only if this node has swap sellers configured
+ 
+         tradeManager.onAllServicesInitialized();
+         arbitrationManager.onAllServicesInitialized();
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index 8be55e952..e5d411c5d 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -24,7 +24,6 @@ import haveno.common.config.Config;
+ import haveno.core.trade.cairnport.CairnportSettings;
+ import java.math.BigDecimal;
+ import java.util.ArrayList;
+-import java.util.Arrays;
+ import java.util.List;
+ import java.util.Map;
+ import lombok.extern.slf4j.Slf4j;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 87a660425..2c10a69b7 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -21,7 +21,6 @@ package haveno.core.cairnport.admin;
+ 
+ import com.google.inject.Inject;
+ import com.google.inject.Singleton;
+-import com.google.inject.name.Named;
+ import haveno.common.UserThread;
+ import haveno.common.config.Config;
+ import haveno.network.p2p.P2PService;
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
+new file mode 100644
+index 000000000..7463d2f3a
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
+@@ -0,0 +1,375 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.swaps;
++
++import com.google.gson.Gson;
++import com.google.gson.GsonBuilder;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.inject.Inject;
++import com.google.inject.Singleton;
++import haveno.common.config.Config;
++import haveno.core.cairnport.admin.AdminRecordType;
++import haveno.core.cairnport.admin.AdminRole;
++import haveno.core.cairnport.admin.CairnportAdminRecord;
++import haveno.core.cairnport.admin.CairnportAdminService;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.provider.price.MarketPrice;
++import haveno.core.provider.price.PriceFeedService;
++import haveno.core.trade.cairnport.CairnportSettings;
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.attribute.PosixFilePermissions;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import javax.annotation.Nullable;
++import lombok.Value;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Swaps in the admin section (stage 2): the operator's swap sellers (docs/swaps/SWAP-API.md), their health, balances
++ * and swaps, and their fixed price.
++ *
++ * <p>A VEY/BTC seller set to follow the policy gets its BTC-per-VEY price from the signed VEY/BTC admin policy: the
++ * policy's USD price divided by the BTC price from the feed, with the policy's record hash. It is re-sent when the
++ * policy changes or the BTC price moves more than 0.5%, never by more than 10 times in one automatic step, and never
++ * while the market is on market price (VEY has no outside price). A BTC/XMR seller's price is set by hand by a Pricing
++ * admin; each such change is first published as a signed NOTE record whose hash goes to the seller, so it is in the
++ * audit log.
++ *
++ * <p>Seller URLs must be loopback. Passwords are kept in a 0600 file in the admin folder and never shown again.
++ */
++@Slf4j
++@Singleton
++public class CairnportSwapAdminService {
++
++    public enum Pair {
++        VEY_BTC("btc_per_vey_sat", "VEY/BTC"), XMR_BTC("btc_per_xmr_sat", "XMR/BTC");
++
++        public final String priceField;
++        public final String label;
++
++        Pair(String priceField, String label) {
++            this.priceField = priceField;
++            this.label = label;
++        }
++    }
++
++    @Value
++    public static class Seller {
++        String name;
++        Pair pair;
++        String url;
++        boolean followPolicy;
++    }
++
++    @Value
++    public static class SellerStatus {
++        String name;
++        boolean reachable;
++        @Nullable String error;
++        long priceSat;
++        @Nullable String policyHash;
++        long sequence;
++        long setAt;
++        @Nullable String btcBalance;
++        @Nullable String coinBalance;
++        int swaps;
++        @Nullable String note;
++        long checkedAt;
++    }
++
++    public static final long POLL_SECONDS = 60;
++    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
++
++    private final CairnportAdminService admin;
++    private final PriceFeedService priceFeed;
++    private final File file;
++    private final Map<String, SellerStatus> statuses = new ConcurrentHashMap<>();
++    private final Map<String, JsonArray> swaps = new ConcurrentHashMap<>();
++    private ScheduledExecutorService executor;
++
++    @Inject
++    public CairnportSwapAdminService(CairnportAdminService admin, PriceFeedService priceFeed, Config config) {
++        this.admin = admin;
++        this.priceFeed = priceFeed;
++        this.file = new File(new File(config.appDataDir, "cairnport-admin"), "swap-sellers.json");
++    }
++
++    public synchronized void start() {
++        if (executor != null || readSellers().isEmpty()) return;
++        startPolling();
++    }
++
++    private synchronized void startPolling() {
++        if (executor != null) return;
++        executor = Executors.newSingleThreadScheduledExecutor(r -> {
++            Thread t = new Thread(r, "cairnport-swap-admin");
++            t.setDaemon(true);
++            return t;
++        });
++        executor.scheduleWithFixedDelay(this::pollAll, 2, POLL_SECONDS, TimeUnit.SECONDS);
++    }
++
++    /** Checks every seller again now (background thread); the screen reads the result with getStatus. */
++    public synchronized void refreshNow() {
++        if (readSellers().isEmpty()) return;
++        startPolling();
++        executor.execute(this::pollAll);
++    }
++
++    public synchronized void shutDown() {
++        if (executor != null) executor.shutdownNow();
++        executor = null;
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Sellers (Pricing role)
++    // -------------------------------------------------------------------------------------------------------------
++
++    public List<Seller> getSellers() {
++        List<Seller> out = new ArrayList<>();
++        for (JsonElement e : readSellers()) {
++            JsonObject o = e.getAsJsonObject();
++            out.add(new Seller(o.get("name").getAsString(), Pair.valueOf(o.get("pair").getAsString()), o.get("url").getAsString(),
++                    o.has("followPolicy") && o.get("followPolicy").getAsBoolean()));
++        }
++        return out;
++    }
++
++    @Nullable
++    public SellerStatus getStatus(String name) {
++        return statuses.get(name);
++    }
++
++    /** The seller's swaps as get_swaps returned them at the last check (id, state, amounts, exchange_rate, start time). */
++    public JsonArray getSwaps(String name) {
++        return swaps.getOrDefault(name, new JsonArray());
++    }
++
++    /** Adds or replaces a seller after checking that it answers with this password. */
++    public synchronized void putSeller(String name, Pair pair, String url, String password, boolean followPolicy) throws IOException {
++        requirePricingAdmin();
++        if (name == null || !name.matches("[A-Za-z0-9 _.-]{1,40}")) throw new IllegalArgumentException("Seller name: 1-40 letters, digits, space, _ . -");
++        if (followPolicy && pair != Pair.VEY_BTC) throw new IllegalArgumentException("Only a VEY/BTC seller can follow the VEY/BTC policy");
++        CairnportSwapSellerClient c = new CairnportSwapSellerClient(url, password);
++        c.call("check_connection"); // wrong URL or password fails here, before anything is saved
++        JsonObject price = c.getFixedPrice();
++        if (!price.has(pair.priceField)) throw new IOException("That seller does not sell " + pair.label + " (no " + pair.priceField + ")");
++        JsonArray list = readSellers();
++        JsonArray out = new JsonArray();
++        for (JsonElement e : list) if (!e.getAsJsonObject().get("name").getAsString().equals(name)) out.add(e);
++        JsonObject o = new JsonObject();
++        o.addProperty("name", name);
++        o.addProperty("pair", pair.name());
++        o.addProperty("url", c.getUri().toString());
++        o.addProperty("password", password);
++        o.addProperty("followPolicy", followPolicy);
++        out.add(o);
++        writeSellers(out);
++        log.info("Cairnport swaps: seller {} ({}, {}) saved, follow policy {}", name, pair.label, c.getUri(), followPolicy);
++        startPolling();
++        executor.execute(this::pollAll);
++    }
++
++    public synchronized void removeSeller(String name) throws IOException {
++        requirePricingAdmin();
++        JsonArray out = new JsonArray();
++        for (JsonElement e : readSellers()) if (!e.getAsJsonObject().get("name").getAsString().equals(name)) out.add(e);
++        writeSellers(out);
++        statuses.remove(name);
++        swaps.remove(name);
++    }
++
++    /** Sends the VEY/BTC policy price to a VEY/BTC seller now (Pricing role). */
++    public String pushPolicyPrice(String name) throws IOException {
++        requirePricingAdmin();
++        JsonObject s = sellerJson(name);
++        if (Pair.valueOf(s.get("pair").getAsString()) != Pair.VEY_BTC) throw new IllegalArgumentException("Only a VEY/BTC seller takes the VEY/BTC policy price");
++        return follow(s, true);
++    }
++
++    /**
++     * Sets a BTC/XMR seller's price by hand (Pricing role): publishes a signed NOTE with the new price, then sends the
++     * price with that record's hash, so the change is in the audit log before it takes effect.
++     */
++    public String setManualPrice(String name, long sat, String reason) throws IOException {
++        requirePricingAdmin();
++        JsonObject s = sellerJson(name);
++        Pair pair = Pair.valueOf(s.get("pair").getAsString());
++        if (pair != Pair.XMR_BTC) throw new IllegalArgumentException("A VEY/BTC seller follows the signed VEY/BTC policy; change the policy instead");
++        if (sat < CairnportSwapPricing.MIN_SAT || sat > CairnportSwapPricing.MAX_SAT) throw new IllegalArgumentException("Price must be 1 to 100,000,000 sat");
++        if (reason == null || reason.isBlank()) throw new IllegalArgumentException("Give a reason; it is kept in the audit log");
++        CairnportSwapSellerClient c = client(s);
++        JsonObject cur = c.getFixedPrice();
++        CairnportAdminRecord note = admin.publish(AdminRecordType.NOTE,
++                Map.of("text", "Swap seller " + name + " (" + pair.label + "): price " + sat + " sat per XMR. Reason: " + reason.trim()));
++        c.setFixedPrice(sat, note.getHashHex(), seq(cur) + 1);
++        pollOne(s);
++        return "Price set to " + sat + " sat per XMR (audit record " + note.getHashHex().substring(0, 12) + "…)";
++    }
++
++    private void requirePricingAdmin() {
++        CairnportAdminService.Status st = admin.getStatus();
++        if (!st.isUnlocked()) throw new SecurityException("Unlock the admin section first");
++        if (!st.getRoles().contains(AdminRole.PRICING)) throw new SecurityException("Only an admin with the Pricing role can manage swap sellers");
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Polling and following the policy
++    // -------------------------------------------------------------------------------------------------------------
++
++    void pollAll() {
++        for (JsonElement e : readSellers()) {
++            try {
++                pollOne(e.getAsJsonObject());
++            } catch (Throwable t) {
++                log.warn("Cairnport swaps: check of seller failed: {}", t.toString());
++            }
++        }
++    }
++
++    private void pollOne(JsonObject s) {
++        String name = s.get("name").getAsString();
++        Pair pair = Pair.valueOf(s.get("pair").getAsString());
++        String note = null;
++        try {
++            CairnportSwapSellerClient c = client(s);
++            if (s.has("followPolicy") && s.get("followPolicy").getAsBoolean() && pair == Pair.VEY_BTC) {
++                try {
++                    note = follow(s, false);
++                } catch (IOException | RuntimeException e) {
++                    note = "Price not updated: " + e.getMessage();
++                }
++            }
++            JsonObject price = c.getFixedPrice();
++            String btc = text(safe(c, "bitcoin_balance"));
++            String coin = text(safe(c, "monero_balance"));
++            JsonElement sw = safe(c, "get_swaps");
++            JsonArray arr = sw != null && sw.isJsonArray() ? sw.getAsJsonArray()
++                    : sw != null && sw.isJsonObject() && sw.getAsJsonObject().has("swaps") ? sw.getAsJsonObject().getAsJsonArray("swaps") : new JsonArray();
++            swaps.put(name, arr);
++            statuses.put(name, new SellerStatus(name, true, null, price.has(pair.priceField) ? price.get(pair.priceField).getAsLong() : 0,
++                    price.has("policy_hash") && !price.get("policy_hash").isJsonNull() ? price.get("policy_hash").getAsString() : null,
++                    seq(price), price.has("set_at") && !price.get("set_at").isJsonNull() ? price.get("set_at").getAsLong() : 0,
++                    btc, coin, arr.size(), note, System.currentTimeMillis()));
++        } catch (Exception e) {
++            statuses.put(name, new SellerStatus(name, false, e.getMessage(), 0, null, 0, 0, null, null, 0, note, System.currentTimeMillis()));
++        }
++    }
++
++    /** Sends the policy price if needed. {@code force}: send even if the seller already has this policy within 0.5%. */
++    private String follow(JsonObject s, boolean force) throws IOException {
++        CairnportAdminState.MarketPolicy p = admin.getState().getMarketPolicy("BTC");
++        if (p == null || p.getMode() != CairnportAdminState.Mode.FIXED || p.getUsdPrice() == null)
++            return "No fixed VEY/BTC price in force, so the seller's price is left as it is";
++        Double usdPerBtc = usdPerBtc();
++        if (usdPerBtc == null) return "No BTC price from the price feed, so the seller's price is left as it is";
++        Long target = CairnportSwapPricing.satPerCoin(p.getUsdPrice(), usdPerBtc);
++        if (target == null) return "The policy price converts to less than 1 sat or more than 1 BTC per VEY; not sent";
++        CairnportSwapSellerClient c = client(s);
++        JsonObject cur = c.getFixedPrice();
++        long curSat = cur.has(Pair.VEY_BTC.priceField) ? cur.get(Pair.VEY_BTC.priceField).getAsLong() : 0;
++        String curHash = cur.has("policy_hash") && !cur.get("policy_hash").isJsonNull() ? cur.get("policy_hash").getAsString() : null;
++        if (!force && !CairnportSwapPricing.shouldPush(curSat, curHash, target, p.getRecordHash()))
++            return "Following the policy: " + target + " sat per VEY";
++        if (!force && !CairnportSwapPricing.withinAutoStep(curSat, target))
++            return "The new price " + target + " sat is more than 10 times away from " + curSat + " sat; send it by hand";
++        c.setFixedPrice(target, p.getRecordHash(), seq(cur) + 1);
++        log.info("Cairnport swaps: seller {} price {} -> {} sat per VEY (policy {}, ${} per VEY, ${} per BTC)",
++                s.get("name").getAsString(), curSat, target, p.getRecordHash().substring(0, 12), p.getUsdPrice().toPlainString(), usdPerBtc);
++        return "Sent " + target + " sat per VEY (policy " + p.getRecordHash().substring(0, 12) + "…, $" + p.getUsdPrice().toPlainString() + " per VEY)";
++    }
++
++    @Nullable
++    private Double usdPerBtc() {
++        String test = System.getProperty("cairnport.testUsdPerBtc");
++        if (test != null && CairnportSettings.looseningAllowed()) return Double.parseDouble(test); // isolated testnet harness only
++        MarketPrice usd = priceFeed.getMarketPrice("USD"), btc = priceFeed.getMarketPrice("BTC");
++        if (usd == null || btc == null || !usd.isRecentExternalPriceAvailable() || !btc.isRecentExternalPriceAvailable()) return null;
++        return CairnportSwapPricing.usdPerBtc(usd.getPrice(), btc.getPrice());
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Files
++    // -------------------------------------------------------------------------------------------------------------
++
++    private static long seq(JsonObject price) {
++        return price.has("sequence") && !price.get("sequence").isJsonNull() ? price.get("sequence").getAsLong() : 0;
++    }
++
++    @Nullable
++    private static JsonElement safe(CairnportSwapSellerClient c, String method) {
++        try {
++            return c.call(method);
++        } catch (IOException e) {
++            return null;
++        }
++    }
++
++    @Nullable
++    private static String text(@Nullable JsonElement e) {
++        if (e == null || e.isJsonNull()) return null;
++        if (e.isJsonPrimitive()) return e.getAsString();
++        if (e.isJsonObject() && e.getAsJsonObject().has("balance")) return e.getAsJsonObject().get("balance").getAsString();
++        return e.toString();
++    }
++
++    private CairnportSwapSellerClient client(JsonObject s) {
++        return new CairnportSwapSellerClient(s.get("url").getAsString(), s.get("password").getAsString());
++    }
++
++    private JsonObject sellerJson(String name) {
++        for (JsonElement e : readSellers()) if (e.getAsJsonObject().get("name").getAsString().equals(name)) return e.getAsJsonObject();
++        throw new IllegalArgumentException("No seller named " + name);
++    }
++
++    private synchronized JsonArray readSellers() {
++        try {
++            if (!file.isFile()) return new JsonArray();
++            JsonObject o = GSON.fromJson(Files.readString(file.toPath()), JsonObject.class);
++            return o != null && o.has("sellers") ? o.getAsJsonArray("sellers") : new JsonArray();
++        } catch (Exception e) {
++            log.warn("Cairnport swaps: cannot read {}: {}", file, e.getMessage());
++            return new JsonArray();
++        }
++    }
++
++    private synchronized void writeSellers(JsonArray sellers) throws IOException {
++        Files.createDirectories(file.getParentFile().toPath());
++        JsonObject o = new JsonObject();
++        o.add("sellers", sellers);
++        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
++        Files.deleteIfExists(tmp.toPath());
++        Files.createFile(tmp.toPath(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
++        Files.writeString(tmp.toPath(), GSON.toJson(o), StandardCharsets.UTF_8);
++        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++    }
++
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
+new file mode 100644
+index 000000000..aa099d70b
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.swaps;
++
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++import javax.annotation.Nullable;
++
++/** Converts the admin's fixed USD price per VEY into the swap seller's satoshis of BTC per VEY. Pure functions. */
++public final class CairnportSwapPricing {
++
++    /** The seller accepts 1 sat to 1 BTC per coin. */
++    public static final long MIN_SAT = 1, MAX_SAT = 100_000_000L;
++    /** An automatic update follows the BTC price; a move above this fraction (or a new policy) pushes a new price. */
++    public static final double FOLLOW_THRESHOLD = 0.005;
++    /** An automatic update never moves the seller's price more than this many times up or down in one step. */
++    public static final double MAX_AUTO_STEP = 10.0;
++
++    private CairnportSwapPricing() {}
++
++    /** Satoshis per coin for a USD price per coin and a USD price per BTC, rounded half up; null if out of range. */
++    @Nullable
++    public static Long satPerCoin(BigDecimal usdPerCoin, double usdPerBtc) {
++        if (usdPerCoin == null || usdPerCoin.signum() <= 0 || !(usdPerBtc > 0) || Double.isInfinite(usdPerBtc)) return null;
++        BigDecimal sat = usdPerCoin.multiply(BigDecimal.valueOf(100_000_000L)).divide(BigDecimal.valueOf(usdPerBtc), 0, RoundingMode.HALF_UP);
++        if (sat.compareTo(BigDecimal.valueOf(MIN_SAT)) < 0 || sat.compareTo(BigDecimal.valueOf(MAX_SAT)) > 0) return null;
++        return sat.longValueExact();
++    }
++
++    /** USD per BTC from the price feed's two entries for the base coin: its USD price and its BTC price. */
++    @Nullable
++    public static Double usdPerBtc(@Nullable Double coinUsd, @Nullable Double coinBtc) {
++        if (coinUsd == null || coinBtc == null || !(coinUsd > 0) || !(coinBtc > 0)) return null;
++        double v = coinUsd / coinBtc;
++        return Double.isFinite(v) && v > 0 ? v : null;
++    }
++
++    /** True if the seller should get a new price: another policy, or the price moved more than the threshold. */
++    public static boolean shouldPush(long currentSat, @Nullable String currentHash, long targetSat, String policyHash) {
++        if (currentHash == null || !currentHash.equalsIgnoreCase(policyHash)) return true;
++        if (currentSat <= 0) return true;
++        return Math.abs((double) targetSat - currentSat) / currentSat > FOLLOW_THRESHOLD;
++    }
++
++    /** True if an automatic change stays within {@link #MAX_AUTO_STEP} of the price in force (a first price always does). */
++    public static boolean withinAutoStep(long currentSat, long targetSat) {
++        if (currentSat <= 0) return true;
++        double r = (double) targetSat / currentSat;
++        return r <= MAX_AUTO_STEP && r >= 1 / MAX_AUTO_STEP;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapSellerClient.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapSellerClient.java
+new file mode 100644
+index 000000000..766109697
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapSellerClient.java
+@@ -0,0 +1,134 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.swaps;
++
++import com.google.gson.Gson;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.nio.charset.StandardCharsets;
++import java.time.Duration;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * JSON-RPC 2.0 client for a Cairnport swap seller's control API (docs/swaps/SWAP-API.md section 2). The API listens on
++ * loopback only and needs a Bearer password; this client refuses any other host, never uses a proxy and never sends
++ * the password anywhere else. The seed methods are never called.
++ */
++public final class CairnportSwapSellerClient {
++
++    private static final Gson GSON = new Gson();
++    private static final AtomicLong IDS = new AtomicLong();
++    public static final int MAX_REPLY = 4_000_000;
++
++    private final URI uri;
++    private final String password;
++    private final HttpClient http;
++
++    public CairnportSwapSellerClient(String url, String password) {
++        this.uri = checkedUri(url);
++        if (password == null || password.isEmpty()) throw new IllegalArgumentException("The seller's RPC password is required");
++        this.password = password;
++        this.http = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).connectTimeout(Duration.ofSeconds(5))
++                .followRedirects(HttpClient.Redirect.NEVER).build();
++    }
++
++    /** Only http on a loopback address (the seller refuses to bind anything else; SSH or Tor carry it further). */
++    public static URI checkedUri(String url) {
++        URI u;
++        try {
++            u = URI.create(url.trim());
++        } catch (Exception e) {
++            throw new IllegalArgumentException("Not a valid URL: " + url);
++        }
++        if (!"http".equals(u.getScheme()) || u.getHost() == null || u.getPort() <= 0 || u.getUserInfo() != null)
++            throw new IllegalArgumentException("The seller URL must look like http://127.0.0.1:PORT");
++        try {
++            if (!InetAddress.getByName(u.getHost()).isLoopbackAddress() || !u.getHost().matches("127\\.0\\.0\\.1|localhost|\\[::1\\]|::1"))
++                throw new IllegalArgumentException("The seller URL must be on this computer (127.0.0.1); use an SSH or Tor tunnel for a remote seller");
++        } catch (IOException e) {
++            throw new IllegalArgumentException("Cannot resolve " + u.getHost());
++        }
++        return URI.create("http://" + u.getHost() + ":" + u.getPort() + "/");
++    }
++
++    public JsonElement call(String method, Object... params) throws IOException {
++        if (method.endsWith("_seed")) throw new IllegalArgumentException("Seed methods are never used from the app");
++        JsonObject req = new JsonObject();
++        req.addProperty("jsonrpc", "2.0");
++        req.addProperty("id", IDS.incrementAndGet());
++        req.addProperty("method", method);
++        JsonArray p = new JsonArray();
++        for (Object o : params) p.add(GSON.toJsonTree(o));
++        req.add("params", p);
++        HttpRequest r = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(15))
++                .header("Content-Type", "application/json").header("Authorization", "Bearer " + password)
++                .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(req), StandardCharsets.UTF_8)).build();
++        HttpResponse<java.io.InputStream> resp;
++        try {
++            resp = http.send(r, HttpResponse.BodyHandlers.ofInputStream());
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            throw new IOException("interrupted");
++        }
++        byte[] body;
++        try (java.io.InputStream in = resp.body()) {
++            body = in.readNBytes(MAX_REPLY + 1); // never reads more than this, whatever the seller sends
++        }
++        if (resp.statusCode() == 401 || resp.statusCode() == 403) throw new IOException("The seller refused the RPC password");
++        if (resp.statusCode() != 200) throw new IOException("Seller RPC HTTP " + resp.statusCode());
++        if (body.length > MAX_REPLY) throw new IOException("Seller reply too large");
++        JsonObject o;
++        try {
++            o = GSON.fromJson(new String(body, StandardCharsets.UTF_8), JsonObject.class);
++        } catch (RuntimeException e) {
++            throw new IOException("Seller reply is not JSON-RPC");
++        }
++        if (o == null) throw new IOException("Empty reply from the seller");
++        if (o.has("error") && !o.get("error").isJsonNull()) {
++            JsonObject err = o.getAsJsonObject("error");
++            throw new IOException("Seller refused " + method + ": " + (err.has("message") ? err.get("message").getAsString() : err.toString()));
++        }
++        return o.get("result");
++    }
++
++    public URI getUri() {
++        return uri;
++    }
++
++    /** {btc_per_vey_sat or btc_per_xmr_sat, policy_hash, sequence, set_at} as the seller reports it. */
++    public JsonObject getFixedPrice() throws IOException {
++        JsonElement e = call("get_fixed_price");
++        if (e == null || !e.isJsonObject()) throw new IOException("Unexpected get_fixed_price reply: " + e);
++        return e.getAsJsonObject();
++    }
++
++    public JsonObject setFixedPrice(long sat, String policyHash, long sequence) throws IOException {
++        JsonElement e = call("set_fixed_price", sat, policyHash, sequence);
++        return e != null && e.isJsonObject() ? e.getAsJsonObject() : new JsonObject();
++    }
++
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+index bd97450f9..14f527b6e 100644
+--- a/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
++++ b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+@@ -23,7 +23,6 @@ import com.google.gson.Gson;
+ import com.google.gson.JsonObject;
+ import com.google.inject.Inject;
+ import com.google.inject.Singleton;
+-import com.google.inject.name.Named;
+ import haveno.common.app.Version;
+ import haveno.common.config.Config;
+ import java.io.File;
+diff --git a/core/src/main/java/haveno/core/cairnport/user/CairnportPaymentStatus.java b/core/src/main/java/haveno/core/cairnport/user/CairnportPaymentStatus.java
+new file mode 100644
+index 000000000..009ca4d7d
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/user/CairnportPaymentStatus.java
+@@ -0,0 +1,70 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.user;
++
++import haveno.core.trade.Trade;
++import haveno.core.trade.cairnport.CairnportPaymentWatcher;
++import javax.annotation.Nullable;
++
++/**
++ * Plain-language status of the automatic Bitcoin or Monero payment for a trade, read from the payments thread's
++ * {@link CairnportPaymentWatcher} (stage 2 of the admin and user sections). Read only: nothing here acts on a trade.
++ */
++public final class CairnportPaymentStatus {
++
++    private CairnportPaymentStatus() {}
++
++    /** The watcher's raw status code for the trade ("NOT_WATCHED" when there is no watcher or the trade is not a BTC/XMR trade). */
++    public static String code(@Nullable Trade trade) {
++        if (trade == null) return CairnportPaymentWatcher.Status.NOT_WATCHED.name();
++        CairnportPaymentWatcher w = CairnportPaymentWatcher.get();
++        if (w == null) return CairnportPaymentWatcher.Status.NOT_WATCHED.name();
++        if (!(CairnportPaymentWatcher.isBtcTrade(trade) || CairnportPaymentWatcher.isXmrTrade(trade)))
++            return CairnportPaymentWatcher.Status.NOT_WATCHED.name();
++        return w.getStatus(trade.getId());
++    }
++
++    /** Short text for a table cell. */
++    public static String text(@Nullable Trade trade) {
++        if (trade == null) return "";
++        if (trade.isPayoutPublished()) return "Done";
++        String coin = trade != null && CairnportPaymentWatcher.isXmrTrade(trade) ? "XMR" : "BTC";
++        return describe(code(trade), coin, trade.isArbitrator());
++    }
++
++    /** Turns a raw watcher status into words. Unknown codes are shown as they are. */
++    public static String describe(String raw, String coin, boolean arbitrator) {
++        if (raw == null || raw.isEmpty()) return "";
++        String head = raw.contains(":") ? raw.substring(0, raw.indexOf(':')) : raw;
++        String tail = raw.contains(":") ? raw.substring(raw.indexOf(':') + 1).trim() : "";
++        switch (head) {
++            case "NOT_WATCHED": return arbitrator ? "Not watched here (see the chain check in the dispute)" : "Not automatic: confirm by hand";
++            case "AWAITING_PAYMENT": return "Waiting for the " + coin + " payment";
++            case "SEEN": return coin + " payment seen, not yet confirmed";
++            case "CONFIRMING": return coin + " payment confirming";
++            case "CONFIRMED": return coin + " payment confirmed";
++            case "RELEASED": return "Payment confirmed, escrow released";
++            case "SHORT": return "Part payment only" + (tail.isEmpty() ? "" : ": " + tail);
++            case "PAUSED": return "Paused: this trade needs attention (dispute or safety check)";
++            case "ERROR": return "Payment check failed" + (tail.isEmpty() ? "" : ": " + tail);
++            default: return raw;
++        }
++    }
++}
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index fea95ae74..ce1f28744 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -26,12 +26,21 @@ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
++import com.google.gson.JsonObject;
++import com.sun.net.httpserver.HttpServer;
++import haveno.core.cairnport.swaps.CairnportSwapPricing;
++import haveno.core.cairnport.swaps.CairnportSwapSellerClient;
++import haveno.core.cairnport.user.CairnportPaymentStatus;
+ import haveno.network.p2p.storage.payload.InvalidPersistableNetworkPayloadException;
+ import java.io.File;
++import java.io.IOException;
+ import java.math.BigDecimal;
+-import java.math.BigInteger;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.EnumSet;
+ import java.util.HashMap;
+@@ -463,6 +472,100 @@ public class CairnportAdminTest {
+         assertFalse(CairnportAdminRules.withinPriceStep(new BigDecimal("10"), new BigDecimal("0.99")));
+     }
+ 
++    // ---------------------------------------------------------------------------------------------------------------
++    // Stage 2: payment status wording, swap seller pricing and RPC client
++    // ---------------------------------------------------------------------------------------------------------------
++
++    @Test
++    public void paymentStatusWording() {
++        assertEquals("Waiting for the BTC payment", CairnportPaymentStatus.describe("AWAITING_PAYMENT", "BTC", false));
++        assertTrue(CairnportPaymentStatus.describe("SHORT: 0.001 of 0.002", "BTC", false).startsWith("Part payment only"));
++        assertTrue(CairnportPaymentStatus.describe("ERROR: node down", "XMR", false).contains("node down"));
++        assertTrue(CairnportPaymentStatus.describe("NOT_WATCHED", "BTC", false).contains("by hand"));
++        assertTrue(CairnportPaymentStatus.describe("NOT_WATCHED", "BTC", true).contains("dispute"));
++        assertTrue(CairnportPaymentStatus.describe("RELEASED", "XMR", false).contains("released"));
++        assertEquals("NOT_WATCHED", CairnportPaymentStatus.code(null));
++    }
++
++    @Test
++    public void swapPricing() {
++        // $10 per VEY at $100,000 per BTC = 0.0001 BTC = 10,000 sat
++        assertEquals(10_000L, CairnportSwapPricing.satPerCoin(new BigDecimal("10"), 100_000d));
++        assertEquals(1L, CairnportSwapPricing.satPerCoin(new BigDecimal("0.0006"), 100_000d)); // 0.6 sat rounds up to 1
++        assertNull(CairnportSwapPricing.satPerCoin(new BigDecimal("0.0004"), 100_000d)); // under 1 sat
++        assertNull(CairnportSwapPricing.satPerCoin(new BigDecimal("100001"), 100_000d)); // over 1 BTC per coin
++        assertNull(CairnportSwapPricing.satPerCoin(new BigDecimal("-1"), 100_000d));
++        assertNull(CairnportSwapPricing.satPerCoin(new BigDecimal("10"), Double.NaN));
++        assertNull(CairnportSwapPricing.satPerCoin(new BigDecimal("10"), 0));
++        assertEquals(100_000d, CairnportSwapPricing.usdPerBtc(300d, 0.003), 1e-6);
++        assertNull(CairnportSwapPricing.usdPerBtc(300d, 0d));
++        assertNull(CairnportSwapPricing.usdPerBtc(null, 0.003));
++        assertTrue(CairnportSwapPricing.shouldPush(10_000, null, 10_000, "aa"));
++        assertTrue(CairnportSwapPricing.shouldPush(10_000, "bb", 10_000, "aa"));
++        assertFalse(CairnportSwapPricing.shouldPush(10_000, "AA", 10_040, "aa"));
++        assertTrue(CairnportSwapPricing.shouldPush(10_000, "aa", 10_060, "aa"));
++        assertTrue(CairnportSwapPricing.withinAutoStep(0, 5));
++        assertTrue(CairnportSwapPricing.withinAutoStep(10_000, 100_000));
++        assertFalse(CairnportSwapPricing.withinAutoStep(10_000, 100_001));
++        assertFalse(CairnportSwapPricing.withinAutoStep(10_000, 999));
++    }
++
++    @Test
++    public void swapSellerUrlOnlyLoopback() {
++        assertEquals("http://127.0.0.1:9945/", CairnportSwapSellerClient.checkedUri("http://127.0.0.1:9945").toString());
++        assertEquals("http://localhost:9945/", CairnportSwapSellerClient.checkedUri(" http://localhost:9945/x?y ").toString());
++        for (String bad : List.of("https://127.0.0.1:9945", "http://127.0.0.1", "http://10.0.0.1:9945", "http://127.0.0.2:9945",
++                "http://example.com:9945", "http://user:pw@127.0.0.1:9945", "ftp://127.0.0.1:21", "127.0.0.1:9945", "http://0x7f000001:9945"))
++            assertThrows(IllegalArgumentException.class, () -> CairnportSwapSellerClient.checkedUri(bad), bad);
++        assertThrows(IllegalArgumentException.class, () -> new CairnportSwapSellerClient("http://127.0.0.1:9945", ""));
++    }
++
++    @Test
++    public void swapSellerClientAgainstMockSeller() throws Exception {
++        List<String> bodies = Collections.synchronizedList(new ArrayList<>());
++        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
++        server.createContext("/", ex -> {
++            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
++            bodies.add(body);
++            String auth = ex.getRequestHeaders().getFirst("Authorization");
++            byte[] out;
++            int code = 200;
++            if (!"Bearer good".equals(auth)) {
++                code = 401;
++                out = new byte[0];
++            } else if (body.contains("\"huge\"")) {
++                out = new byte[CairnportSwapSellerClient.MAX_REPLY + 10];
++                Arrays.fill(out, (byte) ' ');
++            } else if (body.contains("set_fixed_price")) {
++                out = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"sequence must rise\"}}".getBytes(StandardCharsets.UTF_8);
++            } else {
++                out = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"btc_per_vey_sat\":10000,\"policy_hash\":\"ab\",\"sequence\":2,\"set_at\":5}}".getBytes(StandardCharsets.UTF_8);
++            }
++            ex.sendResponseHeaders(code, out.length == 0 ? -1 : out.length);
++            if (out.length > 0) ex.getResponseBody().write(out);
++            ex.close();
++        });
++        server.start();
++        try {
++            String url = "http://127.0.0.1:" + server.getAddress().getPort();
++            CairnportSwapSellerClient c = new CairnportSwapSellerClient(url, "good");
++            JsonObject p = c.getFixedPrice();
++            assertEquals(10_000L, p.get("btc_per_vey_sat").getAsLong());
++            assertTrue(bodies.get(0).contains("\"method\":\"get_fixed_price\""));
++            IOException e = assertThrows(IOException.class, () -> c.setFixedPrice(9_000, "ab", 2));
++            assertTrue(e.getMessage().contains("sequence must rise"));
++            assertTrue(bodies.get(1).contains("[9000,\"ab\",2]"));
++            assertThrows(IOException.class, () -> c.call("huge"));
++            assertThrows(IllegalArgumentException.class, () -> c.call("bitcoin_seed"));
++            assertThrows(IllegalArgumentException.class, () -> c.call("monero_seed"));
++            assertEquals(3, bodies.size()); // get, set, huge: the seed calls never left the app
++            IOException wrong = assertThrows(IOException.class, () -> new CairnportSwapSellerClient(url, "bad").getFixedPrice());
++            assertTrue(wrong.getMessage().contains("password"));
++        } finally {
++            server.stop(0);
++        }
++    }
++
+     static CairnportAdminState.Status statusOf(CairnportAdminState s, CairnportAdminRecord r) {
+         return s.getAuditLog().stream().filter(e -> e.getRecord().equals(r)).findFirst().orElseThrow().getStatus();
+     }
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java
+index 177e8506c..60c1624f3 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java
+@@ -21,6 +21,12 @@ package haveno.daemon.grpc;
+ 
+ import com.google.inject.Inject;
+ import haveno.core.cairnport.user.CairnportDeclarationService;
++import haveno.core.cairnport.user.CairnportPaymentStatus;
++import haveno.core.trade.Trade;
++import haveno.core.trade.TradeManager;
++import haveno.proto.grpc.GetPaymentStatusReply;
++import haveno.proto.grpc.GetPaymentStatusRequest;
++import haveno.proto.grpc.TradePaymentStatus;
+ import haveno.proto.grpc.AcceptDeclarationReply;
+ import haveno.proto.grpc.AcceptDeclarationRequest;
+ import haveno.proto.grpc.CairnportUserGrpc.CairnportUserImplBase;
+@@ -36,11 +42,34 @@ class GrpcCairnportUserService extends CairnportUserImplBase {
+ 
+     private final CairnportDeclarationService declaration;
+     private final GrpcExceptionHandler exceptionHandler;
++    private final TradeManager tradeManager;
+ 
+     @Inject
+-    public GrpcCairnportUserService(CairnportDeclarationService declaration, GrpcExceptionHandler exceptionHandler) {
++    public GrpcCairnportUserService(CairnportDeclarationService declaration, GrpcExceptionHandler exceptionHandler, TradeManager tradeManager) {
+         this.declaration = declaration;
+         this.exceptionHandler = exceptionHandler;
++        this.tradeManager = tradeManager;
++    }
++
++    @Override
++    public void getPaymentStatus(GetPaymentStatusRequest req, StreamObserver<GetPaymentStatusReply> obs) {
++        try {
++            GetPaymentStatusReply.Builder b = GetPaymentStatusReply.newBuilder();
++            if (req.getTradeId().isEmpty()) {
++                for (Trade t : tradeManager.getOpenTrades()) b.addTrades(status(t));
++            } else {
++                Trade t = tradeManager.getOpenTrade(req.getTradeId()).orElseThrow(() -> new IllegalArgumentException("No open trade with id " + req.getTradeId()));
++                b.addTrades(status(t));
++            }
++            obs.onNext(b.build());
++            obs.onCompleted();
++        } catch (Throwable t) {
++            exceptionHandler.handleException(log, t, obs);
++        }
++    }
++
++    private static TradePaymentStatus status(Trade t) {
++        return TradePaymentStatus.newBuilder().setTradeId(t.getId()).setCode(CairnportPaymentStatus.code(t)).setText(CairnportPaymentStatus.text(t)).build();
+     }
+ 
+     @Override
+diff --git a/desktop/src/main/java/haveno/desktop/app/HavenoApp.java b/desktop/src/main/java/haveno/desktop/app/HavenoApp.java
+index b899ec637..c4aed108e 100644
+--- a/desktop/src/main/java/haveno/desktop/app/HavenoApp.java
++++ b/desktop/src/main/java/haveno/desktop/app/HavenoApp.java
+@@ -26,8 +26,6 @@ import ch.qos.logback.classic.Level;
+ import ch.qos.logback.classic.Logger;
+ import com.google.common.base.Joiner;
+ import com.google.inject.Injector;
+-import com.google.inject.Key;
+-import com.google.inject.name.Names;
+ import haveno.common.Timer;
+ import haveno.common.UserThread;
+ import haveno.common.app.DevEnv;
+diff --git a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+index bead6d401..9d584f8e8 100644
+--- a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
++++ b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+@@ -19,6 +19,7 @@
+ 
+ package haveno.desktop.main.cairnportadmin;
+ 
++import haveno.core.cairnport.swaps.CairnportSwapAdminService;
+ import com.google.inject.Inject;
+ import haveno.core.cairnport.admin.AdminRecordType;
+ import haveno.core.cairnport.admin.AdminRole;
+@@ -65,7 +66,6 @@ import javafx.animation.KeyFrame;
+ import javafx.animation.Timeline;
+ import javafx.beans.property.ReadOnlyObjectWrapper;
+ import javafx.collections.FXCollections;
+-import javafx.collections.ObservableList;
+ import javafx.geometry.Insets;
+ import javafx.geometry.Pos;
+ import javafx.scene.Node;
+@@ -84,7 +84,6 @@ import javafx.scene.control.TextField;
+ import javafx.scene.control.ToggleGroup;
+ import javafx.scene.layout.AnchorPane;
+ import javafx.scene.layout.BorderPane;
+-import javafx.scene.layout.GridPane;
+ import javafx.scene.layout.HBox;
+ import javafx.scene.layout.Priority;
+ import javafx.scene.layout.Region;
+@@ -118,12 +117,14 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+     private final Consumer<CairnportAdminState> stateListener = s -> javafx.application.Platform.runLater(this::refresh);
+     private final List<Runnable> refreshers = new ArrayList<>();
+     private final Map<AdminRole, List<Node>> roleControls = new HashMap<>();
++    private final CairnportSwapAdminService swaps;
+     private String shownMode = "";
+ 
+     @Inject
+     public AdminView(CairnportAdminService admin, OfferBookService offerBookService, ArbitrationManager arbitrationManager,
+-                     TradeManager tradeManager, Navigation navigation) {
++                     TradeManager tradeManager, Navigation navigation, CairnportSwapAdminService swaps) {
+         this.admin = admin;
++        this.swaps = swaps;
+         this.offerBookService = offerBookService;
+         this.arbitrationManager = arbitrationManager;
+         this.tradeManager = tradeManager;
+@@ -399,6 +400,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+         col(table, "Opened", d -> date(d.getOpeningDate().getTime()));
+         col(table, "Opened by", d -> d.isDisputeOpenerIsBuyer() ? "Buyer" : "Seller");
+         col(table, "State", d -> d.isClosed() ? "Closed" : "Open");
++        col(table, "Payment", d -> haveno.core.cairnport.user.CairnportPaymentStatus.text(tradeManager.getTrade(d.getTradeId())));
+         table.setPrefHeight(220);
+         Button openSupport = new Button("Open dispute handling (chat, evidence, payout)");
+         openSupport.setOnAction(e -> navigation.navigateTo(MainView.class, SupportView.class));
+@@ -432,6 +434,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+         col(table, "Date", t -> date(t.getDate().getTime()));
+         col(table, "Phase", t -> String.valueOf(t.getPhase()));
+         col(table, "State", t -> String.valueOf(t.getState()));
++        col(table, "Payment", haveno.core.cairnport.user.CairnportPaymentStatus::text);
+         table.setPrefHeight(220);
+         TextField tradeId = new TextField(), reason = new TextField();
+         tradeId.setPromptText("Trade ID");
+@@ -576,7 +579,138 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+     }
+ 
+     private Node swapsTab() {
+-        return page(section("Swaps", text("Oversight of " + vey() + "/BTC atomic swaps appears here when the swap service is connected. It is being built separately.")));
++        TableView<CairnportSwapAdminService.Seller> sellers = new TableView<>();
++        col(sellers, "Seller", CairnportSwapAdminService.Seller::getName);
++        col(sellers, "Pair", s -> s.getPair() == CairnportSwapAdminService.Pair.VEY_BTC ? vey() + "/BTC" : "XMR/BTC");
++        col(sellers, "Price", s -> swapStatus(s, st -> st.getPriceSat() + " sat per " + (s.getPair() == CairnportSwapAdminService.Pair.VEY_BTC ? vey() : "XMR")));
++        col(sellers, "Price set by", s -> swapStatus(s, st -> st.getPolicyHash() == null ? "seller's own setting"
++                : st.getPolicyHash().substring(0, Math.min(12, st.getPolicyHash().length())) + "… (no. " + st.getSequence() + ")"));
++        col(sellers, "BTC balance", s -> swapStatus(s, st -> st.getBtcBalance() == null ? "-" : st.getBtcBalance()));
++        col(sellers, "Coin balance", s -> swapStatus(s, st -> st.getCoinBalance() == null ? "-" : st.getCoinBalance()));
++        col(sellers, "Swaps", s -> swapStatus(s, st -> String.valueOf(st.getSwaps())));
++        col(sellers, "Status", s -> {
++            CairnportSwapAdminService.SellerStatus st = swaps.getStatus(s.getName());
++            if (st == null) return "Checking…";
++            String head = st.isReachable() ? "Online" : "Not reachable: " + st.getError();
++            return head + (st.getNote() == null ? "" : ". " + st.getNote()) + " (checked " + date(st.getCheckedAt()) + ")";
++        });
++        sellers.setPrefHeight(200);
++
++        TableView<com.google.gson.JsonObject> swapRows = new TableView<>();
++        col(swapRows, "Swap", o -> field(o, "swap_id", "id"));
++        col(swapRows, "Started", o -> field(o, "start_date", "started_at"));
++        col(swapRows, "State", o -> field(o, "state", "status"));
++        col(swapRows, "BTC", o -> field(o, "btc_amount", "btc"));
++        col(swapRows, "Coin", o -> field(o, "xmr_amount", "coin_amount"));
++        col(swapRows, "Rate", o -> field(o, "exchange_rate", "rate"));
++        swapRows.setPrefHeight(200);
++        Runnable showSwaps = () -> {
++            CairnportSwapAdminService.Seller sel = sellers.getSelectionModel().getSelectedItem();
++            List<com.google.gson.JsonObject> rows = new ArrayList<>();
++            if (sel != null) for (com.google.gson.JsonElement e : swaps.getSwaps(sel.getName())) if (e.isJsonObject()) rows.add(e.getAsJsonObject());
++            setKeep(swapRows, rows);
++        };
++        sellers.getSelectionModel().selectedItemProperty().addListener((o, a, b) -> showSwaps.run());
++
++        Button check = new Button("Check all sellers now");
++        check.setOnAction(e -> {
++            swaps.refreshNow();
++            info("Checking. The table updates within a few seconds.");
++        });
++        Button push = new Button("Send the " + vey() + "/BTC policy price now");
++        push.setOnAction(e -> withSeller(sellers, s -> confirm("Send the current " + vey() + "/BTC policy price to " + s.getName() + "?",
++                () -> runAsync(() -> swaps.pushPolicyPrice(s.getName()), AdminView::info, () -> {}))));
++        Button remove = new Button("Remove seller");
++        remove.setOnAction(e -> withSeller(sellers, s -> confirm("Remove seller " + s.getName() + " from this node? The seller itself keeps running.",
++                () -> swaps.removeSeller(s.getName()))));
++
++        TextField name = new TextField(), url = new TextField();
++        PasswordField password = new PasswordField();
++        name.setPromptText("Name (for this list)");
++        url.setPromptText("RPC address on this computer, e.g. http://127.0.0.1:9945");
++        password.setPromptText("Seller RPC password");
++        ComboBox<CairnportSwapAdminService.Pair> pair = new ComboBox<>(FXCollections.observableArrayList(CairnportSwapAdminService.Pair.values()));
++        pair.setConverter(new StringConverter<>() {
++            @Override public String toString(CairnportSwapAdminService.Pair p) { return p == null ? "" : p == CairnportSwapAdminService.Pair.VEY_BTC ? vey() + "/BTC" : "XMR/BTC"; }
++            @Override public CairnportSwapAdminService.Pair fromString(String s) { return null; }
++        });
++        pair.getSelectionModel().selectFirst();
++        javafx.scene.control.CheckBox follow = new javafx.scene.control.CheckBox("Follow the signed " + vey() + "/BTC fixed price automatically");
++        follow.setSelected(true);
++        pair.valueProperty().addListener((o, a, b) -> {
++            follow.setDisable(b != CairnportSwapAdminService.Pair.VEY_BTC);
++            if (b != CairnportSwapAdminService.Pair.VEY_BTC) follow.setSelected(false);
++        });
++        Button add = new Button("Check and save seller");
++        add.setOnAction(e -> {
++            String n = name.getText().trim(), u = url.getText().trim(), pw = password.getText();
++            CairnportSwapAdminService.Pair p = pair.getValue();
++            boolean f = follow.isSelected();
++            add.setDisable(true);
++            runAsync(() -> {
++                swaps.putSeller(n, p, u, pw, f);
++                return "Seller " + n + " saved. It answered with this password.";
++            }, r -> {
++                password.clear();
++                info(r);
++            }, () -> add.setDisable(false));
++        });
++
++        TextField sat = new TextField(), reason = new TextField();
++        sat.setPromptText("Price in sat per XMR (1 BTC = 100,000,000 sat)");
++        reason.setPromptText("Reason (kept in the audit log)");
++        Button setPrice = new Button("Sign and set the XMR/BTC price");
++        setPrice.setOnAction(e -> withSeller(sellers, s -> {
++            long v;
++            try {
++                v = Long.parseLong(sat.getText().trim().replace(",", ""));
++            } catch (NumberFormatException ex) {
++                throw new IllegalArgumentException("Enter the price as a whole number of sat");
++            }
++            String why = reason.getText().trim();
++            confirm("Set " + s.getName() + " to " + v + " sat per XMR?\n\nReason: " + why
++                    + "\n\nA signed note goes into the audit log first; the seller then shows this price to buyers.",
++                    () -> runAsync(() -> swaps.setManualPrice(s.getName(), v, why), r -> {
++                        reason.clear();
++                        info(r);
++                    }, () -> {}));
++        }));
++        role(AdminRole.PRICING, push, remove, name, url, password, pair, follow, add, sat, reason, setPrice);
++        refreshers.add(() -> {
++            setKeep(sellers, swaps.getSellers());
++            showSwaps.run();
++        });
++        return page(section("Swap sellers", text("Atomic swap sellers (" + vey() + "/BTC and XMR/BTC) run as separate services on this computer. "
++                        + "This node reads their price, balances and swaps every minute. A " + vey() + "/BTC seller that follows the policy gets the signed "
++                        + vey() + "/BTC fixed USD price, converted to sat at the BTC price from the price feed; a change of more than 10 times is never sent automatically."),
++                        sellers, row(check, push, remove)),
++                section("Swaps of the selected seller", swapRows),
++                section("Add a seller (Pricing role)", text("Only addresses on this computer are allowed. The password is stored in this node's data folder, readable only by you."),
++                        name, row(new Label("Pair"), pair), url, password, follow, add),
++                section("XMR/BTC price (Pricing role)", text("XMR/BTC has no USD policy, so its price is set here by hand, with a reason, for the selected XMR/BTC seller."),
++                        sat, reason, setPrice));
++    }
++
++    private String swapStatus(CairnportSwapAdminService.Seller s, Function<CairnportSwapAdminService.SellerStatus, String> f) {
++        CairnportSwapAdminService.SellerStatus st = swaps.getStatus(s.getName());
++        return st == null || !st.isReachable() ? "-" : f.apply(st);
++    }
++
++    private static String field(com.google.gson.JsonObject o, String... names) {
++        for (String n : names) if (o.has(n) && !o.get(n).isJsonNull()) return o.get(n).isJsonPrimitive() ? o.get(n).getAsString() : o.get(n).toString();
++        return "-";
++    }
++
++    private static void withSeller(TableView<CairnportSwapAdminService.Seller> t, Consumer<CairnportSwapAdminService.Seller> c) {
++        CairnportSwapAdminService.Seller s = t.getSelectionModel().getSelectedItem();
++        if (s == null) new Popup().warning("Select a seller first.").show();
++        else {
++            try {
++                c.accept(s);
++            } catch (RuntimeException e) {
++                new Popup().warning(e.getMessage() == null ? e.toString() : e.getMessage()).show();
++            }
++        }
+     }
+ 
+     // -------------------------------------------------------------------------------------------------------------
+@@ -606,7 +740,10 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+ 
+     /** Replaces a table's rows without losing the selected row (the tables refresh every few seconds; review A2-06). */
+     private static <T> void setKeep(TableView<T> t, List<T> items) {
+-        if (t.getItems() != null && t.getItems().equals(items)) return;
++        if (t.getItems() != null && t.getItems().equals(items)) {
++            t.refresh(); // same rows: redraw cells whose values change (payment status), keep the selection
++            return;
++        }
+         T sel = t.getSelectionModel().getSelectedItem();
+         t.setItems(FXCollections.observableArrayList(items));
+         if (sel != null) {
+diff --git a/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/PendingTradesView.java b/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/PendingTradesView.java
+index 8de0d9aad..edf01173a 100644
+--- a/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/PendingTradesView.java
++++ b/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/PendingTradesView.java
+@@ -222,6 +222,7 @@ public class PendingTradesView extends ActivatableViewAndModel<VBox, PendingTrad
+         chatColumn.setText("");
+         moveTradeToFailedColumn.setText("");
+ 
++        addCairnportPaymentColumn();
+         setTradeIdColumnCellFactory();
+         setDateColumnCellFactory();
+         setAmountColumnCellFactory();
+@@ -347,6 +348,7 @@ public class PendingTradesView extends ActivatableViewAndModel<VBox, PendingTrad
+     @Override
+     protected void activate() {
+         active = true;
++        if (cairnportPaymentRefresh != null) cairnportPaymentRefresh.play();
+         ObservableList<PendingTradesListItem> list = model.dataModel.list;
+         // clear a filtered-out selection before the table can select a neighboring trade
+         list.addListener(tradesListChangeListener);
+@@ -458,6 +460,7 @@ public class PendingTradesView extends ActivatableViewAndModel<VBox, PendingTrad
+     @Override
+     protected void deactivate() {
+         active = false;
++        if (cairnportPaymentRefresh != null) cairnportPaymentRefresh.stop();
+         tradeSelectionRequest++;
+         tradeToSelect = null;
+         notificationCenter.setViewedTradeId(null);
+@@ -807,6 +810,23 @@ public class PendingTradesView extends ActivatableViewAndModel<VBox, PendingTrad
+     // CellFactories
+     ///////////////////////////////////////////////////////////////////////////////////////////
+ 
++    // Cairnport (0065): status of the automatic BTC/XMR payment, refreshed every 10 seconds while the view is open
++    private javafx.animation.Timeline cairnportPaymentRefresh;
++
++    private void addCairnportPaymentColumn() {
++        if (!haveno.core.trade.cairnport.CairnportMarkets.active()) return;
++        TableColumn<PendingTradesListItem, String> payment = new TableColumn<>();
++        payment.setGraphic(new AutoTooltipLabel("Payment"));
++        payment.setMinWidth(180);
++        payment.setSortable(false);
++        payment.setCellValueFactory(item -> new javafx.beans.property.ReadOnlyStringWrapper(
++                haveno.core.cairnport.user.CairnportPaymentStatus.text(item.getValue().getTrade())));
++        int at = tableView.getColumns().indexOf(statusColumn);
++        tableView.getColumns().add(at < 0 ? tableView.getColumns().size() : at + 1, payment);
++        cairnportPaymentRefresh = new javafx.animation.Timeline(new javafx.animation.KeyFrame(javafx.util.Duration.seconds(10), e -> tableView.refresh()));
++        cairnportPaymentRefresh.setCycleCount(javafx.animation.Animation.INDEFINITE);
++    }
++
+     private void setTradeIdColumnCellFactory() {
+         tradeIdColumn.setCellValueFactory((pendingTradesListItem) -> new ReadOnlyObjectWrapper<>(pendingTradesListItem.getValue()));
+         tradeIdColumn.setCellFactory(
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index 35a7b0224..eb5c12a57 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -1404,6 +1404,23 @@ service CairnportUser {
+     }
+     rpc AcceptDeclaration (AcceptDeclarationRequest) returns (AcceptDeclarationReply) {
+     }
++    rpc GetPaymentStatus (GetPaymentStatusRequest) returns (GetPaymentStatusReply) {
++    }
++}
++
++// Cairnport (0065): automatic BTC/XMR payment status of this node's trades, read only
++message GetPaymentStatusRequest {
++    string trade_id = 1; // empty: every open trade on this node
++}
++
++message TradePaymentStatus {
++    string trade_id = 1;
++    string code = 2;  // the watcher's status, e.g. AWAITING_PAYMENT, CONFIRMING, CONFIRMED, RELEASED, SHORT: ..., PAUSED, ERROR: ..., NOT_WATCHED
++    string text = 3;  // the same in plain words, as the desktop app shows it
++}
++
++message GetPaymentStatusReply {
++    repeated TradePaymentStatus trades = 1;
+ }
+ 
+ message GetDeclarationRequest {
+-- 
+2.43.0
+
