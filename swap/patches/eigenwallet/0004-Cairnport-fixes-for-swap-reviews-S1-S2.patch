@@ -1,0 +1,1159 @@
+From 78268d81c26a2ed8461a21d60f7fa67a906eb8dd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 22:56:29 +0000
+Subject: [PATCH 4/5] Cairnport: fixes for swap reviews S1/S2
+
+- wallet-rpc: random digest login via 0600 login file (no --disable-rpc-login), port ownership
+  check before secrets are sent, PR_SET_PDEATHSIG from a long-lived spawner thread, SIGTERM stop,
+  owner-aware orphan reaper, scratch folder cleanup at startup and on cancel, random password for
+  joint-key scratch wallets, optional/mainnet-required sha256 pin of the wallet-rpc binary,
+  never --trusted-daemon, serialised calls, one-destination check before transfer
+- sweeps spend exactly the agreed lock output (sweep_single by key image); refresh before scan_tx;
+  lock search matches single outputs
+- buy-vey: --max-price (required), --max-refund-deposit (default 0), optional Tor; split receive
+  pools refused before BTC is locked
+- umask 077 and private data dirs; CAIRNPORT_SWAP_REGTEST and attack tests debug-only; Hermes off
+- attack test mode extra_deposit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdevkPQr1xG63vQSHn2g
+---
+ Cargo.lock                         |   4 +
+ monero-sys/Cargo.toml              |   4 +
+ monero-sys/src/lib.rs              | 440 ++++++++++++++++++++++++-----
+ monero-wallet/src/wallets.rs       | 105 +++++--
+ swap-asb/src/main.rs               |   2 +
+ swap-env/src/env.rs                |   5 +-
+ swap-machine/src/bob/mod.rs        |  10 +-
+ swap/src/attack_tests.rs           |  15 +-
+ swap/src/cli/api.rs                |   3 +
+ swap/src/cli/api/request.rs        |   5 +
+ swap/src/cli/api/tauri_bindings.rs |  31 +-
+ swap/src/cli/command.rs            |  32 ++-
+ swap/src/protocol/alice/swap.rs    |  16 ++
+ swap/src/protocol/bob/common.rs    |   1 +
+ 14 files changed, 563 insertions(+), 110 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 93f46ce..5082196 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5991,12 +5991,16 @@ dependencies = [
+  "anyhow",
+  "backoff",
+  "chrono",
++ "digest_auth",
+  "futures",
++ "hex",
++ "libc",
+  "monero-address",
+  "monero-oxide-ext",
+  "reqwest 0.12.28",
+  "serde",
+  "serde_json",
++ "sha2 0.10.9",
+  "sqlx",
+  "swap-serde",
+  "tempfile",
+diff --git a/monero-sys/Cargo.toml b/monero-sys/Cargo.toml
+index ee9d0cf..019620f 100644
+--- a/monero-sys/Cargo.toml
++++ b/monero-sys/Cargo.toml
+@@ -5,6 +5,10 @@ edition = "2024"
+ 
+ [dependencies]
+ anyhow = { workspace = true }
++digest_auth = { version = "0.3", default-features = false }
++libc = "0.2"
++sha2 = { workspace = true }
++hex = "0.4"
+ backoff = { workspace = true }
+ chrono = { version = "0.4", features = ["serde"] }
+ reqwest = { workspace = true }
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index b29e74c..ea01a77 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -7,8 +7,12 @@
+ //! stores the wallet and kills the process.
+ //!
+ //! The wallet-rpc binary is taken from `CAIRNPORT_VEY_WALLET_RPC` (default: `veylorah-wallet-rpc`
+-//! on `PATH`). Use the Cairnport-patched build: its `check_tx_key` is bound to the Carrot ephemeral
+-//! key, which the swap's lock proof depends on.
++//! on `PATH`). If `CAIRNPORT_VEY_WALLET_RPC_SHA256` is set, the binary must match it; on mainnet it
++//! must be set. Use the Cairnport-patched build (Carrot wallet fixes).
++//!
++//! Local security: each wallet-rpc requires HTTP digest login with random per-process credentials
++//! (handed over in a 0600 file, never on the command line), listens on 127.0.0.1 only, is checked to
++//! own its port before any secret is sent, and dies with this program (PR_SET_PDEATHSIG).
+ 
+ pub mod database;
+ 
+@@ -23,7 +27,7 @@ use std::path::{Path, PathBuf};
+ use std::pin::Pin;
+ use std::sync::Arc;
+ use std::time::Duration;
+-use tokio::process::{Child, Command};
++use std::process::{Child, Command};
+ use tokio::sync::Mutex;
+ use typeshare::typeshare;
+ use url::Url;
+@@ -226,9 +230,12 @@ pub struct ChannelClosed;
+ struct Inner {
+     url: String,
+     client: reqwest::Client,
++    process: Mutex<Option<Child>>,
+     /// Serialises calls: wallet-rpc handles one wallet operation at a time anyway, and the
+     /// engine assumes calls on one handle do not interleave.
+-    process: Mutex<Option<Child>>,
++    call_lock: Mutex<()>,
++    /// Random digest-auth credentials of this wallet-rpc process.
++    login: (String, String),
+     path: String,
+     network: monero_address::Network,
+     daemon: Mutex<Daemon>,
+@@ -257,17 +264,9 @@ impl WeakWalletHandle {
+ impl Drop for Inner {
+     fn drop(&mut self) {
+         if let Ok(mut guard) = self.process.try_lock() {
+-            if let Some(child) = guard.as_mut() {
+-                // Best effort: the process is killed on drop (kill_on_drop). Ask it to store first.
+-                let url = self.url.clone();
+-                let body = json!({"jsonrpc":"2.0","id":0,"method":"store","params":{}});
+-                let _ = std::thread::spawn(move || {
+-                    let _ = std::process::Command::new("curl")
+-                        .args(["-s", "-m", "5", &format!("{url}/json_rpc"), "-d", &body.to_string()])
+-                        .output();
+-                })
+-                .join();
+-                let _ = child.start_kill();
++            if let Some(child) = guard.take() {
++                // SIGTERM makes wallet-rpc store the wallet and exit; SIGKILL after 15 s.
++                stop_child(child);
+             }
+         }
+     }
+@@ -277,6 +276,155 @@ fn wallet_rpc_binary() -> String {
+     std::env::var("CAIRNPORT_VEY_WALLET_RPC").unwrap_or_else(|_| "veylorah-wallet-rpc".to_string())
+ }
+ 
++/// Ask a wallet-rpc to stop (it stores the wallet on SIGTERM), kill it if it has not exited
++/// within 15 seconds, and reap it. Does not block the caller.
++fn stop_child(mut child: Child) {
++    #[cfg(unix)]
++    unsafe {
++        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
++    }
++    std::thread::spawn(move || {
++        for _ in 0..150 {
++            if let Ok(Some(_)) = child.try_wait() {
++                return;
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        let _ = child.kill();
++        let _ = child.wait();
++    });
++}
++
++/// 256 random bits as hex (two v4 UUIDs; getrandom-backed).
++fn random_secret() -> String {
++    format!(
++        "{}{}",
++        uuid::Uuid::new_v4().simple(),
++        uuid::Uuid::new_v4().simple()
++    )
++}
++
++/// A private (0700) directory next to the wallets for login files.
++fn private_runtime_dir(dir: &Path) -> Result<PathBuf> {
++    let rt = dir.join(".cairnport-rpc");
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
++        if !rt.exists() {
++            std::fs::DirBuilder::new()
++                .recursive(true)
++                .mode(0o700)
++                .create(&rt)
++                .context("Failed to create private runtime directory")?;
++        }
++        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700))?;
++    }
++    #[cfg(not(unix))]
++    std::fs::create_dir_all(&rt)?;
++    Ok(rt)
++}
++
++fn write_private_file(path: &Path, contents: &str) -> Result<()> {
++    use std::io::Write;
++    let _ = std::fs::remove_file(path);
++    let mut opts = std::fs::OpenOptions::new();
++    opts.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        opts.mode(0o600);
++    }
++    let mut f = opts.open(path).context("Failed to create private file")?;
++    f.write_all(contents.as_bytes())?;
++    Ok(())
++}
++
++/// Checks the wallet-rpc binary against `CAIRNPORT_VEY_WALLET_RPC_SHA256` (required on mainnet).
++fn check_wallet_rpc_binary(network: monero_address::Network) -> Result<()> {
++    let expected = std::env::var("CAIRNPORT_VEY_WALLET_RPC_SHA256").ok();
++    let Some(expected) = expected else {
++        if network == monero_address::Network::Mainnet {
++            bail!("CAIRNPORT_VEY_WALLET_RPC_SHA256 must be set on mainnet (pin the wallet-rpc build)");
++        }
++        return Ok(());
++    };
++    let bin = wallet_rpc_binary();
++    let path = if bin.contains('/') {
++        PathBuf::from(&bin)
++    } else {
++        bail!("CAIRNPORT_VEY_WALLET_RPC must be an absolute path when a hash is pinned");
++    };
++    use sha2::Digest;
++    let bytes = std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
++    let actual = hex::encode(sha2::Sha256::digest(&bytes));
++    if !actual.eq_ignore_ascii_case(expected.trim()) {
++        bail!("wallet-rpc binary {} has sha256 {actual}, expected {expected}", path.display());
++    }
++    Ok(())
++}
++
++/// Spawns children from one thread that lives as long as the process, so that
++/// PR_SET_PDEATHSIG (which fires when the *spawning thread* exits) means "this program died".
++fn spawn_child(cmd: Command) -> std::io::Result<Child> {
++    use std::sync::OnceLock;
++    use std::sync::mpsc;
++    type Req = (Command, mpsc::Sender<std::io::Result<Child>>);
++    static SPAWNER: OnceLock<std::sync::Mutex<mpsc::Sender<Req>>> = OnceLock::new();
++    let sender = SPAWNER.get_or_init(|| {
++        let (tx, rx) = mpsc::channel::<Req>();
++        std::thread::Builder::new()
++            .name("cairnport-wallet-rpc-spawner".into())
++            .spawn(move || {
++                for (mut cmd, reply) in rx {
++                    let _ = reply.send(cmd.spawn());
++                }
++            })
++            .expect("spawn wallet-rpc spawner thread");
++        std::sync::Mutex::new(tx)
++    });
++    let (reply_tx, reply_rx) = mpsc::channel();
++    sender
++        .lock()
++        .expect("spawner lock")
++        .send((cmd, reply_tx))
++        .map_err(|_| std::io::Error::other("spawner thread gone"))?;
++    reply_rx
++        .recv()
++        .map_err(|_| std::io::Error::other("spawner thread gone"))?
++}
++
++/// True if the TCP socket listening on 127.0.0.1:`port` is held by process `pid`.
++#[cfg(target_os = "linux")]
++fn port_owned_by(pid: u32, port: u16) -> bool {
++    let want = format!("0100007F:{port:04X}");
++    let mut inodes = Vec::new();
++    if let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") {
++        for line in tcp.lines().skip(1) {
++            let f: Vec<&str> = line.split_whitespace().collect();
++            if f.len() > 9 && f[1] == want && f[3] == "0A" {
++                inodes.push(format!("socket:[{}]", f[9]));
++            }
++        }
++    }
++    if inodes.is_empty() {
++        return false;
++    }
++    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
++        return false;
++    };
++    fds.flatten().any(|fd| {
++        std::fs::read_link(fd.path())
++            .map(|l| inodes.iter().any(|i| l.to_string_lossy() == *i))
++            .unwrap_or(false)
++    })
++}
++
++#[cfg(not(target_os = "linux"))]
++fn port_owned_by(_pid: u32, _port: u16) -> bool {
++    // TODO(cairnport): macOS/Windows ownership check; until then other OSes are unsupported.
++    false
++}
++
+ fn free_port() -> Result<u16> {
+     let listener = std::net::TcpListener::bind("127.0.0.1:0").context("Failed to find a free port")?;
+     Ok(listener.local_addr()?.port())
+@@ -341,6 +489,11 @@ impl WalletHandle {
+         let (dir, name) = split_path(&path)?;
+         std::fs::create_dir_all(&dir).context("Failed to create wallet directory")?;
+         reap_orphaned_wallet_rpc(&dir, &name).await;
++        check_wallet_rpc_binary(network)?;
++        let runtime_dir = private_runtime_dir(&dir)?;
++        let login = ("cairnport".to_string(), random_secret());
++        let login_file = runtime_dir.join(format!("{name}.{}.login", uuid::Uuid::new_v4().simple()));
++        write_private_file(&login_file, &format!("{}:{}", login.0, login.1))?;
+         let port = free_port()?;
+         let mut cmd = Command::new(wallet_rpc_binary());
+         cmd.arg("--daemon-address")
+@@ -349,7 +502,8 @@ impl WalletHandle {
+             .arg("127.0.0.1")
+             .arg("--rpc-bind-port")
+             .arg(port.to_string())
+-            .arg("--disable-rpc-login")
++            .arg("--rpc-login-file")
++            .arg(&login_file)
+             .arg("--non-interactive")
+             .arg("--wallet-dir")
+             .arg(&dir)
+@@ -357,19 +511,36 @@ impl WalletHandle {
+             .arg(dir.join(format!("{name}.wallet-rpc.log")))
+             .stdout(std::process::Stdio::null())
+             .stderr(std::process::Stdio::null())
+-            .kill_on_drop(true);
++            .stdin(std::process::Stdio::null());
++        #[cfg(target_os = "linux")]
++        {
++            use std::os::unix::process::CommandExt;
++            let parent = std::process::id() as libc::pid_t;
++            // SAFETY: only async-signal-safe calls between fork and exec.
++            unsafe {
++                cmd.pre_exec(move || {
++                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
++                        return Err(std::io::Error::last_os_error());
++                    }
++                    // The parent may have died before prctl took effect.
++                    if libc::getppid() != parent {
++                        libc::_exit(1);
++                    }
++                    Ok(())
++                });
++            }
++        }
+         if let Some(flag) = network_flag(network)? {
+             cmd.arg(flag);
+         }
+-        if daemon.hostname == "127.0.0.1" || daemon.hostname == "localhost" {
+-            cmd.arg("--trusted-daemon");
+-        }
+-        let child = cmd
+-            .spawn()
++        // Never --trusted-daemon: the daemon may be a local proxy to public nodes.
++        let child = spawn_child(cmd)
+             .with_context(|| format!("Failed to start {}", wallet_rpc_binary()))?;
+-        if let Some(pid) = child.id() {
+-            let _ = std::fs::write(rpc_pid_file(&dir, &name), pid.to_string());
+-        }
++        let child_pid = child.id();
++        let _ = std::fs::write(
++            rpc_pid_file(&dir, &name),
++            format!("{child_pid} {}", std::process::id()),
++        );
+ 
+         let handle = WalletHandle {
+             inner: Arc::new(Inner {
+@@ -379,6 +550,8 @@ impl WalletHandle {
+                     .build()
+                     .context("Failed to build HTTP client")?,
+                 process: Mutex::new(Some(child)),
++                call_lock: Mutex::new(()),
++                login,
+                 path: path.clone(),
+                 network,
+                 daemon: Mutex::new(daemon),
+@@ -387,7 +560,14 @@ impl WalletHandle {
+             }),
+         };
+ 
+-        handle.wait_for_rpc().await?;
++        let started = handle.wait_for_rpc().await;
++        let _ = std::fs::remove_file(&login_file);
++        started?;
++        // Before any key or password goes over the socket, make sure the process answering on
++        // this port is our child and not a local process that grabbed the port first.
++        if !port_owned_by(child_pid, port) {
++            bail!("127.0.0.1:{port} is not held by our wallet-rpc (pid {child_pid}); refusing to continue");
++        }
+ 
+         let exists = wallet_exists(&path);
+         match (opening, exists) {
+@@ -467,15 +647,54 @@ impl WalletHandle {
+     }
+ 
+     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+-        let body = json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params});
+-        let response: Value = self
+-            .inner
+-            .client
+-            .post(format!("{}/json_rpc", self.inner.url))
+-            .json(&body)
+-            .send()
++        let _serial = self.inner.call_lock.lock().await;
++        let body = serde_json::to_vec(
++            &json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params}),
++        )?;
++        let url = format!("{}/json_rpc", self.inner.url);
++        let send = |auth: Option<String>| {
++            let mut req = self
++                .inner
++                .client
++                .post(&url)
++                .header("Content-Type", "application/json")
++                .body(body.clone());
++            if let Some(auth) = auth {
++                req = req.header("Authorization", auth);
++            }
++            req.send()
++        };
++        let mut resp = send(None)
+             .await
+-            .with_context(|| format!("wallet-rpc `{method}` request failed"))?
++            .with_context(|| format!("wallet-rpc `{method}` request failed"))?;
++        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
++            let challenge = resp
++                .headers()
++                .get_all("WWW-Authenticate")
++                .iter()
++                .filter_map(|h| h.to_str().ok())
++                .find(|h| h.trim_start().to_ascii_lowercase().starts_with("digest"))
++                .ok_or_else(|| anyhow!("wallet-rpc sent no digest challenge"))?
++                .to_string();
++            let mut prompt = digest_auth::parse(&challenge)
++                .map_err(|e| anyhow!("bad digest challenge: {e}"))?;
++            let ctx = digest_auth::AuthContext::new_post(
++                &self.inner.login.0,
++                &self.inner.login.1,
++                "/json_rpc",
++                Some(&body),
++            );
++            let answer = prompt
++                .respond(&ctx)
++                .map_err(|e| anyhow!("digest auth failed: {e}"))?;
++            resp = send(Some(answer.to_header_string()))
++                .await
++                .with_context(|| format!("wallet-rpc `{method}` request failed"))?;
++        }
++        if !resp.status().is_success() {
++            bail!("wallet-rpc `{method}` HTTP {}", resp.status());
++        }
++        let response: Value = resp
+             .json()
+             .await
+             .with_context(|| format!("wallet-rpc `{method}` returned invalid JSON"))?;
+@@ -553,8 +772,8 @@ impl WalletHandle {
+     /// Close the wallet-rpc process now (stores first) instead of waiting for the last handle drop.
+     pub async fn close(&self) -> Result<()> {
+         let _ = self.rpc("close_wallet", json!({})).await;
+-        if let Some(mut child) = self.inner.process.lock().await.take() {
+-            let _ = child.kill().await;
++        if let Some(child) = self.inner.process.lock().await.take() {
++            stop_child(child);
+         }
+         Ok(())
+     }
+@@ -799,6 +1018,12 @@ impl WalletHandle {
+         relay: bool,
+     ) -> Result<(TxReceipt, String)> {
+         anyhow::ensure!(!destinations.is_empty(), "No destinations");
++        // Carrot: one transaction key per destination would be needed; refuse before anything
++        // is built or relayed.
++        anyhow::ensure!(
++            destinations.len() == 1,
++            "VEY backend supports one destination per transaction (Carrot transaction keys)"
++        );
+         let height = self.daemon_height().await?;
+         self.rpc("refresh", json!({})).await?;
+         let dests: Vec<Value> = destinations
+@@ -824,13 +1049,6 @@ impl WalletHandle {
+             .ok_or_else(|| anyhow!("tx_key too short"))?
+             .parse()
+             .context("Failed to parse tx key")?;
+-        // FCMP++/Carrot: with one non-change destination the transaction has one ephemeral key;
+-        // the Cairnport-patched check_tx_key verifies that key against the destination. Several
+-        // destinations would need one key each, so refuse rather than hand out a wrong proof.
+-        anyhow::ensure!(
+-            destinations.len() == 1,
+-            "VEY backend supports one destination per transaction (Carrot transaction keys)"
+-        );
+         let tx_keys = destinations
+             .iter()
+             .map(|(a, _)| (a.to_string(), tx_key))
+@@ -1141,18 +1359,26 @@ impl WalletHandle {
+         let rt = tokio::runtime::Builder::new_current_thread()
+             .enable_all()
+             .build()?;
++        if !wallet_exists(&path) {
++            return Ok(false);
++        }
+         std::thread::spawn(move || {
+             rt.block_on(async move {
+-                let handle = WalletHandle::launch(
+-                    path,
+-                    password,
+-                    monero_address::Network::Testnet,
+-                    Daemon::try_from("http://127.0.0.1:1")?,
+-                    Opening::Open,
+-                    false,
+-                )
+-                .await;
+-                Ok(handle.is_ok())
++                for network in [monero_address::Network::Mainnet, monero_address::Network::Testnet] {
++                    let handle = WalletHandle::launch(
++                        path.clone(),
++                        password.clone(),
++                        network,
++                        Daemon::try_from("http://127.0.0.1:1")?,
++                        Opening::Open,
++                        false,
++                    )
++                    .await;
++                    if handle.is_ok() {
++                        return Ok(true);
++                    }
++                }
++                Ok(false)
+             })
+         })
+         .join()
+@@ -1242,24 +1468,28 @@ pub mod monero_serde {
+ }
+ 
+ 
+-fn rpc_pid_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
++pub fn rpc_pid_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+     dir.join(format!("{name}.cairnport-rpc.pid"))
+ }
+ 
+-/// Cairnport: if an earlier run of this program crashed (abort, OOM, kill -9),
+-/// its wallet-rpc child keeps running and keeps the wallet file locked, so the
+-/// next run cannot open the wallet. Stop such a leftover process, but only when
+-/// it is ours (pid file), it is a wallet-rpc for this wallet directory, and the
+-/// process that started it is gone (its parent is no longer this program's binary).
+-async fn reap_orphaned_wallet_rpc(dir: &std::path::Path, name: &str) {
++/// Cairnport: if an earlier run of this program crashed before PR_SET_PDEATHSIG existed (or on an
++/// OS without it), its wallet-rpc child keeps running and keeps the wallet file locked. Stop such a
++/// leftover, but only when all hold: the pid file names it, it is a wallet-rpc for this wallet and
++/// directory, and the process recorded as its owner is gone or is no longer its parent.
++/// It gets SIGTERM first (wallet-rpc stores the wallet) and SIGKILL only after 10 s.
++pub fn reap_orphan_by_pid_file(pid_file: &std::path::Path, dir: &std::path::Path, name: &str) -> bool {
+     #[cfg(target_os = "linux")]
+     {
+-        let pid_file = rpc_pid_file(dir, name);
+-        let Ok(pid) = std::fs::read_to_string(&pid_file) else { return };
+-        let Ok(pid) = pid.trim().parse::<u32>() else { return };
++        let Ok(content) = std::fs::read_to_string(pid_file) else { return false };
++        let mut parts = content.split_whitespace();
++        let Some(pid) = parts.next().and_then(|p| p.parse::<i32>().ok()) else { return false };
++        let owner = parts.next().and_then(|p| p.parse::<i32>().ok());
++        if pid <= 1 {
++            return false;
++        }
+         let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+-            let _ = std::fs::remove_file(&pid_file);
+-            return;
++            let _ = std::fs::remove_file(pid_file);
++            return false;
+         };
+         let args: Vec<String> = cmdline
+             .split(|b| *b == 0)
+@@ -1273,30 +1503,86 @@ async fn reap_orphaned_wallet_rpc(dir: &std::path::Path, name: &str) {
+             .iter()
+             .any(|a| a.ends_with(&format!("/{name}.wallet-rpc.log")));
+         if !(is_wallet_rpc && same_dir && same_log) {
+-            return;
++            return false;
+         }
+         let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+             .ok()
+             .and_then(|s| s.rsplit(')').next().map(str::to_owned))
+-            .and_then(|rest| rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()));
+-        let parent_exe = ppid.and_then(|p| std::fs::read_link(format!("/proc/{p}/exe")).ok());
+-        let our_exe = std::env::current_exe().ok();
+-        if parent_exe.is_some() && parent_exe == our_exe {
+-            // A live copy of this program still owns it: leave it alone.
+-            return;
++            .and_then(|rest| rest.split_whitespace().nth(1).and_then(|p| p.parse::<i32>().ok()));
++        let owner_alive_and_parent = match owner {
++            Some(o) => std::path::Path::new(&format!("/proc/{o}")).exists() && ppid == Some(o),
++            // Old pid file without owner: only an orphan adopted by init counts as left over.
++            None => ppid != Some(1),
++        };
++        if owner_alive_and_parent {
++            return false;
+         }
+         tracing::warn!(pid, wallet = name, "Stopping wallet-rpc left over from a crashed run");
+-        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
++        unsafe {
++            libc::kill(pid, libc::SIGTERM);
++        }
+         for _ in 0..100 {
+             if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                 break;
+             }
+-            tokio::time::sleep(Duration::from_millis(100)).await;
++            std::thread::sleep(Duration::from_millis(100));
+         }
+         if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+-            let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+-            tokio::time::sleep(Duration::from_millis(500)).await;
++            unsafe {
++                libc::kill(pid, libc::SIGKILL);
++            }
++            std::thread::sleep(Duration::from_millis(500));
++        }
++        let _ = std::fs::remove_file(pid_file);
++        true
++    }
++    #[cfg(not(target_os = "linux"))]
++    {
++        let _ = (pid_file, dir, name);
++        false
++    }
++}
++
++async fn reap_orphaned_wallet_rpc(dir: &std::path::Path, name: &str) {
++    let pid_file = rpc_pid_file(dir, name);
++    let dir = dir.to_path_buf();
++    let name = name.to_string();
++    let _ = tokio::task::spawn_blocking(move || reap_orphan_by_pid_file(&pid_file, &dir, &name)).await;
++}
++
++/// Cairnport: make files this process creates private (umask 077) and tighten an existing data
++/// directory (directories 0700, files without group/other access). Seeds, swap databases and
++/// wallet files live there.
++pub fn harden_data_dir(data_dir: Option<&Path>) {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        unsafe {
++            libc::umask(0o077);
++        }
++        fn walk(p: &Path, depth: usize) {
++            let Ok(meta) = std::fs::symlink_metadata(p) else { return };
++            if meta.file_type().is_symlink() {
++                return;
++            }
++            let mode = meta.permissions().mode();
++            if meta.is_dir() {
++                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
++                if depth < 8 {
++                    if let Ok(rd) = std::fs::read_dir(p) {
++                        for e in rd.flatten() {
++                            walk(&e.path(), depth + 1);
++                        }
++                    }
++                }
++            } else if mode & 0o077 != 0 {
++                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode & 0o700));
++            }
++        }
++        if let Some(dir) = data_dir {
++            walk(dir, 0);
+         }
+-        let _ = std::fs::remove_file(&pid_file);
+     }
++    #[cfg(not(unix))]
++    let _ = data_dir;
+ }
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 782544d..29ee15f 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -232,6 +232,10 @@ impl Wallets {
+             tauri_handle,
+             wallet_database,
+         };
++        {
++            let dir = wallets.wallet_dir.clone();
++            let _ = tokio::task::spawn_blocking(move || clean_scratch_root(&dir)).await;
++        }
+         let wallet_path = wallets.main_wallet.path().await?;
+         let _ = wallets.record_wallet_access(&wallet_path).await;
+         Ok(wallets)
+@@ -257,6 +261,44 @@ impl ScratchWallet {
+     }
+ }
+ 
++impl Drop for ScratchWallet {
++    /// Also runs when the future using the wallet is cancelled (select!, timeout): the wallet
++    /// process gets SIGTERM from its handle, and the folder (keys) is removed once it has exited.
++    fn drop(&mut self) {
++        let dir = self.dir.clone();
++        if dir.exists() {
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_secs(16));
++                let _ = std::fs::remove_dir_all(&dir);
++            });
++        }
++    }
++}
++
++/// Removes scratch wallet folders left by a crashed run (stopping their wallet-rpc first),
++/// skipping any whose wallet-rpc still belongs to a live process.
++fn clean_scratch_root(wallet_dir: &std::path::Path) {
++    let root = wallet_dir.join("cairnport-scratch");
++    let Ok(entries) = std::fs::read_dir(&root) else { return };
++    for entry in entries.flatten() {
++        let dir = entry.path();
++        let mut in_use = false;
++        for name in ["view", "spend"] {
++            let pid_file = monero_sys::rpc_pid_file(&dir, name);
++            if pid_file.exists() {
++                monero_sys::reap_orphan_by_pid_file(&pid_file, &dir, name);
++                if pid_file.exists() {
++                    in_use = true;
++                }
++            }
++        }
++        if !in_use {
++            tracing::info!(dir = %dir.display(), "Removing scratch wallet left by an earlier run");
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++    }
++}
++
+ impl Wallets {
+     pub async fn main_wallet(&self) -> Arc<Wallet> {
+         self.main_wallet.clone()
+@@ -319,7 +361,8 @@ impl Wallets {
+         let daemon = self.daemon.read().await.clone();
+         let wallet = Wallet::open_or_create_from_keys(
+             dir.join("spend").display().to_string(),
+-            None,
++            // Random per-run password: the joint spend key is never stored unencrypted.
++            Some(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())),
+             self.network,
+             address,
+             (*view_key).into(),
+@@ -492,6 +535,7 @@ impl Wallets {
+         lock_tx_hash: &TxHash,
+         spend_key: monero_oxide_ext::PrivateKey,
+         view_key: PrivateViewKey,
++        lock_amount: monero_oxide_ext::Amount,
+         destinations: Vec<(monero_address::MoneroAddress, f64)>,
+         inner_retry: Option<backoff::ExponentialBackoff>,
+     ) -> Result<SignedTx> {
+@@ -499,8 +543,15 @@ impl Wallets {
+             bail!("VEY swaps sweep to exactly one address");
+         };
+         anyhow::ensure!((ratio - 1.0).abs() < 1e-9, "VEY swaps sweep the whole lock output");
+-        self.construct_sweep_to_single(lock_tx_hash, spend_key, view_key, *destination, inner_retry)
+-            .await
++        self.construct_sweep_to_single(
++            lock_tx_hash,
++            spend_key,
++            view_key,
++            lock_amount,
++            *destination,
++            inner_retry,
++        )
++        .await
+     }
+ 
+     pub async fn construct_sweep_to_single(
+@@ -508,6 +559,7 @@ impl Wallets {
+         lock_tx_hash: &TxHash,
+         spend_key: monero_oxide_ext::PrivateKey,
+         view_key: PrivateViewKey,
++        lock_amount: monero_oxide_ext::Amount,
+         destination: monero_address::MoneroAddress,
+         inner_retry: Option<backoff::ExponentialBackoff>,
+     ) -> Result<SignedTx> {
+@@ -518,7 +570,7 @@ impl Wallets {
+                 .build()
+         });
+         backoff::future::retry(policy, || async {
+-            self.try_construct_sweep(lock_tx_hash, spend_key, &view_key, destination)
++            self.try_construct_sweep(lock_tx_hash, spend_key, &view_key, lock_amount, destination)
+                 .await
+                 .map_err(|e| {
+                     tracing::debug!(error = ?e, "VEY sweep not ready yet, retrying");
+@@ -533,13 +585,14 @@ impl Wallets {
+         lock_tx_hash: &TxHash,
+         spend_key: monero_oxide_ext::PrivateKey,
+         view_key: &PrivateViewKey,
++        lock_amount: monero_oxide_ext::Amount,
+         destination: monero_address::MoneroAddress,
+     ) -> Result<SignedTx> {
+         let restore = self.lock_restore_height(lock_tx_hash).await?;
+         let scratch = self.scratch_spendable(spend_key, view_key, restore).await?;
+         let result = async {
+             let w = &scratch.wallet;
+-            w.call_rpc("scan_tx", json!({"txids": [lock_tx_hash.0]})).await?;
++            // Sync first: wallet-rpc refuses to scan a mined transaction above its synced height.
+             w.refresh_blocking().await?;
+             let transfers = w
+                 .call_rpc("incoming_transfers", json!({"transfer_type": "available"}))
+@@ -551,29 +604,30 @@ impl Wallets {
+                 .into_iter()
+                 .filter(|t| t["tx_hash"].as_str() == Some(lock_tx_hash.0.as_str()))
+                 .collect();
+-            anyhow::ensure!(!outputs.is_empty(), "Lock output not yet spendable or not found");
+-            let key_images = outputs
++            // Spend exactly the verified lock output (agreed amount), by its key image, so that
++            // extra outputs to the shared address (dust or later deposits) cannot block the sweep.
++            let lock_output = outputs
+                 .iter()
+-                .map(|t| {
+-                    let ki = t["key_image"].as_str().unwrap_or_default();
+-                    let bytes = hex::decode(ki).context("Invalid key image")?;
+-                    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| anyhow!("Invalid key image length"))
+-                })
+-                .collect::<Result<Vec<_>>>()?;
++                .find(|t| t["amount"].as_u64() == Some(lock_amount.as_pico()))
++                .ok_or_else(|| anyhow!("No lock output of the agreed amount is spendable yet"))?;
++            let ki_hex = lock_output["key_image"].as_str().unwrap_or_default().to_string();
++            let ki_bytes = hex::decode(&ki_hex).context("Invalid key image")?;
++            let key_image =
++                <[u8; 32]>::try_from(ki_bytes.as_slice()).map_err(|_| anyhow!("Invalid key image length"))?;
++            let key_images = vec![key_image];
+             let r = w
+                 .call_rpc(
+-                    "sweep_all",
+-                    json!({"address": destination.to_string(), "do_not_relay": true,
+-                           "get_tx_hex": true, "priority": 0}),
++                    "sweep_single",
++                    json!({"address": destination.to_string(), "key_image": ki_hex,
++                           "do_not_relay": true, "get_tx_hex": true, "priority": 0}),
+                 )
+                 .await?;
+-            let hashes = r["tx_hash_list"].as_array().cloned().unwrap_or_default();
+-            anyhow::ensure!(hashes.len() == 1, "Sweep produced {} transactions", hashes.len());
+-            let hash = tx_hash_to_bytes(&TxHash(hashes[0].as_str().unwrap_or_default().to_string()))?;
+-            let blob = hex::decode(r["tx_blob_list"][0].as_str().unwrap_or_default())
++            let hash = tx_hash_to_bytes(&TxHash(r["tx_hash"].as_str().unwrap_or_default().to_string()))?;
++            let blob = hex::decode(r["tx_blob"].as_str().unwrap_or_default())
+                 .context("Invalid transaction hex")?;
++            let spent = parse_key_images(&blob)?;
+             anyhow::ensure!(
+-                parse_key_images(&blob)? == key_images,
++                spent.len() == 1 && spent[0] == key_image,
+                 "Sweep transaction does not spend exactly the lock output"
+             );
+             Ok(SignedTx {
+@@ -638,6 +692,9 @@ impl Wallets {
+             .await?;
+         let result = async {
+             let w = &scratch.wallet;
++            // Sync first (a mined tx above the synced height is refused by scan_tx); scan_tx then
++            // also picks the transaction up while it is still in the pool.
++            w.refresh_blocking().await?;
+             w.call_rpc("scan_tx", json!({"txids": [tx_hash.0]})).await?;
+             let r = w
+                 .call_rpc("get_transfers", json!({"in": true, "pool": true}))
+@@ -744,7 +801,11 @@ impl Wallets {
+                     .await?;
+                 for key in ["in", "pool"] {
+                     for t in r[key].as_array().cloned().unwrap_or_default() {
+-                        if t["amount"].as_u64() == Some(expected_amount.as_pico()) {
++                        // Match a single output of the agreed amount, not the per-tx total.
++                        let single = t["amounts"]
++                            .as_array()
++                            .is_some_and(|a| a.iter().any(|x| x.as_u64() == Some(expected_amount.as_pico())));
++                        if single {
+                             if let Some(txid) = t["txid"].as_str() {
+                                 return Ok::<_, anyhow::Error>(TxHash(txid.to_string()));
+                             }
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index a003b7f..ae08697 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -152,6 +152,8 @@ pub async fn main() -> Result<()> {
+ 
+     validate_config(&config, env_config)?;
+ 
++    // Cairnport: seed, database and wallets must not be readable by other local users.
++    monero_sys::harden_data_dir(Some(&config.data.dir));
+     let seed = Seed::from_file_or_generate(&config.data.dir)
+         .await
+         .expect("Could not retrieve/initialize seed");
+diff --git a/swap-env/src/env.rs b/swap-env/src/env.rs
+index 63b43fa..a8933e0 100644
+--- a/swap-env/src/env.rs
++++ b/swap-env/src/env.rs
+@@ -89,9 +89,10 @@ impl GetConfig for Mainnet {
+ }
+ 
+ /// Cairnport: `CAIRNPORT_SWAP_REGTEST=1` makes the "testnet" network mean Bitcoin regtest plus a
+-/// private VEY test chain, with the short regtest timelocks. Test use only.
++/// private VEY test chain, with the short regtest timelocks (and no Tor). Test use only: release
++/// builds ignore the variable, so it can never weaken a production run.
+ pub fn cairnport_regtest() -> bool {
+-    std::env::var("CAIRNPORT_SWAP_REGTEST").is_ok_and(|v| v == "1")
++    cfg!(debug_assertions) && std::env::var("CAIRNPORT_SWAP_REGTEST").is_ok_and(|v| v == "1")
+ }
+ 
+ impl GetConfig for Testnet {
+diff --git a/swap-machine/src/bob/mod.rs b/swap-machine/src/bob/mod.rs
+index cc8ca3a..a31982e 100644
+--- a/swap-machine/src/bob/mod.rs
++++ b/swap-machine/src/bob/mod.rs
+@@ -1258,8 +1258,9 @@ impl State4 {
+     /// Whether Alice attached enough Monero to the lock transaction to pay
+     /// the Hermes transaction's fee.
+     pub fn hermes_funding_sufficient(&self) -> bool {
+-        self.hermes_amount
+-            .is_some_and(|amount| amount.as_pico() > HERMES_FUNDING_LOWER_BOUND_PICONERO)
++        // Cairnport: VEY has no Hermes (on-chain encrypted signature); never try to build it.
++        let _ = HERMES_FUNDING_LOWER_BOUND_PICONERO;
++        false
+     }
+ 
+     /// Spend key of the Hermes wallet: our Monero spend key share `s_b`.
+@@ -1398,6 +1399,11 @@ pub struct State5 {
+ }
+ 
+ impl State5 {
++    /// The agreed VEY amount of the lock output.
++    pub fn xmr_amount(&self) -> monero::Amount {
++        self.xmr
++    }
++
+     pub fn xmr_keys(&self) -> (monero_oxide_ext::PrivateKey, monero::PrivateViewKey) {
+         let s_b = monero_oxide_ext::PrivateKey { scalar: self.s_b };
+         let s = self.s_a + s_b;
+diff --git a/swap/src/attack_tests.rs b/swap/src/attack_tests.rs
+index d742aa3..6963956 100644
+--- a/swap/src/attack_tests.rs
++++ b/swap/src/attack_tests.rs
+@@ -4,10 +4,17 @@
+ //! `wrong_address` (lock to CAIRNPORT_ATTACK_ADDR instead of the shared address),
+ //! `wrong_txid` (lock correctly but send the buyer CAIRNPORT_ATTACK_TXID as the proof).
+ 
++#[cfg(not(debug_assertions))]
++compile_error!("cairnport-attack-tests must never be built in release mode");
++
+ use monero_address::{MoneroAddress, Network};
+ 
+ fn mode() -> Option<String> {
+-    std::env::var("CAIRNPORT_ATTACK").ok()
++    let mode = std::env::var("CAIRNPORT_ATTACK").ok();
++    if mode.is_some() && !swap_env::env::cairnport_regtest() {
++        panic!("CAIRNPORT_ATTACK is only allowed on the private regtest setup");
++    }
++    mode
+ }
+ 
+ pub fn tamper_lock(
+@@ -29,6 +36,12 @@ pub fn tamper_lock(
+     }
+ }
+ 
++/// `extra_deposit`: after locking, send a second (non-dust) payment to the shared address, to
++/// check that the redeem and refund sweeps still spend exactly the lock output.
++pub fn extra_deposit() -> bool {
++    mode().as_deref() == Some("extra_deposit")
++}
++
+ pub fn tamper_proof_txid(txid: String) -> String {
+     match mode().as_deref() {
+         Some("wrong_txid") => {
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index c0e9caf..9ac4a33 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -580,6 +580,9 @@ mod builder {
+         pub async fn build(self, context: Arc<Context>) -> Result<()> {
+             let eigenwallet_data_dir = &eigenwallet_data::new(self.is_testnet)?;
+             let base_data_dir = &data::data_dir_from(self.data, self.is_testnet)?;
++            // Cairnport: seed, database and wallets must not be readable by other local users.
++            monero_sys::harden_data_dir(Some(base_data_dir));
++            monero_sys::harden_data_dir(Some(eigenwallet_data_dir));
+             let log_dir = base_data_dir.join("logs");
+             let env_config = config::env_config_from(self.is_testnet);
+ 
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 072f77d..29a79bf 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1078,6 +1078,11 @@ pub async fn buy_xmr(
+ 
+     monero_receive_pool.assert_network(config.env_config.monero_network)?;
+     monero_receive_pool.assert_sum_to_one()?;
++    // Cairnport: a VEY redeem sweeps to exactly one address (Carrot: one tx key per transaction).
++    // Refuse a split pool now, before any BTC is locked, not at redeem time.
++    if monero_receive_pool.iter().count() != 1 {
++        bail!("VEY swaps pay out to exactly one receive address");
++    }
+     bob::apollo::assert_monero_receive_pool_fits(&monero_receive_pool)?;
+ 
+     let bitcoin_wallet = context.try_get_bitcoin_wallet().await?;
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index 412037c..3667abc 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -9,8 +9,17 @@ use crate::protocol::bob::apollo::ApolloStatus;
+ use crate::{monero, network::quote::BidQuote};
+ use anyhow::{Context, Result, anyhow, bail};
+ 
+-/// Cairnport scripted buyer: the one seller `buy-vey --seller` named.
+-pub static CAIRNPORT_ACCEPT_SELLER: std::sync::OnceLock<libp2p::PeerId> = std::sync::OnceLock::new();
++/// Cairnport scripted buyer (`buy-vey`): the one seller named, and the most the user will pay.
++#[derive(Debug, Clone)]
++pub struct ScriptedAcceptance {
++    pub seller: libp2p::PeerId,
++    /// Highest acceptable price, BTC per VEY.
++    pub max_price: bitcoin::Amount,
++    /// Highest acceptable refund deposit ratio (share of the BTC kept by the seller on refund).
++    pub max_refund_deposit: rust_decimal::Decimal,
++}
++
++pub static CAIRNPORT_ACCEPT_SELLER: std::sync::OnceLock<ScriptedAcceptance> = std::sync::OnceLock::new();
+ use async_trait::async_trait;
+ use bitcoin::Txid;
+ use libp2p::PeerId;
+@@ -813,7 +822,23 @@ impl TauriEmitter for Option<TauriHandle> {
+             // Cairnport scripted buyer: accept only the seller the user named
+             // on the command line (buy-vey --seller ...).
+             None => match CAIRNPORT_ACCEPT_SELLER.get() {
+-                Some(peer) => Ok(*peer == details.maker.peer_id),
++                Some(accept) => {
++                    let quote = &details.maker.quote;
++                    let deposit = quote.refund_policy.anti_spam_deposit_ratio();
++                    if accept.seller != details.maker.peer_id {
++                        return Ok(false);
++                    }
++                    if quote.price > accept.max_price {
++                        tracing::warn!(price = %quote.price, max = %accept.max_price, "Seller's price is above --max-price; not accepting");
++                        return Ok(false);
++                    }
++                    if deposit > accept.max_refund_deposit {
++                        tracing::warn!(%deposit, max = %accept.max_refund_deposit, "Seller's refund deposit is above --max-refund-deposit; not accepting");
++                        return Ok(false);
++                    }
++                    tracing::info!(price = %quote.price, refund_deposit = %deposit, btc = %details.btc_amount_to_swap, "Accepting the seller's offer");
++                    Ok(true)
++                }
+                 None => bail!("No Tauri handle available"),
+             },
+         }
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index b9835e3..8f307e3 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -86,8 +86,11 @@ async fn apply_defaults(
+             seller,
+             receive_address,
+             change_address,
++            max_price,
++            max_refund_deposit,
+             bitcoin,
+             monero,
++            tor,
+         } => {
+             use libp2p::multiaddr::Protocol;
+             let seller_peer_id = match seller.iter().last() {
+@@ -98,9 +101,10 @@ async fn apply_defaults(
+             let receive = monero_address::MoneroAddress::from_str(network, &receive_address)
+                 .map_err(|e| anyhow::anyhow!("Invalid VEY receive address: {e:?}"))?;
+ 
++            let use_tor = tor.enable_tor && !swap_env::env::cairnport_regtest();
+             ContextBuilder::new(is_testnet)
+-                .with_tor(false)
+-                .with_onion_dials(false)
++                .with_tor(use_tor)
++                .with_onion_dials(use_tor)
+                 .with_bitcoin(bitcoin)
+                 .with_monero(monero)
+                 .with_data_dir(data)
+@@ -115,7 +119,13 @@ async fn apply_defaults(
+                 handle.queue_peer_address(seller_peer_id, seller.clone()).await?;
+                 handle.refresh().await?;
+             }
+-            let _ = crate::cli::api::tauri_bindings::CAIRNPORT_ACCEPT_SELLER.set(seller_peer_id);
++            let _ = crate::cli::api::tauri_bindings::CAIRNPORT_ACCEPT_SELLER.set(
++                crate::cli::api::tauri_bindings::ScriptedAcceptance {
++                    seller: seller_peer_id,
++                    max_price,
++                    max_refund_deposit,
++                },
++            );
+ 
+             BuyXmrArgs {
+                 bitcoin_change_address: change_address,
+@@ -296,11 +306,22 @@ enum CliCommand {
+             parse(try_from_str = bitcoin_address::parse))]
+         change_address: Option<bitcoin::Address<NetworkUnchecked>>,
+ 
++        #[structopt(long = "max-price", help = "Highest price you accept, in BTC per VEY (e.g. 0.0001)",
++            parse(try_from_str = parse_btc))]
++        max_price: bitcoin::Amount,
++
++        #[structopt(long = "max-refund-deposit", default_value = "0",
++            help = "Highest share of your BTC the seller may keep if the swap is refunded (0 to 1)")]
++        max_refund_deposit: rust_decimal::Decimal,
++
+         #[structopt(flatten)]
+         bitcoin: Bitcoin,
+ 
+         #[structopt(flatten)]
+         monero: Monero,
++
++        #[structopt(flatten)]
++        tor: Tor,
+     },
+     /// Show a list of past, ongoing and completed swaps
+     History,
+@@ -616,3 +637,8 @@ mod tests {
+         simple_positive(&raw_ars, (true, true, None), cli_cmd).await;
+     }
+ }
++
++fn parse_btc(s: &str) -> Result<bitcoin::Amount> {
++    bitcoin::Amount::from_str_in(s, bitcoin::Denomination::Bitcoin)
++        .map_err(|e| anyhow::anyhow!("Invalid BTC amount {s}: {e}"))
++}
+diff --git a/swap/src/protocol/alice/swap.rs b/swap/src/protocol/alice/swap.rs
+index 2320ecd..af7a1a0 100644
+--- a/swap/src/protocol/alice/swap.rs
++++ b/swap/src/protocol/alice/swap.rs
+@@ -585,6 +585,21 @@ where
+         } => match state3.expired_timelocks(&*bitcoin_wallet).await? {
+             ExpiredTimelocks::None { .. } => {
+                 tracing::info!("Locked Monero, waiting for confirmations");
++                #[cfg(feature = "cairnport-attack-tests")]
++                if crate::attack_tests::extra_deposit() {
++                    let (lock_address, _) = state3
++                        .lock_xmr_transfer_request()
++                        .address_and_amount(env_config.monero_network);
++                    let r = monero_wallet
++                        .main_wallet()
++                        .await
++                        .transfer_single_destination(
++                            &lock_address,
++                            monero_oxide_ext::Amount::from_pico(500_000_000_000),
++                        )
++                        .await;
++                    tracing::warn!(result = ?r.map(|r| r.txid), "ATTACK TEST: sent an extra 0.5 VEY to the shared address");
++                }
+ 
+                 monero_wallet
+                     .wait_until_confirmed(
+@@ -1326,6 +1341,7 @@ impl XmrRefundable for State3 {
+                 &transfer_proof.tx_hash(),
+                 spend_key,
+                 view_key,
++                self.xmr.into(),
+                 main_address,
+                 None,
+             )
+diff --git a/swap/src/protocol/bob/common.rs b/swap/src/protocol/bob/common.rs
+index 4786d48..b59d639 100644
+--- a/swap/src/protocol/bob/common.rs
++++ b/swap/src/protocol/bob/common.rs
+@@ -181,6 +181,7 @@ impl XmrRedeemable for State5 {
+                 &self.lock_transfer_proof.tx_hash(),
+                 spend_key,
+                 view_key,
++                self.xmr_amount().into(),
+                 destinations,
+                 Some(inner_retry),
+             )
+-- 
+2.43.0
+
