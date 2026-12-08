@@ -143,7 +143,10 @@ fetch bisq-network/bitcoinj $V bitcoinj
 jar=$(ls "$WORK"/bitcoinj/core/build/libs/bitcoinj-core-*.jar | grep -v -e sources -e javadoc | head -1)
 pom=$(ls "$WORK"/bitcoinj/core/build/publications/*/pom-default.xml | head -1)
 repom "$pom" com.github.bisq-network bitcoinj $V > "$WORK/bitcoinj.pom"
-install com.github.bisq-network bitcoinj $V "$jar" "$WORK/bitcoinj.pom"
+# Gradle stamps build times into the jar, so two builds of the same commit differ only in zip timestamps. Rewrite it
+# deterministically (sorted entries, fixed timestamp and permissions, same file bytes) so the pin can be reproduced.
+python3 -I "$(cd "$(dirname "$0")" && pwd)/normalize-jar.py" "$jar" "$WORK/bitcoinj-normalized.jar"
+install com.github.bisq-network bitcoinj $V "$WORK/bitcoinj-normalized.jar" "$WORK/bitcoinj.pom"
 
 find "$OUT/com/github" -name '*.jar' | sort | xargs sha256sum | sed "s#$OUT/##" | tee "$WORK/JITPACK-REBUILD-SHA256SUMS"
 cat "$WORK/SOURCES.txt"

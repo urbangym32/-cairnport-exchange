@@ -1,0 +1,3306 @@
+From 703b79e19629effe2433d1233f9bad6da27582d4 Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 01:53:32 +0000
+Subject: [PATCH 60/61] Cairnport admin and user sections: signed admin
+ records, roles, audit log, fee policy, bans, declaration, quantity-only
+ offers (0060)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Root key (compiled in) signs admin certificates (key, label, roles, validity <= 400 days).
+- Admins sign hash-chained records kept in an append-only P2P store (the audit log); every record is checked on
+  parse (signature, low-S strict DER, certificate, role, body limits).
+- CairnportAdminState: deterministic state from all records (chain gaps, forks, revocations, future dates, 10x price step).
+- Market policy (FIXED USD price or MARKET) per market, fee policy (0-2%) with 30 min arbitrator grace, bans of
+  offers, nodes and BTC/XMR payment addresses through FilterManager.
+- Admin key encrypted with scrypt + AES-GCM, idle lock 15 min, unlock throttle.
+- gRPC CairnportAdmin and CairnportUser services; offline root tool CairnportAdminTool.
+- Sign-up declaration (not resident in the UK) gates posting and taking offers on VEY networks.
+- Fixed-price markets: offers are market-based, margin 0, extraData cairnport.policy = policy record hash.
+- bitcoinj pin: normalised reproducible jar 34488136… (Dave approved).
+---
+ .../haveno/core/app/DomainInitialisation.java |   7 +
+ .../haveno/core/app/misc/AppSetupWithP2P.java |   4 +
+ .../core/cairnport/admin/AdminCrypto.java     | 118 ++++++
+ .../core/cairnport/admin/AdminRecordType.java |  73 ++++
+ .../core/cairnport/admin/AdminRole.java       |  39 ++
+ .../cairnport/admin/CairnportAdminCert.java   | 119 ++++++
+ .../admin/CairnportAdminKeyStore.java         | 174 +++++++++
+ .../cairnport/admin/CairnportAdminRecord.java | 199 ++++++++++
+ .../CairnportAdminRecordStorageService.java   |  65 ++++
+ .../admin/CairnportAdminRecordStore.java      |  60 +++
+ .../cairnport/admin/CairnportAdminRules.java  | 179 +++++++++
+ .../admin/CairnportAdminService.java          | 344 ++++++++++++++++++
+ .../cairnport/admin/CairnportAdminState.java  | 249 +++++++++++++
+ .../cairnport/admin/CairnportAdminTool.java   | 133 +++++++
+ .../core/cairnport/admin/CairnportFees.java   |  81 +++++
+ .../user/CairnportDeclarationService.java     | 107 ++++++
+ .../cairnport/user/CairnportUserRules.java    |  35 ++
+ .../haveno/core/filter/FilterManager.java     |   8 +
+ .../haveno/core/offer/CreateOfferService.java |  24 ++
+ .../haveno/core/offer/OpenOfferManager.java   |  12 +-
+ .../haveno/core/proto/CoreProtoResolver.java  |   2 +
+ .../CorePersistenceProtoResolver.java         |   2 +
+ .../java/haveno/core/trade/HavenoUtils.java   |  12 +
+ .../java/haveno/core/trade/TradeManager.java  |   8 +
+ .../cairnport/admin/CairnportAdminTest.java   | 316 ++++++++++++++++
+ .../grpc/GrpcCairnportAdminService.java       | 211 +++++++++++
+ .../daemon/grpc/GrpcCairnportUserService.java |  71 ++++
+ .../java/haveno/daemon/grpc/GrpcServer.java   |   6 +-
+ gradle/verification-metadata.xml              |   3 +-
+ proto/src/main/proto/grpc.proto               | 176 +++++++++
+ proto/src/main/proto/pb.proto                 |  29 ++
+ 31 files changed, 2860 insertions(+), 6 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportFees.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+ create mode 100644 core/src/main/java/haveno/core/cairnport/user/CairnportUserRules.java
+ create mode 100644 core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+ create mode 100644 daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+ create mode 100644 daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java
+
+diff --git a/core/src/main/java/haveno/core/app/DomainInitialisation.java b/core/src/main/java/haveno/core/app/DomainInitialisation.java
+index 2ede73299..393abd9ea 100644
+--- a/core/src/main/java/haveno/core/app/DomainInitialisation.java
++++ b/core/src/main/java/haveno/core/app/DomainInitialisation.java
+@@ -82,6 +82,8 @@ public class DomainInitialisation {
+     private final TradeStatisticsManager tradeStatisticsManager;
+     private final AccountAgeWitnessService accountAgeWitnessService;
+     private final SignedWitnessService signedWitnessService;
++    private final haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService;
++    private final haveno.core.cairnport.user.CairnportDeclarationService cairnportDeclarationService;
+     private final PriceFeedService priceFeedService;
+     private final FilterManager filterManager;
+     private final MobileNotificationService mobileNotificationService;
+@@ -114,6 +116,8 @@ public class DomainInitialisation {
+                                 TradeStatisticsManager tradeStatisticsManager,
+                                 AccountAgeWitnessService accountAgeWitnessService,
+                                 SignedWitnessService signedWitnessService,
++                                haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService,
++                                haveno.core.cairnport.user.CairnportDeclarationService cairnportDeclarationService,
+                                 PriceFeedService priceFeedService,
+                                 FilterManager filterManager,
+                                 MobileNotificationService mobileNotificationService,
+@@ -144,6 +148,8 @@ public class DomainInitialisation {
+         this.tradeStatisticsManager = tradeStatisticsManager;
+         this.accountAgeWitnessService = accountAgeWitnessService;
+         this.signedWitnessService = signedWitnessService;
++        this.cairnportAdminService = cairnportAdminService;
++        this.cairnportDeclarationService = cairnportDeclarationService;
+         this.priceFeedService = priceFeedService;
+         this.filterManager = filterManager;
+         this.mobileNotificationService = mobileNotificationService;
+@@ -176,6 +182,7 @@ public class DomainInitialisation {
+ 
+         accountAgeWitnessService.onAllServicesInitialized();
+         signedWitnessService.onAllServicesInitialized();
++        cairnportAdminService.onAllServicesInitialized();
+ 
+         tradeManager.onAllServicesInitialized();
+         arbitrationManager.onAllServicesInitialized();
+diff --git a/core/src/main/java/haveno/core/app/misc/AppSetupWithP2P.java b/core/src/main/java/haveno/core/app/misc/AppSetupWithP2P.java
+index 3808c5071..17865e744 100644
+--- a/core/src/main/java/haveno/core/app/misc/AppSetupWithP2P.java
++++ b/core/src/main/java/haveno/core/app/misc/AppSetupWithP2P.java
+@@ -46,6 +46,7 @@ public class AppSetupWithP2P extends AppSetup {
+     protected final P2PService p2PService;
+     protected final AccountAgeWitnessService accountAgeWitnessService;
+     private final SignedWitnessService signedWitnessService;
++    private final haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService;
+     protected final FilterManager filterManager;
+     private final P2PDataStorage p2PDataStorage;
+     private final PeerManager peerManager;
+@@ -65,6 +66,7 @@ public class AppSetupWithP2P extends AppSetup {
+                            TradeStatisticsManager tradeStatisticsManager,
+                            AccountAgeWitnessService accountAgeWitnessService,
+                            SignedWitnessService signedWitnessService,
++                           haveno.core.cairnport.admin.CairnportAdminService cairnportAdminService,
+                            FilterManager filterManager,
+                            ArbitratorManager arbitratorManager,
+                            Config config) {
+@@ -76,6 +78,7 @@ public class AppSetupWithP2P extends AppSetup {
+         this.tradeStatisticsManager = tradeStatisticsManager;
+         this.accountAgeWitnessService = accountAgeWitnessService;
+         this.signedWitnessService = signedWitnessService;
++        this.cairnportAdminService = cairnportAdminService;
+         this.filterManager = filterManager;
+         this.arbitratorManager = arbitratorManager;
+         this.persistedDataHosts = new ArrayList<>();
+@@ -194,6 +197,7 @@ public class AppSetupWithP2P extends AppSetup {
+ 
+         accountAgeWitnessService.onAllServicesInitialized();
+         signedWitnessService.onAllServicesInitialized();
++        cairnportAdminService.onAllServicesInitialized();
+ 
+         filterManager.onAllServicesInitialized();
+ 
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+new file mode 100644
+index 000000000..0e82791e9
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+@@ -0,0 +1,118 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import java.io.ByteArrayOutputStream;
++import java.io.DataOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.Map;
++import java.util.TreeMap;
++import org.bitcoinj.core.ECKey;
++import org.bitcoinj.core.Sha256Hash;
++
++/**
++ * Canonical encoding, hashing and secp256k1 signatures for admin certificates and records. The encoding is written
++ * by hand (length-prefixed fields, body sorted by key) so that every node computes the same bytes regardless of how
++ * protobuf orders map entries.
++ */
++public final class AdminCrypto {
++
++    private AdminCrypto() {}
++
++    /** Builder for canonical bytes. Every field is tagged and length-prefixed. */
++    static final class Canon {
++        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++        private final DataOutputStream out = new DataOutputStream(bytes);
++
++        Canon(String domain) {
++            str(domain);
++        }
++
++        Canon bin(byte[] b) {
++            try {
++                byte[] v = b == null ? new byte[0] : b;
++                out.writeInt(v.length);
++                out.write(v);
++            } catch (IOException e) {
++                throw new IllegalStateException(e);
++            }
++            return this;
++        }
++
++        Canon str(String s) {
++            return bin(s == null ? new byte[0] : s.getBytes(StandardCharsets.UTF_8));
++        }
++
++        Canon num(long n) {
++            try {
++                out.writeLong(n);
++            } catch (IOException e) {
++                throw new IllegalStateException(e);
++            }
++            return this;
++        }
++
++        Canon map(Map<String, String> m) {
++            TreeMap<String, String> sorted = new TreeMap<>(m == null ? Map.of() : m);
++            num(sorted.size());
++            sorted.forEach((k, v) -> str(k).str(v));
++            return this;
++        }
++
++        byte[] bytes() {
++            return bytes.toByteArray();
++        }
++    }
++
++    public static byte[] sha256(byte[] data) {
++        return Sha256Hash.hash(data);
++    }
++
++    /** DER signature over sha256(message). */
++    public static byte[] sign(ECKey key, byte[] message) {
++        return key.sign(Sha256Hash.of(message)).encodeToDER();
++    }
++
++    /** Verifies a DER signature over sha256(message); false on any malformed input. */
++    public static boolean verify(byte[] pubKey, byte[] message, byte[] derSignature) {
++        if (pubKey == null || derSignature == null || pubKey.length != 33 || derSignature.length == 0 || derSignature.length > 80) return false;
++        try {
++            ECKey.ECDSASignature sig = ECKey.ECDSASignature.decodeFromDER(derSignature);
++            // low-S and strict DER only, so nobody but the signer can turn a valid signature into a second valid one
++            // (a second encoding would give the same action a second hash and look like a fork of the admin's chain)
++            if (!sig.isCanonical() || !java.util.Arrays.equals(sig.encodeToDER(), derSignature)) return false;
++            return ECKey.verify(Sha256Hash.of(message).getBytes(), sig, pubKey);
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    public static String hex(byte[] b) {
++        StringBuilder sb = new StringBuilder();
++        if (b != null) for (byte x : b) sb.append(String.format("%02x", x));
++        return sb.toString();
++    }
++
++    public static byte[] unhex(String s) {
++        if (s == null || s.length() % 2 != 0 || !s.matches("[0-9a-fA-F]*")) throw new IllegalArgumentException("not hex");
++        byte[] b = new byte[s.length() / 2];
++        for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
++        return b;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+new file mode 100644
+index 000000000..a24c528a4
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import java.util.Set;
++
++/**
++ * Every kind of admin record. {@code requiredRole == null} means only a root key may sign it. Each type has a fixed
++ * set of allowed body keys; anything else in the body makes the record invalid.
++ */
++public enum AdminRecordType {
++    /** Root key: revoke an admin. Body: adminPubKey (hex), lastValidSeq (records after it are ignored), reason. */
++    ROOT_REVOKE(null, Set.of("adminPubKey", "lastValidSeq", "reason"), Set.of("adminPubKey", "lastValidSeq")),
++    /** First record of an admin, published when the certificate is imported, so the appointment is in the log. */
++    ADMIN_ACTIVATED(null, Set.of("label"), Set.of()),
++    /** Fixed USD price and mode for one market. Body: market, mode (FIXED or MARKET), usdPrice (FIXED only), note. */
++    SET_MARKET_POLICY(AdminRole.PRICING, Set.of("market", "mode", "usdPrice", "note"), Set.of("market", "mode")),
++    /** Cairnport trading fees for one market, as fractions (0.0015 = 0.15%). */
++    SET_FEE_POLICY(AdminRole.FEES, Set.of("market", "makerFeePct", "takerFeePct", "note"), Set.of("market", "makerFeePct", "takerFeePct")),
++    BAN_OFFER(AdminRole.MODERATION, Set.of("offerId", "reason"), Set.of("offerId", "reason")),
++    UNBAN_OFFER(AdminRole.MODERATION, Set.of("offerId", "reason"), Set.of("offerId", "reason")),
++    BAN_NODE(AdminRole.MODERATION, Set.of("nodeAddress", "reason"), Set.of("nodeAddress", "reason")),
++    UNBAN_NODE(AdminRole.MODERATION, Set.of("nodeAddress", "reason"), Set.of("nodeAddress", "reason")),
++    BAN_PAYMENT_ADDRESS(AdminRole.MODERATION, Set.of("address", "reason"), Set.of("address", "reason")),
++    UNBAN_PAYMENT_ADDRESS(AdminRole.MODERATION, Set.of("address", "reason"), Set.of("address", "reason")),
++    /** Log of a dispute decision made by an arbitrator admin. */
++    DISPUTE_DECISION(AdminRole.DISPUTES, Set.of("tradeId", "winner", "buyerPayout", "sellerPayout", "reason"), Set.of("tradeId", "winner", "reason")),
++    /** Log of a stuck-trade recovery approval. */
++    RECOVERY_APPROVAL(AdminRole.RECOVERY, Set.of("tradeId", "action", "reason"), Set.of("tradeId", "action", "reason")),
++    /** A free-text note any admin may add to the log. */
++    NOTE(null, Set.of("text"), Set.of("text"));
++
++    public final AdminRole requiredRole;
++    public final Set<String> allowedKeys;
++    public final Set<String> requiredKeys;
++
++    AdminRecordType(AdminRole requiredRole, Set<String> allowedKeys, Set<String> requiredKeys) {
++        this.requiredRole = requiredRole;
++        this.allowedKeys = allowedKeys;
++        this.requiredKeys = requiredKeys;
++    }
++
++    public boolean isRootOnly() {
++        return this == ROOT_REVOKE;
++    }
++
++    /** True if an admin holding {@code roles} may sign this type. */
++    public boolean allowedFor(java.util.Collection<AdminRole> roles) {
++        if (isRootOnly()) return false;
++        if (this == ADMIN_ACTIVATED || this == NOTE) return !roles.isEmpty();
++        return roles.contains(requiredRole);
++    }
++
++    public static AdminRecordType parse(String name) {
++        for (AdminRecordType t : values()) if (t.name().equals(name)) return t;
++        return null;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+new file mode 100644
+index 000000000..6b4ff48e4
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+@@ -0,0 +1,39 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++/** What a Cairnport admin may do. An admin certificate names one or more roles. */
++public enum AdminRole {
++    /** Set the fixed USD price and the fixed-or-market switch per market. */
++    PRICING,
++    /** Set Cairnport's maker and taker trading fees per market. */
++    FEES,
++    /** Handle arbitration and disputes. */
++    DISPUTES,
++    /** Ban or unban offers, nodes and payment addresses. */
++    MODERATION,
++    /** Approve stuck-trade recovery. */
++    RECOVERY,
++    /** Read-only: may sign notes only. */
++    AUDITOR;
++
++    public static AdminRole parse(String name) {
++        for (AdminRole r : values()) if (r.name().equals(name)) return r;
++        return null;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+new file mode 100644
+index 000000000..c460b53f5
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+@@ -0,0 +1,119 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import com.google.protobuf.ByteString;
++import java.util.Collections;
++import java.util.EnumSet;
++import java.util.List;
++import java.util.Set;
++import java.util.stream.Collectors;
++import lombok.EqualsAndHashCode;
++import lombok.Getter;
++import org.bitcoinj.core.ECKey;
++
++/**
++ * A root key's appointment of an admin: the admin's public key, a label, the roles and a validity window, signed by
++ * one of the compiled-in root keys ({@link CairnportAdminRules#rootPubKeys()}).
++ */
++@Getter
++@EqualsAndHashCode
++public final class CairnportAdminCert {
++
++    public static final long MAX_VALIDITY_MS = 400L * 24 * 60 * 60 * 1000;
++    public static final int MAX_LABEL = 64;
++
++    private final byte[] adminPubKey;
++    private final String label;
++    private final List<String> roles;
++    private final long issuedAt;
++    private final long expiresAt;
++    private final byte[] rootPubKey;
++    private final byte[] rootSignature;
++
++    public CairnportAdminCert(byte[] adminPubKey, String label, List<String> roles, long issuedAt, long expiresAt,
++                              byte[] rootPubKey, byte[] rootSignature) {
++        this.adminPubKey = adminPubKey;
++        this.label = label;
++        this.roles = List.copyOf(roles);
++        this.issuedAt = issuedAt;
++        this.expiresAt = expiresAt;
++        this.rootPubKey = rootPubKey;
++        this.rootSignature = rootSignature;
++    }
++
++    /** Root side: create and sign a certificate. */
++    public static CairnportAdminCert issue(ECKey rootKey, byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt) {
++        List<String> names = roles.stream().map(Enum::name).sorted().collect(Collectors.toList());
++        byte[] rootPub = rootKey.getPubKey();
++        byte[] msg = signingBytes(adminPubKey, label, names, issuedAt, expiresAt, rootPub);
++        return new CairnportAdminCert(adminPubKey, label, names, issuedAt, expiresAt, rootPub, AdminCrypto.sign(rootKey, msg));
++    }
++
++    static byte[] signingBytes(byte[] adminPubKey, String label, List<String> roles, long issuedAt, long expiresAt, byte[] rootPubKey) {
++        AdminCrypto.Canon c = new AdminCrypto.Canon("cairnport-admin-cert-v1").bin(adminPubKey).str(label).num(roles.size());
++        roles.forEach(c::str);
++        return c.num(issuedAt).num(expiresAt).bin(rootPubKey).bytes();
++    }
++
++    /** Parsed roles; unknown names make {@link #validate()} fail. */
++    public Set<AdminRole> getRoleSet() {
++        EnumSet<AdminRole> set = EnumSet.noneOf(AdminRole.class);
++        for (String r : roles) {
++            AdminRole role = AdminRole.parse(r);
++            if (role != null) set.add(role);
++        }
++        return Collections.unmodifiableSet(set);
++    }
++
++    /** Null if the certificate is well formed and signed by a trusted root key, else the reason. */
++    public String validate() {
++        if (adminPubKey == null || adminPubKey.length != 33) return "admin key must be a 33-byte compressed key";
++        if (label == null || label.isBlank() || label.length() > MAX_LABEL || !CairnportAdminRules.isPrintable(label)) return "bad label";
++        if (roles.isEmpty() || roles.size() > AdminRole.values().length) return "bad roles";
++        if (roles.stream().anyMatch(r -> AdminRole.parse(r) == null)) return "unknown role";
++        if (roles.stream().distinct().count() != roles.size()) return "duplicate role";
++        if (!roles.equals(roles.stream().sorted().collect(Collectors.toList()))) return "roles not sorted";
++        if (issuedAt <= 0 || expiresAt <= issuedAt || expiresAt - issuedAt > MAX_VALIDITY_MS) return "bad validity window";
++        if (rootPubKey == null || !CairnportAdminRules.isRootKey(rootPubKey)) return "not signed by a Cairnport root key";
++        if (java.util.Arrays.equals(rootPubKey, adminPubKey)) return "a root key cannot be an admin key";
++        if (!AdminCrypto.verify(rootPubKey, signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey), rootSignature)) return "bad root signature";
++        return null;
++    }
++
++    public protobuf.CairnportAdminCert toProto() {
++        return protobuf.CairnportAdminCert.newBuilder()
++                .setAdminPubKey(ByteString.copyFrom(adminPubKey))
++                .setLabel(label)
++                .addAllRoles(roles)
++                .setIssuedAt(issuedAt)
++                .setExpiresAt(expiresAt)
++                .setRootPubKey(ByteString.copyFrom(rootPubKey))
++                .setRootSignature(ByteString.copyFrom(rootSignature))
++                .build();
++    }
++
++    public static CairnportAdminCert fromProto(protobuf.CairnportAdminCert p) {
++        return new CairnportAdminCert(p.getAdminPubKey().toByteArray(), p.getLabel(), p.getRolesList(), p.getIssuedAt(),
++                p.getExpiresAt(), p.getRootPubKey().toByteArray(), p.getRootSignature().toByteArray());
++    }
++
++    public String getAdminPubKeyHex() {
++        return AdminCrypto.hex(adminPubKey);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+new file mode 100644
+index 000000000..51b841835
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+@@ -0,0 +1,174 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import com.google.gson.Gson;
++import com.google.gson.JsonObject;
++import com.google.protobuf.ByteString;
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.attribute.PosixFilePermissions;
++import java.security.SecureRandom;
++import java.util.Arrays;
++import java.util.Base64;
++import javax.annotation.Nullable;
++import javax.crypto.Cipher;
++import javax.crypto.spec.GCMParameterSpec;
++import javax.crypto.spec.SecretKeySpec;
++import org.bitcoinj.core.ECKey;
++import org.bitcoinj.crypto.KeyCrypterScrypt;
++import org.bitcoinj.wallet.Protos;
++
++/**
++ * The admin's private key on disk: encrypted with a key derived from the admin's password (scrypt, N=2^16, r=8,
++ * p=1) and AES-256-GCM. The file is written with owner-only permissions. The certificate is public and kept beside it.
++ */
++public final class CairnportAdminKeyStore {
++
++    public static final int MIN_PASSWORD_LENGTH = 12;
++    private static final int SCRYPT_N = 1 << 16, SCRYPT_R = 8, SCRYPT_P = 1;
++
++    private final File dir;
++    private final SecureRandom random = new SecureRandom();
++
++    public CairnportAdminKeyStore(File dir) {
++        this.dir = dir;
++    }
++
++    private File keyFile() { return new File(dir, "admin-key.json"); }
++    private File certFile() { return new File(dir, "admin-cert.bin"); }
++
++    public boolean hasKey() {
++        return keyFile().isFile();
++    }
++
++    /** Creates a new admin key encrypted with {@code password}; refuses to overwrite an existing key. */
++    public byte[] create(char[] password) throws IOException {
++        if (password == null || password.length < MIN_PASSWORD_LENGTH) throw new IllegalArgumentException("The admin password must have at least " + MIN_PASSWORD_LENGTH + " characters");
++        if (hasKey()) throw new IllegalStateException("An admin key already exists on this node");
++        ECKey key = new ECKey(random);
++        byte[] priv = key.getPrivKeyBytes();
++        try {
++            byte[] salt = new byte[16], nonce = new byte[12];
++            random.nextBytes(salt);
++            random.nextBytes(nonce);
++            byte[] aes = derive(password, salt);
++            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
++            c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(aes, "AES"), new GCMParameterSpec(128, nonce));
++            c.updateAAD(key.getPubKey());
++            byte[] ct = c.doFinal(priv);
++            Arrays.fill(aes, (byte) 0);
++            JsonObject o = new JsonObject();
++            o.addProperty("version", 1);
++            o.addProperty("pubKey", AdminCrypto.hex(key.getPubKey()));
++            o.addProperty("kdf", "scrypt");
++            o.addProperty("n", SCRYPT_N);
++            o.addProperty("r", SCRYPT_R);
++            o.addProperty("p", SCRYPT_P);
++            o.addProperty("salt", Base64.getEncoder().encodeToString(salt));
++            o.addProperty("nonce", Base64.getEncoder().encodeToString(nonce));
++            o.addProperty("ciphertext", Base64.getEncoder().encodeToString(ct));
++            writePrivate(keyFile(), new Gson().toJson(o).getBytes(StandardCharsets.UTF_8));
++            return key.getPubKey();
++        } catch (IOException e) {
++            throw e;
++        } catch (Exception e) {
++            throw new IllegalStateException("Could not encrypt the admin key", e);
++        } finally {
++            Arrays.fill(priv, (byte) 0);
++        }
++    }
++
++    public byte[] getPubKey() throws IOException {
++        JsonObject o = read();
++        return AdminCrypto.unhex(o.get("pubKey").getAsString());
++    }
++
++    /** Decrypts the key; throws {@link SecurityException} on a wrong password or a tampered file. */
++    public ECKey unlock(char[] password) throws IOException {
++        JsonObject o = read();
++        if (o.get("version").getAsInt() != 1 || o.get("n").getAsInt() != SCRYPT_N || o.get("r").getAsInt() != SCRYPT_R || o.get("p").getAsInt() != SCRYPT_P)
++            throw new SecurityException("Unsupported admin key file");
++        byte[] pub = AdminCrypto.unhex(o.get("pubKey").getAsString());
++        byte[] salt = Base64.getDecoder().decode(o.get("salt").getAsString());
++        byte[] nonce = Base64.getDecoder().decode(o.get("nonce").getAsString());
++        byte[] ct = Base64.getDecoder().decode(o.get("ciphertext").getAsString());
++        byte[] aes = derive(password, salt);
++        byte[] priv = null;
++        try {
++            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
++            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(aes, "AES"), new GCMParameterSpec(128, nonce));
++            c.updateAAD(pub);
++            priv = c.doFinal(ct);
++            ECKey key = ECKey.fromPrivate(priv, true);
++            if (!Arrays.equals(key.getPubKey(), pub)) throw new SecurityException("Admin key file does not match its public key");
++            return key;
++        } catch (javax.crypto.AEADBadTagException e) {
++            throw new SecurityException("Wrong admin password");
++        } catch (SecurityException e) {
++            throw e;
++        } catch (Exception e) {
++            throw new SecurityException("Could not decrypt the admin key");
++        } finally {
++            Arrays.fill(aes, (byte) 0);
++            if (priv != null) Arrays.fill(priv, (byte) 0);
++        }
++    }
++
++    private static byte[] derive(char[] password, byte[] salt) {
++        Protos.ScryptParameters params = Protos.ScryptParameters.newBuilder()
++                .setN(SCRYPT_N).setR(SCRYPT_R).setP(SCRYPT_P).setSalt(ByteString.copyFrom(salt)).build();
++        return new KeyCrypterScrypt(params).deriveKey(new String(password)).getKey();
++    }
++
++    @Nullable
++    public CairnportAdminCert readCert() throws IOException {
++        if (!certFile().isFile()) return null;
++        return CairnportAdminCert.fromProto(protobuf.CairnportAdminCert.parseFrom(Files.readAllBytes(certFile().toPath())));
++    }
++
++    public void writeCert(CairnportAdminCert cert) throws IOException {
++        writePrivate(certFile(), cert.toProto().toByteArray());
++    }
++
++    private JsonObject read() throws IOException {
++        if (!hasKey()) throw new IllegalStateException("No admin key on this node");
++        return new Gson().fromJson(new String(Files.readAllBytes(keyFile().toPath()), StandardCharsets.UTF_8), JsonObject.class);
++    }
++
++    private void writePrivate(File f, byte[] data) throws IOException {
++        Files.createDirectories(dir.toPath());
++        try {
++            Files.setPosixFilePermissions(dir.toPath(), PosixFilePermissions.fromString("rwx------"));
++        } catch (UnsupportedOperationException ignored) {
++            // not a POSIX file system (Windows): the data folder's own permissions apply
++        }
++        File tmp = new File(dir, f.getName() + ".tmp");
++        Files.deleteIfExists(tmp.toPath());
++        try {
++            Files.createFile(tmp.toPath(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
++        } catch (UnsupportedOperationException e) {
++            Files.createFile(tmp.toPath());
++        }
++        Files.write(tmp.toPath(), data);
++        Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+new file mode 100644
+index 000000000..a723a84be
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -0,0 +1,199 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import com.google.protobuf.ByteString;
++import haveno.common.app.Capabilities;
++import haveno.common.app.Capability;
++import haveno.network.p2p.storage.payload.CapabilityRequiringPayload;
++import haveno.network.p2p.storage.payload.InvalidPersistableNetworkPayloadException;
++import haveno.network.p2p.storage.payload.PersistableNetworkPayload;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.Map;
++import java.util.TreeMap;
++import javax.annotation.Nullable;
++import lombok.Getter;
++import org.bitcoinj.core.ECKey;
++
++/**
++ * One admin action. Signed by an admin (with the root-signed certificate attached) or by a root key (revocations).
++ * Kept forever by every node in an append-only store: these records are the audit log, and the current prices,
++ * fees and bans are computed from them ({@link CairnportAdminState}).
++ *
++ * <p>Each admin's records form a hash chain: {@code seq} counts from 1 and {@code prevHash} is the hash of the
++ * admin's previous record, so a missing, reordered or second record with the same number is detected.
++ *
++ * <p>A record is checked completely when it is parsed ({@link #fromProto}), so an unsigned or forged record is
++ * dropped before it reaches the store and is never relayed.
++ */
++@Getter
++public final class CairnportAdminRecord implements PersistableNetworkPayload, CapabilityRequiringPayload {
++
++    public static final int HASH_LENGTH = 32;
++    public static final int MAX_PROTO_BYTES = 8192;
++
++    private final byte[] signerPubKey;
++    @Nullable
++    private final CairnportAdminCert cert;
++    private final long seq;
++    private final byte[] prevHash;
++    private final long createdAt;
++    private final String type;
++    private final Map<String, String> body;
++    private final byte[] signature;
++    private final transient byte[] hash;
++
++    public CairnportAdminRecord(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, byte[] prevHash,
++                                long createdAt, String type, Map<String, String> body, byte[] signature) {
++        this.signerPubKey = signerPubKey;
++        this.cert = cert;
++        this.seq = seq;
++        this.prevHash = prevHash == null ? new byte[0] : prevHash;
++        this.createdAt = createdAt;
++        this.type = type;
++        this.body = Collections.unmodifiableMap(new TreeMap<>(body));
++        this.signature = signature == null ? new byte[0] : signature;
++        this.hash = AdminCrypto.sha256(new AdminCrypto.Canon("cairnport-admin-record-hash-v1")
++                .bin(signingBytes(signerPubKey, cert, seq, this.prevHash, createdAt, type, this.body)).bin(this.signature).bytes());
++    }
++
++    /** Signs a new record with {@code key}. {@code cert} is null for a root record. */
++    public static CairnportAdminRecord create(ECKey key, @Nullable CairnportAdminCert cert, long seq, byte[] prevHash,
++                                              long createdAt, AdminRecordType type, Map<String, String> body) {
++        byte[] pub = key.getPubKey();
++        byte[] prev = prevHash == null ? new byte[0] : prevHash;
++        byte[] msg = signingBytes(pub, cert, seq, prev, createdAt, type.name(), new TreeMap<>(body));
++        return new CairnportAdminRecord(pub, cert, seq, prev, createdAt, type.name(), body, AdminCrypto.sign(key, msg));
++    }
++
++    static byte[] signingBytes(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, byte[] prevHash,
++                               long createdAt, String type, Map<String, String> body) {
++        AdminCrypto.Canon c = new AdminCrypto.Canon("cairnport-admin-record-v1").bin(signerPubKey);
++        if (cert == null) c.num(0);
++        else c.num(1).bin(CairnportAdminCert.signingBytes(cert.getAdminPubKey(), cert.getLabel(), cert.getRoles(),
++                cert.getIssuedAt(), cert.getExpiresAt(), cert.getRootPubKey())).bin(cert.getRootSignature());
++        return c.num(seq).bin(prevHash).num(createdAt).str(type).map(body).bytes();
++    }
++
++    public boolean isRootRecord() {
++        return cert == null;
++    }
++
++    @Nullable
++    public AdminRecordType getRecordType() {
++        return AdminRecordType.parse(type);
++    }
++
++    public String getSignerHex() {
++        return AdminCrypto.hex(signerPubKey);
++    }
++
++    public String getHashHex() {
++        return AdminCrypto.hex(hash);
++    }
++
++    /**
++     * Null if the record stands on its own: well formed, signed by its signer, and the signer is either a root key
++     * (root-only types) or an admin with a valid certificate that grants the type, acting inside the certificate's
++     * validity window. Chain order, revocations and limits that depend on other records are checked by
++     * {@link CairnportAdminState}.
++     */
++    public String validate() {
++        AdminRecordType t = getRecordType();
++        if (t == null) return "unknown type";
++        if (signerPubKey == null || signerPubKey.length != 33) return "bad signer key";
++        if (seq < 1) return "seq must start at 1";
++        if (seq == 1 ? prevHash.length != 0 : prevHash.length != HASH_LENGTH) return "bad prevHash";
++        if (createdAt <= 0) return "bad time";
++        if (cert == null) {
++            if (!t.isRootOnly()) return "a root key signs only revocations";
++            if (!CairnportAdminRules.isRootKey(signerPubKey)) return "not a root key";
++        } else {
++            if (t.isRootOnly()) return "admins cannot sign " + t;
++            String certErr = cert.validate();
++            if (certErr != null) return "certificate: " + certErr;
++            if (!Arrays.equals(cert.getAdminPubKey(), signerPubKey)) return "certificate is for another key";
++            if (!t.allowedFor(cert.getRoleSet())) return "certificate does not grant " + t;
++            if (createdAt < cert.getIssuedAt() || createdAt > cert.getExpiresAt()) return "outside the certificate's validity";
++        }
++        String bodyErr = CairnportAdminRules.validateBody(t, body);
++        if (bodyErr != null) return bodyErr;
++        if (!AdminCrypto.verify(signerPubKey, signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body), signature)) return "bad signature";
++        return null;
++    }
++
++    @Override
++    public protobuf.PersistableNetworkPayload toProtoMessage() {
++        return protobuf.PersistableNetworkPayload.newBuilder().setCairnportAdminRecord(toProtoRecord()).build();
++    }
++
++    public protobuf.CairnportAdminRecord toProtoRecord() {
++        protobuf.CairnportAdminRecord.Builder b = protobuf.CairnportAdminRecord.newBuilder()
++                .setSignerPubKey(ByteString.copyFrom(signerPubKey))
++                .setSeq(seq)
++                .setPrevHash(ByteString.copyFrom(prevHash))
++                .setCreatedAt(createdAt)
++                .setType(type)
++                .putAllBody(body)
++                .setSignature(ByteString.copyFrom(signature));
++        if (cert != null) b.setCert(cert.toProto());
++        return b.build();
++    }
++
++    /** Parses and fully checks a record; anything that fails {@link #validate()} is refused. */
++    public static CairnportAdminRecord fromProto(protobuf.CairnportAdminRecord p) throws InvalidPersistableNetworkPayloadException {
++        if (p.getSerializedSize() > MAX_PROTO_BYTES) throw new InvalidPersistableNetworkPayloadException("Cairnport admin record too large");
++        CairnportAdminRecord r = new CairnportAdminRecord(p.getSignerPubKey().toByteArray(),
++                p.hasCert() ? CairnportAdminCert.fromProto(p.getCert()) : null, p.getSeq(), p.getPrevHash().toByteArray(),
++                p.getCreatedAt(), p.getType(), p.getBodyMap(), p.getSignature().toByteArray());
++        String err = r.validate();
++        if (err != null) throw new InvalidPersistableNetworkPayloadException("Invalid Cairnport admin record: " + err);
++        return r;
++    }
++
++    @Override
++    public byte[] getHash() {
++        return hash;
++    }
++
++    @Override
++    public boolean verifyHashSize() {
++        return hash != null && hash.length == HASH_LENGTH;
++    }
++
++    @Override
++    public Capabilities getRequiredCapabilities() {
++        return new Capabilities(Capability.TRADE_STATISTICS_3);
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        return o instanceof CairnportAdminRecord && Arrays.equals(hash, ((CairnportAdminRecord) o).hash);
++    }
++
++    @Override
++    public int hashCode() {
++        return Arrays.hashCode(hash);
++    }
++
++    @Override
++    public String toString() {
++        return "CairnportAdminRecord{" + type + " seq=" + seq + " signer=" + getSignerHex().substring(0, 12) + " hash=" + getHashHex().substring(0, 12) + "}";
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+new file mode 100644
+index 000000000..c2e94e92d
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import com.google.inject.Inject;
++import com.google.inject.Singleton;
++import com.google.inject.name.Named;
++import haveno.common.config.Config;
++import haveno.common.persistence.PersistenceManager;
++import haveno.network.p2p.storage.P2PDataStorage;
++import haveno.network.p2p.storage.payload.PersistableNetworkPayload;
++import haveno.network.p2p.storage.persistence.MapStoreService;
++import java.io.File;
++import java.util.Map;
++
++@Singleton
++public class CairnportAdminRecordStorageService extends MapStoreService<CairnportAdminRecordStore, PersistableNetworkPayload> {
++    private static final String FILE_NAME = "CairnportAdminRecordStore";
++
++    @Inject
++    public CairnportAdminRecordStorageService(@Named(Config.STORAGE_DIR) File storageDir,
++                                              PersistenceManager<CairnportAdminRecordStore> persistenceManager) {
++        super(storageDir, persistenceManager);
++    }
++
++    @Override
++    protected void initializePersistenceManager() {
++        persistenceManager.initialize(store, PersistenceManager.Source.NETWORK);
++    }
++
++    @Override
++    public String getFileName() {
++        return FILE_NAME;
++    }
++
++    @Override
++    public Map<P2PDataStorage.ByteArray, PersistableNetworkPayload> getMap() {
++        return store.getMap();
++    }
++
++    @Override
++    public boolean canHandle(PersistableNetworkPayload payload) {
++        return payload instanceof CairnportAdminRecord;
++    }
++
++    @Override
++    protected CairnportAdminRecordStore createStore() {
++        return new CairnportAdminRecordStore();
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java
+new file mode 100644
+index 000000000..b91f12079
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java
+@@ -0,0 +1,60 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import com.google.protobuf.Message;
++import haveno.network.p2p.storage.payload.InvalidPersistableNetworkPayloadException;
++import haveno.network.p2p.storage.persistence.PersistableNetworkPayloadStore;
++import java.util.List;
++import java.util.Objects;
++import java.util.stream.Collectors;
++import lombok.extern.slf4j.Slf4j;
++
++/** The node's copy of every admin record (the audit log). Records are re-checked when read from disk. */
++@Slf4j
++public class CairnportAdminRecordStore extends PersistableNetworkPayloadStore<CairnportAdminRecord> {
++
++    CairnportAdminRecordStore() {
++    }
++
++    private CairnportAdminRecordStore(List<CairnportAdminRecord> list) {
++        super(list);
++    }
++
++    @Override
++    public Message toProtoMessage() {
++        List<protobuf.CairnportAdminRecord> items = map.values().stream()
++                .map(p -> ((CairnportAdminRecord) p).toProtoRecord())
++                .collect(Collectors.toList());
++        return protobuf.PersistableEnvelope.newBuilder()
++                .setCairnportAdminRecordStore(protobuf.CairnportAdminRecordStore.newBuilder().addAllItems(items))
++                .build();
++    }
++
++    public static CairnportAdminRecordStore fromProto(protobuf.CairnportAdminRecordStore proto) {
++        List<CairnportAdminRecord> list = proto.getItemsList().stream().map(p -> {
++            try {
++                return CairnportAdminRecord.fromProto(p);
++            } catch (InvalidPersistableNetworkPayloadException e) {
++                log.warn("Dropping an invalid Cairnport admin record from disk: {}", e.getMessage());
++                return null;
++            }
++        }).filter(Objects::nonNull).collect(Collectors.toList());
++        return new CairnportAdminRecordStore(list);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+new file mode 100644
+index 000000000..405f77924
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -0,0 +1,179 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import haveno.common.config.BaseCurrencyNetwork;
++import haveno.common.config.Config;
++import haveno.core.trade.cairnport.CairnportSettings;
++import java.math.BigDecimal;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Map;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Hard limits for admin records. They are in code, so no admin (and no root key) can change them: changing them
++ * needs a new release.
++ */
++@Slf4j
++public final class CairnportAdminRules {
++
++    private CairnportAdminRules() {}
++
++    /**
++     * Root keys that may appoint and revoke admins on VEY_TESTNET. This key is for the isolated testnet only; the
++     * private key is kept outside the repository. Production networks must ship their own list (none yet), so on
++     * any other network no admin is trusted until one is added here.
++     */
++    public static final List<String> VEY_TESTNET_ROOT_PUB_KEYS = List.of(
++            "035b482ab49f1f920cc6c013e06133035590b94e6e5fd1cec4994508839f2b80a6");
++
++    /** Markets an admin may set a policy for: the counter currency code (VEY is the base). */
++    public static final List<String> MARKETS = List.of("BTC", "XMRM");
++
++    public static final int MAX_VALUE_LENGTH = 512;
++    public static final int MAX_BODY_BYTES = 4096;
++    public static final long MAX_FUTURE_SKEW_MS = 10 * 60 * 1000;
++    public static final BigDecimal MAX_USD_PRICE = new BigDecimal("1000000000");
++    public static final int MAX_USD_DECIMALS = 8;
++    /** A new fixed price may be at most this many times the previous one, or at least its inverse. */
++    public static final BigDecimal MAX_PRICE_STEP = new BigDecimal("10");
++    public static final double MAX_FEE_PCT = 0.02;
++
++    private static volatile List<String> testRootKeysOverride;
++
++    /** Test hook: replace the root keys on VEY_TESTNET only, and only with the test harness flag set. */
++    public static void setTestRootKeys(List<String> keys) {
++        testRootKeysOverride = keys == null ? null : List.copyOf(keys);
++    }
++
++    public static List<String> rootPubKeys() {
++        List<String> keys = new ArrayList<>();
++        BaseCurrencyNetwork net;
++        try {
++            net = Config.baseCurrencyNetwork();
++        } catch (Exception e) {
++            net = null;
++        }
++        // set only by unit tests through the Java API, and honoured only with the unit-test flag
++        if (testRootKeysOverride != null && "true".equals(System.getProperty("cairnport.unitTest"))) return testRootKeysOverride;
++        String extra = System.getProperty("cairnport.adminRootPubKeys");
++        if (extra != null && !extra.isBlank()) {
++            // adding a trusted key loosens security, so only the isolated testnet harness may do it
++            if (CairnportSettings.looseningAllowed()) keys.addAll(Arrays.asList(extra.trim().split(",")));
++            else log.error("Cairnport: -Dcairnport.adminRootPubKeys is honoured only on the VEY testnet harness; ignored");
++        }
++        if (net == BaseCurrencyNetwork.VEY_TESTNET) keys.addAll(VEY_TESTNET_ROOT_PUB_KEYS);
++        return keys;
++    }
++
++    public static boolean isRootKey(byte[] pubKey) {
++        String hex = AdminCrypto.hex(pubKey);
++        return rootPubKeys().stream().anyMatch(k -> k.equalsIgnoreCase(hex));
++    }
++
++    public static boolean isPrintable(String s) {
++        return s.codePoints().noneMatch(c -> Character.isISOControl(c) && c != '\n');
++    }
++
++    /** Null if the body suits the type, else the reason. Checks keys, sizes and value formats. */
++    public static String validateBody(AdminRecordType type, Map<String, String> body) {
++        if (body == null) return "no body";
++        int size = 0;
++        for (Map.Entry<String, String> e : body.entrySet()) {
++            if (!type.allowedKeys.contains(e.getKey())) return "field " + e.getKey() + " not allowed for " + type;
++            String v = e.getValue();
++            if (v == null || v.length() > MAX_VALUE_LENGTH || !isPrintable(v)) return "bad value for " + e.getKey();
++            size += e.getKey().length() + v.length();
++        }
++        if (size > MAX_BODY_BYTES) return "body too large";
++        for (String k : type.requiredKeys) if (body.get(k) == null || body.get(k).isBlank()) return "missing " + k;
++        switch (type) {
++            case SET_MARKET_POLICY: {
++                if (!MARKETS.contains(body.get("market"))) return "unknown market";
++                String mode = body.get("mode");
++                if ("FIXED".equals(mode)) {
++                    String err = validateUsdPrice(body.get("usdPrice"));
++                    if (err != null) return err;
++                } else if ("MARKET".equals(mode)) {
++                    if (body.containsKey("usdPrice")) return "a market-price policy has no fixed price";
++                } else {
++                    return "mode must be FIXED or MARKET";
++                }
++                return null;
++            }
++            case SET_FEE_POLICY: {
++                if (!MARKETS.contains(body.get("market"))) return "unknown market";
++                String e1 = validateFee(body.get("makerFeePct"));
++                if (e1 != null) return "maker fee: " + e1;
++                String e2 = validateFee(body.get("takerFeePct"));
++                if (e2 != null) return "taker fee: " + e2;
++                return null;
++            }
++            case ROOT_REVOKE: {
++                try {
++                    if (AdminCrypto.unhex(body.get("adminPubKey")).length != 33) return "bad admin key";
++                    if (Long.parseLong(body.get("lastValidSeq")) < 0) return "bad lastValidSeq";
++                } catch (Exception e) {
++                    return "bad revoke fields";
++                }
++                return null;
++            }
++            case BAN_OFFER: case UNBAN_OFFER:
++                return body.get("offerId").length() > 100 ? "offer id too long" : null;
++            case BAN_NODE: case UNBAN_NODE:
++                return body.get("nodeAddress").matches("[A-Za-z0-9.\\-]{1,100}:[0-9]{1,5}") ? null : "node address must be host:port";
++            case BAN_PAYMENT_ADDRESS: case UNBAN_PAYMENT_ADDRESS:
++                return body.get("address").matches("[A-Za-z0-9]{20,120}") ? null : "bad payment address";
++            case DISPUTE_DECISION: {
++                String w = body.get("winner");
++                if (!("BUYER".equals(w) || "SELLER".equals(w) || "SPLIT".equals(w))) return "winner must be BUYER, SELLER or SPLIT";
++                return null;
++            }
++            default:
++                return null;
++        }
++    }
++
++    public static String validateUsdPrice(String s) {
++        if (s == null) return "missing usdPrice";
++        if (!s.matches("[0-9]{1,10}(\\.[0-9]{1," + MAX_USD_DECIMALS + "})?")) return "usdPrice must be a plain decimal with at most " + MAX_USD_DECIMALS + " decimals";
++        BigDecimal p = new BigDecimal(s);
++        if (p.signum() <= 0) return "usdPrice must be above zero";
++        if (p.compareTo(MAX_USD_PRICE) > 0) return "usdPrice too large";
++        return null;
++    }
++
++    public static String validateFee(String s) {
++        if (s == null || !s.matches("0(\\.[0-9]{1,6})?")) return "must be a fraction like 0.0015";
++        double d = Double.parseDouble(s);
++        if (d < 0 || d > MAX_FEE_PCT) return "must be between 0 and " + MAX_FEE_PCT;
++        return null;
++    }
++
++    /** True if {@code next} is within the allowed step from {@code prev}. */
++    public static boolean withinPriceStep(BigDecimal prev, BigDecimal next) {
++        if (prev == null) return true;
++        return next.compareTo(prev.multiply(MAX_PRICE_STEP)) <= 0 && next.multiply(MAX_PRICE_STEP).compareTo(prev) >= 0;
++    }
++
++    public static String marketDisplayName(String market) {
++        return "VEY/" + ("XMRM".equals(market) ? "XMR" : market);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+new file mode 100644
+index 000000000..36254d8dc
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -0,0 +1,344 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import com.google.inject.Inject;
++import com.google.inject.Singleton;
++import com.google.inject.name.Named;
++import haveno.common.UserThread;
++import haveno.common.config.Config;
++import haveno.network.p2p.P2PService;
++import haveno.network.p2p.storage.persistence.AppendOnlyDataStoreService;
++import java.io.File;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Consumer;
++import java.util.stream.Collectors;
++import javax.annotation.Nullable;
++import lombok.Value;
++import lombok.extern.slf4j.Slf4j;
++import org.bitcoinj.core.ECKey;
++
++/**
++ * Cairnport admin section, node side.
++ *
++ * <ul>
++ *   <li>Keeps every admin record (append-only store, relayed over P2P) and computes the current state from them.</li>
++ *   <li>Holds this node's admin key, encrypted on disk, unlocked by password for a session that locks itself after
++ *       {@link #IDLE_LOCK_MS} without use.</li>
++ *   <li>Signs and publishes admin actions. Every action is a record, so every action is in the audit log.</li>
++ * </ul>
++ *
++ * Other code reads prices, fees and bans with {@link #getState()}; trade enforcement (offer expiry, conversion) is
++ * done by the payments code reading {@link CairnportAdminState#getMarketPolicy(String)}.
++ */
++@Slf4j
++@Singleton
++public class CairnportAdminService {
++
++    public static final long IDLE_LOCK_MS = 15 * 60 * 1000;
++
++    private static volatile CairnportAdminService instance;
++
++    private final P2PService p2PService;
++    private final CairnportAdminRecordStorageService storageService;
++    private final CairnportAdminKeyStore keyStore;
++    private final List<Consumer<CairnportAdminState>> listeners = new CopyOnWriteArrayList<>();
++
++    private volatile CairnportAdminState state = CairnportAdminState.empty();
++    @Nullable
++    private ECKey unlockedKey;
++    private long lastUse;
++    private final Object keyLock = new Object();
++
++    @Value
++    public static class Status {
++        boolean hasKey;
++        boolean unlocked;
++        String pubKeyHex;
++        @Nullable CairnportAdminCert cert;
++        @Nullable String certProblem;
++        boolean revoked;
++        Set<AdminRole> roles;
++    }
++
++    @Inject
++    public CairnportAdminService(P2PService p2PService,
++                                 AppendOnlyDataStoreService appendOnlyDataStoreService,
++                                 CairnportAdminRecordStorageService storageService,
++                                 @Named(Config.APP_DATA_DIR) File appDataDir) {
++        this.p2PService = p2PService;
++        this.storageService = storageService;
++        this.keyStore = new CairnportAdminKeyStore(new File(appDataDir, "cairnport-admin"));
++        appendOnlyDataStoreService.addService(storageService);
++        instance = this;
++    }
++
++    /** For code that is not injected (static helpers such as the fee lookup). Null before startup. */
++    @Nullable
++    public static CairnportAdminService getInstance() {
++        return instance;
++    }
++
++    public void onAllServicesInitialized() {
++        p2PService.getP2PDataStorage().addAppendOnlyDataStoreListener(payload -> {
++            if (payload instanceof CairnportAdminRecord) UserThread.execute(this::recompute);
++        });
++        recompute();
++        // records dated slightly ahead become valid later, and an idle admin session must lock itself
++        UserThread.runPeriodically(() -> {
++            recompute();
++            maybeIdleLock();
++        }, 60, TimeUnit.SECONDS);
++    }
++
++    public synchronized void recompute() {
++        List<CairnportAdminRecord> records = storageService.getMap().values().stream()
++                .filter(p -> p instanceof CairnportAdminRecord).map(p -> (CairnportAdminRecord) p).collect(Collectors.toList());
++        state = CairnportAdminState.compute(records, System.currentTimeMillis());
++        listeners.forEach(l -> {
++            try {
++                l.accept(state);
++            } catch (Throwable t) {
++                log.warn("Cairnport admin state listener failed", t);
++            }
++        });
++    }
++
++    public CairnportAdminState getState() {
++        return state;
++    }
++
++    public void addListener(Consumer<CairnportAdminState> l) {
++        listeners.add(l);
++    }
++
++    public void removeListener(Consumer<CairnportAdminState> l) {
++        listeners.remove(l);
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Admin key and session
++    // ---------------------------------------------------------------------------------------------------------------
++
++    public Status getStatus() {
++        synchronized (keyLock) {
++            maybeIdleLock();
++            if (!keyStore.hasKey()) return new Status(false, false, "", null, null, false, Set.of());
++            try {
++                String pub = AdminCrypto.hex(keyStore.getPubKey());
++                CairnportAdminCert cert = keyStore.readCert();
++                String problem = certProblem(cert);
++                boolean revoked = state.isRevoked(pub, nextSeq(keyStore.getPubKey()));
++                Set<AdminRole> roles = problem == null && !revoked ? cert.getRoleSet() : Set.of();
++                return new Status(true, unlockedKey != null, pub, cert, problem, revoked, roles);
++            } catch (IOException e) {
++                return new Status(true, false, "", null, "cannot read the admin key: " + e.getMessage(), false, Set.of());
++            }
++        }
++    }
++
++    @Nullable
++    private String certProblem(@Nullable CairnportAdminCert cert) throws IOException {
++        if (cert == null) return "no certificate imported yet";
++        String err = cert.validate();
++        if (err != null) return err;
++        if (!Arrays.equals(cert.getAdminPubKey(), keyStore.getPubKey())) return "the certificate is for another admin key";
++        long now = System.currentTimeMillis();
++        if (now < cert.getIssuedAt()) return "the certificate is not valid yet";
++        if (now > cert.getExpiresAt()) return "the certificate has expired";
++        return null;
++    }
++
++    /** Creates this node's admin key. The public key is then sent to the root key holder for a certificate. */
++    public String createAdminKey(char[] password) throws IOException {
++        synchronized (keyLock) {
++            byte[] pub = keyStore.create(password);
++            log.info("Cairnport: admin key created {}", AdminCrypto.hex(pub));
++            return AdminCrypto.hex(pub);
++        }
++    }
++
++    private int failedUnlocks;
++    private long unlockBlockedUntil;
++
++    /**
++     * Unlocks the admin session. After 5 wrong passwords in a row further tries are refused for 5 minutes, doubling
++     * with every further failure (at most a day), whatever the API rate limits say.
++     */
++    public void unlock(char[] password) throws IOException {
++        synchronized (keyLock) {
++            long now = System.currentTimeMillis();
++            if (now < unlockBlockedUntil) throw new SecurityException("Too many wrong admin passwords; try again after " + new java.util.Date(unlockBlockedUntil));
++            ECKey key;
++            try {
++                key = keyStore.unlock(password);
++            } catch (SecurityException e) {
++                failedUnlocks++;
++                if (failedUnlocks >= 5) {
++                    long wait = Math.min(24L * 60 * 60 * 1000, (5L * 60 * 1000) << Math.min(failedUnlocks - 5, 12));
++                    unlockBlockedUntil = now + wait;
++                }
++                log.warn("Cairnport: wrong admin password ({} in a row)", failedUnlocks);
++                throw e;
++            }
++            failedUnlocks = 0;
++            unlockedKey = key;
++            lastUse = System.currentTimeMillis();
++            log.info("Cairnport: admin session unlocked for {}", key.getPublicKeyAsHex());
++        }
++    }
++
++    public void lock() {
++        synchronized (keyLock) {
++            if (unlockedKey != null) log.info("Cairnport: admin session locked");
++            unlockedKey = null;
++        }
++    }
++
++    private void maybeIdleLock() {
++        synchronized (keyLock) {
++            if (unlockedKey != null && System.currentTimeMillis() - lastUse > IDLE_LOCK_MS) {
++                log.info("Cairnport: admin session locked after {} minutes idle", IDLE_LOCK_MS / 60000);
++                unlockedKey = null;
++            }
++        }
++    }
++
++    /** Imports the root-signed certificate for this node's key and publishes the ADMIN_ACTIVATED record. */
++    public CairnportAdminRecord importCert(CairnportAdminCert cert) throws IOException {
++        synchronized (keyLock) {
++            String err = cert.validate();
++            if (err != null) throw new IllegalArgumentException("Certificate refused: " + err);
++            if (!Arrays.equals(cert.getAdminPubKey(), keyStore.getPubKey())) throw new IllegalArgumentException("Certificate refused: it is for another admin key");
++            if (System.currentTimeMillis() > cert.getExpiresAt()) throw new IllegalArgumentException("Certificate refused: it has expired");
++            requireUnlocked();
++            keyStore.writeCert(cert);
++            return publishLocked(AdminRecordType.ADMIN_ACTIVATED, Map.of("label", cert.getLabel()));
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Admin actions
++    // ---------------------------------------------------------------------------------------------------------------
++
++    public CairnportAdminRecord setMarketPolicy(String market, CairnportAdminState.Mode mode, @Nullable String usdPrice, @Nullable String note) throws IOException {
++        Map<String, String> body = new HashMap<>();
++        body.put("market", market);
++        body.put("mode", mode.name());
++        if (mode == CairnportAdminState.Mode.FIXED) body.put("usdPrice", usdPrice);
++        if (note != null && !note.isBlank()) body.put("note", note);
++        // refuse a step the state would refuse, so the admin hears it now rather than seeing REFUSED in the log
++        if (mode == CairnportAdminState.Mode.FIXED && CairnportAdminRules.validateUsdPrice(usdPrice) == null) {
++            List<CairnportAdminState.MarketPolicy> h = state.getMarketHistory().getOrDefault(market, List.of());
++            java.math.BigDecimal prev = null;
++            for (int i = h.size() - 1; i >= 0 && prev == null; i--) prev = h.get(i).getUsdPrice();
++            if (!CairnportAdminRules.withinPriceStep(prev, new java.math.BigDecimal(usdPrice)))
++                throw new IllegalArgumentException("A price change of more than " + CairnportAdminRules.MAX_PRICE_STEP + " times in one step is not allowed");
++        }
++        return publish(AdminRecordType.SET_MARKET_POLICY, body);
++    }
++
++    public CairnportAdminRecord setFeePolicy(String market, String makerFeePct, String takerFeePct, @Nullable String note) throws IOException {
++        Map<String, String> body = new HashMap<>();
++        body.put("market", market);
++        body.put("makerFeePct", makerFeePct);
++        body.put("takerFeePct", takerFeePct);
++        if (note != null && !note.isBlank()) body.put("note", note);
++        return publish(AdminRecordType.SET_FEE_POLICY, body);
++    }
++
++    /** Signs and publishes one admin action. Checks the key, certificate, role, revocation and body first. */
++    public CairnportAdminRecord publish(AdminRecordType type, Map<String, String> body) throws IOException {
++        synchronized (keyLock) {
++            maybeIdleLock();
++            requireUnlocked();
++            return publishLocked(type, body);
++        }
++    }
++
++    private void requireUnlocked() {
++        if (unlockedKey == null) throw new SecurityException("The admin session is locked; unlock it with the admin password");
++    }
++
++    private CairnportAdminRecord publishLocked(AdminRecordType type, Map<String, String> body) throws IOException {
++        recompute();
++        CairnportAdminCert cert = keyStore.readCert();
++        String problem = certProblem(cert);
++        if (problem != null) throw new SecurityException("Admin certificate problem: " + problem);
++        if (!type.allowedFor(cert.getRoleSet())) throw new SecurityException("Your admin roles do not allow " + type);
++        byte[] pub = unlockedKey.getPubKey();
++        if (state.getForkedSigners().contains(AdminCrypto.hex(pub))) throw new SecurityException("This admin key's record chain has a fork; ask the root key holder to revoke it and issue a new one");
++        // the next number must follow this admin's newest record; before the node has the network's records it could
++        // reuse a number and fork its own chain, which would void its later records
++        if (!p2PService.isBootstrapped()) throw new IllegalStateException("Wait until the node has synced with the network before acting as admin");
++        String me = AdminCrypto.hex(pub);
++        if (state.getAuditLog().stream().anyMatch(a -> a.getRecord().getSignerHex().equals(me) && a.getStatus() == CairnportAdminState.Status.UNLINKED))
++            throw new IllegalStateException("Some of your earlier admin records are missing on this node; wait for the network to deliver them");
++        long seq = nextSeq(pub);
++        if (state.isRevoked(AdminCrypto.hex(pub), seq)) throw new SecurityException("This admin key has been revoked");
++        String bodyErr = CairnportAdminRules.validateBody(type, body);
++        if (bodyErr != null) throw new IllegalArgumentException(bodyErr);
++        CairnportAdminRecord prev = lastRecord(pub);
++        long now = System.currentTimeMillis();
++        // a record may not be dated before the previous one (chain rule); clocks can step back a little
++        long createdAt = prev == null ? now : Math.max(now, prev.getCreatedAt());
++        CairnportAdminRecord r = CairnportAdminRecord.create(unlockedKey, cert, seq, prev == null ? null : prev.getHash(), createdAt, type, body);
++        String err = r.validate();
++        if (err != null) throw new IllegalStateException("Built an invalid admin record: " + err);
++        if (!p2PService.addPersistableNetworkPayload(r, true)) throw new IllegalStateException("The network store refused the admin record");
++        lastUse = System.currentTimeMillis();
++        log.info("Cairnport admin action {} published: {}", type, r);
++        recompute();
++        return r;
++    }
++
++    /** Relays a record signed elsewhere (e.g. a root revocation made with the offline tool). */
++    public CairnportAdminRecord relay(CairnportAdminRecord r) {
++        String err = r.validate();
++        if (err != null) throw new IllegalArgumentException("Record refused: " + err);
++        p2PService.addPersistableNetworkPayload(r, true);
++        recompute();
++        return r;
++    }
++
++    @Nullable
++    private CairnportAdminRecord lastRecord(byte[] pub) {
++        return storageService.getMap().values().stream()
++                .filter(p -> p instanceof CairnportAdminRecord).map(p -> (CairnportAdminRecord) p)
++                .filter(r -> Arrays.equals(r.getSignerPubKey(), pub))
++                .max(Comparator.comparingLong(CairnportAdminRecord::getSeq)).orElse(null);
++    }
++
++    private long nextSeq(byte[] pub) {
++        CairnportAdminRecord last = lastRecord(pub);
++        return last == null ? 1 : last.getSeq() + 1;
++    }
++
++    public List<CairnportAdminState.AuditEntry> getAuditLog() {
++        return new ArrayList<>(state.getAuditLog());
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+new file mode 100644
+index 000000000..b24c22116
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -0,0 +1,249 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import java.math.BigDecimal;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
++import javax.annotation.Nullable;
++import lombok.Getter;
++import lombok.Value;
++
++/**
++ * The current admin state computed from every admin record a node holds. Deterministic: the same set of records
++ * and the same clock give the same result on every node, whatever order the records arrived in.
++ *
++ * <p>A record takes effect only if all of these hold, else it stays in the audit log with the reason:
++ * <ul>
++ *   <li>it is linked: every earlier record of the same signer is present and chained by hash ({@link Status#UNLINKED});</li>
++ *   <li>no other record from the same signer has the same sequence number ({@link Status#FORKED}; the signer's later
++ *       records stop applying too, because the chain can no longer be trusted);</li>
++ *   <li>the signer is not revoked at or before that sequence number ({@link Status#REVOKED});</li>
++ *   <li>it is not dated in the future ({@link Status#FUTURE});</li>
++ *   <li>it is within the limits that depend on earlier records, e.g. the price step ({@link Status#REFUSED}).</li>
++ * </ul>
++ */
++@Getter
++public final class CairnportAdminState {
++
++    public enum Status { APPLIED, LOGGED, UNLINKED, FORKED, REVOKED, FUTURE, REFUSED }
++
++    public enum Mode { FIXED, MARKET }
++
++    @Value
++    public static class MarketPolicy {
++        String market;
++        Mode mode;
++        @Nullable BigDecimal usdPrice;
++        long effectiveAt;
++        String recordHash;
++        String adminLabel;
++        String adminPubKey;
++    }
++
++    @Value
++    public static class FeePolicy {
++        String market;
++        double makerFeePct;
++        double takerFeePct;
++        long effectiveAt;
++        String recordHash;
++        String adminLabel;
++    }
++
++    @Value
++    public static class AuditEntry {
++        CairnportAdminRecord record;
++        Status status;
++        String detail;
++
++        public String getLabel() {
++            return record.getCert() == null ? "root" : record.getCert().getLabel();
++        }
++    }
++
++    private final Map<String, MarketPolicy> marketPolicies = new TreeMap<>();
++    /** Every applied market policy, oldest first, per market (the price history). */
++    private final Map<String, List<MarketPolicy>> marketHistory = new TreeMap<>();
++    private final Map<String, FeePolicy> feePolicies = new TreeMap<>();
++    private final Map<String, List<FeePolicy>> feeHistory = new TreeMap<>();
++    private final Set<String> bannedOfferIds = new HashSet<>();
++    private final Set<String> bannedNodes = new HashSet<>();
++    private final Set<String> bannedPaymentAddresses = new HashSet<>();
++    /** Revoked admin key (hex) to the last sequence number that still counts. */
++    private final Map<String, Long> revocations = new HashMap<>();
++    /** Every record, newest first, with its status. */
++    private final List<AuditEntry> auditLog = new ArrayList<>();
++    /** Signers whose chain has a fork (two records with one number). */
++    private final Set<String> forkedSigners = new HashSet<>();
++
++    private CairnportAdminState() {}
++
++    public static CairnportAdminState empty() {
++        return new CairnportAdminState();
++    }
++
++    public static CairnportAdminState compute(Collection<CairnportAdminRecord> records, long now) {
++        CairnportAdminState s = new CairnportAdminState();
++        Map<CairnportAdminRecord, Status> status = new LinkedHashMap<>();
++        Map<CairnportAdminRecord, String> detail = new HashMap<>();
++
++        // 1. chains per signer
++        Map<String, List<CairnportAdminRecord>> bySigner = new TreeMap<>();
++        for (CairnportAdminRecord r : records) bySigner.computeIfAbsent(r.getSignerHex(), k -> new ArrayList<>()).add(r);
++        Set<CairnportAdminRecord> linked = new HashSet<>();
++        for (Map.Entry<String, List<CairnportAdminRecord>> e : bySigner.entrySet()) {
++            Map<Long, List<CairnportAdminRecord>> bySeq = new TreeMap<>();
++            for (CairnportAdminRecord r : e.getValue()) bySeq.computeIfAbsent(r.getSeq(), k -> new ArrayList<>()).add(r);
++            long forkAt = Long.MAX_VALUE;
++            for (Map.Entry<Long, List<CairnportAdminRecord>> q : bySeq.entrySet()) {
++                if (q.getValue().size() > 1) { forkAt = Math.min(forkAt, q.getKey()); }
++            }
++            if (forkAt != Long.MAX_VALUE) s.forkedSigners.add(e.getKey());
++            CairnportAdminRecord prev = null;
++            boolean broken = false;
++            for (long seq = 1; bySeq.containsKey(seq) || seq <= maxKey(bySeq); seq++) {
++                List<CairnportAdminRecord> at = bySeq.get(seq);
++                if (at == null) { broken = true; continue; }
++                for (CairnportAdminRecord r : at) {
++                    if (seq >= forkAt) { status.put(r, Status.FORKED); detail.put(r, "two records with number " + forkAt + " from this admin"); continue; }
++                    boolean chained = seq == 1 ? r.getPrevHash().length == 0
++                            : prev != null && Arrays.equals(prev.getHash(), r.getPrevHash()) && r.getCreatedAt() >= prev.getCreatedAt();
++                    if (broken || !chained) { status.put(r, Status.UNLINKED); detail.put(r, "earlier record missing or not chained"); broken = true; continue; }
++                    linked.add(r);
++                }
++                if (!broken && seq < forkAt) prev = at.get(0);
++            }
++        }
++
++        // 2. revocations (root records), applied before anything else so that they bind whatever the dates say
++        for (CairnportAdminRecord r : linked) {
++            if (r.getRecordType() != AdminRecordType.ROOT_REVOKE) continue;
++            if (r.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS) continue;
++            String key = r.getBody().get("adminPubKey").toLowerCase();
++            long last = Long.parseLong(r.getBody().get("lastValidSeq"));
++            s.revocations.merge(key, last, Math::min);
++        }
++
++        // 3. apply in time order (ties by hash), so the newest valid policy wins on every node
++        List<CairnportAdminRecord> ordered = new ArrayList<>(linked);
++        ordered.sort(Comparator.comparingLong(CairnportAdminRecord::getCreatedAt).thenComparing(CairnportAdminRecord::getHashHex));
++        for (CairnportAdminRecord r : ordered) {
++            if (r.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS) { status.put(r, Status.FUTURE); detail.put(r, "dated in the future"); continue; }
++            Long last = s.revocations.get(r.getSignerHex());
++            if (last != null && r.getSeq() > last) { status.put(r, Status.REVOKED); detail.put(r, "admin revoked after record " + last); continue; }
++            String refused = s.apply(r);
++            if (refused != null) { status.put(r, Status.REFUSED); detail.put(r, refused); continue; }
++            status.put(r, isPolicyChange(r.getRecordType()) ? Status.APPLIED : Status.LOGGED);
++        }
++
++        for (CairnportAdminRecord r : records) {
++            s.auditLog.add(new AuditEntry(r, status.getOrDefault(r, Status.UNLINKED), detail.getOrDefault(r, "")));
++        }
++        s.auditLog.sort(Comparator.comparingLong((AuditEntry a) -> a.getRecord().getCreatedAt()).reversed()
++                .thenComparing(a -> a.getRecord().getHashHex()));
++        return s;
++    }
++
++    private static long maxKey(Map<Long, ?> m) {
++        return m.isEmpty() ? 0 : Collections.max(m.keySet());
++    }
++
++    private static boolean isPolicyChange(AdminRecordType t) {
++        switch (t) {
++            case SET_MARKET_POLICY: case SET_FEE_POLICY: case BAN_OFFER: case UNBAN_OFFER: case BAN_NODE: case UNBAN_NODE:
++            case BAN_PAYMENT_ADDRESS: case UNBAN_PAYMENT_ADDRESS: case ROOT_REVOKE:
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    /** Applies one record; returns why it was refused, or null. */
++    @Nullable
++    private String apply(CairnportAdminRecord r) {
++        Map<String, String> b = r.getBody();
++        String label = r.getCert() == null ? "root" : r.getCert().getLabel();
++        switch (r.getRecordType()) {
++            case SET_MARKET_POLICY: {
++                String market = b.get("market");
++                Mode mode = Mode.valueOf(b.get("mode"));
++                BigDecimal price = mode == Mode.FIXED ? new BigDecimal(b.get("usdPrice")) : null;
++                if (price != null) {
++                    BigDecimal prev = lastFixedPrice(market);
++                    if (!CairnportAdminRules.withinPriceStep(prev, price))
++                        return "price change from " + prev.toPlainString() + " to " + price.toPlainString() + " is more than " + CairnportAdminRules.MAX_PRICE_STEP + " times";
++                }
++                MarketPolicy p = new MarketPolicy(market, mode, price, r.getCreatedAt(), r.getHashHex(), label, r.getSignerHex());
++                marketPolicies.put(market, p);
++                marketHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(p);
++                return null;
++            }
++            case SET_FEE_POLICY: {
++                String market = b.get("market");
++                FeePolicy f = new FeePolicy(market, Double.parseDouble(b.get("makerFeePct")), Double.parseDouble(b.get("takerFeePct")),
++                        r.getCreatedAt(), r.getHashHex(), label);
++                feePolicies.put(market, f);
++                feeHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(f);
++                return null;
++            }
++            case BAN_OFFER: bannedOfferIds.add(b.get("offerId")); return null;
++            case UNBAN_OFFER: bannedOfferIds.remove(b.get("offerId")); return null;
++            case BAN_NODE: bannedNodes.add(b.get("nodeAddress")); return null;
++            case UNBAN_NODE: bannedNodes.remove(b.get("nodeAddress")); return null;
++            case BAN_PAYMENT_ADDRESS: bannedPaymentAddresses.add(b.get("address")); return null;
++            case UNBAN_PAYMENT_ADDRESS: bannedPaymentAddresses.remove(b.get("address")); return null;
++            default:
++                return null;
++        }
++    }
++
++    @Nullable
++    private BigDecimal lastFixedPrice(String market) {
++        List<MarketPolicy> h = marketHistory.get(market);
++        if (h == null) return null;
++        for (int i = h.size() - 1; i >= 0; i--) if (h.get(i).getUsdPrice() != null) return h.get(i).getUsdPrice();
++        return null;
++    }
++
++    @Nullable
++    public MarketPolicy getMarketPolicy(String market) {
++        return marketPolicies.get(market);
++    }
++
++    @Nullable
++    public FeePolicy getFeePolicy(String market) {
++        return feePolicies.get(market);
++    }
++
++    /** True if the admin key has a revocation that stops its next record. */
++    public boolean isRevoked(String adminPubKeyHex, long nextSeq) {
++        Long last = revocations.get(adminPubKeyHex.toLowerCase());
++        return last != null && nextSeq > last;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+new file mode 100644
+index 000000000..9c3599250
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -0,0 +1,133 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import java.io.Console;
++import java.io.File;
++import java.util.Arrays;
++import java.util.Base64;
++import java.util.EnumSet;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.Set;
++import org.bitcoinj.core.ECKey;
++
++/**
++ * Offline tool for the root key holder. Run with the daemon jar on the class path, on a computer that is not used
++ * for anything else if possible:
++ *
++ * <pre>
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool keygen --dir ROOT_DIR
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool issue-cert --dir ROOT_DIR --admin-pub HEX \
++ *        --label "Dave (pricing)" --roles PRICING,FEES --days 90
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool revoke --dir ROOT_DIR --admin-pub HEX \
++ *        --last-valid-seq N --reason "lost laptop" --seq S [--prev-hash HEX]
++ * </pre>
++ *
++ * The root key is stored encrypted like an admin key (password asked on the console, or CAIRNPORT_ROOT_PASSWORD for
++ * scripted test runs). issue-cert prints a certificate for the admin to import; revoke prints a record for any node
++ * to relay (RelayAdminRecord). --seq/--prev-hash continue the root key's own record chain, shown in the audit log.
++ */
++public final class CairnportAdminTool {
++
++    private CairnportAdminTool() {}
++
++    public static void main(String[] args) throws Exception {
++        if (args.length == 0) usage();
++        Map<String, String> o = new HashMap<>();
++        for (int i = 1; i < args.length; i += 2) {
++            if (!args[i].startsWith("--") || i + 1 >= args.length) usage();
++            o.put(args[i].substring(2), args[i + 1]);
++        }
++        File dir = new File(req(o, "dir"));
++        CairnportAdminKeyStore store = new CairnportAdminKeyStore(dir);
++        switch (args[0]) {
++            case "keygen": {
++                char[] pw = password(true);
++                String pub = AdminCrypto.hex(store.create(pw));
++                Arrays.fill(pw, ' ');
++                System.out.println("Root public key (add to CairnportAdminRules for the network): " + pub);
++                break;
++            }
++            case "issue-cert": {
++                ECKey root = unlock(store);
++                byte[] adminPub = AdminCrypto.unhex(req(o, "admin-pub"));
++                Set<AdminRole> roles = EnumSet.noneOf(AdminRole.class);
++                for (String r : req(o, "roles").split(",")) {
++                    AdminRole role = AdminRole.parse(r.trim());
++                    if (role == null) throw new IllegalArgumentException("Unknown role " + r);
++                    roles.add(role);
++                }
++                int days = Integer.parseInt(o.getOrDefault("days", "90"));
++                long now = System.currentTimeMillis();
++                CairnportAdminCert cert = CairnportAdminCert.issue(root, adminPub, req(o, "label"), roles, now, now + days * 24L * 60 * 60 * 1000);
++                String err = cert.validate();
++                if (err != null && !err.contains("root key")) throw new IllegalStateException(err); // membership is checked by the nodes
++                System.out.println(Base64.getEncoder().encodeToString(cert.toProto().toByteArray()));
++                break;
++            }
++            case "revoke": {
++                ECKey root = unlock(store);
++                Map<String, String> body = new HashMap<>();
++                body.put("adminPubKey", req(o, "admin-pub").toLowerCase());
++                body.put("lastValidSeq", req(o, "last-valid-seq"));
++                body.put("reason", o.getOrDefault("reason", ""));
++                long seq = Long.parseLong(req(o, "seq"));
++                byte[] prev = o.containsKey("prev-hash") ? AdminCrypto.unhex(o.get("prev-hash")) : null;
++                CairnportAdminRecord r = CairnportAdminRecord.create(root, null, seq, prev, System.currentTimeMillis(), AdminRecordType.ROOT_REVOKE, body);
++                System.out.println(Base64.getEncoder().encodeToString(r.toProtoRecord().toByteArray()));
++                break;
++            }
++            default:
++                usage();
++        }
++    }
++
++    private static ECKey unlock(CairnportAdminKeyStore store) throws Exception {
++        char[] pw = password(false);
++        try {
++            return store.unlock(pw);
++        } finally {
++            Arrays.fill(pw, ' ');
++        }
++    }
++
++    private static char[] password(boolean twice) {
++        String env = System.getenv("CAIRNPORT_ROOT_PASSWORD");
++        if (env != null) return env.toCharArray();
++        Console c = System.console();
++        if (c == null) throw new IllegalStateException("No console; set CAIRNPORT_ROOT_PASSWORD");
++        char[] a = c.readPassword("Root key password: ");
++        if (twice) {
++            char[] b = c.readPassword("Again: ");
++            if (!Arrays.equals(a, b)) throw new IllegalArgumentException("Passwords differ");
++        }
++        return a;
++    }
++
++    private static String req(Map<String, String> o, String k) {
++        String v = o.get(k);
++        if (v == null || v.isBlank()) throw new IllegalArgumentException("Missing --" + k);
++        return v;
++    }
++
++    private static void usage() {
++        System.err.println("usage: CairnportAdminTool keygen|issue-cert|revoke --dir ROOT_DIR [options]; see the class comment");
++        System.exit(2);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportFees.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportFees.java
+new file mode 100644
+index 000000000..1e41db386
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportFees.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++import javax.annotation.Nullable;
++
++/**
++ * Cairnport trading fees from the admin fee policy. A market with no policy keeps Haveno's built-in fees. A new
++ * offer takes the current fee; the arbitrator also accepts a fee that was in force at any time in the last
++ * {@link #GRACE_MS}, so an offer made just before a fee change is not refused while the change spreads.
++ */
++public final class CairnportFees {
++
++    public static final long GRACE_MS = 30 * 60 * 1000;
++
++    private CairnportFees() {}
++
++    @Nullable
++    private static CairnportAdminState state() {
++        CairnportAdminService s = CairnportAdminService.getInstance();
++        return s == null ? null : s.getState();
++    }
++
++    /** Current maker fee for the market, or null to use the built-in fee. */
++    @Nullable
++    public static Double makerFeePct(String currencyCode, boolean buyerAsTakerWithoutDeposit) {
++        CairnportAdminState st = state();
++        CairnportAdminState.FeePolicy p = st == null ? null : st.getFeePolicy(currencyCode);
++        if (p == null) return null;
++        return buyerAsTakerWithoutDeposit ? p.getMakerFeePct() + p.getTakerFeePct() : p.getMakerFeePct();
++    }
++
++    @Nullable
++    public static Double takerFeePct(String currencyCode, boolean buyerAsTakerWithoutDeposit) {
++        CairnportAdminState st = state();
++        CairnportAdminState.FeePolicy p = st == null ? null : st.getFeePolicy(currencyCode);
++        if (p == null) return null;
++        return buyerAsTakerWithoutDeposit ? 0d : p.getTakerFeePct();
++    }
++
++    /**
++     * The maker (or taker) fees an arbitrator accepts now: the current one and any in force during the grace period.
++     * {@code builtIn} is the fee used while no policy was in force.
++     */
++    public static Set<Double> acceptedFeePcts(String currencyCode, boolean maker, boolean buyerAsTakerWithoutDeposit, double builtIn, long now) {
++        Set<Double> out = new HashSet<>();
++        CairnportAdminState st = state();
++        List<CairnportAdminState.FeePolicy> h = st == null ? List.of() : st.getFeeHistory().getOrDefault(currencyCode, List.of());
++        long from = now - GRACE_MS;
++        CairnportAdminState.FeePolicy atStart = null;
++        for (CairnportAdminState.FeePolicy p : h) {
++            if (p.getEffectiveAt() <= from) atStart = p;
++            else if (p.getEffectiveAt() <= now) out.add(fee(p, maker, buyerAsTakerWithoutDeposit));
++        }
++        out.add(atStart == null ? builtIn : fee(atStart, maker, buyerAsTakerWithoutDeposit));
++        return out;
++    }
++
++    private static double fee(CairnportAdminState.FeePolicy p, boolean maker, boolean noDeposit) {
++        if (maker) return noDeposit ? p.getMakerFeePct() + p.getTakerFeePct() : p.getMakerFeePct();
++        return noDeposit ? 0d : p.getTakerFeePct();
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+new file mode 100644
+index 000000000..847874803
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/user/CairnportDeclarationService.java
+@@ -0,0 +1,107 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.user;
++
++import com.google.gson.Gson;
++import com.google.gson.JsonObject;
++import com.google.inject.Inject;
++import com.google.inject.Singleton;
++import com.google.inject.name.Named;
++import haveno.common.app.Version;
++import haveno.common.config.Config;
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.security.MessageDigest;
++import java.util.HexFormat;
++import javax.annotation.Nullable;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * The sign-up declaration (Dave, 7 Dec 2026): the user confirms they are not resident in the United Kingdom. It is the
++ * only UK control: no IP or location blocking. Until it is accepted the node cannot post or take offers. The answer is
++ * stored in the data folder with the date, the app version and a hash of the exact wording shown, so a later change of
++ * wording asks again.
++ */
++@Slf4j
++@Singleton
++public class CairnportDeclarationService {
++
++    /** The wording shown at sign-up. Changing it asks every user again. The operator's lawyer should review it. */
++    public static final String DECLARATION_TEXT =
++            "I confirm that I am not resident in the United Kingdom.\n\n"
++            + "Cairnport is not offered to UK residents. If this declaration is false, I am responsible for that, "
++            + "and Cairnport may close my access.";
++
++    private static volatile CairnportDeclarationService instance;
++    private final File file;
++
++    @Inject
++    public CairnportDeclarationService(@Named(Config.APP_DATA_DIR) File appDataDir) {
++        this.file = new File(appDataDir, "cairnport-declaration.json");
++        instance = this;
++    }
++
++    @Nullable
++    public static CairnportDeclarationService getInstance() {
++        return instance;
++    }
++
++    public static String textHash() {
++        try {
++            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(DECLARATION_TEXT.getBytes(StandardCharsets.UTF_8)));
++        } catch (Exception e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    /** True if the current wording has been accepted on this node. */
++    public synchronized boolean isAccepted() {
++        try {
++            if (!file.isFile()) return false;
++            JsonObject o = new Gson().fromJson(Files.readString(file.toPath()), JsonObject.class);
++            return o != null && o.has("notUkResident") && o.get("notUkResident").getAsBoolean()
++                    && textHash().equals(o.get("textSha256").getAsString());
++        } catch (Exception e) {
++            log.warn("Cairnport: cannot read the sign-up declaration: {}", e.getMessage());
++            return false;
++        }
++    }
++
++    public synchronized void accept() throws IOException {
++        JsonObject o = new JsonObject();
++        o.addProperty("notUkResident", true);
++        o.addProperty("acceptedAt", System.currentTimeMillis());
++        o.addProperty("appVersion", Version.VERSION);
++        o.addProperty("textSha256", textHash());
++        Files.createDirectories(file.getParentFile().toPath());
++        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
++        Files.writeString(tmp.toPath(), new Gson().toJson(o));
++        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++        log.info("Cairnport: sign-up declaration accepted (not resident in the UK)");
++    }
++
++    /** Throws unless the declaration has been accepted; called before posting or taking an offer. */
++    public static void requireAccepted() {
++        CairnportDeclarationService s = instance;
++        if (s != null && CairnportUserRules.isActive() && !s.isAccepted())
++            throw new IllegalStateException("Confirm the sign-up declaration (not resident in the United Kingdom) before trading");
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/user/CairnportUserRules.java b/core/src/main/java/haveno/core/cairnport/user/CairnportUserRules.java
+new file mode 100644
+index 000000000..14721edf8
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/user/CairnportUserRules.java
+@@ -0,0 +1,35 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.user;
++
++import haveno.common.config.BaseCurrencyNetwork;
++import haveno.common.config.Config;
++
++/** Rules for the Cairnport user section, active on Cairnport's VEY networks only (plain Haveno keeps its own). */
++public final class CairnportUserRules {
++
++    private CairnportUserRules() {}
++
++    public static boolean isActive() {
++        try {
++            return Config.baseCurrencyNetwork() == BaseCurrencyNetwork.VEY_TESTNET;
++        } catch (Exception e) {
++            return false;
++        }
++    }
++}
+diff --git a/core/src/main/java/haveno/core/filter/FilterManager.java b/core/src/main/java/haveno/core/filter/FilterManager.java
+index 2c0679164..961b9e0b3 100644
+--- a/core/src/main/java/haveno/core/filter/FilterManager.java
++++ b/core/src/main/java/haveno/core/filter/FilterManager.java
+@@ -416,12 +416,17 @@ public class FilterManager {
+     }
+ 
+     public boolean isOfferIdBanned(String offerId) {
++        // Cairnport admin section (0060): admins with the Moderation role ban offers with signed, logged records
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        if (admin != null && admin.getState().getBannedOfferIds().contains(offerId)) return true;
+         return getFilter() != null &&
+                 getFilter().getBannedOfferIds().stream()
+                         .anyMatch(e -> e.equals(offerId));
+     }
+ 
+     public boolean isNodeAddressBanned(NodeAddress nodeAddress) {
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        if (admin != null && admin.getState().getBannedNodes().contains(nodeAddress.getFullAddress())) return true;
+         return getFilter() != null &&
+                 getFilter().getNodeAddressesBannedFromTrading().stream()
+                         .anyMatch(e -> e.equals(nodeAddress.getFullAddress()));
+@@ -458,6 +463,9 @@ public class FilterManager {
+     }
+ 
+     public boolean arePeersPaymentAccountDataBanned(PaymentAccountPayload paymentAccountPayload) {
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        if (admin != null && paymentAccountPayload instanceof haveno.core.payment.payload.AssetAccountPayload
++                && admin.getState().getBannedPaymentAddresses().contains(((haveno.core.payment.payload.AssetAccountPayload) paymentAccountPayload).getAddress())) return true;
+         return getFilter() != null &&
+                 getFilter().getBannedPaymentAccounts().stream()
+                         .filter(paymentAccountFilter -> paymentAccountFilter.getPaymentMethodId().equals(
+diff --git a/core/src/main/java/haveno/core/offer/CreateOfferService.java b/core/src/main/java/haveno/core/offer/CreateOfferService.java
+index b34c4cca6..2845b86cc 100644
+--- a/core/src/main/java/haveno/core/offer/CreateOfferService.java
++++ b/core/src/main/java/haveno/core/offer/CreateOfferService.java
+@@ -158,6 +158,14 @@ public class CreateOfferService {
+             throw new IllegalArgumentException("Payment account does not support trade currency: " + currencyCode);
+         }
+ 
++        // Cairnport (0061): on a fixed-price market the seller chooses the quantity only; the price comes from the admin
++        // policy (market-based offer, margin 0, carried as cairnport.policy = the policy's record hash)
++        haveno.core.cairnport.admin.CairnportAdminState.MarketPolicy cairnportPolicy = cairnportFixedPolicy(currencyCode);
++        if (cairnportPolicy != null && (fixedPrice != null || !useMarketBasedPrice || marketPriceMarginPct != 0)) {
++            throw new IllegalArgumentException("This market has a fixed Cairnport price of $" + cairnportPolicy.getUsdPrice().toPlainString()
++                    + " per VEY; choose only the quantity (market-based price, margin 0)");
++        }
++
+         // verify fixed price xor market price with margin
+         if (fixedPrice != null) {
+             if (useMarketBasedPrice) throw new IllegalArgumentException("Can create offer with fixed price or floating market price but not both");
+@@ -212,6 +220,10 @@ public class CreateOfferService {
+         long lowerClosePrice = 0;
+         long upperClosePrice = 0;
+         Map<String, String> extraDataMap = offerUtil.getExtraDataMap(paymentAccount, currencyCode, direction, requireSignedTaker);
++        if (cairnportPolicy != null) {
++            if (extraDataMap == null) extraDataMap = new java.util.HashMap<>();
++            extraDataMap.put(CAIRNPORT_POLICY_KEY, cairnportPolicy.getRecordHash());
++        }
+ 
+         offerUtil.validateOfferData(
+                 securityDepositPct,
+@@ -374,4 +386,16 @@ public class CreateOfferService {
+         MarketPrice marketPrice = priceFeedService.getMarketPrice(currencyCode);
+         return marketPrice != null && marketPrice.isExternallyProvidedPrice();
+     }
++
++    /** Offer extra-data key holding the record hash of the fixed-price policy the offer was made under. */
++    public static final String CAIRNPORT_POLICY_KEY = "cairnport.policy";
++
++    /** The current FIXED admin policy for the market, or null when the market uses open market prices. */
++    @javax.annotation.Nullable
++    public static haveno.core.cairnport.admin.CairnportAdminState.MarketPolicy cairnportFixedPolicy(String currencyCode) {
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        if (admin == null) return null;
++        haveno.core.cairnport.admin.CairnportAdminState.MarketPolicy p = admin.getState().getMarketPolicy(currencyCode);
++        return p != null && p.getMode() == haveno.core.cairnport.admin.CairnportAdminState.Mode.FIXED ? p : null;
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index 0024b1021..ba0bb94fc 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -578,6 +578,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+             try {
+                 haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(offer.getAmount(), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
++                haveno.core.cairnport.user.CairnportDeclarationService.requireAccepted(); // sign-up declaration (0061)
+             } catch (Exception e) {
+                 errorMessageHandler.handleErrorMessage(e.getMessage());
+                 return;
+@@ -2047,7 +2048,9 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+ 
+                 // verify maker's trade fee
+                 double makerFeePct = HavenoUtils.getMakerFeePct(request.getOfferPayload().getCounterCurrencyCode(), hasBuyerAsTakerWithoutDeposit);
+-                if (offer.getMakerFeePct() != makerFeePct) {
++                // Cairnport admin fee policy (0060): the current fee, or one in force during the grace period
++                if (!haveno.core.cairnport.admin.CairnportFees.acceptedFeePcts(request.getOfferPayload().getCounterCurrencyCode(), true, hasBuyerAsTakerWithoutDeposit,
++                        HavenoUtils.getBuiltInMakerFeePct(request.getOfferPayload().getCounterCurrencyCode(), hasBuyerAsTakerWithoutDeposit), System.currentTimeMillis()).contains(offer.getMakerFeePct())) {
+                     errorMessage = "Wrong maker fee for offer " + request.offerId + ". Expected " + makerFeePct + " but got " + offer.getMakerFeePct();
+                     log.warn(errorMessage);
+                     sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), false, errorMessage);
+@@ -2089,7 +2092,9 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+ 
+                 // verify maker's trade fee
+                 double makerFeePct = HavenoUtils.getMakerFeePct(request.getOfferPayload().getCounterCurrencyCode(), hasBuyerAsTakerWithoutDeposit);
+-                if (offer.getMakerFeePct() != makerFeePct) {
++                // Cairnport admin fee policy (0060): the current fee, or one in force during the grace period
++                if (!haveno.core.cairnport.admin.CairnportFees.acceptedFeePcts(request.getOfferPayload().getCounterCurrencyCode(), true, hasBuyerAsTakerWithoutDeposit,
++                        HavenoUtils.getBuiltInMakerFeePct(request.getOfferPayload().getCounterCurrencyCode(), hasBuyerAsTakerWithoutDeposit), System.currentTimeMillis()).contains(offer.getMakerFeePct())) {
+                     errorMessage = "Wrong maker fee for offer " + request.offerId + ". Expected " + makerFeePct + " but got " + offer.getMakerFeePct();
+                     log.warn(errorMessage);
+                     sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), false, errorMessage);
+@@ -2098,7 +2103,8 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+ 
+                 // verify taker's trade fee
+                 double takerFeePct = HavenoUtils.getTakerFeePct(request.getOfferPayload().getCounterCurrencyCode(), hasBuyerAsTakerWithoutDeposit);
+-                if (offer.getTakerFeePct() != takerFeePct) {
++                if (!haveno.core.cairnport.admin.CairnportFees.acceptedFeePcts(request.getOfferPayload().getCounterCurrencyCode(), false, hasBuyerAsTakerWithoutDeposit,
++                        HavenoUtils.getBuiltInTakerFeePct(request.getOfferPayload().getCounterCurrencyCode(), hasBuyerAsTakerWithoutDeposit), System.currentTimeMillis()).contains(offer.getTakerFeePct())) {
+                     errorMessage = "Wrong taker fee for offer " + request.offerId + ". Expected " + takerFeePct + " but got " + offer.getTakerFeePct();
+                     log.warn(errorMessage);
+                     sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), false, errorMessage);
+diff --git a/core/src/main/java/haveno/core/proto/CoreProtoResolver.java b/core/src/main/java/haveno/core/proto/CoreProtoResolver.java
+index 7b0e3b06b..073d39291 100644
+--- a/core/src/main/java/haveno/core/proto/CoreProtoResolver.java
++++ b/core/src/main/java/haveno/core/proto/CoreProtoResolver.java
+@@ -334,6 +334,8 @@ public class CoreProtoResolver implements ProtoResolver {
+                     return SignedWitness.fromProto(proto.getSignedWitness());
+                 case TRADE_STATISTICS3:
+                     return TradeStatistics3.fromProto(proto.getTradeStatistics3());
++                case CAIRNPORT_ADMIN_RECORD:
++                    return haveno.core.cairnport.admin.CairnportAdminRecord.fromProto(proto.getCairnportAdminRecord());
+                 default:
+                     throw new ProtobufferRuntimeException("Unknown proto message case (PB.PersistableNetworkPayload). messageCase=" + proto.getMessageCase());
+             }
+diff --git a/core/src/main/java/haveno/core/proto/persistable/CorePersistenceProtoResolver.java b/core/src/main/java/haveno/core/proto/persistable/CorePersistenceProtoResolver.java
+index b0526c179..7dfaac48b 100644
+--- a/core/src/main/java/haveno/core/proto/persistable/CorePersistenceProtoResolver.java
++++ b/core/src/main/java/haveno/core/proto/persistable/CorePersistenceProtoResolver.java
+@@ -104,6 +104,8 @@ public class CorePersistenceProtoResolver extends CoreProtoResolver implements P
+                     return SignedWitnessStore.fromProto(proto.getSignedWitnessStore());
+                 case TRADE_STATISTICS3_STORE:
+                     return TradeStatistics3Store.fromProto(proto.getTradeStatistics3Store());
++                case CAIRNPORT_ADMIN_RECORD_STORE:
++                    return haveno.core.cairnport.admin.CairnportAdminRecordStore.fromProto(proto.getCairnportAdminRecordStore());
+                 case MAILBOX_MESSAGE_LIST:
+                     return MailboxMessageList.fromProto(proto.getMailboxMessageList(), networkProtoResolver);
+                 case IGNORED_MAILBOX_MAP:
+diff --git a/core/src/main/java/haveno/core/trade/HavenoUtils.java b/core/src/main/java/haveno/core/trade/HavenoUtils.java
+index f5b7e45e4..fd750f4ab 100644
+--- a/core/src/main/java/haveno/core/trade/HavenoUtils.java
++++ b/core/src/main/java/haveno/core/trade/HavenoUtils.java
+@@ -242,6 +242,12 @@ public class HavenoUtils {
+     }
+ 
+     public static double getMakerFeePct(String currencyCode, boolean hasBuyerAsTakerWithoutDeposit) {
++        Double cairnport = haveno.core.cairnport.admin.CairnportFees.makerFeePct(currencyCode, hasBuyerAsTakerWithoutDeposit); // admin fee policy (0060)
++        if (cairnport != null) return cairnport;
++        return getBuiltInMakerFeePct(currencyCode, hasBuyerAsTakerWithoutDeposit);
++    }
++
++    public static double getBuiltInMakerFeePct(String currencyCode, boolean hasBuyerAsTakerWithoutDeposit) {
+         if (CurrencyUtil.isCryptoCurrency(currencyCode)) {
+             return hasBuyerAsTakerWithoutDeposit ? MAKER_FEE_FOR_TAKER_WITHOUT_DEPOSIT_PCT_CRYPTO : MAKER_FEE_PCT_CRYPTO;
+         } else if (CurrencyUtil.isTraditionalCurrency(currencyCode)) {
+@@ -252,6 +258,12 @@ public class HavenoUtils {
+     }
+ 
+     public static double getTakerFeePct(String currencyCode, boolean hasBuyerAsTakerWithoutDeposit) {
++        Double cairnport = haveno.core.cairnport.admin.CairnportFees.takerFeePct(currencyCode, hasBuyerAsTakerWithoutDeposit); // admin fee policy (0060)
++        if (cairnport != null) return cairnport;
++        return getBuiltInTakerFeePct(currencyCode, hasBuyerAsTakerWithoutDeposit);
++    }
++
++    public static double getBuiltInTakerFeePct(String currencyCode, boolean hasBuyerAsTakerWithoutDeposit) {
+         if (CurrencyUtil.isCryptoCurrency(currencyCode)) {
+             return hasBuyerAsTakerWithoutDeposit ? 0d : TAKER_FEE_PCT_CRYPTO;
+         } else if (CurrencyUtil.isTraditionalCurrency(currencyCode)) {
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index cd17196df..db771e7d4 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -1144,6 +1144,14 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                             TradeResultHandler tradeResultHandler,
+                             ErrorMessageHandler errorMessageHandler) {
+ 
++        // Cairnport sign-up declaration (0061): no trading before the user confirms they are not resident in the UK
++        try {
++            haveno.core.cairnport.user.CairnportDeclarationService.requireAccepted();
++        } catch (IllegalStateException e) {
++            errorMessageHandler.handleErrorMessage(e.getMessage());
++            return;
++        }
++
+         // check offer availability and create trade if available
+         checkOfferAvailability(offer, isTakerApiUser, paymentAccountId, tradeAmount, () -> {
+             if (offer.getState() == Offer.State.AVAILABLE) {
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+new file mode 100644
+index 000000000..bd49e8213
+--- /dev/null
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -0,0 +1,316 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.cairnport.admin;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import haveno.network.p2p.storage.payload.InvalidPersistableNetworkPayloadException;
++import java.io.File;
++import java.math.BigDecimal;
++import java.math.BigInteger;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.EnumSet;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Random;
++import org.bitcoinj.core.ECKey;
++import org.junit.jupiter.api.AfterAll;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++/** Stage 1 of the Cairnport admin section: certificates, signed records, chains, revocation, limits, key store. */
++public class CairnportAdminTest {
++
++    static final long DAY = 24L * 60 * 60 * 1000;
++    static final long T0 = 1_796_000_000_000L; // fixed clock for the state tests
++    static ECKey root = new ECKey();
++    static ECKey otherRoot = new ECKey();
++
++    @BeforeAll
++    static void setUp() {
++        System.setProperty("cairnport.unitTest", "true");
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++    }
++
++    @AfterAll
++    static void tearDown() {
++        CairnportAdminRules.setTestRootKeys(null);
++        System.clearProperty("cairnport.unitTest");
++    }
++
++    /** An admin with its key, certificate and own chain head. */
++    static final class Admin {
++        final ECKey key = new ECKey();
++        final CairnportAdminCert cert;
++        long seq = 0;
++        byte[] prev = null;
++        long time = T0;
++
++        Admin(AdminRole... roles) {
++            EnumSet<AdminRole> set = EnumSet.noneOf(AdminRole.class);
++            Collections.addAll(set, roles);
++            cert = CairnportAdminCert.issue(root, key.getPubKey(), "admin " + roles[0], set, T0 - DAY, T0 + 30 * DAY);
++        }
++
++        CairnportAdminRecord sign(AdminRecordType t, Map<String, String> body) {
++            time += 1000;
++            CairnportAdminRecord r = CairnportAdminRecord.create(key, cert, ++seq, prev, time, t, body);
++            prev = r.getHash();
++            return r;
++        }
++    }
++
++    static Map<String, String> price(String market, String usd) {
++        return Map.of("market", market, "mode", "FIXED", "usdPrice", usd);
++    }
++
++    static CairnportAdminRecord roundTrip(CairnportAdminRecord r) {
++        return CairnportAdminRecord.fromProto(r.toProtoRecord());
++    }
++
++    @Test
++    public void validRecordAppliesAndRoundTrips() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10.00"));
++        assertNull(r.validate());
++        CairnportAdminRecord back = roundTrip(r);
++        assertEquals(r, back);
++        assertEquals(r.getHashHex(), back.getHashHex());
++        CairnportAdminState s = CairnportAdminState.compute(List.of(back), T0 + DAY);
++        assertEquals(new BigDecimal("10.00"), s.getMarketPolicy("BTC").getUsdPrice());
++        assertEquals(CairnportAdminState.Status.APPLIED, s.getAuditLog().get(0).getStatus());
++    }
++
++    @Test
++    public void tamperedBodyOrSignatureIsRefused() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        protobuf.CairnportAdminRecord tampered = r.toProtoRecord().toBuilder().putBody("usdPrice", "0.01").build();
++        assertThrows(InvalidPersistableNetworkPayloadException.class, () -> CairnportAdminRecord.fromProto(tampered));
++        byte[] sig = r.getSignature().clone();
++        sig[sig.length - 1] ^= 1;
++        protobuf.CairnportAdminRecord badSig = r.toProtoRecord().toBuilder().setSignature(com.google.protobuf.ByteString.copyFrom(sig)).build();
++        assertThrows(InvalidPersistableNetworkPayloadException.class, () -> CairnportAdminRecord.fromProto(badSig));
++    }
++
++    @Test
++    public void highSSignatureIsRefused() throws Exception {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        ECKey.ECDSASignature sig = ECKey.ECDSASignature.decodeFromDER(r.getSignature());
++        ECKey.ECDSASignature high = new ECKey.ECDSASignature(sig.r, ECKey.CURVE.getN().subtract(sig.s));
++        protobuf.CairnportAdminRecord p = r.toProtoRecord().toBuilder().setSignature(com.google.protobuf.ByteString.copyFrom(high.encodeToDER())).build();
++        assertThrows(InvalidPersistableNetworkPayloadException.class, () -> CairnportAdminRecord.fromProto(p));
++    }
++
++    @Test
++    public void roleIsRequired() {
++        Admin fees = new Admin(AdminRole.FEES);
++        CairnportAdminRecord r = fees.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        assertTrue(r.validate().contains("does not grant"));
++        Admin auditor = new Admin(AdminRole.AUDITOR);
++        assertNull(auditor.sign(AdminRecordType.NOTE, Map.of("text", "checked")).validate());
++        assertNotNull(auditor.sign(AdminRecordType.BAN_OFFER, Map.of("offerId", "x", "reason", "spam")).validate());
++    }
++
++    @Test
++    public void certificateMustComeFromARootKey() {
++        ECKey k = new ECKey();
++        CairnportAdminCert fake = CairnportAdminCert.issue(otherRoot, k.getPubKey(), "mallory", EnumSet.of(AdminRole.PRICING), T0 - DAY, T0 + DAY);
++        assertNotNull(fake.validate());
++        CairnportAdminRecord r = CairnportAdminRecord.create(k, fake, 1, null, T0, AdminRecordType.SET_MARKET_POLICY, price("BTC", "1"));
++        assertThrows(InvalidPersistableNetworkPayloadException.class, () -> roundTrip(r));
++        // an admin cannot widen its own roles: the roles are under the root signature
++        Admin a = new Admin(AdminRole.AUDITOR);
++        CairnportAdminCert widened = new CairnportAdminCert(a.cert.getAdminPubKey(), a.cert.getLabel(), List.of("AUDITOR", "PRICING"),
++                a.cert.getIssuedAt(), a.cert.getExpiresAt(), a.cert.getRootPubKey(), a.cert.getRootSignature());
++        assertTrue(widened.validate().contains("signature"));
++        // and cannot use another admin's certificate
++        Admin b = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord stolen = CairnportAdminRecord.create(a.key, b.cert, 1, null, T0, AdminRecordType.SET_MARKET_POLICY, price("BTC", "1"));
++        assertTrue(stolen.validate().contains("another key"));
++    }
++
++    @Test
++    public void rootAndAdminTypesAreSeparate() {
++        Map<String, String> revoke = Map.of("adminPubKey", new ECKey().getPublicKeyAsHex(), "lastValidSeq", "0");
++        assertNull(CairnportAdminRecord.create(root, null, 1, null, T0, AdminRecordType.ROOT_REVOKE, revoke).validate());
++        assertNotNull(CairnportAdminRecord.create(root, null, 1, null, T0, AdminRecordType.SET_MARKET_POLICY, price("BTC", "1")).validate());
++        assertNotNull(CairnportAdminRecord.create(otherRoot, null, 1, null, T0, AdminRecordType.ROOT_REVOKE, revoke).validate());
++        Admin a = new Admin(AdminRole.PRICING, AdminRole.FEES, AdminRole.MODERATION, AdminRole.DISPUTES, AdminRole.RECOVERY, AdminRole.AUDITOR);
++        assertNotNull(a.sign(AdminRecordType.ROOT_REVOKE, revoke).validate());
++    }
++
++    @Test
++    public void validityWindowIsEnforced() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord late = CairnportAdminRecord.create(a.key, a.cert, 1, null, T0 + 31 * DAY, AdminRecordType.NOTE, Map.of("text", "x"));
++        assertTrue(late.validate().contains("validity"));
++        CairnportAdminCert tooLong = CairnportAdminCert.issue(root, new ECKey().getPubKey(), "x", EnumSet.of(AdminRole.FEES), T0, T0 + 500 * DAY);
++        assertNotNull(tooLong.validate());
++    }
++
++    @Test
++    public void bodyLimits() {
++        Admin a = new Admin(AdminRole.PRICING, AdminRole.FEES);
++        assertNotNull(a.sign(AdminRecordType.SET_MARKET_POLICY, price("EUR", "10")).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "0")).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "-1")).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "1e3")).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "1.123456789")).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "BTC", "mode", "MARKET", "usdPrice", "1")).validate());
++        assertNull(a.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "XMRM", "mode", "MARKET")).validate());
++        Map<String, String> extra = new HashMap<>(price("BTC", "1"));
++        extra.put("adminPubKey", "00");
++        assertNotNull(a.sign(AdminRecordType.SET_MARKET_POLICY, extra).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.05", "takerFeePct", "0.001")).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "-0.001", "takerFeePct", "0.001")).validate());
++        assertNotNull(a.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "NaN", "takerFeePct", "0.001")).validate());
++        assertNull(a.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.002", "takerFeePct", "0.02")).validate());
++        assertNotNull(a.sign(AdminRecordType.NOTE, Map.of("text", "x".repeat(600))).validate());
++    }
++
++    @Test
++    public void chainGapsAndForksDoNotApply() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        CairnportAdminRecord r2 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "11"));
++        CairnportAdminRecord r3 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "12"));
++        // gap: r2 missing, so r3 waits
++        CairnportAdminState gap = CairnportAdminState.compute(List.of(r1, r3), T0 + DAY);
++        assertEquals(new BigDecimal("10"), gap.getMarketPolicy("BTC").getUsdPrice());
++        assertEquals(CairnportAdminState.Status.UNLINKED, statusOf(gap, r3));
++        // fork: a second record numbered 2 voids number 2 onwards
++        CairnportAdminRecord fork = CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), T0 + 5000, AdminRecordType.SET_MARKET_POLICY, price("BTC", "99"));
++        CairnportAdminState forked = CairnportAdminState.compute(List.of(r1, r2, r3, fork), T0 + DAY);
++        assertEquals(new BigDecimal("10"), forked.getMarketPolicy("BTC").getUsdPrice());
++        assertEquals(CairnportAdminState.Status.FORKED, statusOf(forked, r3));
++        assertTrue(forked.getForkedSigners().contains(a.key.getPublicKeyAsHex()));
++        // a record pointing at the wrong previous hash is not linked
++        CairnportAdminRecord wrongPrev = CairnportAdminRecord.create(a.key, a.cert, 2, new byte[32], T0 + 5000, AdminRecordType.NOTE, Map.of("text", "x"));
++        assertEquals(CairnportAdminState.Status.UNLINKED, statusOf(CairnportAdminState.compute(List.of(r1, wrongPrev), T0 + DAY), wrongPrev));
++    }
++
++    @Test
++    public void revocationStopsLaterRecordsEvenIfBackdated() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        CairnportAdminRecord revoke = CairnportAdminRecord.create(root, null, 1, null, T0 + 10_000, AdminRecordType.ROOT_REVOKE,
++                Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "lastValidSeq", "1", "reason", "key lost"));
++        // the thief signs record 2 dated before the revocation
++        CairnportAdminRecord r2 = CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), r1.getCreatedAt(), AdminRecordType.SET_MARKET_POLICY, price("BTC", "1"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(r1, r2, revoke), T0 + DAY);
++        assertEquals(new BigDecimal("10"), s.getMarketPolicy("BTC").getUsdPrice());
++        assertEquals(CairnportAdminState.Status.REVOKED, statusOf(s, r2));
++        assertTrue(s.isRevoked(a.key.getPublicKeyAsHex(), 2));
++    }
++
++    @Test
++    public void priceStepAndFutureDates() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        CairnportAdminRecord r2 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "1000"));
++        CairnportAdminRecord r3 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "100"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(r1, r2, r3), T0 + DAY);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, r2));
++        assertEquals(new BigDecimal("100"), s.getMarketPolicy("BTC").getUsdPrice());
++        // switching to market price keeps the last fixed price as the reference for the next step
++        CairnportAdminRecord r4 = a.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "BTC", "mode", "MARKET"));
++        CairnportAdminRecord r5 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "5000"));
++        s = CairnportAdminState.compute(List.of(r1, r2, r3, r4, r5), T0 + DAY);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, r5));
++        assertEquals(CairnportAdminState.Mode.MARKET, s.getMarketPolicy("BTC").getMode());
++        // dated in the future: logged but not applied until its time
++        Admin b = new Admin(AdminRole.PRICING);
++        b.time = T0 + 2 * DAY;
++        CairnportAdminRecord f = b.sign(AdminRecordType.SET_MARKET_POLICY, price("XMRM", "3"));
++        assertEquals(CairnportAdminState.Status.FUTURE, statusOf(CairnportAdminState.compute(List.of(f), T0), f));
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(CairnportAdminState.compute(List.of(f), T0 + 3 * DAY), f));
++    }
++
++    @Test
++    public void orderOfArrivalDoesNotMatter() {
++        Admin a = new Admin(AdminRole.PRICING, AdminRole.MODERATION);
++        Admin b = new Admin(AdminRole.PRICING, AdminRole.FEES);
++        List<CairnportAdminRecord> all = new ArrayList<>();
++        for (int i = 0; i < 20; i++) {
++            all.add(a.sign(AdminRecordType.SET_MARKET_POLICY, price(i % 2 == 0 ? "BTC" : "XMRM", String.valueOf(10 + i))));
++            all.add(b.sign(AdminRecordType.SET_FEE_POLICY, Map.of("market", "BTC", "makerFeePct", "0.00" + (i % 9 + 1), "takerFeePct", "0.003")));
++            all.add(a.sign(i % 3 == 0 ? AdminRecordType.BAN_OFFER : AdminRecordType.UNBAN_OFFER, Map.of("offerId", "o" + (i % 4), "reason", "r")));
++        }
++        CairnportAdminState ref = CairnportAdminState.compute(all, T0 + DAY);
++        Random rnd = new Random(1);
++        for (int k = 0; k < 10; k++) {
++            List<CairnportAdminRecord> shuffled = new ArrayList<>(all);
++            Collections.shuffle(shuffled, rnd);
++            CairnportAdminState s = CairnportAdminState.compute(shuffled, T0 + DAY);
++            assertEquals(ref.getMarketPolicies(), s.getMarketPolicies());
++            assertEquals(ref.getFeePolicies(), s.getFeePolicies());
++            assertEquals(ref.getBannedOfferIds(), s.getBannedOfferIds());
++        }
++    }
++
++    @Test
++    public void keyStoreEncryptsAndRefusesWrongPasswords() throws Exception {
++        File dir = Files.createTempDirectory("cp-admin").toFile();
++        CairnportAdminKeyStore ks = new CairnportAdminKeyStore(new File(dir, "k"));
++        assertThrows(IllegalArgumentException.class, () -> ks.create("short".toCharArray()));
++        byte[] pub = ks.create("correct horse battery".toCharArray());
++        assertThrows(IllegalStateException.class, () -> ks.create("correct horse battery".toCharArray()));
++        assertEquals(AdminCrypto.hex(pub), ks.unlock("correct horse battery".toCharArray()).getPublicKeyAsHex());
++        assertThrows(SecurityException.class, () -> ks.unlock("wrong password!!".toCharArray()));
++        String json = Files.readString(new File(dir, "k/admin-key.json").toPath());
++        ECKey k = ks.unlock("correct horse battery".toCharArray());
++        assertFalse(json.contains(k.getPrivateKeyAsHex()));
++        // swapping the public key in the file is detected (it is bound into the encryption)
++        String other = new ECKey().getPublicKeyAsHex();
++        Files.writeString(new File(dir, "k/admin-key.json").toPath(), json.replace(AdminCrypto.hex(pub), other));
++        assertThrows(SecurityException.class, () -> ks.unlock("correct horse battery".toCharArray()));
++        assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(new File(dir, "k/admin-key.json").toPath())));
++    }
++
++    @Test
++    public void certificateRoundTrip() throws Exception {
++        Admin a = new Admin(AdminRole.FEES, AdminRole.PRICING);
++        CairnportAdminCert back = CairnportAdminCert.fromProto(protobuf.CairnportAdminCert.parseFrom(a.cert.toProto().toByteArray()));
++        assertNull(back.validate());
++        assertEquals(List.of("FEES", "PRICING"), back.getRoles());
++        assertEquals(EnumSet.of(AdminRole.FEES, AdminRole.PRICING), back.getRoleSet());
++    }
++
++    @Test
++    public void priceStepRule() {
++        assertTrue(CairnportAdminRules.withinPriceStep(null, new BigDecimal("1")));
++        assertTrue(CairnportAdminRules.withinPriceStep(new BigDecimal("10"), new BigDecimal("100")));
++        assertTrue(CairnportAdminRules.withinPriceStep(new BigDecimal("10"), new BigDecimal("1")));
++        assertFalse(CairnportAdminRules.withinPriceStep(new BigDecimal("10"), new BigDecimal("100.01")));
++        assertFalse(CairnportAdminRules.withinPriceStep(new BigDecimal("10"), new BigDecimal("0.99")));
++    }
++
++    static CairnportAdminState.Status statusOf(CairnportAdminState s, CairnportAdminRecord r) {
++        return s.getAuditLog().stream().filter(e -> e.getRecord().equals(r)).findFirst().orElseThrow().getStatus();
++    }
++}
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+new file mode 100644
+index 000000000..29946d953
+--- /dev/null
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+@@ -0,0 +1,211 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.daemon.grpc;
++
++import com.google.inject.Inject;
++import haveno.core.api.CoreApi;
++import haveno.core.cairnport.admin.AdminRecordType;
++import haveno.core.cairnport.admin.CairnportAdminCert;
++import haveno.core.cairnport.admin.CairnportAdminRecord;
++import haveno.core.cairnport.admin.CairnportAdminService;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.daemon.grpc.interceptor.CallRateMeteringInterceptor;
++import haveno.daemon.grpc.interceptor.GrpcCallRateMeter;
++import static haveno.daemon.grpc.interceptor.GrpcServiceRateMeteringConfig.getCustomRateMeteringInterceptor;
++import haveno.proto.grpc.AdminActionReply;
++import haveno.proto.grpc.AdminActionRequest;
++import haveno.proto.grpc.AdminAuditEntry;
++import haveno.proto.grpc.AdminFeePolicy;
++import haveno.proto.grpc.AdminMarketPolicy;
++import haveno.proto.grpc.CairnportAdminGrpc.CairnportAdminImplBase;
++import static haveno.proto.grpc.CairnportAdminGrpc.getUnlockAdminMethod;
++import static haveno.proto.grpc.CairnportAdminGrpc.getCreateAdminKeyMethod;
++import haveno.proto.grpc.CreateAdminKeyReply;
++import haveno.proto.grpc.CreateAdminKeyRequest;
++import haveno.proto.grpc.GetAdminPoliciesReply;
++import haveno.proto.grpc.GetAdminPoliciesRequest;
++import haveno.proto.grpc.GetAdminStatusReply;
++import haveno.proto.grpc.GetAdminStatusRequest;
++import haveno.proto.grpc.GetAuditLogReply;
++import haveno.proto.grpc.GetAuditLogRequest;
++import haveno.proto.grpc.ImportAdminCertReply;
++import haveno.proto.grpc.ImportAdminCertRequest;
++import haveno.proto.grpc.LockAdminReply;
++import haveno.proto.grpc.LockAdminRequest;
++import haveno.proto.grpc.RelayAdminRecordRequest;
++import haveno.proto.grpc.SetFeePolicyRequest;
++import haveno.proto.grpc.SetMarketPolicyRequest;
++import haveno.proto.grpc.UnlockAdminReply;
++import haveno.proto.grpc.UnlockAdminRequest;
++import io.grpc.ServerInterceptor;
++import io.grpc.stub.StreamObserver;
++import java.util.Base64;
++import java.util.HashMap;
++import java.util.Optional;
++import static java.util.concurrent.TimeUnit.MINUTES;
++import lombok.extern.slf4j.Slf4j;
++
++/** gRPC face of the Cairnport admin section (for the web UI later, and for tests). Same checks as the desktop. */
++@Slf4j
++class GrpcCairnportAdminService extends CairnportAdminImplBase {
++
++    private final CoreApi coreApi;
++    private final CairnportAdminService admin;
++    private final GrpcExceptionHandler exceptionHandler;
++
++    @Inject
++    public GrpcCairnportAdminService(CoreApi coreApi, CairnportAdminService admin, GrpcExceptionHandler exceptionHandler) {
++        this.coreApi = coreApi;
++        this.admin = admin;
++        this.exceptionHandler = exceptionHandler;
++    }
++
++    private interface Call<T> { T run() throws Exception; }
++
++    private <T> void reply(StreamObserver<T> obs, Call<T> call) {
++        try {
++            obs.onNext(call.run());
++            obs.onCompleted();
++        } catch (Throwable t) {
++            exceptionHandler.handleException(log, t, obs);
++        }
++    }
++
++    static AdminAuditEntry toProto(CairnportAdminState.AuditEntry e) {
++        CairnportAdminRecord r = e.getRecord();
++        return AdminAuditEntry.newBuilder()
++                .setHash(r.getHashHex()).setSigner(r.getSignerHex()).setLabel(e.getLabel()).setSeq(r.getSeq())
++                .setCreatedAt(r.getCreatedAt()).setType(r.getType()).putAllBody(r.getBody())
++                .setStatus(e.getStatus().name()).setDetail(e.getDetail())
++                .setPrevHash(haveno.core.cairnport.admin.AdminCrypto.hex(r.getPrevHash())).build();
++    }
++
++    private AdminActionReply actionReply(CairnportAdminRecord r) {
++        CairnportAdminState.AuditEntry e = admin.getAuditLog().stream().filter(a -> a.getRecord().equals(r)).findFirst()
++                .orElse(new CairnportAdminState.AuditEntry(r, CairnportAdminState.Status.UNLINKED, "not yet in the local state"));
++        return AdminActionReply.newBuilder().setRecord(toProto(e)).build();
++    }
++
++    @Override
++    public void getAdminStatus(GetAdminStatusRequest req, StreamObserver<GetAdminStatusReply> obs) {
++        reply(obs, () -> {
++            CairnportAdminService.Status s = admin.getStatus();
++            GetAdminStatusReply.Builder b = GetAdminStatusReply.newBuilder().setHasKey(s.isHasKey()).setUnlocked(s.isUnlocked())
++                    .setPubKey(s.getPubKeyHex()).setRevoked(s.isRevoked())
++                    .setCertProblem(s.getCertProblem() == null ? "" : s.getCertProblem());
++            s.getRoles().forEach(r -> b.addRoles(r.name()));
++            if (s.getCert() != null) b.setLabel(s.getCert().getLabel()).setCertExpiresAt(s.getCert().getExpiresAt());
++            return b.build();
++        });
++    }
++
++    @Override
++    public void createAdminKey(CreateAdminKeyRequest req, StreamObserver<CreateAdminKeyReply> obs) {
++        reply(obs, () -> CreateAdminKeyReply.newBuilder().setPubKey(admin.createAdminKey(req.getPassword().toCharArray())).build());
++    }
++
++    @Override
++    public void unlockAdmin(UnlockAdminRequest req, StreamObserver<UnlockAdminReply> obs) {
++        reply(obs, () -> {
++            admin.unlock(req.getPassword().toCharArray());
++            return UnlockAdminReply.newBuilder().build();
++        });
++    }
++
++    @Override
++    public void lockAdmin(LockAdminRequest req, StreamObserver<LockAdminReply> obs) {
++        reply(obs, () -> {
++            admin.lock();
++            return LockAdminReply.newBuilder().build();
++        });
++    }
++
++    @Override
++    public void importAdminCert(ImportAdminCertRequest req, StreamObserver<ImportAdminCertReply> obs) {
++        reply(obs, () -> {
++            CairnportAdminCert cert = CairnportAdminCert.fromProto(protobuf.CairnportAdminCert.parseFrom(Base64.getDecoder().decode(req.getCertBase64().trim())));
++            CairnportAdminRecord r = admin.importCert(cert);
++            return ImportAdminCertReply.newBuilder().setRecord(actionReply(r).getRecord()).build();
++        });
++    }
++
++    @Override
++    public void setMarketPolicy(SetMarketPolicyRequest req, StreamObserver<AdminActionReply> obs) {
++        reply(obs, () -> actionReply(admin.setMarketPolicy(req.getMarket(), CairnportAdminState.Mode.valueOf(req.getMode()),
++                req.getUsdPrice().isEmpty() ? null : req.getUsdPrice(), req.getNote())));
++    }
++
++    @Override
++    public void setFeePolicy(SetFeePolicyRequest req, StreamObserver<AdminActionReply> obs) {
++        reply(obs, () -> actionReply(admin.setFeePolicy(req.getMarket(), req.getMakerFeePct(), req.getTakerFeePct(), req.getNote())));
++    }
++
++    @Override
++    public void adminAction(AdminActionRequest req, StreamObserver<AdminActionReply> obs) {
++        reply(obs, () -> {
++            AdminRecordType t = AdminRecordType.parse(req.getType());
++            if (t == null) throw new IllegalArgumentException("Unknown admin action " + req.getType());
++            return actionReply(admin.publish(t, new HashMap<>(req.getBodyMap())));
++        });
++    }
++
++    @Override
++    public void relayAdminRecord(RelayAdminRecordRequest req, StreamObserver<AdminActionReply> obs) {
++        reply(obs, () -> {
++            CairnportAdminRecord r = CairnportAdminRecord.fromProto(protobuf.CairnportAdminRecord.parseFrom(Base64.getDecoder().decode(req.getRecordBase64().trim())));
++            return actionReply(admin.relay(r));
++        });
++    }
++
++    @Override
++    public void getAdminPolicies(GetAdminPoliciesRequest req, StreamObserver<GetAdminPoliciesReply> obs) {
++        reply(obs, () -> {
++            CairnportAdminState s = admin.getState();
++            GetAdminPoliciesReply.Builder b = GetAdminPoliciesReply.newBuilder();
++            s.getMarketPolicies().values().forEach(p -> b.addMarkets(AdminMarketPolicy.newBuilder().setMarket(p.getMarket())
++                    .setMode(p.getMode().name()).setUsdPrice(p.getUsdPrice() == null ? "" : p.getUsdPrice().toPlainString())
++                    .setEffectiveAt(p.getEffectiveAt()).setRecordHash(p.getRecordHash()).setAdminLabel(p.getAdminLabel())));
++            s.getFeePolicies().values().forEach(f -> b.addFees(AdminFeePolicy.newBuilder().setMarket(f.getMarket())
++                    .setMakerFeePct(f.getMakerFeePct()).setTakerFeePct(f.getTakerFeePct()).setEffectiveAt(f.getEffectiveAt())
++                    .setRecordHash(f.getRecordHash()).setAdminLabel(f.getAdminLabel())));
++            b.addAllBannedOfferIds(s.getBannedOfferIds()).addAllBannedNodes(s.getBannedNodes())
++                    .addAllBannedPaymentAddresses(s.getBannedPaymentAddresses()).addAllForkedAdmins(s.getForkedSigners());
++            return b.build();
++        });
++    }
++
++    @Override
++    public void getAuditLog(GetAuditLogRequest req, StreamObserver<GetAuditLogReply> obs) {
++        reply(obs, () -> {
++            GetAuditLogReply.Builder b = GetAuditLogReply.newBuilder();
++            admin.getAuditLog().forEach(e -> b.addEntries(toProto(e)));
++            return b.build();
++        });
++    }
++
++    final ServerInterceptor[] interceptors() {
++        Optional<ServerInterceptor> rateMeteringInterceptor = getCustomRateMeteringInterceptor(coreApi.getConfig().appDataDir, this.getClass())
++                .or(() -> Optional.of(CallRateMeteringInterceptor.valueOf(
++                        new HashMap<>() {{
++                            put(getUnlockAdminMethod().getFullMethodName(), new GrpcCallRateMeter(10, MINUTES));
++                            put(getCreateAdminKeyMethod().getFullMethodName(), new GrpcCallRateMeter(2, MINUTES));
++                        }}
++                )));
++        return rateMeteringInterceptor.map(i -> new ServerInterceptor[]{i}).orElseGet(() -> new ServerInterceptor[0]);
++    }
++}
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java
+new file mode 100644
+index 000000000..d766df872
+--- /dev/null
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportUserService.java
+@@ -0,0 +1,71 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.daemon.grpc;
++
++import com.google.inject.Inject;
++import haveno.core.cairnport.user.CairnportDeclarationService;
++import haveno.proto.grpc.AcceptDeclarationReply;
++import haveno.proto.grpc.AcceptDeclarationRequest;
++import haveno.proto.grpc.CairnportUserGrpc.CairnportUserImplBase;
++import haveno.proto.grpc.GetDeclarationReply;
++import haveno.proto.grpc.GetDeclarationRequest;
++import io.grpc.ServerInterceptor;
++import io.grpc.stub.StreamObserver;
++import lombok.extern.slf4j.Slf4j;
++
++/** Sign-up declaration over the API: a client must show the exact text and send back its hash. */
++@Slf4j
++class GrpcCairnportUserService extends CairnportUserImplBase {
++
++    private final CairnportDeclarationService declaration;
++    private final GrpcExceptionHandler exceptionHandler;
++
++    @Inject
++    public GrpcCairnportUserService(CairnportDeclarationService declaration, GrpcExceptionHandler exceptionHandler) {
++        this.declaration = declaration;
++        this.exceptionHandler = exceptionHandler;
++    }
++
++    @Override
++    public void getDeclaration(GetDeclarationRequest req, StreamObserver<GetDeclarationReply> obs) {
++        try {
++            obs.onNext(GetDeclarationReply.newBuilder().setText(CairnportDeclarationService.DECLARATION_TEXT)
++                    .setTextSha256(CairnportDeclarationService.textHash()).setAccepted(declaration.isAccepted()).build());
++            obs.onCompleted();
++        } catch (Throwable t) {
++            exceptionHandler.handleException(log, t, obs);
++        }
++    }
++
++    @Override
++    public void acceptDeclaration(AcceptDeclarationRequest req, StreamObserver<AcceptDeclarationReply> obs) {
++        try {
++            if (!CairnportDeclarationService.textHash().equals(req.getTextSha256()))
++                throw new IllegalArgumentException("The declaration text has changed; show the current text (GetDeclaration) and try again");
++            declaration.accept();
++            obs.onNext(AcceptDeclarationReply.newBuilder().build());
++            obs.onCompleted();
++        } catch (Throwable t) {
++            exceptionHandler.handleException(log, t, obs);
++        }
++    }
++
++    final ServerInterceptor[] interceptors() {
++        return new ServerInterceptor[0];
++    }
++}
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java
+index 4913d75eb..fef0138fe 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java
+@@ -75,7 +75,9 @@ public class GrpcServer {
+                       GrpcWalletsService walletsService,
+                       GrpcNotificationsService notificationsService,
+                       GrpcXmrConnectionService moneroConnectionsService,
+-                      GrpcXmrNodeService moneroNodeService) {
++                      GrpcXmrNodeService moneroNodeService,
++                      GrpcCairnportAdminService cairnportAdminService,
++                      GrpcCairnportUserService cairnportUserService) {
+ 
+         if (config.apiPassword == null || config.apiPassword.isBlank())
+             throw new IllegalStateException("Cannot start the gRPC API with an empty apiPassword; set --apiPassword to a strong secret");
+@@ -100,6 +102,8 @@ public class GrpcServer {
+                 .addService(interceptForward(notificationsService, config.disableRateLimits ? interceptors() : notificationsService.interceptors()))
+                 .addService(interceptForward(moneroConnectionsService, config.disableRateLimits ? interceptors() : moneroConnectionsService.interceptors()))
+                 .addService(interceptForward(moneroNodeService, config.disableRateLimits ? interceptors() :  moneroNodeService.interceptors()))
++                .addService(interceptForward(cairnportAdminService, config.disableRateLimits ? interceptors() : cairnportAdminService.interceptors()))
++                .addService(interceptForward(cairnportUserService, interceptors()))
+                 .build();
+ 
+         coreContext.setApiUser(true);
+diff --git a/gradle/verification-metadata.xml b/gradle/verification-metadata.xml
+index 4689dcc2c..60b314d12 100644
+--- a/gradle/verification-metadata.xml
++++ b/gradle/verification-metadata.xml
+@@ -99,8 +99,7 @@
+       </component>
+       <component group="com.github.bisq-network" name="bitcoinj" version="23ce3ee46df2fa3297dcceea98d93ed5ca028ade">
+          <artifact name="bitcoinj-23ce3ee46df2fa3297dcceea98d93ed5ca028ade.jar">
+-            <sha256 value="1c079d9d92eaccf04747ed978d5205a33db99fe414ec124ca1c08a69923d73b2" origin="Cairnport: rebuilt from pinned source commit (jitpack.io blocked) with OpenJDK 21.0.13.1; see the Cairnport repository's scripts/build-jitpack-deps.sh">
+-               <also-trust value="12dd3fa53e35d733b35d7aa3dd2233ed648800fdacc4efd76bc0a0d9c81bec2a"/>
++            <sha256 value="3448813630420141a3638a29a4a3dda6d2e43e191a82643ae88aded321c7c5f3" origin="Cairnport: rebuilt from pinned source commit (jitpack.io blocked), normalised by scripts/normalize-jar.py so any rebuild gives this hash; see the Cairnport repository's scripts/build-jitpack-deps.sh">
+             </sha256>
+          </artifact>
+       </component>
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index c96f7bba4..f8849c49c 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -1241,3 +1241,179 @@ message GetWalletHeightReply {
+     int64 height = 1;
+     int64 target_height = 2;
+ }
++
++///////////////////////////////////////////////////////////////////////////////////////////
++// Cairnport admin section (0060). Every call that changes something signs an admin record, which is the audit log.
++///////////////////////////////////////////////////////////////////////////////////////////
++
++service CairnportAdmin {
++    rpc GetAdminStatus (GetAdminStatusRequest) returns (GetAdminStatusReply) {
++    }
++    rpc CreateAdminKey (CreateAdminKeyRequest) returns (CreateAdminKeyReply) {
++    }
++    rpc UnlockAdmin (UnlockAdminRequest) returns (UnlockAdminReply) {
++    }
++    rpc LockAdmin (LockAdminRequest) returns (LockAdminReply) {
++    }
++    rpc ImportAdminCert (ImportAdminCertRequest) returns (ImportAdminCertReply) {
++    }
++    rpc SetMarketPolicy (SetMarketPolicyRequest) returns (AdminActionReply) {
++    }
++    rpc SetFeePolicy (SetFeePolicyRequest) returns (AdminActionReply) {
++    }
++    rpc AdminAction (AdminActionRequest) returns (AdminActionReply) {
++    }
++    rpc RelayAdminRecord (RelayAdminRecordRequest) returns (AdminActionReply) {
++    }
++    rpc GetAdminPolicies (GetAdminPoliciesRequest) returns (GetAdminPoliciesReply) {
++    }
++    rpc GetAuditLog (GetAuditLogRequest) returns (GetAuditLogReply) {
++    }
++}
++
++message GetAdminStatusRequest {
++}
++
++message GetAdminStatusReply {
++    bool has_key = 1;
++    bool unlocked = 2;
++    string pub_key = 3;
++    string label = 4;
++    repeated string roles = 5;
++    int64 cert_expires_at = 6;
++    string cert_problem = 7;
++    bool revoked = 8;
++}
++
++message CreateAdminKeyRequest {
++    string password = 1;
++}
++
++message CreateAdminKeyReply {
++    string pub_key = 1;
++}
++
++message UnlockAdminRequest {
++    string password = 1;
++}
++
++message UnlockAdminReply {
++}
++
++message LockAdminRequest {
++}
++
++message LockAdminReply {
++}
++
++message ImportAdminCertRequest {
++    string cert_base64 = 1; // protobuf CairnportAdminCert, base64
++}
++
++message ImportAdminCertReply {
++    AdminAuditEntry record = 1;
++}
++
++message SetMarketPolicyRequest {
++    string market = 1;    // BTC or XMRM
++    string mode = 2;      // FIXED or MARKET
++    string usd_price = 3; // FIXED only, plain decimal
++    string note = 4;
++}
++
++message SetFeePolicyRequest {
++    string market = 1;
++    string maker_fee_pct = 2; // fraction, e.g. 0.0015
++    string taker_fee_pct = 3;
++    string note = 4;
++}
++
++message AdminActionRequest {
++    string type = 1;              // e.g. BAN_OFFER, NOTE
++    map<string, string> body = 2;
++}
++
++message RelayAdminRecordRequest {
++    string record_base64 = 1; // protobuf CairnportAdminRecord, base64
++}
++
++message AdminActionReply {
++    AdminAuditEntry record = 1;
++}
++
++message GetAdminPoliciesRequest {
++}
++
++message AdminMarketPolicy {
++    string market = 1;
++    string mode = 2;
++    string usd_price = 3;
++    int64 effective_at = 4;
++    string record_hash = 5;
++    string admin_label = 6;
++}
++
++message AdminFeePolicy {
++    string market = 1;
++    double maker_fee_pct = 2;
++    double taker_fee_pct = 3;
++    int64 effective_at = 4;
++    string record_hash = 5;
++    string admin_label = 6;
++}
++
++message GetAdminPoliciesReply {
++    repeated AdminMarketPolicy markets = 1;
++    repeated AdminFeePolicy fees = 2;
++    repeated string banned_offer_ids = 3;
++    repeated string banned_nodes = 4;
++    repeated string banned_payment_addresses = 5;
++    repeated string forked_admins = 6;
++}
++
++message GetAuditLogRequest {
++}
++
++message AdminAuditEntry {
++    string hash = 1;
++    string signer = 2;
++    string label = 3;
++    int64 seq = 4;
++    int64 created_at = 5;
++    string type = 6;
++    map<string, string> body = 7;
++    string status = 8;
++    string detail = 9;
++    string prev_hash = 10;
++}
++
++message GetAuditLogReply {
++    repeated AdminAuditEntry entries = 1;
++}
++
++///////////////////////////////////////////////////////////////////////////////////////////
++// Cairnport user section (0061): the sign-up declaration (not resident in the United Kingdom)
++///////////////////////////////////////////////////////////////////////////////////////////
++
++service CairnportUser {
++    rpc GetDeclaration (GetDeclarationRequest) returns (GetDeclarationReply) {
++    }
++    rpc AcceptDeclaration (AcceptDeclarationRequest) returns (AcceptDeclarationReply) {
++    }
++}
++
++message GetDeclarationRequest {
++}
++
++message GetDeclarationReply {
++    string text = 1;         // show this exact text to the user
++    string text_sha256 = 2;
++    bool accepted = 3;
++}
++
++message AcceptDeclarationRequest {
++    string text_sha256 = 1;  // hash of the text the user was shown; must match the current wording
++}
++
++message AcceptDeclarationReply {
++}
+diff --git a/proto/src/main/proto/pb.proto b/proto/src/main/proto/pb.proto
+index 24ed86b15..8dac0975f 100644
+--- a/proto/src/main/proto/pb.proto
++++ b/proto/src/main/proto/pb.proto
+@@ -475,6 +475,7 @@ message PersistableNetworkPayload {
+         AccountAgeWitness account_age_witness = 1;
+         SignedWitness signed_witness = 2;
+         TradeStatistics3 trade_statistics3 = 3;
++        CairnportAdminRecord cairnport_admin_record = 60; // Cairnport admin section (0060)
+     }
+ }
+ 
+@@ -1446,6 +1447,7 @@ message PersistableEnvelope {
+         XmrAddressEntryList xmr_address_entry_list = 18;
+         SignedOfferList signed_offer_list = 19;
+         EncryptedConnectionList encrypted_connection_list = 20;
++        CairnportAdminRecordStore cairnport_admin_record_store = 60; // Cairnport admin section (0060)
+     }
+ }
+ 
+@@ -1480,6 +1482,33 @@ message TradeStatistics3Store {
+     repeated TradeStatistics3 items = 1;
+ }
+ 
++// Cairnport admin section (0060). A root key appoints an admin with a certificate; every admin action is a signed,
++// hash-chained record kept forever in an append-only store, so the records are the audit log.
++message CairnportAdminCert {
++    bytes admin_pub_key = 1;
++    string label = 2;
++    repeated string roles = 3;
++    int64 issued_at = 4;
++    int64 expires_at = 5;
++    bytes root_pub_key = 6;
++    bytes root_signature = 7;
++}
++
++message CairnportAdminRecord {
++    bytes signer_pub_key = 1;
++    CairnportAdminCert cert = 2; // absent for records signed by a root key
++    int64 seq = 3;
++    bytes prev_hash = 4;
++    int64 created_at = 5;
++    string type = 6;
++    map<string, string> body = 7;
++    bytes signature = 8;
++}
++
++message CairnportAdminRecordStore {
++    repeated CairnportAdminRecord items = 1;
++}
++
+ message PeerList {
+     repeated Peer peer = 1;
+ }
+-- 
+2.43.0
+
