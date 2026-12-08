@@ -1,0 +1,644 @@
+From e1f2212eafc8e6bf10c51ecaebe683379a9eebbd Mon Sep 17 00:00:00 2001
+From: Cairnport <dev@cairnport.invalid>
+Date: Mon, 7 Dec 2026 23:37:43 +0000
+Subject: [PATCH 58/59] Cairnport crypto payments stage 2: review 3 fixes
+
+- H-1: addresses counted per key, the whole key range watched from its birth, used or assigned addresses skipped (also when the state file is lost), shared addresses refuse automatic release
+- M-1: buyer marks paid only for a payment sent from its own Bitcoin wallet (-Dcairnport.btcBuyerWallet), with the txid in the message
+- M-2: seller counts from its own clock (address creation time); the arbitrator lists every payment with its time
+- M-3: watch keys must hold only extended public keys, checked before any node sees them; errors to the peer are generic
+- M-4: Bitcoin node RPC only over https, or http on loopback
+- Lows: arbitrator check off the trade thread, retry backoff, config errors disable the watcher instead of breaking trades
+---
+ .../core/support/dispute/DisputeManager.java  |   9 +-
+ .../core/trade/cairnport/CairnportBtcRpc.java |  17 +
+ .../cairnport/CairnportPaymentWatcher.java    | 345 ++++++++++++++----
+ 3 files changed, 292 insertions(+), 79 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+index 4e9c69e63..00b461b13 100644
+--- a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+@@ -758,13 +758,8 @@ public abstract class DisputeManager<T extends DisputeList<Dispute>> extends Sup
+                     // cairnport: the arbitrator adds what its own Bitcoin node(s) see at the seller's payment address
+                     if (trade.isArbitrator() && dispute.getSellerPaymentAccountPayload() instanceof haveno.core.payment.payload.AssetAccountPayload
+                             && haveno.core.trade.cairnport.CairnportPaymentWatcher.isBtcTrade(trade) && haveno.core.trade.cairnport.CairnportPaymentWatcher.get() != null) {
+-                        try {
+-                            trade.prependErrorMessage(haveno.core.trade.cairnport.CairnportPaymentWatcher.get().describeForDispute(trade,
+-                                    ((haveno.core.payment.payload.AssetAccountPayload) dispute.getSellerPaymentAccountPayload()).getAddress()));
+-                        } catch (RuntimeException e) {
+-                            log.warn("Dispute for trade {}: arbitrator chain check failed: {}", trade.getShortId(), e.getMessage());
+-                            trade.prependErrorMessage("ARBITRATOR CHAIN CHECK FAILED: " + e.getMessage());
+-                        }
++                        haveno.core.trade.cairnport.CairnportPaymentWatcher.get().addDisputeChainCheck(trade,
++                                ((haveno.core.payment.payload.AssetAccountPayload) dispute.getSellerPaymentAccountPayload()).getAddress());
+                     }
+ 
+                     // set arbitrator's payment account payloads
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java
+index 143cf62b9..63f679389 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java
+@@ -146,6 +146,23 @@ public final class CairnportBtcRpc {
+             throw new IllegalStateException("Cairnport: Bitcoin node " + url + " refused to watch " + address + ": " + first);
+     }
+ 
++    /** Watches every address of a ranged public descriptor up to {@code end}, rescanning from {@code fromEpochSeconds}. */
++    public void importRanged(String checkedDescriptor, int end, long fromEpochSeconds) {
++        ensureWatchWallet();
++        JsonObject req = new JsonObject();
++        req.addProperty("desc", checkedDescriptor);
++        JsonArray range = new JsonArray();
++        range.add(0);
++        range.add(end);
++        req.add("range", range);
++        req.addProperty("timestamp", fromEpochSeconds); // no label: Bitcoin Core refuses labels on ranged descriptors
++        JsonArray requests = new JsonArray();
++        requests.add(req);
++        JsonObject first = call("importdescriptors", WATCH_WALLET, requests).getAsJsonArray().get(0).getAsJsonObject();
++        if (!first.get("success").getAsBoolean())
++            throw new IllegalStateException("Cairnport: Bitcoin node " + url + " refused to watch the key range: " + first.get("error"));
++    }
++
+     public static final class RpcError extends RuntimeException {
+         public final int code;
+ 
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index dd2a74a93..b03ded61e 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -27,7 +27,9 @@ import haveno.core.payment.payload.CryptoCurrencyAccountPayload;
+ import haveno.core.payment.payload.InstantCryptoCurrencyPayload;
+ import haveno.core.payment.payload.PaymentAccountPayload;
+ import haveno.core.trade.BuyerTrade;
++import haveno.core.trade.HavenoUtils;
+ import haveno.core.trade.SellerTrade;
++import haveno.core.trade.TakerTrade;
+ import haveno.core.trade.Trade;
+ import haveno.core.trade.TradeManager;
+ import haveno.core.trade.protocol.BuyerProtocol;
+@@ -37,6 +39,7 @@ import lombok.extern.slf4j.Slf4j;
+ import java.io.File;
+ import java.io.IOException;
+ import java.math.BigDecimal;
++import java.net.URI;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.nio.file.StandardCopyOption;
+@@ -50,6 +53,8 @@ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.ScheduledExecutorService;
+ import java.util.concurrent.TimeUnit;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
+ 
+ /**
+  * Cairnport stage 2: automatic Bitcoin payments at both ends.
+@@ -58,28 +63,37 @@ import java.util.concurrent.TimeUnit;
+  * account. For each trade the seller's node derives a fresh address from it, and that address is what goes into the
+  * trade contract. Both nodes then watch that address on their own Bitcoin node(s):
+  * <ul>
+- *   <li>buyer: once a payment of at least the trade volume has {@code cairnport.btcPaidConfirmations} confirmations,
+- *       the buyer's node marks the payment as sent;</li>
++ *   <li>buyer: once the buyer's own Bitcoin wallet ({@code cairnport.btcBuyerWallet}) has sent at least the trade
++ *       volume to that address with {@code cairnport.btcPaidConfirmations} confirmations, the buyer's node marks the
++ *       payment as sent, with the txid;</li>
+  *   <li>seller: once the buyer's "payment sent" message is in and every configured Bitcoin node shows at least the
+  *       trade volume with {@code cairnport.btcReleaseConfirmations} confirmations, the seller's node confirms receipt,
+  *       which releases the VEY from escrow;</li>
+  *   <li>arbitrator: in a dispute the arbitrator's node adds what its own Bitcoin node(s) see for the trade address.</li>
+  * </ul>
+- * Only payments in transactions first seen after the trade started count. Less than the volume releases nothing.
++ * The seller's address is never one that was used before (the whole key range is watched from the key's birth),
++ * never shared by two trades, and only payments first seen after it was handed out count. Less than the volume
++ * releases nothing.
+  * No private key is ever given to Cairnport; nothing here can send coins.
+  */
+ @Slf4j
+ public final class CairnportPaymentWatcher {
+ 
+     public static final String BTC = "BTC";
+-    static final long START_SKEW_SECONDS = 2 * 60 * 60;
++    static final long CLOCK_SKEW_SECONDS = 10 * 60;
++    static final int DESCRIPTOR_RANGE = 1000;
++    static final long RETRY_MILLIS = 60_000;
+ 
+     public enum Status { NOT_WATCHED, AWAITING_PAYMENT, SEEN, CONFIRMING, CONFIRMED, RELEASED, SHORT, PAUSED, ERROR }
+ 
+     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
++    private static final Pattern BASE58_TOKEN = Pattern.compile("[1-9A-HJ-NP-Za-km-z]{50,}");
++    private static final Pattern EXTENDED_PUBLIC_KEY = Pattern.compile("^[xtuvyzXYZUV]pub[1-9A-HJ-NP-Za-km-z]+$");
+     private static volatile CairnportPaymentWatcher instance;
+ 
+     private final List<CairnportBtcRpc> sources;
++    private final String buyerWallet;
++    private final String configError;
+     private final int paidConfirmations;
+     private final int releaseConfirmations;
+     private final File keysFile;
+@@ -87,62 +101,125 @@ public final class CairnportPaymentWatcher {
+     private final Map<String, String> statusByTrade = new ConcurrentHashMap<>();
+     private final Set<String> imported = ConcurrentHashMap.newKeySet();
+     private final Set<String> actionInFlight = ConcurrentHashMap.newKeySet();
++    private final Map<String, Long> lastAttempt = new ConcurrentHashMap<>();
++    private final Map<String, Long> firstSeen = new ConcurrentHashMap<>();
+     private ScheduledExecutorService executor;
+ 
+-    CairnportPaymentWatcher(List<CairnportBtcRpc> sources, int paidConfirmations, int releaseConfirmations, File keysFile, File stateFile) {
++    CairnportPaymentWatcher(List<CairnportBtcRpc> sources, String buyerWallet, String configError, int paidConfirmations, int releaseConfirmations, File keysFile, File stateFile) {
+         this.sources = sources;
++        this.buyerWallet = buyerWallet;
++        this.configError = configError;
+         this.paidConfirmations = paidConfirmations;
+         this.releaseConfirmations = releaseConfirmations;
+         this.keysFile = keysFile;
+         this.stateFile = stateFile;
+     }
+ 
+-    /** The node's watcher, or null when no Bitcoin node is configured (payments are then marked by hand). */
++    /** The node's watcher, or null when no Bitcoin node is configured or the configuration is broken. */
+     public static CairnportPaymentWatcher get() {
++        CairnportPaymentWatcher w = instance();
++        return w.sources.isEmpty() || w.configError != null ? null : w;
++    }
++
++    private static CairnportPaymentWatcher instance() {
+         if (instance == null) {
+             synchronized (CairnportPaymentWatcher.class) {
+                 if (instance == null) instance = fromSystemProperties();
+             }
+         }
+-        return instance.sources.isEmpty() ? null : instance;
++        return instance;
+     }
+ 
+     private static CairnportPaymentWatcher fromSystemProperties() {
+-        List<CairnportBtcRpc> sources = new ArrayList<>();
+-        String urls = System.getProperty("cairnport.btcRpc", "").trim();
+-        if (!urls.isEmpty()) {
+-            String user = System.getProperty("cairnport.btcRpcUser", "cairnport");
+-            String passwordFile = System.getProperty("cairnport.btcRpcPasswordFile", "");
+-            for (String url : urls.split(",")) if (!url.isBlank()) sources.add(CairnportBtcRpc.fromPasswordFile(url.trim(), user, passwordFile));
+-        }
+-        int paid = Integer.getInteger("cairnport.btcPaidConfirmations", 1);
+-        int release = Integer.getInteger("cairnport.btcReleaseConfirmations", 3);
+-        if (paid < 1 || release < 1) throw new IllegalStateException("Cairnport: Bitcoin confirmation settings must be at least 1");
+         File dir = Config.appDataDir();
+         File keys = new File(System.getProperty("cairnport.paymentWatchFile", new File(dir, "cairnport-payment-watch.json").getPath()));
+-        return new CairnportPaymentWatcher(sources, paid, release, keys, new File(dir, "cairnport-payment-watch-state.json"));
++        File state = new File(dir, "cairnport-payment-watch-state.json");
++        List<CairnportBtcRpc> sources = new ArrayList<>();
++        String error = null;
++        int paid = 1;
++        int release = 3;
++        try {
++            String urls = System.getProperty("cairnport.btcRpc", "").trim();
++            if (!urls.isEmpty()) {
++                String user = System.getProperty("cairnport.btcRpcUser", "cairnport");
++                String passwordFile = System.getProperty("cairnport.btcRpcPasswordFile", "");
++                for (String url : urls.split(",")) {
++                    if (url.isBlank()) continue;
++                    requireSafeTransport(url.trim());
++                    sources.add(CairnportBtcRpc.fromPasswordFile(url.trim(), user, passwordFile));
++                }
++            }
++            paid = Integer.getInteger("cairnport.btcPaidConfirmations", 1);
++            release = Integer.getInteger("cairnport.btcReleaseConfirmations", 3);
++            if (paid < 1 || release < 3) throw new IllegalStateException("paid confirmations must be at least 1 and release confirmations at least 3");
++        } catch (RuntimeException e) {
++            error = e.getMessage();
++            log.error("Cairnport payment watcher disabled: {}", error);
++        }
++        String buyerWallet = System.getProperty("cairnport.btcBuyerWallet", "").trim();
++        return new CairnportPaymentWatcher(sources, buyerWallet.isEmpty() ? null : buyerWallet, error, paid, release, keys, state);
++    }
++
++    /** Bitcoin node RPC goes over HTTPS, or plain HTTP only on this machine (review 3 M-4). */
++    static void requireSafeTransport(String url) {
++        URI uri = URI.create(url);
++        String host = uri.getHost() == null ? "" : uri.getHost();
++        boolean loopback = host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1") || host.equals("[::1]");
++        if (!"https".equalsIgnoreCase(uri.getScheme()) && !("http".equalsIgnoreCase(uri.getScheme()) && loopback))
++            throw new IllegalStateException("Bitcoin node " + url + " must use https, or http on 127.0.0.1 only");
+     }
+ 
+     public static boolean isBtcTrade(Trade trade) {
+         return trade.getOffer() != null && BTC.equals(trade.getOffer().getOfferPayload().getCurrencyCode());
+     }
+ 
++    /**
++     * Refuses a watch key unless every key in it is an extended public key, before it goes anywhere (review 3 M-3:
++     * a private key must never reach a Bitcoin node or, through an error message, the trading peer).
++     */
++    static void requirePublicDescriptor(String descriptor) {
++        if (descriptor == null || descriptor.isBlank()) throw new CairnportTradeSafety.Refused("Cairnport: empty watch key");
++        if (!descriptor.contains("*")) throw new CairnportTradeSafety.Refused("Cairnport: the watch key must be a ranged descriptor (ending in /*) so every trade gets a fresh address");
++        Matcher m = BASE58_TOKEN.matcher(descriptor);
++        boolean anyKey = false;
++        while (m.find()) {
++            if (!EXTENDED_PUBLIC_KEY.matcher(m.group()).matches())
++                throw new CairnportTradeSafety.Refused("Cairnport: the watch key may only contain extended public keys (xpub/tpub); it was not used");
++            anyKey = true;
++        }
++        if (!anyKey) throw new CairnportTradeSafety.Refused("Cairnport: the watch key holds no extended public key");
++    }
++
+     ///////////////////////////////////////////////////////////////////////////////////////////
+-    // Seller: a fresh address per trade
++    // Seller: a fresh, never-used address per trade
+     ///////////////////////////////////////////////////////////////////////////////////////////
+ 
+     /**
+      * Returns the payment account the seller sends for this trade: when the account has a watch key, a copy whose
+      * address is freshly derived for this trade; otherwise the account unchanged. Called once the trade starts, before
+-     * the account's hash goes into the contract.
++     * the account's hash goes into the contract. Errors give the peer a generic message; details stay in the log.
+      */
+     public static PaymentAccountPayload paymentAccountForTrade(Trade trade, PaymentAccountPayload account) {
+         if (!(trade instanceof SellerTrade) || !CairnportMarkets.active() || !isBtcTrade(trade) || !(account instanceof AssetAccountPayload)) return account;
+-        CairnportPaymentWatcher watcher = get();
+-        String descriptor = readKeys().get(account.getId());
++        CairnportPaymentWatcher w = instance();
++        String descriptor;
++        try {
++            descriptor = w.readKeys().get(account.getId());
++        } catch (RuntimeException e) {
++            log.error("Cairnport: cannot read the payment watch keys: {}", e.getMessage());
++            throw new CairnportTradeSafety.Refused("Cairnport: the seller's payment watch settings cannot be read");
++        }
+         if (descriptor == null) return account;
+-        if (watcher == null) throw new CairnportTradeSafety.Refused("Cairnport: this Bitcoin account has a watch key but no Bitcoin node is configured (-Dcairnport.btcRpc)");
+-        String address = watcher.addressForTrade(trade.getId(), account.getId(), descriptor);
++        if (w.sources.isEmpty() || w.configError != null)
++            throw new CairnportTradeSafety.Refused("Cairnport: this Bitcoin account has a watch key but the seller's Bitcoin node is not set up");
++        String address;
++        try {
++            requirePublicDescriptor(descriptor);
++            address = w.addressForTrade(trade.getId(), descriptor);
++        } catch (RuntimeException e) {
++            log.error("Cairnport: no fresh Bitcoin address for trade {}: {}", trade.getShortId(), e.getMessage());
++            throw new CairnportTradeSafety.Refused("Cairnport: the seller's node could not make a fresh Bitcoin address for this trade");
++        }
+         protobuf.PaymentAccountPayload proto = (protobuf.PaymentAccountPayload) account.toProtoMessage();
+         AssetAccountPayload copy = account instanceof InstantCryptoCurrencyPayload
+                 ? InstantCryptoCurrencyPayload.fromProto(proto)
+@@ -152,25 +229,68 @@ public final class CairnportPaymentWatcher {
+         return copy;
+     }
+ 
+-    private synchronized String addressForTrade(String tradeId, String accountId, String descriptor) {
++    private synchronized String addressForTrade(String tradeId, String descriptor) {
+         JsonObject state = readState();
+         JsonObject trades = state.getAsJsonObject("trades");
+         if (trades.has(tradeId)) return trades.getAsJsonObject(tradeId).get("address").getAsString(); // same trade, same address
++        String checked = sources.get(0).checkedDescriptor(descriptor);
++        for (CairnportBtcRpc source : sources) importDescriptor(source, checked);
++        Set<String> taken = new HashSet<>();
++        for (Map.Entry<String, JsonElement> e : trades.entrySet()) taken.add(e.getValue().getAsJsonObject().get("address").getAsString());
++        taken.addAll(openTradeAddresses()); // also safe if the state file was lost
+         JsonObject next = state.getAsJsonObject("next");
+-        int index = next.has(accountId) ? next.get(accountId).getAsInt() : 0;
+-        String address = sources.get(0).deriveAddress(descriptor, index);
+-        for (CairnportBtcRpc source : sources.subList(1, sources.size())) {
+-            if (!address.equals(source.deriveAddress(descriptor, index)))
+-                throw new IllegalStateException("Cairnport: Bitcoin nodes disagree on the derived address");
++        int index = next.has(checked) ? next.get(checked).getAsInt() : 0; // counted per key, not per account (review 3 H-1)
++        for (int tries = 0; tries < DESCRIPTOR_RANGE; tries++, index++) {
++            if (index >= DESCRIPTOR_RANGE) throw new IllegalStateException("watch key range used up; give a new key");
++            String address = sources.get(0).deriveAddress(checked, index);
++            for (CairnportBtcRpc source : sources.subList(1, sources.size()))
++                if (!address.equals(source.deriveAddress(checked, index))) throw new IllegalStateException("Bitcoin nodes disagree on the derived address");
++            if (taken.contains(address) || everReceived(address)) continue; // never hand out an address that was used
++            JsonObject entry = new JsonObject();
++            entry.addProperty("descriptor", checked);
++            entry.addProperty("index", index);
++            entry.addProperty("address", address);
++            entry.addProperty("created", System.currentTimeMillis() / 1000); // own clock, not the peer's (review 3 M-2)
++            trades.add(tradeId, entry);
++            next.addProperty(checked, index + 1);
++            writeState(state); // persisted before the address is used
++            return address;
+         }
+-        JsonObject entry = new JsonObject();
+-        entry.addProperty("account", accountId);
+-        entry.addProperty("index", index);
+-        entry.addProperty("address", address);
+-        trades.add(tradeId, entry);
+-        next.addProperty(accountId, index + 1);
+-        writeState(state); // persisted before the address is used, so an index is never handed out twice
+-        return address;
++        throw new IllegalStateException("no unused address found");
++    }
++
++    private Set<String> openTradeAddresses() {
++        Set<String> addresses = new HashSet<>();
++        TradeManager tradeManager = HavenoUtils.tradeManager;
++        if (tradeManager == null) return addresses;
++        for (Trade t : new ArrayList<>(tradeManager.getObservableList())) {
++            PaymentAccountPayload own = t.getSelf() == null ? null : t.getSelf().getPaymentAccountPayload();
++            if (own instanceof AssetAccountPayload && ((AssetAccountPayload) own).getAddress() != null) addresses.add(((AssetAccountPayload) own).getAddress());
++        }
++        return addresses;
++    }
++
++    private boolean everReceived(String address) {
++        for (CairnportBtcRpc source : sources) {
++            JsonElement rows = source.call("listreceivedbyaddress", CairnportBtcRpc.WATCH_WALLET, 0, true, true, address);
++            for (JsonElement row : rows.getAsJsonArray())
++                if (address.equals(row.getAsJsonObject().get("address").getAsString()) && row.getAsJsonObject().getAsJsonArray("txids").size() > 0) return true;
++        }
++        return false;
++    }
++
++    /** Watches the whole key range from the key's birth time, so earlier use of any address is known. */
++    private void importDescriptor(CairnportBtcRpc source, String checked) {
++        String cacheKey = source.getUrl() + "|" + checked;
++        if (imported.contains(cacheKey)) return;
++        long birth = keyBirth(checked);
++        source.importRanged(checked, DESCRIPTOR_RANGE - 1, birth);
++        imported.add(cacheKey);
++    }
++
++    private long keyBirth(String checked) {
++        JsonObject births = readState().getAsJsonObject("births");
++        return births.has(checked) ? births.get(checked).getAsLong() : Long.getLong("cairnport.btcWatchKeyBirth", 0L);
+     }
+ 
+     /** Sets (or with a null descriptor removes) the watch key of a Bitcoin payment account. */
+@@ -179,9 +299,8 @@ public final class CairnportPaymentWatcher {
+         if (descriptor == null || descriptor.isBlank()) {
+             keys.remove(accountId);
+         } else {
+-            String checked = sources.get(0).checkedDescriptor(descriptor.trim());
+-            if (!checked.contains("*")) throw new CairnportTradeSafety.Refused("Cairnport: the watch key must be a ranged descriptor (ending in /*) so every trade gets a fresh address");
+-            keys.put(accountId, checked);
++            requirePublicDescriptor(descriptor.trim());
++            keys.put(accountId, sources.get(0).checkedDescriptor(descriptor.trim()));
+         }
+         writeJson(keysFile, GSON.toJsonTree(keys));
+     }
+@@ -204,8 +323,8 @@ public final class CairnportPaymentWatcher {
+                 log.warn("Cairnport payment watcher: {}", t.toString());
+             }
+         }, 10, Long.getLong("cairnport.paymentWatchIntervalSeconds", 10), TimeUnit.SECONDS);
+-        log.info("Cairnport payment watcher started with {} Bitcoin node(s), paid at {} and release at {} confirmations",
+-                sources.size(), paidConfirmations, releaseConfirmations);
++        log.info("Cairnport payment watcher started with {} Bitcoin node(s), buyer wallet {}, paid at {} and release at {} confirmations",
++                sources.size(), buyerWallet == null ? "not set (buyers mark payments by hand)" : buyerWallet, paidConfirmations, releaseConfirmations);
+     }
+ 
+     public synchronized void shutDown() {
+@@ -221,17 +340,32 @@ public final class CairnportPaymentWatcher {
+         if (!CairnportMarkets.active()) return;
+         for (Trade trade : new ArrayList<>(tradeManager.getObservableList())) {
+             if (!isBtcTrade(trade) || trade.isPayoutPublished() || trade.isArbitrator()) continue;
++            firstSeen.putIfAbsent(trade.getId(), System.currentTimeMillis() / 1000);
+             try {
+                 if (trade instanceof BuyerTrade) pollBuyer(tradeManager, trade);
+                 else if (trade instanceof SellerTrade) pollSeller(tradeManager, trade);
+             } catch (RuntimeException e) {
++                imported.clear(); // a restarted Bitcoin node may need the watch wallet loaded again
+                 statusByTrade.put(trade.getId(), Status.ERROR.name() + ": " + e.getMessage());
+                 log.warn("Cairnport payment watcher, trade {}: {}", trade.getShortId(), e.getMessage());
+             }
+         }
+     }
+ 
++    private boolean mayAct(Trade trade) {
++        Long last = lastAttempt.get(trade.getId());
++        if (last != null && System.currentTimeMillis() - last < RETRY_MILLIS) return false;
++        if (!actionInFlight.add(trade.getId())) return false;
++        lastAttempt.put(trade.getId(), System.currentTimeMillis());
++        return true;
++    }
++
++    /**
++     * Buyer: only a payment sent from the buyer's own Bitcoin wallet counts (review 3 M-1), so a payment by anyone
++     * else to the seller's address never marks this buyer as paid. Its txid goes into the payment sent message.
++     */
+     private void pollBuyer(TradeManager tradeManager, Trade trade) {
++        if (buyerWallet == null) return; // no wallet to check: the buyer marks the payment by hand
+         PaymentAccountPayload seller = trade.getSeller().getPaymentAccountPayload();
+         if (seller == null || trade.isPaymentSent()) return; // no checked seller address yet, or already marked
+         if (!(trade.isDepositsUnlocked() || trade.isDepositsFinalized())) return;
+@@ -239,12 +373,33 @@ public final class CairnportPaymentWatcher {
+             statusByTrade.put(trade.getId(), Status.PAUSED.name());
+             return;
+         }
+-        Seen seen = seen(trade, ((AssetAccountPayload) seller).getAddress());
++        String address = ((AssetAccountPayload) seller).getAddress();
++        long since = (trade instanceof TakerTrade && trade.getTakeOfferDate() != null ? trade.getTakeOfferDate().getTime() / 1000 : firstSeen.get(trade.getId())) - CLOCK_SKEW_SECONDS;
++        Set<String> usedTxids = usedBuyerTxids();
+         long due = trade.getVolume().getValue();
+-        statusByTrade.put(trade.getId(), describe(seen, due, paidConfirmations));
+-        if (seen.atLeast(paidConfirmations) < due) return;
+-        if (!actionInFlight.add(trade.getId())) return;
+-        log.info("Cairnport: trade {} buyer payment of {} sat seen with {}+ confirmations, marking payment sent", trade.getShortId(), seen.atLeast(paidConfirmations), paidConfirmations);
++        long sent = 0;
++        String bestTxid = null;
++        long best = 0;
++        Map<String, Long> byTx = new LinkedHashMap<>();
++        for (JsonElement e : sources.get(0).call("listtransactions", buyerWallet, "*", 1000, 0, true).getAsJsonArray()) {
++            JsonObject tx = e.getAsJsonObject();
++            if (!"send".equals(tx.get("category").getAsString()) || !tx.has("address") || !address.equals(tx.get("address").getAsString())) continue;
++            if (tx.get("confirmations").getAsInt() < paidConfirmations) continue;
++            if (tx.get("time").getAsLong() < since || usedTxids.contains(tx.get("txid").getAsString())) continue;
++            byTx.merge(tx.get("txid").getAsString(), new BigDecimal(tx.get("amount").getAsString()).negate().movePointRight(8).longValueExact(), Long::sum);
++        }
++        for (Map.Entry<String, Long> e : byTx.entrySet()) {
++            sent += e.getValue();
++            if (e.getValue() > best) {
++                best = e.getValue();
++                bestTxid = e.getKey();
++            }
++        }
++        statusByTrade.put(trade.getId(), sent >= due ? Status.CONFIRMED.name() : sent > 0 ? Status.SHORT.name() + ": " + sat(sent) + " of " + sat(due) + " BTC" : Status.AWAITING_PAYMENT.name());
++        if (sent < due || !mayAct(trade)) return;
++        rememberBuyerTxids(trade.getId(), byTx.keySet());
++        trade.setCounterCurrencyTxId(bestTxid);
++        log.info("Cairnport: trade {} buyer's wallet sent {} sat (tx {}) with {}+ confirmations, marking payment sent", trade.getShortId(), sent, bestTxid, paidConfirmations);
+         ((BuyerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentSent(
+                 () -> actionInFlight.remove(trade.getId()),
+                 error -> {
+@@ -254,17 +409,22 @@ public final class CairnportPaymentWatcher {
+     }
+ 
+     private void pollSeller(TradeManager tradeManager, Trade trade) {
+-        JsonObject entry = readState().getAsJsonObject("trades").getAsJsonObject(trade.getId());
++        JsonObject trades = readState().getAsJsonObject("trades");
++        JsonObject entry = trades.getAsJsonObject(trade.getId());
+         if (entry == null) return; // this trade did not use a watch key: the seller confirms by hand
+         String address = entry.get("address").getAsString();
+         PaymentAccountPayload own = trade.getSelf().getPaymentAccountPayload();
+         if (!(own instanceof AssetAccountPayload) || !address.equals(((AssetAccountPayload) own).getAddress()))
+             throw new IllegalStateException("the contract's payment address is not this trade's watched address");
++        for (Map.Entry<String, JsonElement> e : trades.entrySet())
++            if (!e.getKey().equals(trade.getId()) && address.equals(e.getValue().getAsJsonObject().get("address").getAsString()))
++                throw new IllegalStateException("payment address " + address + " is also assigned to trade " + e.getKey() + "; release by hand only");
+         if (trade.isPaymentReceived()) {
+             statusByTrade.put(trade.getId(), Status.RELEASED.name());
+             return;
+         }
+-        Seen seen = seen(trade, address);
++        long since = entry.get("created").getAsLong() - CLOCK_SKEW_SECONDS;
++        Seen seen = seen(address, since);
+         long due = trade.getVolume().getValue();
+         statusByTrade.put(trade.getId(), describe(seen, due, releaseConfirmations));
+         if (seen.atLeast(releaseConfirmations) < due) return;
+@@ -273,7 +433,7 @@ public final class CairnportPaymentWatcher {
+             statusByTrade.put(trade.getId(), Status.PAUSED.name());
+             return;
+         }
+-        if (!actionInFlight.add(trade.getId())) return;
++        if (!mayAct(trade)) return;
+         log.info("Cairnport: trade {} payment of {} sat confirmed ({}+ confirmations on {} node(s)), confirming receipt", trade.getShortId(), seen.atLeast(releaseConfirmations), releaseConfirmations, sources.size());
+         ((SellerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentReceived(
+                 () -> actionInFlight.remove(trade.getId()),
+@@ -283,13 +443,33 @@ public final class CairnportPaymentWatcher {
+                 });
+     }
+ 
+-    /** For the arbitrator: what this node's Bitcoin node(s) see at the trade's payment address. */
+-    public String describeForDispute(Trade trade, String address) {
+-        Seen seen = seen(trade, address);
+-        long due = trade.getVolume().getValue();
+-        return "ARBITRATOR CHAIN CHECK: " + sat(seen.atLeast(1)) + " BTC confirmed (" + sat(seen.atLeast(releaseConfirmations)) + " BTC with "
+-                + releaseConfirmations + "+ confirmations) at " + address + " since the trade started, on " + sources.size()
+-                + " Bitcoin node(s); the trade needs " + sat(due) + " BTC.";
++    /**
++     * For the arbitrator: what this node's Bitcoin node(s) see at the trade's payment address, run off the trade
++     * thread (review 3 low). Every payment is listed with its time, so no clock setting can hide one (review 3 M-2).
++     */
++    public void addDisputeChainCheck(Trade trade, String address) {
++        ScheduledExecutorService ex = executor;
++        if (ex == null) return;
++        ex.execute(() -> {
++            String note;
++            try {
++                note = describeForDispute(trade, address);
++            } catch (RuntimeException e) {
++                note = "ARBITRATOR CHAIN CHECK FAILED: " + e.getMessage();
++            }
++            trade.prependErrorMessage(note);
++        });
++    }
++
++    String describeForDispute(Trade trade, String address) {
++        StringBuilder sb = new StringBuilder("ARBITRATOR CHAIN CHECK at ").append(address).append(" on ").append(sources.size()).append(" Bitcoin node(s): ");
++        Seen seen = seen(address, 0);
++        sb.append(sat(seen.atLeast(1))).append(" BTC confirmed in total, ").append(sat(seen.atLeast(releaseConfirmations))).append(" BTC with ")
++                .append(releaseConfirmations).append("+ confirmations; payments (UTC time, confirmations, BTC): ");
++        for (String line : seen.lines) sb.append(line).append("; ");
++        sb.append("the trade needs ").append(sat(trade.getVolume().getValue())).append(" BTC");
++        if (trade.getCounterCurrencyTxId() != null) sb.append("; buyer's stated txid ").append(trade.getCounterCurrencyTxId());
++        return sb.toString();
+     }
+ 
+     private String describe(Seen seen, long due, int confirmations) {
+@@ -304,22 +484,23 @@ public final class CairnportPaymentWatcher {
+         return BigDecimal.valueOf(sat, 8).toPlainString();
+     }
+ 
+-    /** Payments to the address in transactions that started after the trade did; the least any source reports. */
+-    Seen seen(Trade trade, String address) {
+-        long start = trade.getTakeOfferDate() == null ? 0 : trade.getTakeOfferDate().getTime() / 1000 - START_SKEW_SECONDS;
++    /** Payments to the address in transactions first seen at or after {@code since}; the least any source reports. */
++    Seen seen(String address, long since) {
+         List<Seen> perSource = new ArrayList<>();
+         for (CairnportBtcRpc source : sources) {
+             String key = source.getUrl() + "|" + address;
+             if (!imported.contains(key)) {
+-                source.importAddress(address, Math.max(0, start));
++                source.importAddress(address, Math.max(0, since));
+                 imported.add(key);
+             }
+-            perSource.add(seenOn(source, address, start));
++            perSource.add(seenOn(source, address, since));
+         }
+-        return Seen.all(perSource);
++        Seen all = Seen.all(perSource);
++        all.lines.addAll(perSource.get(0).lines);
++        return all;
+     }
+ 
+-    private static Seen seenOn(CairnportBtcRpc source, String address, long start) {
++    private static Seen seenOn(CairnportBtcRpc source, String address, long since) {
+         Seen seen = new Seen();
+         JsonElement received = source.call("listreceivedbyaddress", CairnportBtcRpc.WATCH_WALLET, 0, true, true, address);
+         Set<String> txids = new HashSet<>();
+@@ -334,13 +515,14 @@ public final class CairnportPaymentWatcher {
+             if (confirmations < 0) continue; // conflicted or replaced
+             long time = tx.has("timereceived") ? tx.get("timereceived").getAsLong() : tx.get("time").getAsLong();
+             long blockTime = tx.has("blocktime") ? tx.get("blocktime").getAsLong() : time;
+-            if (Math.min(time, blockTime) < start) continue; // older than the trade: does not count
+             long amount = 0;
+             for (JsonElement d : tx.getAsJsonArray("details")) {
+                 JsonObject detail = d.getAsJsonObject();
+                 if ("receive".equals(detail.get("category").getAsString()) && address.equals(detail.get("address").getAsString()))
+                     amount += new BigDecimal(detail.get("amount").getAsString()).movePointRight(8).longValueExact();
+             }
++            seen.lines.add(java.time.Instant.ofEpochSecond(Math.min(time, blockTime)) + " " + confirmations + " " + sat(amount) + " " + txid);
++            if (Math.min(time, blockTime) < since) continue; // older than the trade's address: does not count
+             seen.add(confirmations, amount);
+         }
+         return seen;
+@@ -350,6 +532,7 @@ public final class CairnportPaymentWatcher {
+     static final class Seen {
+         private final Map<Integer, Long> byConfirmations = new LinkedHashMap<>();
+         private final List<Seen> sources = new ArrayList<>();
++        final List<String> lines = new ArrayList<>();
+ 
+         void add(int confirmations, long amount) {
+             byConfirmations.merge(confirmations, amount, Long::sum);
+@@ -373,24 +556,42 @@ public final class CairnportPaymentWatcher {
+     // Files
+     ///////////////////////////////////////////////////////////////////////////////////////////
+ 
+-    private static Map<String, String> readKeys() {
+-        CairnportPaymentWatcher w = instance != null ? instance : fromSystemProperties();
++    private Map<String, String> readKeys() {
+         Map<String, String> keys = new LinkedHashMap<>();
+-        if (!w.keysFile.exists()) return keys;
+-        JsonElement json = readJson(w.keysFile);
++        if (!keysFile.exists()) return keys;
++        JsonElement json = readJson(keysFile);
+         if (json != null && json.isJsonObject()) json.getAsJsonObject().entrySet().forEach(e -> keys.put(e.getKey(), e.getValue().getAsString()));
+         return keys;
+     }
+ 
++    private synchronized Set<String> usedBuyerTxids() {
++        Set<String> used = new HashSet<>();
++        for (Map.Entry<String, JsonElement> e : readState().getAsJsonObject("buyerTxids").entrySet())
++            for (JsonElement t : e.getValue().getAsJsonArray()) used.add(t.getAsString());
++        return used;
++    }
++
++    private synchronized void rememberBuyerTxids(String tradeId, Set<String> txids) {
++        JsonObject state = readState();
++        state.getAsJsonObject("buyerTxids").add(tradeId, GSON.toJsonTree(txids));
++        writeState(state);
++    }
++
+     private JsonObject readState() {
+         JsonElement json = stateFile.exists() ? readJson(stateFile) : null;
+         JsonObject state = json != null && json.isJsonObject() ? json.getAsJsonObject() : new JsonObject();
+-        if (!state.has("trades")) state.add("trades", new JsonObject());
+-        if (!state.has("next")) state.add("next", new JsonObject());
++        for (String section : new String[] {"trades", "next", "births", "buyerTxids"}) if (!state.has(section)) state.add(section, new JsonObject());
+         return state;
+     }
+ 
+     private void writeState(JsonObject state) {
++        if (stateFile.exists()) {
++            try {
++                Files.copy(stateFile.toPath(), new File(stateFile.getPath() + ".bak").toPath(), StandardCopyOption.REPLACE_EXISTING);
++            } catch (IOException e) {
++                log.warn("Cairnport: cannot back up {}: {}", stateFile, e.getMessage());
++            }
++        }
+         writeJson(stateFile, state);
+     }
+ 
+-- 
+2.43.0
+
