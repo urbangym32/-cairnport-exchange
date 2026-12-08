@@ -14,7 +14,7 @@ start)
   bash $S witness; sleep 2
   CAIRNPORT_JAVA_OPTS="$C" bash $S start seed seed 2002; sleep 15
   CAIRNPORT_JAVA_OPTS="$C -Dcairnport.xmrCheckRpc=http://127.0.0.1:58095 -Dcairnport.xmrCheckDaemon=http://127.0.0.1:58081" bash $S start arbitrator daemon 4444 9998 38190
-  CAIRNPORT_JAVA_OPTS="$C -Dcairnport.xmrWatchRpc=http://127.0.0.1:58093,http://127.0.0.1:58094 -Dcairnport.xmrWatchDaemon=http://127.0.0.1:58081,http://127.0.0.1:58181" bash $S start bob daemon 6666 10000 38192
+  CAIRNPORT_JAVA_OPTS="$C -Dcairnport.marketApiPort=18999 -Dcairnport.xmrWatchRpc=http://127.0.0.1:58093,http://127.0.0.1:58094 -Dcairnport.xmrWatchDaemon=http://127.0.0.1:58081,http://127.0.0.1:58181" bash $S start bob daemon 6666 10000 38192
   CAIRNPORT_JAVA_OPTS="$C -Dcairnport.btcBuyerWallet=alice -Dcairnport.xmrBuyerWalletRpc=http://127.0.0.1:58091" bash $S start alice daemon 5555 9999 38191 ;;
 restart) "$0" stop; "$0" start ;;
 esac
