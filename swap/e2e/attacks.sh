@@ -10,7 +10,7 @@ resume(){ (nohup bob/resume.sh $1 > $2 2>&1 &); }
 outcome(){ strip $1 | grep -oE "state=btc is refunded|state=xmr is redeemed|Swap completed after resuming swap_id=[0-9a-f-]+ state=[a-z ]+|You have been punished|cooperatively redeem|Monero lock transaction is invalid" | sort -u | tr '\n' ';'; }
 echo "run-attacks $(date -u +%FT%TZ)" >> $R
 # price limit: buyer must refuse a seller above --max-price
-asb_restart; (cd bob && MAX_PRICE=0.00009 nohup ./run.sh > price.out 2>&1 &); waitfor bob/price.out "above --max-price\|Accepting" 300; sleep 5; pkill -9 -f "debug/swap "; echo "PRICE $(strip bob/price.out | grep -oE "above --max-price|Accepting the seller's offer|Swap setup completed" | sort -u | tr '\n' ';')" >> $R
+asb_restart; (cd bob && MAX_PRICE=0.00009 nohup ./run.sh > price.out 2>&1 &); waitfor bob/price.out "above --max-price\|Accepting" 300; sleep 5; pkill -9 -f "debug/cairnport-swap "; echo "PRICE $(strip bob/price.out | grep -oE "above --max-price|Accepting the seller's offer|Swap setup completed" | sort -u | tr '\n' ';')" >> $R
 # attacks
 for MODE in short_lock wrong_address wrong_txid extra_deposit; do
   export CAIRNPORT_ATTACK=$MODE CAIRNPORT_ATTACK_ADDR=$(cat alice/own-address.txt) CAIRNPORT_ATTACK_TXID=49ddfa15539ea5c625f1e7cb96df60eb9f43bd37a63f96d040e5e761388d5548

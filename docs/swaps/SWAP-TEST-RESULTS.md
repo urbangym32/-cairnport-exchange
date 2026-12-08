@@ -37,3 +37,17 @@ Scenarios 1-5 and A1-A3 all passed; found and fixed the crash-leftover wallet lo
 - Linux only (port-ownership and process checks use /proc).
 - Debug-build stack size (RUST_MIN_STACK) to re-check on release builds.
 - No outside audit of Veylorah's FCMP++ itself.
+
+## Round 3: Cairnport naming and app API (patch 0006), 2026-12-08
+
+| Test | Result |
+|---|---|
+| Happy path with renamed binaries and the new `/cairnport/vey/btc/*` protocol names (swap 8a63dc57) | PASS: VEY redeemed |
+| Seller RPC bound to `0.0.0.0` | PASS: refused at start ("must be a loopback address") |
+| Seller RPC: `check_connection`, `monero_balance` with the correct password | PASS |
+| Seller RPC with a wrong password | PASS: HTTP 401 |
+| Seller RPC: `bitcoin_seed`, `monero_seed` | PASS: refused with -32601 (disabled) |
+| Buyer progress feed (`CAIRNPORT_EVENTS_FILE`) on a full swap | PASS: 45 events, mode 0600, `WaitingForBtcDeposit` through `XmrRedeemed` and `Released` |
+| Unit tests: swap-asb (21), swap cli::command (8) | PASS |
+
+Patch 0006 renames things and adds the event file and the RPC limits. It does not change swap logic or the checks on the seller's lock. Attack tests A1–A4 were not re-run on it.

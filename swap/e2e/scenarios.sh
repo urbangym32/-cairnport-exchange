@@ -10,16 +10,16 @@ resume(){ (nohup bob/resume.sh $1 > $2 2>&1 &); }
 outcome(){ strip $1 | grep -oE "state=btc is refunded|state=xmr is redeemed|Swap completed after resuming swap_id=[0-9a-f-]+ state=[a-z ]+|You have been punished|cooperatively redeem|Monero lock transaction is invalid" | sort -u | tr '\n' ';'; }
 echo "run $(date -u +%FT%TZ)" > $R
 # S2 buyer vanishes, returns after cancel
- newbuy s2; waitfor bob/s2.out "Monero lock transaction is valid\|lock transaction candidate" 300; pkill -9 -f "debug/swap "; S=$(sid bob/s2.out); mine 110; sleep 60; resume $S bob/s2r.out; waitfor bob/s2r.out "Swap completed" 400; echo "S2 $(outcome bob/s2r.out)" >> $R
+ newbuy s2; waitfor bob/s2.out "Monero lock transaction is valid\|lock transaction candidate" 300; pkill -9 -f "debug/cairnport-swap "; S=$(sid bob/s2.out); mine 110; sleep 60; resume $S bob/s2r.out; waitfor bob/s2r.out "Swap completed" 400; echo "S2 $(outcome bob/s2r.out)" >> $R
 sleep 40; echo "S2-alice $(strip alice/asb.out | grep -c "Published Monero refund transaction swap_id=$S")" >> $R
 # S3 buyer vanishes past punish
-newbuy s3; waitfor bob/s3.out "Monero lock transaction is valid\|lock transaction candidate" 300; pkill -9 -f "debug/swap "; S=$(sid bob/s3.out); mine 110; sleep 45; mine 60; sleep 60; resume $S bob/s3r.out; waitfor bob/s3r.out "Swap completed" 400; echo "S3 $(outcome bob/s3r.out)" >> $R
+newbuy s3; waitfor bob/s3.out "Monero lock transaction is valid\|lock transaction candidate" 300; pkill -9 -f "debug/cairnport-swap "; S=$(sid bob/s3.out); mine 110; sleep 45; mine 60; sleep 60; resume $S bob/s3r.out; waitfor bob/s3r.out "Swap completed" 400; echo "S3 $(outcome bob/s3r.out)" >> $R
 # S4 seller crash after BTC lock
 touch ticker.pause; newbuy s4; btc -rpcwallet=miner -generate 1 >/dev/null; waitfor bob/s4.out "kind=lock" 240; pkill -9 -f asb-normal; btc -rpcwallet=miner -generate 2 >/dev/null; rm ticker.pause; asb_restart; waitfor bob/s4.out "Swap completed\|^Error" 600; echo "S4 $(outcome bob/s4.out)" >> $R
 # S5 seller offline after BTC lock
 touch ticker.pause; newbuy s5; btc -rpcwallet=miner -generate 1 >/dev/null; waitfor bob/s5.out "kind=lock" 240; pkill -9 -f asb-normal; mine 120; rm ticker.pause; waitfor bob/s5.out "Swap completed\|^Error" 600; echo "S5 $(outcome bob/s5.out)" >> $R
 # price limit: buyer must refuse a seller above --max-price
-asb_restart; (cd bob && MAX_PRICE=0.00009 nohup ./run.sh > price.out 2>&1 &); sleep 90; pkill -9 -f "debug/swap "; echo "PRICE $(strip bob/price.out | grep -oE "above --max-price|Accepting the seller's offer|Swap setup completed" | sort -u | tr '\n' ';')" >> $R
+asb_restart; (cd bob && MAX_PRICE=0.00009 nohup ./run.sh > price.out 2>&1 &); sleep 90; pkill -9 -f "debug/cairnport-swap "; echo "PRICE $(strip bob/price.out | grep -oE "above --max-price|Accepting the seller's offer|Swap setup completed" | sort -u | tr '\n' ';')" >> $R
 # attacks
 for MODE in short_lock wrong_address wrong_txid extra_deposit; do
   export CAIRNPORT_ATTACK=$MODE CAIRNPORT_ATTACK_ADDR=$(cat alice/own-address.txt) CAIRNPORT_ATTACK_TXID=49ddfa15539ea5c625f1e7cb96df60eb9f43bd37a63f96d040e5e761388d5548

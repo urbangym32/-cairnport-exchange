@@ -1,0 +1,109 @@
+# Cairnport swap API (for the desktop app)
+
+The status of this document is a draft contract between the swap engine (`swap/`, PR 8) and the Cairnport desktop app (the admin and user sections). It covers BTC ↔ VEY. BTC ↔ XMR will use the same shapes, with `XMR` in place of `VEY`.
+
+The swap engine runs as two separate programs beside the app. It is GPL-3.0, while the app is AGPL. They talk over local processes and files only, never over a shared library.
+
+| Program | Who runs it | What it does |
+|---|---|---|
+| `cairnport-swap` | the buyer, on their own machine (started by the desktop app) | buys VEY with BTC from a named seller |
+| `cairnport-swap-seller` | a seller or the operator | sells VEY for BTC at the operator's fixed price |
+
+## Network separation
+
+Cairnport swaps use their own peer-to-peer protocol names (`/cairnport/vey/btc/...`) and rendezvous namespaces (`cairnport-vey-btc-mainnet` / `-testnet`). So a Cairnport seller is never offered to public XMR swap buyers, and a Cairnport buyer never lands on an XMR seller. No public rendezvous points are built in: the operator lists Cairnport's own in the seller config.
+
+## 1. Buyer (user section)
+
+### Start a purchase
+
+The app launches the buyer like this:
+
+```
+cairnport-swap [--testnet] --data-base-dir <app data>/swap buy-vey \
+  --seller <multiaddr of seller incl. /p2p/<peer id>> \
+  --receive-address <user's VEY address> \
+  --change-address <user's BTC address> \
+  --max-price <BTC per VEY>            # required, the price the user saw
+  [--max-refund-deposit <BTC>]         # default 0
+  [--electrum-rpc <url>] [--monero-node-address <VEY node host:port>]
+```
+
+Environment variables:
+- `CAIRNPORT_EVENTS_FILE=<path>`: the CLI appends progress events here (see below). The file is created with mode 0600.
+
+The CLI accepts an offer without asking only when it comes from the peer id in `--seller` and is at or below `--max-price`. It refuses any other offer.
+
+To resume after a crash or restart: `cairnport-swap ... resume --swap-id <uuid>`. To list swaps: `cairnport-swap --json ... history`.
+
+### Progress events (`CAIRNPORT_EVENTS_FILE`)
+
+The file has one JSON object per line:
+
+```json
+{"v":1,"time":1765155000,"event":{"channelName":"SwapProgress","event":{"swap_id":"…","event":{"type":"BtcLockTxInMempool","content":{"btc_lock_txid":"…","btc_lock_confirmations":1}}}}}
+```
+
+Only these channels are written: `SwapProgress`, `SwapDatabaseStateUpdate`, `TimelockChange` and `BalanceChange`. Log lines are not written.
+
+These are the `SwapProgress` types the app should show, with suggested user wording:
+
+| type | Show the user |
+|---|---|
+| `ReceivedQuote` | "Price received from seller" |
+| `WaitingForBtcDeposit` | "Send BTC to {deposit_address}" with QR code and balance |
+| `SwapSetupInflight` | "Agreeing the swap with the seller" |
+| `BtcLockTxInMempool` | "Your BTC is locked (n confirmations)" |
+| `VerifyingXmrLockTx` / `XmrLockTxInMempool` | "Seller has locked VEY, checking it (n of 10 confirmations)" |
+| `InflightEncSig` / `EncryptedSignatureSent` | "Releasing your side to the seller" |
+| `WaitingForXmrConfirmationsBeforeRedeem` / `ConstructingMoneroRedeem` / `PublishingMoneroRedeem` | "Collecting your VEY" |
+| `XmrRedeemPublished` / `XmrRedeemed` | "Done: VEY sent to your wallet" (show the txids) |
+| `CancelTimelockExpired` / `BtcCancelled` / `BtcRefunded` | "Swap cancelled, your BTC is refunded" |
+| `BtcPunished` | "Swap failed: you did not finish in time and the seller kept your BTC" |
+| `Released` | the swap process has ended |
+
+Wire names still say Xmr or Monero, because they come from the upstream engine. The app should map them to VEY in what users see.
+
+The `TimelockChange` event shows how many BTC blocks remain until cancel or punish. The app should warn the user when the swap is waiting on them and fewer than about 12 blocks remain.
+
+### Rules for the app
+
+- The app must keep the buyer process running, or resume it, until it reaches a final state. A buyer who stays offline past the punish timelock can lose their BTC. That is the one way a buyer can lose funds.
+- The app must pass the price the user saw as `--max-price`, never a looser number.
+- The app needs no seed or key handling of its own. The swap wallets live in `--data-base-dir` (mode 0700).
+
+## 2. Seller and operator (admin section)
+
+Start the seller like this:
+
+```
+cairnport-swap-seller [--testnet] --config <config.toml> start \
+  --rpc-bind-host 127.0.0.1 --rpc-bind-port <port> --rpc-auth-file <verifier file>
+```
+
+- The RPC server binds to loopback only; any other address is refused at start. To reach it remotely, use SSH or Tor.
+- It uses `Authorization: Bearer <password>`, checked against the verifier file (`<salt hex>:<HMAC-SHA256(key=salt, password) hex>`), which is required whenever RPC is on.
+- `config.maker.cairnport_fixed_price_btc_per_vey` is the operator's fixed price. When set, there is no outside price feed. Min and max amounts are set in the `[maker]` config.
+
+The JSON-RPC 2.0 methods (`swap-controller-api`) are:
+
+| method | use in admin section |
+|---|---|
+| `check_connection` | health |
+| `bitcoin_balance`, `monero_balance` (= VEY) | balances |
+| `monero_address` (= VEY) | top-up address for the seller's VEY |
+| `get_swaps` | swap list (id, state, amounts, start time) |
+| `active_connections`, `peer_id`, `multiaddresses`, `registration_status` | network status; `multiaddresses` + `peer_id` is what buyers need |
+| `withdraw_btc {amount?, address}` | move earned BTC out |
+| `set/clear/get_external_bitcoin_redeem_address` | send earned BTC straight to a cold address |
+| `set_burn_on_refund`, `grant_mercy` | dispute tools for refund deposits (only if deposits are turned on; default is off) |
+| `bitcoin_seed`, `monero_seed` | **disabled**: they return error -32601 unless `CAIRNPORT_ALLOW_SEED_RPC=1` is set. Back up the seller's data directory offline instead. |
+
+## 3. Pricing link (admin thread)
+
+The admin section's signed price record (market id, FIXED, USD price, sequence) is converted to BTC per VEY when the price is published. The admin side then writes it to `cairnport_fixed_price_btc_per_vey` and restarts the seller. Swaps already agreed keep their price. A live reload over RPC (`set_fixed_price`) is not built yet; it can be added if the admin section needs it.
+
+## Not covered yet
+
+- BTC ↔ XMR: it will use upstream engine protocol names, kept apart from the Cairnport VEY network.
+- The guided two-step XMR ↔ VEY route: the app will chain a BTC ↔ XMR swap and a BTC ↔ VEY swap, with the same event file for each leg.

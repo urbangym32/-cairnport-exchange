@@ -23,7 +23,7 @@ Not for real funds yet (see "Open" in the results file). Never point it at mainn
    downgraded_rusqlite_arti_2_7_0) as `arti/`, and monero-oxide at c8be5d3
    (`https://github.com/kayabaNerve/monero-oxide.git`) as `monero-oxide-vey/`, then apply
    `patches/monero-oxide/0001-vey-address-prefixes.patch` there (VEY address prefixes).
-4. `cargo build -p swap-asb --bin asb` (seller service) and `cargo build -p swap --bin swap` (buyer CLI).
+4. `cargo build -p swap-asb --bin cairnport-swap-seller` (seller service) and `cargo build -p swap --bin cairnport-swap` (buyer CLI). App contract: `docs/swaps/SWAP-API.md`.
 5. The VEY wallet backend runs `veylorah-wallet-rpc` from the Cairnport-patched Veylorah build
    (`patches/veylorah-fcmp`). Set `CAIRNPORT_VEY_WALLET_RPC=/abs/path/veylorah-wallet-rpc`; on
    mainnet `CAIRNPORT_VEY_WALLET_RPC_SHA256` must pin it.

@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: attack.sh MODE  -> runs one swap against a cheating seller and checks the buyer is safe
 MODE=$1; cd /home/claude/swap/e2e; . ./lib.sh
-pkill -9 -f "asb-normal|asb-attack|debug/asb"; sleep 2
+pkill -9 -f "asb-normal|asb-attack|debug/cairnport-swap-seller"; sleep 2
 export CAIRNPORT_ATTACK=$MODE CAIRNPORT_ATTACK_ADDR=$(cat alice/own-address.txt) CAIRNPORT_ATTACK_TXID=49ddfa15539ea5c625f1e7cb96df60eb9f43bd37a63f96d040e5e761388d5548
 ASB_BIN=$E/asb-attack nohup ./alice/run.sh >/dev/null 2>&1 &
 sleep 40
