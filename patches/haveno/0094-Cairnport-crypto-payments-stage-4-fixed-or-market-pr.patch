@@ -1,0 +1,350 @@
+From 2e5b97465efa43aac1c0cac25154577481d2e4ef Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 14:57:43 +0000
+Subject: [PATCH 94/95] Cairnport crypto payments stage 4: fixed or market
+ price per market
+
+A fixed-price policy offer (cairnport.policy = the market's SET_MARKET_POLICY
+record hash) is priced when taken at the admin's USD price per VEY divided
+by the payment coin's USD price from the price feed (Monero USD = the
+feed's USD entry; Bitcoin USD = USD / BTC), 8 decimals. Makers, takers
+and arbitrators refuse an offer that does not fit the market's current
+policy: a policy offer under an older record, an own-price offer on a
+fixed-price market, or a policy offer once the market is open. On an
+open market the seller sets the price; a feed price is never used for
+VEY. When the policy changes, the maker removes its offers that no longer
+fit; accepted trades keep their price. The offer book lets in offers that
+name a policy this node does not know yet; taking them is checked strictly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdey5CJd4FQyaiMztXN1
+---
+ .../haveno/core/offer/CreateOfferService.java |   4 +-
+ .../main/java/haveno/core/offer/Offer.java    |   4 +
+ .../haveno/core/offer/OfferBookService.java   |   2 +-
+ .../haveno/core/offer/OpenOfferManager.java   |  17 ++
+ .../trade/cairnport/CairnportMarkets.java     |  19 +-
+ .../cairnport/CairnportPolicyPricing.java     | 166 ++++++++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  |  20 +++
+ 7 files changed, 225 insertions(+), 7 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+
+diff --git a/core/src/main/java/haveno/core/offer/CreateOfferService.java b/core/src/main/java/haveno/core/offer/CreateOfferService.java
+index dbebb12d0..3cc3a36d9 100644
+--- a/core/src/main/java/haveno/core/offer/CreateOfferService.java
++++ b/core/src/main/java/haveno/core/offer/CreateOfferService.java
+@@ -175,7 +175,7 @@ public class CreateOfferService {
+         // verify price
+         boolean useMarketBasedPriceValue = fixedPrice == null &&
+                 useMarketBasedPrice &&
+-                isExternalPriceAvailable(currencyCode) &&
++                (cairnportPolicy != null ? haveno.core.trade.cairnport.CairnportPolicyPricing.isCoinPriceAvailable(currencyCode, priceFeedService) : isExternalPriceAvailable(currencyCode)) &&
+                 !PaymentMethod.isFixedPriceOnly(paymentAccount.getPaymentMethod().getId());
+         if (fixedPrice == null && !useMarketBasedPriceValue) {
+             throw new IllegalArgumentException("Must provide fixed price");
+@@ -388,7 +388,7 @@ public class CreateOfferService {
+     }
+ 
+     /** Offer extra-data key holding the record hash of the fixed-price policy the offer was made under. */
+-    public static final String CAIRNPORT_POLICY_KEY = "cairnport.policy";
++    public static final String CAIRNPORT_POLICY_KEY = haveno.core.trade.cairnport.CairnportPolicyPricing.POLICY_KEY;
+ 
+     /** The current FIXED admin policy for the market, or null when the market uses open market prices. */
+     @javax.annotation.Nullable
+diff --git a/core/src/main/java/haveno/core/offer/Offer.java b/core/src/main/java/haveno/core/offer/Offer.java
+index db5978f76..2aac2e168 100644
+--- a/core/src/main/java/haveno/core/offer/Offer.java
++++ b/core/src/main/java/haveno/core/offer/Offer.java
+@@ -200,6 +200,10 @@ public class Offer implements NetworkPayload, PersistablePayload {
+             return Price.valueOf(counterCurrencyCode, isInverted() ? PriceUtil.invertLongPrice(offerPayload.getPrice(), counterCurrencyCode) : offerPayload.getPrice());
+         }
+ 
++        // cairnport stage 4: a fixed-price policy offer is priced from the admin's USD price and the coin's USD price
++        if (haveno.core.trade.cairnport.CairnportPolicyPricing.isPolicyOffer(this)) {
++            return haveno.core.trade.cairnport.CairnportPolicyPricing.price(this, priceFeedService);
++        }
+         checkNotNull(priceFeedService, "priceFeed must not be null");
+         MarketPrice marketPrice = priceFeedService.getMarketPrice(counterCurrencyCode);
+         if (marketPrice != null && marketPrice.isRecentExternalPriceAvailable()) {
+diff --git a/core/src/main/java/haveno/core/offer/OfferBookService.java b/core/src/main/java/haveno/core/offer/OfferBookService.java
+index 92dbb6747..32c933e52 100644
+--- a/core/src/main/java/haveno/core/offer/OfferBookService.java
++++ b/core/src/main/java/haveno/core/offer/OfferBookService.java
+@@ -481,7 +481,7 @@ public class OfferBookService {
+ 
+         // cairnport: offers outside the Bitcoin and Monero payment markets never enter the book
+         try {
+-            haveno.core.trade.cairnport.CairnportMarkets.checkOffer(new Offer(offerPayload));
++            haveno.core.trade.cairnport.CairnportMarkets.checkOfferForBook(new Offer(offerPayload));
+         } catch (haveno.core.trade.cairnport.CairnportTradeSafety.Refused e) {
+             throw new IllegalArgumentException(e.getMessage());
+         }
+diff --git a/core/src/main/java/haveno/core/offer/OpenOfferManager.java b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+index fe9bdf0aa..c503aa832 100644
+--- a/core/src/main/java/haveno/core/offer/OpenOfferManager.java
++++ b/core/src/main/java/haveno/core/offer/OpenOfferManager.java
+@@ -280,6 +280,23 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
+         }
+ 
+         cleanUpAddressEntries();
++
++        // cairnport stage 4: when a market's price policy changes, offers made under the old one expire
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        if (admin != null) admin.addListener(state -> ThreadUtils.execute(this::removeExpiredCairnportOffers, THREAD_ID));
++        ThreadUtils.execute(this::removeExpiredCairnportOffers, THREAD_ID);
++    }
++
++    /** Cairnport stage 4: removes this node's offers that no longer fit their market's price policy (accepted trades keep their price). */
++    private void removeExpiredCairnportOffers() {
++        if (!haveno.core.trade.cairnport.CairnportMarkets.active()) return;
++        for (OpenOffer o : new ArrayList<>(getOpenOffers())) {
++            if (o.isCanceled() || o.isReserved()) continue;
++            if (haveno.core.trade.cairnport.CairnportPolicyPricing.isExpired(o.getOffer())) {
++                log.info("Cairnport: offer {} expired because its market's price policy changed; removing it", o.getId());
++                removeOpenOffer(o, () -> { }, err -> log.warn("Cairnport: could not remove expired offer {}: {}", o.getId(), err));
++            }
++        }
+     }
+ 
+     private void cleanUpAddressEntries() {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java
+index cbffb3537..915a6ee5b 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarkets.java
+@@ -77,6 +77,18 @@ public final class CairnportMarkets {
+ 
+     /** Refuses an offer outside Cairnport's markets: called wherever the trade-size cap is checked. */
+     public static void checkOffer(Offer offer) {
++        checkOffer(offer, true);
++    }
++
++    /**
++     * As {@link #checkOffer(Offer)}, for the offer book: an offer that names a price policy this node does not know yet
++     * (admin records still arriving) may enter the book; taking it is still checked strictly.
++     */
++    public static void checkOfferForBook(Offer offer) {
++        checkOffer(offer, false);
++    }
++
++    private static void checkOffer(Offer offer, boolean strictPolicy) {
+         if (!active()) return;
+         if (offer == null) throw new CairnportTradeSafety.Refused("Cairnport: no offer");
+         String base = offer.getOfferPayload().getBaseCurrencyCode();
+@@ -85,10 +97,9 @@ public final class CairnportMarkets {
+         String paymentCoin = "XMR".equals(base) ? counter : "XMR".equals(counter) ? base : null;
+         if (paymentCoin == null) throw new CairnportTradeSafety.Refused("Cairnport: an offer must trade VEY; refused " + displayCode(base) + "/" + displayCode(counter));
+         checkMarket(paymentCoin, offer.getPaymentMethodId());
+-        // review 1 (M-4): a market-based price would come from Monero's own price feeds (XMR/BTC, XMR/XMR), which are not
+-        // VEY prices. Only fixed-price offers until the operator price source (crypto payments stage 4) supplies them.
+-        if (offer.getOfferPayload().isUseMarketBasedPrice())
+-            throw new CairnportTradeSafety.Refused("Cairnport: market-based prices are not available yet; use a fixed price");
++        // review 1 (M-4), stage 4: a feed price is never a VEY price, so a market-based offer must carry the market's
++        // current fixed USD policy; otherwise the seller sets the price
++        CairnportPolicyPricing.checkOfferPolicy(offer, strictPolicy);
+     }
+ 
+     /**
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+new file mode 100644
+index 000000000..a47b12099
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+@@ -0,0 +1,166 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.trade.cairnport;
++
++import haveno.core.cairnport.admin.CairnportAdminService;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.monetary.Price;
++import haveno.core.offer.Offer;
++import haveno.core.provider.price.MarketPrice;
++import haveno.core.provider.price.PriceFeedService;
++import lombok.extern.slf4j.Slf4j;
++
++import javax.annotation.Nullable;
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++import java.util.Map;
++
++/**
++ * Cairnport crypto payments stage 4: the operator's price switch per market.
++ *
++ * <p>FIXED: the admin sets a USD price per VEY (signed SET_MARKET_POLICY record). Sellers choose only the quantity; the
++ * offer carries the policy's record hash ({@code cairnport.policy}) and is priced, when a buyer takes it, at the USD
++ * price divided by the payment coin's USD price from the price feed. The trade keeps that price. When the policy
++ * changes (a new price or a switch to MARKET), offers made under the old record expire: makers remove them, and
++ * takers, makers and arbitrators refuse them.
++ *
++ * <p>MARKET: each seller sets their own fixed price. VEY has no outside price, so a market-based (feed) price is never
++ * allowed without a policy.
++ *
++ * <p>The feed is a normal Haveno price feed run for Cairnport. Its "USD" entry is Monero's USD price and its "BTC" entry
++ * Bitcoin per Monero (Haveno's format), so BTC/USD = USD / BTC.
++ */
++@Slf4j
++public final class CairnportPolicyPricing {
++
++    public static final String POLICY_KEY = "cairnport.policy";
++    static final int PRICE_DECIMALS = 8; // crypto prices in Haveno have 8 decimals
++
++    private CairnportPolicyPricing() {
++    }
++
++    @Nullable
++    public static String policyHash(Offer offer) {
++        Map<String, String> extra = offer.getOfferPayload().getExtraDataMap();
++        return extra == null ? null : extra.get(POLICY_KEY);
++    }
++
++    public static boolean isPolicyOffer(Offer offer) {
++        return CairnportMarkets.active() && policyHash(offer) != null;
++    }
++
++    /** The market's current policy (either mode), or null when the admin has set none or admin records are not loaded. */
++    @Nullable
++    static CairnportAdminState.MarketPolicy currentPolicy(String market) {
++        CairnportAdminService admin = CairnportAdminService.getInstance();
++        if (admin == null || admin.getState() == null) return null;
++        return admin.getState().getMarketPolicy(market);
++    }
++
++    /**
++     * Refuses an offer that does not fit the market's current policy. Runs wherever offers are admitted: publishing,
++     * editing, the offer book, taking, and the maker's and arbitrator's checks of a take. Trades already accepted are
++     * never checked again, so they keep their price.
++     */
++    public static void checkOfferPolicy(Offer offer) {
++        checkOfferPolicy(offer, true);
++    }
++
++    /** With {@code strict} false, an offer naming a policy while none is known for its market is let through (offer book only). */
++    public static void checkOfferPolicy(Offer offer, boolean strict) {
++        if (!CairnportMarkets.active()) return;
++        String market = offer.getCounterCurrencyCode();
++        CairnportAdminState.MarketPolicy current = currentPolicy(market);
++        String hash = policyHash(offer);
++        boolean marketBased = offer.getOfferPayload().isUseMarketBasedPrice();
++        if (!strict && current == null && hash != null) return;
++        if (current != null && current.getMode() == CairnportAdminState.Mode.FIXED) {
++            if (hash == null)
++                throw new CairnportTradeSafety.Refused("Cairnport: this market has a fixed price of $" + current.getUsdPrice().toPlainString() + "; this offer has its own price and has expired");
++            if (!hash.equals(current.getRecordHash()))
++                throw new CairnportTradeSafety.Refused("Cairnport: this offer was made under an earlier price and has expired");
++            if (!marketBased || offer.getOfferPayload().getMarketPriceMarginPct() != 0)
++                throw new CairnportTradeSafety.Refused("Cairnport: a fixed-price market offer takes its price from the admin's USD price only");
++            return;
++        }
++        if (hash != null)
++            throw new CairnportTradeSafety.Refused("Cairnport: this market no longer has that fixed price; the offer has expired");
++        if (marketBased)
++            throw new CairnportTradeSafety.Refused("Cairnport: VEY has no outside market price; set your own price");
++    }
++
++    /**
++     * True when the maker should remove its own offer: a policy is known for the market and the offer no longer fits it.
++     * With no policy known (for example admin records not loaded yet) nothing is removed.
++     */
++    public static boolean isExpired(Offer offer) {
++        if (!CairnportMarkets.active() || currentPolicy(offer.getCounterCurrencyCode()) == null) return false;
++        try {
++            checkOfferPolicy(offer);
++            return false;
++        } catch (CairnportTradeSafety.Refused e) {
++            return true;
++        }
++    }
++
++    /**
++     * The price of a policy offer now: USD price per VEY divided by the payment coin's USD price, in payment coin per
++     * VEY. Null when the offer's policy is not the market's current FIXED policy or the feed has no recent price.
++     */
++    @Nullable
++    public static Price price(Offer offer, @Nullable PriceFeedService priceFeedService) {
++        String market = offer.getCounterCurrencyCode();
++        CairnportAdminState.MarketPolicy current = currentPolicy(market);
++        if (current == null || current.getMode() != CairnportAdminState.Mode.FIXED || !current.getRecordHash().equals(policyHash(offer))) return null;
++        BigDecimal coinUsd = coinUsdPrice(market, priceFeedService);
++        if (coinUsd == null) return null;
++        long value = priceValue(current.getUsdPrice(), coinUsd);
++        return value > 0 ? Price.valueOf(market, value) : null;
++    }
++
++    /** USD price per VEY over USD price per coin, in units of 10^-8 coin per VEY, rounded half up. */
++    static long priceValue(BigDecimal usdPerVey, BigDecimal usdPerCoin) {
++        if (usdPerVey == null || usdPerCoin == null || usdPerVey.signum() <= 0 || usdPerCoin.signum() <= 0) return 0;
++        return usdPerVey.divide(usdPerCoin, PRICE_DECIMALS, RoundingMode.HALF_UP).movePointRight(PRICE_DECIMALS).longValueExact();
++    }
++
++    /** True when the feed has what is needed to price this market's policy offers. */
++    public static boolean isCoinPriceAvailable(String market, @Nullable PriceFeedService priceFeedService) {
++        return coinUsdPrice(market, priceFeedService) != null;
++    }
++
++    /** The payment coin's USD price from the feed, or null when it is missing or older than Haveno's 30 minutes. */
++    @Nullable
++    static BigDecimal coinUsdPrice(String market, @Nullable PriceFeedService priceFeedService) {
++        if (priceFeedService == null) return null;
++        BigDecimal xmrUsd = recent(priceFeedService.getMarketPrice("USD"));
++        if (xmrUsd == null) return null;
++        if (CairnportPaymentWatcher.XMR.equals(market)) return xmrUsd;
++        if (CairnportPaymentWatcher.BTC.equals(market)) {
++            BigDecimal btcPerXmr = recent(priceFeedService.getMarketPrice("BTC"));
++            return btcPerXmr == null ? null : xmrUsd.divide(btcPerXmr, 12, RoundingMode.HALF_UP);
++        }
++        return null;
++    }
++
++    @Nullable
++    private static BigDecimal recent(@Nullable MarketPrice p) {
++        if (p == null || !p.isRecentExternalPriceAvailable() || !(p.getPrice() > 0) || Double.isInfinite(p.getPrice())) return null;
++        return BigDecimal.valueOf(p.getPrice());
++    }
++}
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 465007e8c..203364e33 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -248,4 +248,24 @@ public class CairnportSecurityPassTest {
+         CairnportXmrRpc behindDaemon = CairnportXmrRpc.daemon(serve(false, behind), "", "");
+         assertThrows(IllegalStateException.class, () -> CairnportPaymentWatcher.xmrNodeInfo(behindDaemon));
+     }
++
++    // cairnport stage 4: a fixed USD price per VEY becomes coin per VEY from the feed's Monero USD price and Bitcoin per Monero
++    @Test
++    public void testCairnportPolicyPriceFromUsd() throws Exception {
++        assertEquals(6_666_667L, CairnportPolicyPricing.priceValue(new java.math.BigDecimal("10"), new java.math.BigDecimal("150")));
++        assertEquals(0L, CairnportPolicyPricing.priceValue(new java.math.BigDecimal("10"), java.math.BigDecimal.ZERO));
++        haveno.core.provider.price.PriceFeedService feed = org.mockito.Mockito.mock(haveno.core.provider.price.PriceFeedService.class);
++        long now = System.currentTimeMillis();
++        org.mockito.Mockito.when(feed.getMarketPrice("USD")).thenReturn(new haveno.core.provider.price.MarketPrice("USD", 150.0, now, true));
++        org.mockito.Mockito.when(feed.getMarketPrice("BTC")).thenReturn(new haveno.core.provider.price.MarketPrice("BTC", 0.0015, now, true));
++        assertEquals(0, new java.math.BigDecimal("150").compareTo(CairnportPolicyPricing.coinUsdPrice("XMRM", feed)));
++        assertEquals(0, new java.math.BigDecimal("100000").compareTo(CairnportPolicyPricing.coinUsdPrice("BTC", feed)));
++        assertEquals(10000L, CairnportPolicyPricing.priceValue(new java.math.BigDecimal("10"),
++                CairnportPolicyPricing.coinUsdPrice("BTC", feed)));
++        // an old or missing feed price prices nothing
++        org.mockito.Mockito.when(feed.getMarketPrice("BTC")).thenReturn(new haveno.core.provider.price.MarketPrice("BTC", 0.0015, now - 31 * 60 * 1000L, true));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("BTC", feed));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("LTC", feed));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("BTC", null));
++    }
+ }
+-- 
+2.43.0
+

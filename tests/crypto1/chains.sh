@@ -24,7 +24,7 @@ start)
      --data-dir "$D/xmr/node" --p2p-bind-ip 127.0.0.1 --p2p-bind-port 58080 --rpc-bind-ip 127.0.0.1 --rpc-bind-port 58081 \
      --log-file "$D/xmr/node.log" --rpc-max-connections-per-private-ip 200 --rpc-max-connections 400
   sleep 8
-  for w in alice bob; do
+  for w in alice bob bobshop; do
     port=$([[ $w == alice ]] && echo 58091 || echo 58092)
     mkdir -p "$D/xmr/$w"
     nohup "$XMR/monero-wallet-rpc" --allow-mismatched-daemon-version --daemon-address 127.0.0.1:58081 --trusted-daemon --rpc-bind-ip 127.0.0.1 \
@@ -36,7 +36,7 @@ btc1restart)
   "$BTC/bitcoin-cli" -regtest -datadir="$D/btc" -rpcuser=cairnport -rpcpassword="$(cat "$SECRETS/btc-rpc.pw")" stop || true; sleep 8
   "$BTC/bitcoind" -regtest -daemon -datadir="$D/btc" -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 \
      -listen=1 -bind=127.0.0.1:18444 -dnsseed=0 -fixedseeds=0 -rpcuser=cairnport -rpcpassword="$(cat "$SECRETS/btc-rpc.pw")" -fallbackfee=0.0002 -txindex=1
-  sleep 5; for w in alice bob; do "$BTC/bitcoin-cli" -regtest -datadir="$D/btc" -rpcuser=cairnport -rpcpassword="$(cat "$SECRETS/btc-rpc.pw")" loadwallet $w >/dev/null 2>&1 || true; done
+  sleep 5; for w in alice bob bobshop; do "$BTC/bitcoin-cli" -regtest -datadir="$D/btc" -rpcuser=cairnport -rpcpassword="$(cat "$SECRETS/btc-rpc.pw")" loadwallet $w >/dev/null 2>&1 || true; done
   echo restarted;;
 btc2)
   mkdir -p "$D/btc2"

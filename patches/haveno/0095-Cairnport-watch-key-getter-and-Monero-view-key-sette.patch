@@ -1,0 +1,121 @@
+From 01e03b02c0337f7c74efce5bf16efab87aa64fab Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 15:13:57 +0000
+Subject: [PATCH 95/95] Cairnport: watch-key getter and Monero view-key setter
+ for the settings screen
+
+getWatchKey(accountId); setXmrWatchKey(accountId, primaryAddress, account) checks a Monero primary
+address (prefix 18, checksum) and account 1..49, stores xmr-view:ADDR#N; null removes. Key file
+writes now go through one lock; setWatchKey without a Bitcoin node gives a clear refusal.
+---
+ .../cairnport/CairnportPaymentWatcher.java    | 46 ++++++++++++++++---
+ .../cairnport/CairnportSecurityPassTest.java  | 22 +++++++++
+ 2 files changed, 62 insertions(+), 6 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 34b45f9e7..b218edd6c 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -99,6 +99,7 @@ public final class CairnportPaymentWatcher {
+     private final int paidConfirmations;
+     private final int releaseConfirmations;
+     private final File keysFile;
++    private final Object keysLock = new Object(); // read-modify-write of the watch keys file
+     private final File stateFile;
+     private final Map<String, String> statusByTrade = new ConcurrentHashMap<>();
+     private final Set<String> imported = ConcurrentHashMap.newKeySet();
+@@ -118,6 +119,7 @@ public final class CairnportPaymentWatcher {
+     private CairnportXmrRpc xmrCheckDaemon;
+     private String xmrError;
+     static final int XMR_MAX_ACCOUNT = 49; // review 6 N-8: inside the spending wallet's default account lookahead (50)
++    private static final haveno.asset.CryptoNoteAddressValidator XMR_PRIMARY_ADDRESS = new haveno.asset.CryptoNoteAddressValidator(18); // Monero mainnet/regtest primary only
+     private int xmrPaidConfirmations = 1;
+     private int xmrReleaseConfirmations = 10;
+ 
+@@ -422,14 +424,46 @@ public final class CairnportPaymentWatcher {
+ 
+     /** Sets (or with a null descriptor removes) the watch key of a Bitcoin payment account. */
+     public void setWatchKey(String accountId, String descriptor) {
+-        Map<String, String> keys = readKeys();
+-        if (descriptor == null || descriptor.isBlank()) {
+-            keys.remove(accountId);
+-        } else {
++        String checked = null;
++        if (descriptor != null && !descriptor.isBlank()) {
+             requirePublicDescriptor(descriptor.trim());
+-            keys.put(accountId, sources.get(0).checkedDescriptor(descriptor.trim()));
++            if (sources.isEmpty()) throw new CairnportTradeSafety.Refused("Cairnport: the Bitcoin watch is not set up on this node (cairnport.btcRpc)");
++            checked = sources.get(0).checkedDescriptor(descriptor.trim()); // node call outside the keys lock
+         }
+-        writeJson(keysFile, GSON.toJsonTree(keys));
++        putWatchKey(accountId, checked);
++    }
++
++    private void putWatchKey(String accountId, String entry) {
++        synchronized (keysLock) {
++            Map<String, String> keys = readKeys();
++            if (entry == null) keys.remove(accountId);
++            else keys.put(accountId, entry);
++            writeJson(keysFile, GSON.toJsonTree(keys));
++        }
++    }
++
++    /**
++     * Sets (or with a null or blank address removes) the Monero view-wallet watch of a payment account: the seller's
++     * standard primary address (Monero prefix 18, as the XMR payment coin accepts; never a subaddress or integrated
++     * address) and the wallet account 1 to 49 that trades use. Stored as "xmr-view:ADDRESS#ACCOUNT". The view wallet
++     * itself is checked against this address when a trade starts.
++     */
++    public void setXmrWatchKey(String accountId, String primaryAddress, int account) {
++        if (primaryAddress == null || primaryAddress.isBlank()) {
++            putWatchKey(accountId, null);
++            return;
++        }
++        String address = primaryAddress.trim();
++        if (!XMR_PRIMARY_ADDRESS.validate(address).isValid())
++            throw new CairnportTradeSafety.Refused("Cairnport: give the Monero wallet's main (primary) address, not a subaddress, integrated or other-network address");
++        if (account < 1 || account > XMR_MAX_ACCOUNT)
++            throw new CairnportTradeSafety.Refused("Cairnport: the Monero watch account must be 1 to " + XMR_MAX_ACCOUNT + " (not 0, the wallet's everyday account)");
++        putWatchKey(accountId, XMR_VIEW_PREFIX + address + "#" + account);
++    }
++
++    /** The stored watch entry of a payment account (a Bitcoin descriptor or "xmr-view:ADDRESS#ACCOUNT"), or null. */
++    public String getWatchKey(String accountId) {
++        return readKeys().get(accountId);
+     }
+ 
+     ///////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 203364e33..e17e56670 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -268,4 +268,26 @@ public class CairnportSecurityPassTest {
+         assertNull(CairnportPolicyPricing.coinUsdPrice("LTC", feed));
+         assertNull(CairnportPolicyPricing.coinUsdPrice("BTC", null));
+     }
++
++    @Test
++    public void testCairnportXmrWatchKeySetter() throws Exception {
++        java.io.File dir = java.nio.file.Files.createTempDirectory("cp-watch").toFile();
++        CairnportPaymentWatcher w = new CairnportPaymentWatcher(List.of(), null, null, 1, 3,
++                new java.io.File(dir, "keys.json"), new java.io.File(dir, "state.json"));
++        String primary = "4BJHitCigGy6giuYsJFP26KGkTKiQDJ6HJP1pan2ir2CCV8Twc2WWmo4fu1NVXt8XLGYAkjo5cJ3yH68Lfz9ZXEUJ9MeqPW";
++        String subaddress = "86iQTnEqQ9mXJFvBvbY3KU5do5Jh2NCkpTcZsw3TMZ6oKNJhELvAreZFQ1p8EknRRTKPp2vg9fJvy47Q4ARVChjLMuUAFQJ";
++        String integrated = "4LL9oSLmtpccfufTMvppY6JwXNouMBzSkbLYfpAV5Usx3skxNgYeYTRj5UzqtReoS44qo9mtmXCqY45DJ852K5Jv2bYXZKKQePHES9khPK";
++        assertNull(w.getWatchKey("acc"));
++        w.setXmrWatchKey("acc", " " + primary + " ", 21);
++        assertEquals("xmr-view:" + primary + "#21", w.getWatchKey("acc"));
++        assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", subaddress, 21));
++        assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", integrated, 21));
++        assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", primary.substring(0, 94) + "X", 21)); // bad checksum
++        assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", primary, 0));
++        assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", primary, 50));
++        assertEquals("xmr-view:" + primary + "#21", w.getWatchKey("acc")); // refused calls change nothing
++        assertThrows(CairnportTradeSafety.Refused.class, () -> w.setWatchKey("acc2", "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*)")); // no Bitcoin node set up
++        w.setXmrWatchKey("acc", null, 0);
++        assertNull(w.getWatchKey("acc"));
++    }
+ }
+-- 
+2.43.0
+
