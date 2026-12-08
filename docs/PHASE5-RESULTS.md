@@ -128,8 +128,11 @@ Claude-run drill on a fresh FCMP++ 2-of-3 escrow holding a 3 VEY late deposit: P
   escrow always has every share (0042); the tool now takes several `--import` files for other cases.
 - Run 2: the fee-refusal case was set up wrong (refused by the `--min-amount` rule instead); FAIL row kept, test fixed.
 
-An operator drill run by Dave (deciding from the arbitrator's description whether to co-sign) is prepared on the
-testnet and waits for his answer.
+Operator drill (case `drill-trapped-fcmp-human`): Dave, playing the arbitrator's operator, decided from the
+description alone to co-sign (7 Dec 2026 14:37 UTC). The trader's first waiting `create` had been lost in a container
+restart, so the trader ran `create` again; the new set paid the same address, amount and fee, the arbitrator's
+`cosign` checks passed, and the trader's process submitted refund 80e26cb3… (FCMP++, rct type 7). The trader received
+2.964045 VEY, the whole 3 VEY late deposit minus the 0.035955 VEY fee. PASS.
 
 ## Reproduce
 
@@ -147,5 +150,5 @@ Node start: `/home/claude/p5/t1/start-node-a.sh` style flags (see TESTNET.md); n
 ## Not covered here
 
 Payment-method behaviour with real fiat (simulated only), mainnet builds, the public FCMP++ testnet (blocked from
-this environment; Dave's own check passed), Haveno desktop UI (Phase 6), and an operator drill by a person (one
-drill for Dave is pending).
+this environment; Dave's own check passed), Haveno desktop UI (Phase 6), and further operator drills with other people
+(Dave's drill passed).

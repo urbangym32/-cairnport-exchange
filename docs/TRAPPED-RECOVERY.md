@@ -75,7 +75,7 @@ holds even when one deposit never reached the chain). For any other escrow, pass
 `--import arb.info seller.info`.
 
 If the trader's `create` is stopped before the file arrives, nothing was signed by the trader: run `create` again
-and the arbitrator co-signs the new set. `sign-submit` refuses an FCMP++ set, and `cosign` refuses an older set.
+and the arbitrator co-signs the new set (the operator drill of 7 Dec 2026 did exactly this after a container restart). `sign-submit` refuses an FCMP++ set, and `cosign` refuses an older set.
 On FCMP++ the description reports ring size 0 (no ring members), and the inputs are checked by their one-time
 addresses against the deposit's `carrot_v1` output keys. Drill: `tests/phase5/drill_trapped.py`.
 
@@ -96,9 +96,11 @@ untampered one; changed construction data is refused. One exception was found: s
 payment-id nonce of `tx_extra`, so a second one added to the construction data is shown by `describe_transfer` but is
 not in the signed transaction. No amount or destination changes; the tool refuses such a set.
 
-The wallet password is read from `--password-file` or `CAIRNPORT_WALLET_PASSWORD` (Haveno's default
-when the account has no password). The tool starts its own `monero-wallet-rpc` on 127.0.0.1 with
-the binary next to the node's wallet directory, with a random digest login for that run (in a 0600 config file that
+The wallet password is read from `--password-file` (owned by the user running the tool, mode 0600, not a symlink)
+or `CAIRNPORT_WALLET_PASSWORD`. There is no default password. The tool starts its own `monero-wallet-rpc` on
+127.0.0.1. The binary must match a pinned SHA-256 (`PINNED_RPC_SHA256`, or one given with `--rpc-bin-sha256` after
+checking it); the tool copies it into its private `--workdir` and runs the copy, so a binary the Haveno user can
+replace is never run as the operator. It uses a random digest login for that run (in a 0600 config file that
 is deleted once wallet-rpc has started). `--workdir` must be owned by the user running the tool and mode 0700. Before
 it sends the wallet password the tool checks that its wallet-rpc is running, owns the listening port, and refuses
 requests without the login.
@@ -138,10 +140,8 @@ check, which compared the whole 64-byte ctkey instead of its first 32 bytes; FAI
 - If the other trader's late deposit is not the only thing in the escrow (for example a partly
   failed payout), check the balance printed by `export` before creating the payout.
 - Operator procedure; no user interface.
-- As a normal user the identity of the listener is shown by uid, not by process (see above); run the tool as root
-  or a dedicated account to get the process check. Not done: a challenge proving the server holds the per-run login
+- As a normal user the identity of the listener is shown by uid, not by process (see above); run the tool as a
+  dedicated operator account (not root and not the Haveno user) to get the process check. Not done: a challenge proving the server holds the per-run login
   on the same connection, or a pinned TLS certificate (agent review F1).
-- The default wallet password fallback ("password", Haveno's default) is still accepted; `--password-file`
-  permissions are not checked.
 - Data written by the first 0033 build (`spendhex.*` keys) is not read by the final build, and older builds cannot
   read 0033's records: no downgrade or upgrade from the first cut (none exists on this testnet; checked).

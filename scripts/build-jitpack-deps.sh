@@ -20,8 +20,11 @@ fetch() { # repo commit dir
   local d=$WORK/$3
   if [[ ! -d $d/.git ]]; then git init -q "$d"; git -C "$d" remote add origin "https://github.com/$1"; fi
   git -C "$d" fetch -q --depth 1 origin "$2" 2>/dev/null || git -C "$d" fetch -q origin
-  git -C "$d" checkout -q --detach "$2" 2>/dev/null || git -C "$d" checkout -q --detach FETCH_HEAD
-  echo "$1 $(git -C "$d" rev-parse HEAD)" >> "$WORK/SOURCES.txt"
+  # security pass (SEC-A4 L5): build exactly the pinned commit or stop; never fall back to a branch tip
+  git -C "$d" checkout -q --detach "$2"
+  local got; got=$(git -C "$d" rev-parse HEAD)
+  if [[ $2 =~ ^[0-9a-f]{40}$ && $got != "$2" ]]; then echo "build-jitpack-deps: $1 is at $got, not the pinned $2" >&2; exit 1; fi
+  echo "$1 $got" >> "$WORK/SOURCES.txt"
 }
 
 install() { # group artifact version jar [pom]

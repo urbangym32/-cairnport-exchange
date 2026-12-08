@@ -278,7 +278,101 @@ class ListenerIPv6(unittest.TestCase):
         self.assertEqual(rt.listeners(self.PORT), [(5, 10)])
 
 
+class FileSafety(unittest.TestCase):
+    """Security pass 2026-12-07 (SEC-A3 M2, L5): pinned wallet-rpc, no symbolic links, private outputs."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        rt.log = lambda *x: None
+
+    def test_workdir_symlink_refused(self):
+        real = os.path.join(self.d, "real")
+        os.mkdir(real, 0o700)
+        link = os.path.join(self.d, "link")
+        os.symlink(real, link)
+        with self.assertRaises(SystemExit) as cm:
+            rt.private_workdir(link)
+        self.assertIn("symbolic link", str(cm.exception))
+
+    def test_password_file_symlink_refused(self):
+        real = os.path.join(self.d, "pw")
+        fd = os.open(real, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.write(fd, b"secret")
+        os.close(fd)
+        link = os.path.join(self.d, "pwlink")
+        os.symlink(real, link)
+        with self.assertRaises(OSError):
+            rt.password(types.SimpleNamespace(password_file=link))
+        self.assertEqual(rt.password(types.SimpleNamespace(password_file=real)), "secret")
+
+    def test_password_file_mode_refused(self):
+        real = os.path.join(self.d, "pw2")
+        fd = os.open(real, os.O_WRONLY | os.O_CREAT, 0o644)
+        os.write(fd, b"secret")
+        os.close(fd)
+        os.chmod(real, 0o644)
+        with self.assertRaises(SystemExit):
+            rt.password(types.SimpleNamespace(password_file=real))
+
+    def test_unpinned_rpc_bin_refused(self):
+        b = os.path.join(self.d, "monero-wallet-rpc")
+        open(b, "wb").write(b"#!/bin/sh\necho replaced\n")
+        with self.assertRaises(SystemExit) as cm:
+            rt.private_rpc_bin(b, self.d)
+        self.assertIn("not a pinned wallet-rpc build", str(cm.exception))
+
+    def test_rpc_bin_runs_from_private_copy(self):
+        b = os.path.join(self.d, "monero-wallet-rpc")
+        data = b"#!/bin/sh\necho ok\n"
+        open(b, "wb").write(data)
+        import hashlib
+        dst = rt.private_rpc_bin(b, self.d, hashlib.sha256(data).hexdigest())
+        self.assertTrue(dst.startswith(self.d) and dst != b)
+        self.assertEqual(open(dst, "rb").read(), data)
+        self.assertEqual(os.stat(dst).st_mode & 0o777, 0o700)
+
+    def test_outputs_private_and_no_symlink(self):
+        out = os.path.join(self.d, "out.info")
+        rt.write_private(out, "x")
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
+        target = os.path.join(self.d, "elsewhere")
+        open(target, "w").write("keep")
+        link = os.path.join(self.d, "link.info")
+        os.symlink(target, link)
+        with self.assertRaises(OSError):
+            rt.write_private(link, "y")
+        self.assertEqual(open(target).read(), "keep")
+
+
+class OneFeeRuleTest(unittest.TestCase):  # Dave 2026-12-07: one fee rule, 15% over expected, 0.2 VEY backstop
+    RATE = 4_700_000
+
+    def test_weight_matches_real_payouts(self):
+        self.assertEqual(rt.fcmp_tx_weight(1, 2), 7650)
+        self.assertEqual(rt.fcmp_tx_weight(2, 3), 9315)
+
+    def test_backstop_is_0_2_vey(self):
+        self.assertEqual(rt.MAX_FEE_CAP, 200_000_000_000)
+
+    def test_honest_and_limit_fees_pass(self):
+        t = {"sources": [{}], "recipients": [{"address": "x", "amount": 1}], "fee": self.RATE * 7650}
+        self.assertEqual(rt.check_expected_fee(t, self.RATE), self.RATE * 7650)
+        t["fee"] = self.RATE * 7650 * 115 // 100
+        rt.check_expected_fee(t, self.RATE)
+
+    def test_fee_over_15_percent_refused(self):
+        t = {"sources": [{}], "recipients": [{"address": "x", "amount": 1}], "fee": self.RATE * 7650 * 115 // 100 + 1}
+        with self.assertRaises(SystemExit) as c:
+            rt.check_expected_fee(t, self.RATE)
+        self.assertIn("15% above the expected fee", str(c.exception))
+
+    def test_no_sources_refused(self):
+        with self.assertRaises(SystemExit):
+            rt.check_expected_fee({"sources": [], "recipients": [{"address": "x", "amount": 1}], "fee": 1}, self.RATE)
+
+
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=2).result
     print(json.dumps({"tests": r.testsRun, "failures": len(r.failures), "errors": len(r.errors)}))
     sys.exit(0 if r.wasSuccessful() else 1)
+

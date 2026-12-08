@@ -1,0 +1,342 @@
+From 29ed0031e0624f44125059a1ddf154afab62efcc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 17:10:33 +0000
+Subject: [PATCH] wallet: refuse FCMP++ share announcements that do not match
+ the signer's shares (Cairnport security pass, SEC-A2 H-1)
+
+A signer could announce share keys it does not hold, with valid proofs of
+knowledge, and make the escrow unsignable for everyone else (FROST key
+conversion needs a consistent announcement from every signer). import_multisig
+now:
+- checks each peer announcement against the local shares (right count, and
+  exactly the shares held in common with that signer);
+- derives the threshold keys before storing a complete set, and refuses the
+  import if they do not derive;
+- freezes the announcements once they derive (an honest announcement is
+  deterministic, so a later different one is refused).
+Errors start with 'Multisig info is for a different account' so Haveno falls
+back to importing each peer separately. Tests: cairnport_fcmp_share_check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ src/multisig/multisig_fcmp.cpp                |  52 +++++++
+ src/multisig/multisig_fcmp.h                  |  12 ++
+ src/wallet/wallet2.cpp                        |  44 ++++++
+ tests/unit_tests/CMakeLists.txt               |   2 +-
+ .../unit_tests/cairnport_fcmp_share_check.cpp | 134 ++++++++++++++++++
+ 5 files changed, 243 insertions(+), 1 deletion(-)
+ create mode 100644 tests/unit_tests/cairnport_fcmp_share_check.cpp
+
+diff --git a/src/multisig/multisig_fcmp.cpp b/src/multisig/multisig_fcmp.cpp
+index c3908f1..5710bc1 100644
+--- a/src/multisig/multisig_fcmp.cpp
++++ b/src/multisig/multisig_fcmp.cpp
+@@ -115,6 +115,58 @@ bool verify_share_announcement(const share_announcement &ann,
+   return true;
+ }
+ //----------------------------------------------------------------------------------------------------------------------
++static std::size_t binomial(std::size_t n, std::size_t k)
++{
++  if (k > n)
++    return 0;
++  std::size_t r = 1;
++  for (std::size_t i = 1; i <= k; ++i)
++    r = r * (n - k + i) / i;
++  return r;
++}
++//----------------------------------------------------------------------------------------------------------------------
++bool check_announcement_against_local(const cryptonote::account_keys &keys,
++  const std::uint32_t threshold,
++  const std::size_t n,
++  const share_announcement &ann,
++  std::string &error_out)
++{
++  if (n < 2 || n > FCMP_PP_MSIG_MAX_SIGNERS || threshold < 2 || threshold > n)
++  {
++    error_out = "unsupported multisig parameters";
++    return false;
++  }
++  const std::size_t m = n - threshold + 1; // holders per share
++  const std::size_t per_signer = binomial(n - 1, m - 1);
++  const std::size_t per_pair = m >= 2 ? binomial(n - 2, m - 2) : 0;
++  if (ann.share_pubkeys.size() != per_signer)
++  {
++    error_out = "share announcement has the wrong number of share keys";
++    return false;
++  }
++  std::set<crypto::public_key> local;
++  for (const crypto::secret_key &k : keys.m_multisig_keys)
++  {
++    crypto::public_key pk;
++    if (!crypto::secret_key_to_public_key(k, pk))
++    {
++      error_out = "failed to derive local share key";
++      return false;
++    }
++    local.insert(pk);
++  }
++  std::size_t common = 0;
++  for (const crypto::public_key &pk : ann.share_pubkeys)
++    if (local.count(pk))
++      ++common;
++  if (common != per_pair)
++  {
++    error_out = "share announcement does not match the share keys held with this signer";
++    return false;
++  }
++  return true;
++}
++//----------------------------------------------------------------------------------------------------------------------
+ bool derive_threshold_keys(const cryptonote::account_keys &keys,
+   const std::uint32_t threshold,
+   const std::vector<crypto::public_key> &sorted_signers,
+diff --git a/src/multisig/multisig_fcmp.h b/src/multisig/multisig_fcmp.h
+index 868a2b2..44587f8 100644
+--- a/src/multisig/multisig_fcmp.h
++++ b/src/multisig/multisig_fcmp.h
+@@ -74,6 +74,18 @@ bool verify_share_announcement(const share_announcement &ann,
+   const crypto::public_key &group_spend_pubkey,
+   std::string &error_out);
+ 
++/**
++ * Cairnport security pass (SEC-A2 H-1): checks a peer's announcement against the local key shares.
++ * With replicated t-of-n keys every signer holds C(n-1, n-t) shares and shares exactly C(n-2, n-t-1)
++ * of them with any other signer, so a peer announcing keys it does not hold is caught before the
++ * full set is known. Proofs are checked by verify_share_announcement.
++ */
++bool check_announcement_against_local(const cryptonote::account_keys &keys,
++  std::uint32_t threshold,
++  std::size_t signers,
++  const share_announcement &ann,
++  std::string &error_out);
++
+ /**
+  * Convert the local cryptonote multisig keys into serialized FROST threshold keys.
+  * announcements must contain one entry per signer in `sorted_signers` (including the local one).
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index b4be977..ccbdca9 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -15692,6 +15692,10 @@ size_t wallet2::import_multisig(std::vector<cryptonote::blobdata> blobs, bool re
+     std::string err;
+     CHECK_AND_ASSERT_THROW_MES(multisig::fcmp::verify_share_announcement(ann,
+         get_account().get_keys().m_account_address.m_spend_public_key, err), "FCMP++ share announcement: " + err);
++    // Cairnport security pass (SEC-A2 H-1): the announced keys must be ones this signer really holds.
++    CHECK_AND_ASSERT_THROW_MES(multisig::fcmp::check_announcement_against_local(get_account().get_keys(),
++        m_multisig_threshold, m_multisig_signers.size(), ann, err),
++      "Multisig info is for a different account: FCMP++ share announcement: " + err);
+ 
+     if (!i.empty())
+     {
+@@ -15724,14 +15728,54 @@ size_t wallet2::import_multisig(std::vector<cryptonote::blobdata> blobs, bool re
+ 
+   // Work on a copy of the announcements, so that nothing changes until every source has passed.
+   std::vector<multisig::fcmp::share_announcement> updated_announcements = m_fcmp_msig_state.announcements;
++  // Cairnport security pass (SEC-A2 H-1): once every signer's announcement is known and they derive the
++  // threshold keys, they are frozen. An honest signer's share keys never change (only the proofs are fresh), so
++  // different share keys later can only be an attempt to make the escrow unsignable.
++  bool announcements_frozen = false;
++  if (fcmp_multisig_keys_ready(nullptr))
++  {
++    try
++    {
++      epee::wipeable_string current_keys;
++      std::uint16_t current_index = 0;
++      fcmp_multisig_derive_keys(current_keys, current_index);
++      announcements_frozen = true;
++    }
++    catch (const std::exception &) {} // a stored set that does not derive may still be replaced
++  }
+   for (const auto &ann : fcmp_announcements)
+   {
+     CHECK_AND_ASSERT_THROW_MES(std::find(m_multisig_signers.begin(), m_multisig_signers.end(), ann.signer) != m_multisig_signers.end(),
+         "Signer is not a member of this multisig wallet");
++    if (announcements_frozen)
++    {
++      const auto old = std::find_if(updated_announcements.begin(), updated_announcements.end(),
++        [&](const multisig::fcmp::share_announcement &a){ return a.signer == ann.signer; });
++      // the proofs are fresh Schnorr signatures on every export; the share keys themselves never change
++      CHECK_AND_ASSERT_THROW_MES(old == updated_announcements.end() || old->share_pubkeys == ann.share_pubkeys,
++        "Multisig info is for a different account: FCMP++ share announcement differs from the one already in use");
++    }
+     updated_announcements.erase(std::remove_if(updated_announcements.begin(), updated_announcements.end(),
+       [&](const multisig::fcmp::share_announcement &a){ return a.signer == ann.signer; }), updated_announcements.end());
+     updated_announcements.push_back(ann);
+   }
++  {
++    // When the candidate set is complete, it must derive the threshold keys before it is stored.
++    const crypto::public_key local = get_multisig_signer_public_key();
++    std::vector<multisig::fcmp::share_announcement> candidate;
++    for (const auto &a : updated_announcements)
++      if (a.signer != local)
++        candidate.push_back(a);
++    if (candidate.size() + 1 == m_multisig_signers.size())
++    {
++      candidate.push_back(fcmp_multisig_local_announcement());
++      epee::wipeable_string derived;
++      std::string derive_error;
++      CHECK_AND_ASSERT_THROW_MES(multisig::fcmp::derive_threshold_keys(get_account().get_keys(), m_multisig_threshold,
++          fcmp_multisig_sorted_signers(), local, candidate, derived, derive_error),
++        "Multisig info is for a different account: FCMP++ share announcements do not derive the threshold keys: " + derive_error);
++    }
++  }
+ 
+   // consume pending rescan state from a prior import, now that the new input is known to be valid
+   if (refresh_after_import && !m_multisig_rescan_k.empty() && !m_multisig_rescan_info.empty())
+diff --git a/tests/unit_tests/CMakeLists.txt b/tests/unit_tests/CMakeLists.txt
+index 139b066..658a75e 100644
+--- a/tests/unit_tests/CMakeLists.txt
++++ b/tests/unit_tests/CMakeLists.txt
+@@ -220,7 +220,7 @@ target_link_libraries(unit_tests_fcmp
+ set_property(TARGET unit_tests_fcmp APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-sign-compare")
+ 
+ # Cairnport: small target for the Carrot sender tx key tests (builds without the full unit_tests binary)
+-add_executable(cairnport_txkey_tests cairnport_carrot_txkey.cpp cairnport_fcmp_complete_set.cpp)
++add_executable(cairnport_txkey_tests cairnport_carrot_txkey.cpp cairnport_fcmp_complete_set.cpp cairnport_fcmp_share_check.cpp)
+ target_link_libraries(cairnport_txkey_tests
+   PRIVATE
+     wallet
+diff --git a/tests/unit_tests/cairnport_fcmp_share_check.cpp b/tests/unit_tests/cairnport_fcmp_share_check.cpp
+new file mode 100644
+index 0000000..e2037a2
+--- /dev/null
++++ b/tests/unit_tests/cairnport_fcmp_share_check.cpp
+@@ -0,0 +1,134 @@
++// Cairnport security pass (SEC-A2 H-1): a signer announcing FROST share keys it does not hold must be
++// refused, both by the per-peer local check and by the full-set derivation. Pure key arithmetic, no chain.
++#include "gtest/gtest.h"
++
++#include <algorithm>
++
++#include "crypto/crypto.h"
++#include "cryptonote_basic/account.h"
++#include "multisig/multisig_fcmp.h"
++#include "ringct/rctOps.h"
++
++namespace
++{
++using multisig::fcmp::share_announcement;
++
++struct replicated_2of3
++{
++  crypto::secret_key k_ab, k_ac, k_bc;
++  crypto::public_key group, sig_a, sig_b, sig_c;
++  cryptonote::account_keys a, b, c;
++
++  replicated_2of3()
++  {
++    k_ab = rct::rct2sk(rct::skGen());
++    k_ac = rct::rct2sk(rct::skGen());
++    k_bc = rct::rct2sk(rct::skGen());
++    rct::key sum;
++    sc_add(sum.bytes, (const unsigned char*)&k_ab, (const unsigned char*)&k_ac);
++    sc_add(sum.bytes, sum.bytes, (const unsigned char*)&k_bc);
++    group = rct::rct2pk(rct::scalarmultBase(sum));
++    sig_a = rct::rct2pk(rct::pkGen());
++    sig_b = rct::rct2pk(rct::pkGen());
++    sig_c = rct::rct2pk(rct::pkGen());
++    setup(a, {k_ab, k_ac});
++    setup(b, {k_ab, k_bc});
++    setup(c, {k_ac, k_bc});
++  }
++
++  void setup(cryptonote::account_keys &k, std::vector<crypto::secret_key> shares)
++  {
++    k.m_account_address.m_spend_public_key = group;
++    k.m_multisig_keys = std::move(shares);
++  }
++
++  std::vector<crypto::public_key> sorted() const
++  {
++    std::vector<crypto::public_key> s{sig_a, sig_b, sig_c};
++    std::sort(s.begin(), s.end());
++    return s;
++  }
++
++  // a well-formed announcement from `signer` for keys it does not hold, with valid proofs
++  share_announcement fake(const crypto::public_key &signer) const
++  {
++    cryptonote::account_keys f;
++    f.m_account_address.m_spend_public_key = group;
++    f.m_multisig_keys = {rct::rct2sk(rct::skGen()), rct::rct2sk(rct::skGen())};
++    return multisig::fcmp::make_share_announcement(f, signer);
++  }
++
++  bool derives(const cryptonote::account_keys &local, const crypto::public_key &local_signer,
++    const std::vector<share_announcement> &anns) const
++  {
++    epee::wipeable_string out;
++    std::string err;
++    return multisig::fcmp::derive_threshold_keys(local, 2, sorted(), local_signer, anns, out, err);
++  }
++};
++}
++
++TEST(cairnport_fcmp_share_check, honest_announcements_pass_and_derive)
++{
++  replicated_2of3 r;
++  const share_announcement an_a = multisig::fcmp::make_share_announcement(r.a, r.sig_a);
++  const share_announcement an_b = multisig::fcmp::make_share_announcement(r.b, r.sig_b);
++  const share_announcement an_c = multisig::fcmp::make_share_announcement(r.c, r.sig_c);
++  std::string err;
++  EXPECT_TRUE(multisig::fcmp::verify_share_announcement(an_a, r.group, err)) << err;
++  EXPECT_TRUE(multisig::fcmp::check_announcement_against_local(r.b, 2, 3, an_a, err)) << err;
++  EXPECT_TRUE(multisig::fcmp::check_announcement_against_local(r.c, 2, 3, an_a, err)) << err;
++  EXPECT_TRUE(multisig::fcmp::check_announcement_against_local(r.a, 2, 3, an_b, err)) << err;
++  EXPECT_TRUE(r.derives(r.b, r.sig_b, {an_a, an_b, an_c}));
++  EXPECT_TRUE(r.derives(r.c, r.sig_c, {an_a, an_b, an_c}));
++}
++
++TEST(cairnport_fcmp_share_check, false_share_keys_refused_by_local_check)
++{
++  replicated_2of3 r;
++  const share_announcement bad = r.fake(r.sig_a);
++  std::string err;
++  EXPECT_TRUE(multisig::fcmp::verify_share_announcement(bad, r.group, err)) << "proofs alone do not catch it";
++  EXPECT_FALSE(multisig::fcmp::check_announcement_against_local(r.b, 2, 3, bad, err));
++  EXPECT_FALSE(multisig::fcmp::check_announcement_against_local(r.c, 2, 3, bad, err));
++}
++
++TEST(cairnport_fcmp_share_check, one_false_key_refused_by_local_check_of_the_holder)
++{
++  replicated_2of3 r;
++  share_announcement an_a = multisig::fcmp::make_share_announcement(r.a, r.sig_a);
++  // keep S_AB, replace S_AC: B cannot see it (it does not hold k_AC), C must
++  cryptonote::account_keys f;
++  f.m_account_address.m_spend_public_key = r.group;
++  f.m_multisig_keys = {r.k_ab, rct::rct2sk(rct::skGen())};
++  const share_announcement bad = multisig::fcmp::make_share_announcement(f, r.sig_a);
++  std::string err;
++  EXPECT_TRUE(multisig::fcmp::check_announcement_against_local(r.b, 2, 3, bad, err));
++  EXPECT_FALSE(multisig::fcmp::check_announcement_against_local(r.c, 2, 3, bad, err));
++  // ...and B's full-set derivation refuses it
++  const share_announcement an_b = multisig::fcmp::make_share_announcement(r.b, r.sig_b);
++  const share_announcement an_c = multisig::fcmp::make_share_announcement(r.c, r.sig_c);
++  EXPECT_FALSE(r.derives(r.b, r.sig_b, {bad, an_b, an_c}));
++  EXPECT_TRUE(r.derives(r.b, r.sig_b, {an_a, an_b, an_c}));
++}
++
++TEST(cairnport_fcmp_share_check, wrong_key_count_refused)
++{
++  replicated_2of3 r;
++  cryptonote::account_keys f;
++  f.m_account_address.m_spend_public_key = r.group;
++  f.m_multisig_keys = {r.k_ab, r.k_ac, rct::rct2sk(rct::skGen())};
++  const share_announcement bad = multisig::fcmp::make_share_announcement(f, r.sig_a);
++  std::string err;
++  EXPECT_FALSE(multisig::fcmp::check_announcement_against_local(r.b, 2, 3, bad, err));
++}
++
++TEST(cairnport_fcmp_share_check, reexport_keeps_the_share_keys_but_not_the_proofs)
++{
++  // import_multisig freezes the share keys once they derive; an honest re-export must still be accepted
++  replicated_2of3 r;
++  const share_announcement x = multisig::fcmp::make_share_announcement(r.a, r.sig_a);
++  const share_announcement y = multisig::fcmp::make_share_announcement(r.a, r.sig_a);
++  EXPECT_EQ(x.share_pubkeys, y.share_pubkeys);
++  EXPECT_NE(x.proofs, y.proofs);
++}
+-- 
+2.43.0
+

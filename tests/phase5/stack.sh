@@ -9,7 +9,7 @@ DATA=${P5_DATA:-/home/claude/p5/t1/haveno}
 JARS=${P5_JARS:-/home/claude/up/haveno}
 NODE=${XMR_NODE:-http://127.0.0.1:38081}
 SECRETS=${P5_SECRETS:-/home/claude/p5/t1/secrets}
-WITNESS_OPTS="-Dcairnport.witnessUrl=http://127.0.0.1:48100 -Dcairnport.witnessTokenFile=$SECRETS/witness-%n.token"
+WITNESS_OPTS="-Dcairnport.testHarness=true -Dcairnport.witnessUrl=http://127.0.0.1:48100 -Dcairnport.witnessTokenFile=$SECRETS/witness-%n.token"
 mkdir -p "$DATA"
 witness() {
   mkdir -p "$SECRETS" "$DATA/witness"; chmod 700 "$SECRETS"
@@ -30,11 +30,13 @@ start() { # name kind port apiport walletport
   local name=$1 kind=$2 port=$3 api=${4:-} wport=${5:-}
   local jar=$JARS/daemon/build/libs/daemon-all.jar main=haveno.daemon.app.HavenoDaemonMain
   [[ $kind == seed ]] && { jar=$JARS/seednode/build/libs/seednode-all.jar; main=haveno.seednode.SeedNodeMain; }
-  local args=(--baseCurrencyNetwork=VEY_TESTNET --useLocalhostForP2P=true --useDevPrivilegeKeys=true
+  local args=(--baseCurrencyNetwork=VEY_TESTNET --useLocalhostForP2P=true
               --nodePort=$port --appName=cairnport-VEY_TESTNET_$name --appDataDir=$DATA/$name
               --xmrNode=$NODE --ignoreLocalXmrNode=false --providers=http://127.0.0.1:8078/)  # no outside price host  # loopback node: "ignore" would drop it
   if [[ $kind != seed ]]; then
-    args+=(--apiPassword=apitest --apiPort=$api --apiBindAddress=127.0.0.1 --passwordRequired=false --useNativeXmrWallet=false
+    # security pass (SEC-A4 L4): the API password is in a 0600 haveno.properties, not on the command line
+    mkdir -p "$DATA/$name"; ( umask 077; printf 'apiPassword=%s\n' "${HAVENO_API_PASSWORD:-apitest}" > "$DATA/$name/haveno.properties"; chmod 600 "$DATA/$name/haveno.properties" )
+    args+=(--apiPort=$api --apiBindAddress=127.0.0.1 --passwordRequired=false --useNativeXmrWallet=false
            --walletRpcBindPort=$wport)
   fi
   mkdir -p "$DATA/$name"

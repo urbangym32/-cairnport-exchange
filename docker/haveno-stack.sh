@@ -10,17 +10,19 @@ start() { # name kind port apiport walletport
   local name=$1 kind=$2 port=$3 api=${4:-} wport=${5:-}
   local jar=/opt/haveno/daemon.jar main=haveno.daemon.app.HavenoDaemonMain
   [[ $kind == seed ]] && { jar=/opt/haveno/seednode.jar; main=haveno.seednode.SeedNodeMain; }
-  local args=(--baseCurrencyNetwork=VEY_TESTNET --useLocalhostForP2P=true --useDevPrivilegeKeys=true
+  local args=(--baseCurrencyNetwork=VEY_TESTNET --useLocalhostForP2P=true
               --nodePort=$port --appName=cairnport-VEY_TESTNET_$name --appDataDir=$DATA/$name
               --xmrNode=$NODE --ignoreLocalXmrNode=true)
   if [[ $kind != seed ]]; then
-    args+=(--apiPassword=apitest --apiPort=$api --apiBindAddress=0.0.0.0 --passwordRequired=false --useNativeXmrWallet=false
+    # security pass (SEC-A4 L4): the API password is in a 0600 haveno.properties, not on the command line
+    mkdir -p $DATA/$name; ( umask 077; printf 'apiPassword=%s\n' "${HAVENO_API_PASSWORD:-apitest}" > $DATA/$name/haveno.properties; chmod 600 $DATA/$name/haveno.properties )
+    args+=(--apiPort=$api --apiBindAddress=0.0.0.0 --passwordRequired=false --useNativeXmrWallet=false
            --walletRpcBindPort=$wport)
   fi
   mkdir -p $DATA/$name
   echo "$(date -u +%FT%TZ) starting $name" >> $DATA/stack.log
   # CAIRNPORT_JAVA_OPTS: test-only overrides of the Cairnport guard settings (e.g. -Dcairnport.maxPayoutFee=...)
-  nohup java -Xmx1g ${CAIRNPORT_JAVA_OPTS:-} -cp $jar $main "${args[@]}" > $DATA/$name.out 2>&1 &
+  nohup java -Xmx1g -Dcairnport.testHarness=true ${CAIRNPORT_JAVA_OPTS:-} -cp $jar $main "${args[@]}" > $DATA/$name.out 2>&1 &
   echo $! > $DATA/$name.pid
 }
 case "${1:-all}" in

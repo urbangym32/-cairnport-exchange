@@ -1,0 +1,176 @@
+From e40f9a6cd2f9af1a469bcc2a7cc635ba31a3f1c7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 17:33:58 +0000
+Subject: [PATCH] Cairnport phase 6: security pass re-review fixes (review 9)
+
+- N1: the confirmation requirement uses the median block reward of the last
+  720 blocks, not the minimum: one coinbase that claims almost nothing could
+  pull the minimum down and refuse every offer for a day.
+- SEC-A2 M-1: a co-signature that does not complete the payout (share left
+  out) burns the proposer's nonce too, so it is blamed like a tampered one.
+- SEC-A2 L-1: FCMP++ payout fee bound lowered to 4x the estimate (honest
+  payouts on the testnet are 2.5-3.1x); the 0.05 VEY cap still applies.
+- SEC-A1 L6 / N6: the buyer's payment-sent confirm is blocked when the
+  daemon reorg check cannot run, as payout signing already was.
+- N5: an unreadable recovery state file keeps inputs reserved but no longer
+  keeps every closed trade initialised.
+Tests: CairnportSecurityPassTest adds the median case (6 tests).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013mEdeuw8XtfFdNP2ceYwxN
+---
+ .../main/java/haveno/core/trade/Trade.java    |  7 +++---
+ .../cairnport/CairnportDepositRecovery.java   |  8 +++++-
+ .../trade/cairnport/CairnportTradeSafety.java | 25 +++++++++++++------
+ .../core/trade/protocol/TradeProtocol.java    |  7 +++++-
+ .../cairnport/CairnportSecurityPassTest.java  | 11 ++++++++
+ 5 files changed, 45 insertions(+), 13 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index c41bbc6..2a5c603 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -903,7 +903,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     public boolean isFinished() {
+         if (!isCompleted()) return false;
+         // security pass (SEC-A1 M4): a trade whose own deposit recovery is still running keeps stepping it
+-        if (!isArbitrator() && haveno.core.trade.cairnport.CairnportDepositRecovery.isUnfinished(getId())) return false;
++        if (!isArbitrator() && haveno.core.trade.cairnport.CairnportDepositRecovery.isUnfinished(getId(), false)) return false;
+         if (isPayoutUnlocked() && !walletExistsNoSync()) return true;
+         return isPayoutFinalized();
+     }
+@@ -1888,7 +1888,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     /** Largest accepted FCMP++ payout fee, as a multiple of the estimate for FCMP_PAYOUT_MIN_WEIGHT (2 inputs, priority, margin). */
+-    private static final long FCMP_PAYOUT_MAX_FEE_FACTOR = 8;
++    private static final long FCMP_PAYOUT_MAX_FEE_FACTOR = 4; // honest payouts on the testnet: 2.5-3.1x
+ 
+     /** Weight of the smallest FCMP++ payout (1 input, 2 destinations + 1 dummy output), observed on the testnet. */
+     private static final long FCMP_PAYOUT_MIN_WEIGHT = 3000;
+@@ -4725,7 +4725,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+      */
+     public boolean isCairnportBlockingSettlement() {
+         CairnportTradeSafety safety = getCairnportSafety();
+-        checkCairnportDepositsOnDaemon();
++        // review 9 N6 (SEC-A1 L6): the buyer's payment-sent confirm is blocked too when the daemon check cannot run
++        if (!checkCairnportDepositsOnDaemonOk()) return true;
+         if (safety.isRecoveryRequired()) safety.applyRecoveryIfEscrowUnspent(getEscrowChainState());
+         return safety.isRecoveryRequired() || safety.isSettlementSuspended();
+     }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index e1ea3d3..fdd9d0d 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -316,11 +316,17 @@ public final class CairnportDepositRecovery {
+      * An unreadable state file counts as unfinished.
+      */
+     public static boolean isUnfinished(String tradeId) {
++        return isUnfinished(tradeId, true);
++    }
++
++    /** @param unreadableMeans the answer when the state file cannot be read (review 9 N5: reservations fail safe,
++     *        but an unreadable file must not keep every closed trade initialised) */
++    public static boolean isUnfinished(String tradeId, boolean unreadableMeans) {
+         State s;
+         try {
+             s = getState(tradeId);
+         } catch (RuntimeException e) {
+-            return true;
++            return unreadableMeans;
+         }
+         return s != null && s != State.FINAL && s != State.TRAPPED;
+     }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index 7b5fe37..3e237c3 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -1129,8 +1129,10 @@ public final class CairnportTradeSafety {
+     /**
+      * Cairnport security pass (SEC-A1 H1): the header "reward" is the whole coinbase, base reward plus that block's
+      * fees, so a miner could raise one block's reward with a large self-paid fee and shrink a trade's requirement.
+-     * Use the smallest reward of the last REWARD_WINDOW blocks: fees only ever raise a block's reward, so the
+-     * minimum is at most the base reward unless every block in the window carries inflated fees.
++     * Use the median reward of the last REWARD_WINDOW blocks. Review 9 N1: the minimum was not safe either, since a
++     * miner may claim less than the full reward in one block and so pull the minimum to nearly zero (every offer
++     * refused for a day, and a requirement that never unlocks). Moving the median either way needs most of a day's
++     * blocks.
+      */
+     public static synchronized BigInteger getConservativeBlockReward() {
+         monero.daemon.MoneroDaemonRpc monerod = haveno.core.trade.HavenoUtils.xmrConnectionService.getMonerod();
+@@ -1138,16 +1140,23 @@ public final class CairnportTradeSafety {
+         long tip = monerod.getLastBlockHeader().getHeight();
+         if (tip == cachedRewardHeight && cachedReward != null) return cachedReward;
+         long start = Math.max(1, tip - REWARD_WINDOW + 1);
+-        BigInteger min = null;
++        java.util.List<BigInteger> rewards = new java.util.ArrayList<>();
+         for (monero.daemon.model.MoneroBlockHeader h : monerod.getBlockHeadersByRange(start, tip)) {
+             BigInteger r = h.getReward();
+-            if (r == null || r.signum() <= 0) continue;
+-            if (min == null || r.compareTo(min) < 0) min = r;
++            if (r != null && r.signum() > 0) rewards.add(r);
+         }
+-        if (min == null) throw new IllegalStateException("no block reward in the last " + REWARD_WINDOW + " blocks");
++        if (rewards.isEmpty()) throw new IllegalStateException("no block reward in the last " + REWARD_WINDOW + " blocks");
++        BigInteger median = medianReward(rewards);
+         cachedRewardHeight = tip;
+-        cachedReward = min;
+-        return min;
++        cachedReward = median;
++        return median;
++    }
++
++    /** Lower median (the smaller middle value for an even count), so ties resolve towards more confirmations. */
++    static BigInteger medianReward(java.util.List<BigInteger> rewards) {
++        java.util.List<BigInteger> sorted = new java.util.ArrayList<>(rewards);
++        java.util.Collections.sort(sorted);
++        return sorted.get((sorted.size() - 1) / 2);
+     }
+ 
+     /** Fix the requirement once, when both deposits are first known. Returns the stored requirement. */
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index a482b3b..b4f185a 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -200,10 +200,15 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+                     String error = t.getMessage();
+                     log.warn("Cairnport: could not complete FCMP++ payout with the co-signature for {} {}: {}", trade.getClass().getSimpleName(), trade.getId(), error);
+                     boolean blamed = false;
++                    // review 9: a co-signature without its share also burns the proposer's nonce ("did not produce a
++                    // complete transaction"), so it is blamed the same way
++                    boolean incomplete = error != null && error.contains("did not produce a complete transaction");
++                    if (incomplete) log.error("Cairnport: FCMP++ co-signature from {} for {} {} did not complete the payout: {}", peer, trade.getClass().getSimpleName(), trade.getId(), error);
++                    if (incomplete) blamed = fcmpMisbehavingSigners.add(sender);
+                     if (CairnportFcmp.isMisbehaviour(t)) {
+                         log.error("Cairnport: FCMP++ co-signature from {} for {} {} was refused as tampered or invalid: {}", peer, trade.getClass().getSimpleName(), trade.getId(), error);
+                         // the proposal has two signers, this node and the sender, so the wallet's blame is the sender's
+-                        blamed = fcmpMisbehavingSigners.add(sender);
++                        blamed |= fcmpMisbehavingSigners.add(sender);
+                     }
+ 
+                     // review M3: a temporary failure before the wallet was asked to complete (daemon, connection) keeps the
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 2bed519..a16ea56 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -60,6 +60,17 @@ public class CairnportSecurityPassTest {
+         assertFalse(CairnportSettings.PRIVILEGE_PUB_KEYS.contains(haveno.common.app.DevEnv.DEV_PRIVILEGE_PUB_KEY));
+     }
+ 
++    @Test
++    public void medianRewardResistsOneManipulatedBlock() { // review 9 N1
++        java.util.List<BigInteger> r = new java.util.ArrayList<>();
++        for (int i = 0; i < 719; i++) r.add(BigInteger.valueOf(600));
++        r.add(BigInteger.ONE); // a coinbase that claims almost nothing
++        assertEquals(BigInteger.valueOf(600), CairnportTradeSafety.medianReward(r));
++        r.set(719, BigInteger.valueOf(1_000_000)); // a coinbase with a huge self-paid fee
++        assertEquals(BigInteger.valueOf(600), CairnportTradeSafety.medianReward(r));
++        assertEquals(BigInteger.valueOf(2), CairnportTradeSafety.medianReward(java.util.List.of(BigInteger.valueOf(3), BigInteger.valueOf(2))));
++    }
++
+     @Test
+     public void requiredConfirmationsUseTheGivenReward() { // SEC-A1 H1: the caller passes the window minimum
+         BigInteger reward = BigInteger.valueOf(600_000_000_000L);
+-- 
+2.43.0
+
