@@ -1,0 +1,494 @@
+From f63f9c58f58cc39855694da8f229fc569ff543c3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 16:07:14 +0000
+Subject: [PATCH] Cairnport stage 5: free read-only market-data API (CoinGecko
+ layout) on -Dcairnport.marketApiPort
+
+pairs, tickers, orderbook, historical_trades, markets (price mode); public P2P data only; loopback unless
+cairnport.marketApiPublic; GET only, per-address rate limit, 10 s cache, 2 worker threads.
+---
+ .../cairnport/CairnportMarketDataApi.java     | 401 ++++++++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  |  38 ++
+ .../haveno/daemon/app/HavenoDaemonMain.java   |   7 +
+ 3 files changed, 446 insertions(+)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+new file mode 100644
+index 000000000..44c56738f
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -0,0 +1,401 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.trade.cairnport;
++
++import com.google.gson.Gson;
++import com.google.gson.GsonBuilder;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.google.inject.Inject;
++import com.google.inject.Singleton;
++import com.sun.net.httpserver.HttpExchange;
++import com.sun.net.httpserver.HttpServer;
++import haveno.common.config.Config;
++import haveno.common.util.Utilities;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.monetary.Price;
++import haveno.core.offer.Offer;
++import haveno.core.offer.OfferBookService;
++import haveno.core.offer.OfferDirection;
++import haveno.core.trade.statistics.TradeStatistics3;
++import haveno.core.trade.statistics.TradeStatisticsManager;
++import lombok.extern.slf4j.Slf4j;
++
++import javax.annotation.Nullable;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.math.BigDecimal;
++import java.math.BigInteger;
++import java.math.RoundingMode;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.URI;
++import java.net.URLDecoder;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * Cairnport stage 5: a free, read-only market-data API so price trackers and other exchanges can list Cairnport's
++ * markets. It serves only what the P2P network already makes public: the offer book and the trade statistics
++ * (price, amount, time; never who traded or which direction). Endpoints follow the CoinGecko exchange API layout:
++ *
++ * <pre>
++ *   GET /api/v1/pairs                                 markets
++ *   GET /api/v1/tickers                               last price, 24 h volume, high, low, best bid and ask
++ *   GET /api/v1/orderbook?ticker_id=VEY_BTC&depth=N   bids and asks (price, VEY quantity)
++ *   GET /api/v1/historical_trades?ticker_id=VEY_BTC&limit=N   recent trades
++ *   GET /api/v1/markets                               Cairnport extra: each market's price mode (fixed USD price or open market)
++ * </pre>
++ *
++ * Off unless {@code -Dcairnport.marketApiPort} is set. It binds to 127.0.0.1 unless
++ * {@code -Dcairnport.marketApiPublic=true} (the operator normally puts it behind a web server with TLS). Only GET,
++ * no request body, at most {@code cairnport.marketApiRatePerMinute} (default 60) requests per minute per address,
++ * answers cached for 10 s, at most 2 requests served at once.
++ */
++@Slf4j
++@Singleton
++public class CairnportMarketDataApi {
++
++    static final long CACHE_MS = 10_000;
++    static final int MAX_DEPTH = 500;
++    static final int MAX_TRADES = 1000;
++    static final long DAY_MS = 24 * 60 * 60 * 1000L;
++    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
++
++    private final OfferBookService offerBookService;
++    private final TradeStatisticsManager tradeStatisticsManager;
++    private final Map<String, long[]> rate = new ConcurrentHashMap<>(); // address -> {window start ms, count}
++    private final Map<String, Object[]> cache = new ConcurrentHashMap<>(); // path+query -> {time ms, body}
++    private HttpServer server;
++    private ExecutorService executor;
++    private int ratePerMinute = 60;
++
++    @Inject
++    public CairnportMarketDataApi(OfferBookService offerBookService, TradeStatisticsManager tradeStatisticsManager) {
++        this.offerBookService = offerBookService;
++        this.tradeStatisticsManager = tradeStatisticsManager;
++    }
++
++    /** Starts the API when {@code cairnport.marketApiPort} is set; otherwise does nothing. */
++    public synchronized void startIfConfigured() {
++        Integer port = Integer.getInteger("cairnport.marketApiPort");
++        if (port == null || server != null || !CairnportMarkets.active()) return;
++        if (port < 1 || port > 65535) throw new IllegalStateException("cairnport.marketApiPort must be 1 to 65535");
++        ratePerMinute = Math.max(1, Integer.getInteger("cairnport.marketApiRatePerMinute", 60));
++        boolean pub = Boolean.getBoolean("cairnport.marketApiPublic");
++        try {
++            InetSocketAddress bind = pub ? new InetSocketAddress(port) : new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
++            server = HttpServer.create(bind, 16);
++            server.createContext("/api/v1/", this::handle);
++            executor = Executors.newFixedThreadPool(2, r -> {
++                Thread t = new Thread(r, "CairnportMarketDataApi");
++                t.setDaemon(true);
++                return t;
++            });
++            server.setExecutor(executor);
++            server.start();
++            log.info("Cairnport market-data API on {}:{} ({})", pub ? "all interfaces" : "127.0.0.1", port, pub ? "public" : "loopback only");
++        } catch (IOException e) {
++            throw new IllegalStateException("Cairnport market-data API could not start on port " + port + ": " + e.getMessage(), e);
++        }
++    }
++
++    public synchronized void shutDown() {
++        if (server != null) server.stop(0);
++        if (executor != null) executor.shutdownNow();
++        server = null;
++    }
++
++    private void handle(HttpExchange ex) throws IOException {
++        try {
++            if (!"GET".equals(ex.getRequestMethod())) {
++                send(ex, 405, error("only GET"));
++                return;
++            }
++            if (!allow(ex.getRemoteAddress() == null ? "?" : ex.getRemoteAddress().getAddress().getHostAddress())) {
++                ex.getResponseHeaders().add("Retry-After", "60");
++                send(ex, 429, error("too many requests"));
++                return;
++            }
++            URI uri = ex.getRequestURI();
++            String key = uri.getRawPath() + "?" + (uri.getRawQuery() == null ? "" : uri.getRawQuery());
++            if (key.length() > 300) {
++                send(ex, 414, error("request too long"));
++                return;
++            }
++            Object[] hit = cache.get(key);
++            long now = System.currentTimeMillis();
++            String body;
++            if (hit != null && now - (long) hit[0] < CACHE_MS) {
++                body = (String) hit[1];
++            } else {
++                body = route(uri.getRawPath(), query(uri.getRawQuery()), now);
++                if (body == null) {
++                    send(ex, 404, error("not found; see /api/v1/pairs"));
++                    return;
++                }
++                if (cache.size() > 1000) cache.clear();
++                cache.put(key, new Object[] {now, body});
++            }
++            send(ex, 200, body);
++        } catch (IllegalArgumentException e) {
++            send(ex, 400, error(e.getMessage()));
++        } catch (RuntimeException e) {
++            log.warn("Cairnport market-data API error: {}", e.toString());
++            send(ex, 500, error("internal error"));
++        } finally {
++            ex.close();
++        }
++    }
++
++    /** The JSON body for a path, or null for an unknown path. Package-private for tests. */
++    @Nullable
++    String route(String path, Map<String, String> q, long now) {
++        switch (path) {
++            case "/api/v1/pairs":
++                return GSON.toJson(pairs());
++            case "/api/v1/tickers":
++                return GSON.toJson(tickers(now));
++            case "/api/v1/orderbook":
++                return GSON.toJson(orderbook(market(q.get("ticker_id")), limit(q.get("depth"), 100, MAX_DEPTH), now));
++            case "/api/v1/historical_trades":
++                return GSON.toJson(trades(market(q.get("ticker_id")), limit(q.get("limit"), 100, MAX_TRADES)));
++            case "/api/v1/markets":
++                return GSON.toJson(markets());
++            default:
++                return null;
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Data
++    // ---------------------------------------------------------------------------------------------------------------
++
++    static String base() {
++        return Config.baseCurrencyNetwork().getDisplayCode(); // VEY
++    }
++
++    static String tickerId(String market) {
++        return base() + "_" + CairnportMarkets.displayCode(market);
++    }
++
++    /** The internal market code (BTC or XMRM) for a ticker id such as VEY_BTC or VEY_XMR. */
++    static String market(@Nullable String tickerId) {
++        if (tickerId == null) throw new IllegalArgumentException("ticker_id is required, e.g. " + base() + "_BTC");
++        for (String m : List.of(CairnportMarkets.BTC, CairnportMarkets.MONERO)) if (tickerId(m).equalsIgnoreCase(tickerId)) return m;
++        throw new IllegalArgumentException("unknown ticker_id; see /api/v1/pairs");
++    }
++
++    static int limit(@Nullable String value, int dflt, int max) {
++        if (value == null || value.isEmpty()) return dflt;
++        try {
++            int v = Integer.parseInt(value);
++            if (v < 0) throw new NumberFormatException();
++            return v == 0 ? max : Math.min(v, max);
++        } catch (NumberFormatException e) {
++            throw new IllegalArgumentException("depth and limit must be whole numbers");
++        }
++    }
++
++    private JsonArray pairs() {
++        JsonArray a = new JsonArray();
++        for (String m : List.of(CairnportMarkets.BTC, CairnportMarkets.MONERO)) {
++            JsonObject o = new JsonObject();
++            o.addProperty("ticker_id", tickerId(m));
++            o.addProperty("base", base());
++            o.addProperty("target", CairnportMarkets.displayCode(m));
++            a.add(o);
++        }
++        return a;
++    }
++
++    private List<Offer> offers(String market) {
++        List<Offer> out = new ArrayList<>();
++        for (Offer o : offerBookService.getOffers()) {
++            if (!market.equals(o.getCounterCurrencyCode())) continue;
++            try {
++                if (o.getPrice() == null) continue; // a fixed-price offer the feed can't price right now
++                out.add(o);
++            } catch (RuntimeException e) {
++                // an offer that can't be priced is left out
++            }
++        }
++        return out;
++    }
++
++    /** Price as coin per VEY, 8 decimals. */
++    static String price(Price p) {
++        return BigDecimal.valueOf(p.getValue()).movePointLeft(8).setScale(8, RoundingMode.UNNECESSARY).toPlainString();
++    }
++
++    /** VEY amount (atomic units 10^-12) as a decimal string. */
++    static String vey(BigInteger atomic) {
++        return new BigDecimal(atomic).movePointLeft(12).stripTrailingZeros().toPlainString();
++    }
++
++    static String coin(BigInteger atomicVey, Price p) {
++        return new BigDecimal(atomicVey).movePointLeft(12).multiply(BigDecimal.valueOf(p.getValue()).movePointLeft(8))
++                .setScale(8, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
++    }
++
++    private JsonObject orderbook(String market, int depth, long now) {
++        List<Offer> offers = offers(market);
++        // a maker selling VEY is an ask; a maker buying VEY is a bid
++        JsonArray asks = levels(offers, OfferDirection.SELL, Comparator.comparingLong(o -> o.getPrice().getValue()), depth);
++        JsonArray bids = levels(offers, OfferDirection.BUY, Comparator.comparingLong((Offer o) -> o.getPrice().getValue()).reversed(), depth);
++        JsonObject o = new JsonObject();
++        o.addProperty("ticker_id", tickerId(market));
++        o.addProperty("timestamp", now);
++        o.add("bids", bids);
++        o.add("asks", asks);
++        return o;
++    }
++
++    private static JsonArray levels(List<Offer> offers, OfferDirection dir, Comparator<Offer> order, int depth) {
++        JsonArray a = new JsonArray();
++        offers.stream().filter(o -> o.getDirection() == dir).sorted(order).limit(depth).forEach(o -> {
++            JsonArray level = new JsonArray();
++            level.add(price(o.getPrice()));
++            level.add(vey(o.getAmount()));
++            a.add(level);
++        });
++        return a;
++    }
++
++    private List<TradeStatistics3> statistics(String market) {
++        List<TradeStatistics3> out = new ArrayList<>();
++        for (TradeStatistics3 t : tradeStatisticsManager.getTradeStatisticsListCopy())
++            if (market.equals(t.getCurrency()) && t.isValid()) out.add(t);
++        out.sort(Comparator.comparingLong(TradeStatistics3::getDateAsLong).reversed());
++        return out;
++    }
++
++    private JsonArray trades(String market, int limit) {
++        JsonArray a = new JsonArray();
++        statistics(market).stream().limit(limit).forEach(t -> {
++            JsonObject o = new JsonObject();
++            o.addProperty("trade_id", Utilities.bytesAsHexString(t.getHash()));
++            o.addProperty("price", price(t.getTradePrice()));
++            o.addProperty("base_volume", vey(t.getTradeAmount()));
++            o.addProperty("target_volume", coin(t.getTradeAmount(), t.getTradePrice()));
++            o.addProperty("trade_timestamp", t.getDateAsLong());
++            o.addProperty("type", "unknown"); // the network does not publish who bought or sold
++            a.add(o);
++        });
++        return a;
++    }
++
++    private JsonArray tickers(long now) {
++        JsonArray a = new JsonArray();
++        for (String m : List.of(CairnportMarkets.BTC, CairnportMarkets.MONERO)) {
++            List<TradeStatistics3> all = statistics(m);
++            BigDecimal baseVol = BigDecimal.ZERO, targetVol = BigDecimal.ZERO;
++            Long high = null, low = null;
++            for (TradeStatistics3 t : all) {
++                if (now - t.getDateAsLong() > DAY_MS) break;
++                long p = t.getTradePrice().getValue();
++                high = high == null ? p : Math.max(high, p);
++                low = low == null ? p : Math.min(low, p);
++                baseVol = baseVol.add(new BigDecimal(t.getTradeAmount()).movePointLeft(12));
++                targetVol = targetVol.add(new BigDecimal(coin(t.getTradeAmount(), t.getTradePrice())));
++            }
++            List<Offer> offers = offers(m);
++            Long ask = offers.stream().filter(o -> o.getDirection() == OfferDirection.SELL).map(o -> o.getPrice().getValue()).min(Long::compare).orElse(null);
++            Long bid = offers.stream().filter(o -> o.getDirection() == OfferDirection.BUY).map(o -> o.getPrice().getValue()).max(Long::compare).orElse(null);
++            JsonObject o = new JsonObject();
++            o.addProperty("ticker_id", tickerId(m));
++            o.addProperty("base_currency", base());
++            o.addProperty("target_currency", CairnportMarkets.displayCode(m));
++            o.addProperty("last_price", all.isEmpty() ? null : price(all.get(0).getTradePrice()));
++            o.addProperty("base_volume", baseVol.stripTrailingZeros().toPlainString());
++            o.addProperty("target_volume", targetVol.stripTrailingZeros().toPlainString());
++            o.addProperty("bid", bid == null ? null : units(bid));
++            o.addProperty("ask", ask == null ? null : units(ask));
++            o.addProperty("high", high == null ? null : units(high));
++            o.addProperty("low", low == null ? null : units(low));
++            a.add(o);
++        }
++        return a;
++    }
++
++    private static String units(long v) {
++        return BigDecimal.valueOf(v).movePointLeft(8).setScale(8, RoundingMode.UNNECESSARY).toPlainString();
++    }
++
++    private JsonArray markets() {
++        JsonArray a = new JsonArray();
++        for (String m : List.of(CairnportMarkets.BTC, CairnportMarkets.MONERO)) {
++            CairnportAdminState.MarketPolicy p = CairnportPolicyPricing.currentPolicy(m);
++            JsonObject o = new JsonObject();
++            o.addProperty("ticker_id", tickerId(m));
++            o.addProperty("price_mode", p == null ? "MARKET" : p.getMode().name());
++            o.addProperty("fixed_usd_price", p != null && p.getMode() == CairnportAdminState.Mode.FIXED && p.getUsdPrice() != null ? p.getUsdPrice().toPlainString() : null);
++            o.addProperty("since", p == null ? null : p.getEffectiveAt());
++            a.add(o);
++        }
++        return a;
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // HTTP
++    // ---------------------------------------------------------------------------------------------------------------
++
++    /** Fixed one-minute window per address. Package-private for tests. */
++    boolean allow(String address) {
++        long now = System.currentTimeMillis();
++        if (rate.size() > 10_000) rate.entrySet().removeIf(e -> now - e.getValue()[0] > 60_000);
++        long[] w = rate.compute(address, (k, v) -> v == null || now - v[0] > 60_000 ? new long[] {now, 1} : new long[] {v[0], v[1] + 1});
++        return w[1] <= ratePerMinute;
++    }
++
++    static Map<String, String> query(@Nullable String raw) {
++        Map<String, String> q = new HashMap<>();
++        if (raw == null || raw.isEmpty()) return q;
++        for (String part : raw.split("&", 20)) {
++            int eq = part.indexOf('=');
++            if (eq <= 0) continue;
++            q.putIfAbsent(URLDecoder.decode(part.substring(0, eq), StandardCharsets.UTF_8), URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8));
++        }
++        return q;
++    }
++
++    private static String error(String message) {
++        JsonObject o = new JsonObject();
++        o.addProperty("error", message);
++        return GSON.toJson(o);
++    }
++
++    private static void send(HttpExchange ex, int status, String body) throws IOException {
++        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
++        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
++        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
++        ex.getResponseHeaders().set("Cache-Control", "public, max-age=10");
++        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
++        ex.sendResponseHeaders(status, bytes.length);
++        try (OutputStream os = ex.getResponseBody()) {
++            os.write(bytes);
++        }
++    }
++}
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index cd26e056f..80e775fe8 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -412,4 +412,42 @@ public class CairnportSecurityPassTest {
+             CairnportPaymentWatcher.setPauseCheck(null);
+         }
+     }
++
++    @Test
++    public void testCairnportMarketDataApi() {
++        haveno.core.offer.OfferBookService book = org.mockito.Mockito.mock(haveno.core.offer.OfferBookService.class);
++        haveno.core.trade.statistics.TradeStatisticsManager stats = org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatisticsManager.class);
++        Offer ask = org.mockito.Mockito.mock(Offer.class);
++        org.mockito.Mockito.when(ask.getCounterCurrencyCode()).thenReturn("BTC");
++        org.mockito.Mockito.when(ask.getDirection()).thenReturn(haveno.core.offer.OfferDirection.SELL);
++        org.mockito.Mockito.when(ask.getPrice()).thenReturn(haveno.core.monetary.Price.valueOf("BTC", 10000L));
++        org.mockito.Mockito.when(ask.getAmount()).thenReturn(new BigInteger("50250000000000"));
++        Offer unpriced = org.mockito.Mockito.mock(Offer.class);
++        org.mockito.Mockito.when(unpriced.getCounterCurrencyCode()).thenReturn("BTC");
++        org.mockito.Mockito.when(unpriced.getDirection()).thenReturn(haveno.core.offer.OfferDirection.SELL);
++        org.mockito.Mockito.when(unpriced.getPrice()).thenReturn(null);
++        org.mockito.Mockito.when(book.getOffers()).thenReturn(List.of(ask, unpriced));
++        org.mockito.Mockito.when(stats.getTradeStatisticsListCopy()).thenReturn(List.of());
++        CairnportMarketDataApi api = new CairnportMarketDataApi(book, stats);
++        String base = haveno.common.config.Config.baseCurrencyNetwork().getDisplayCode();
++        long now = System.currentTimeMillis();
++        JsonObject ob = JsonParser.parseString(api.route("/api/v1/orderbook", CairnportMarketDataApi.query("ticker_id=" + base + "_BTC&depth=5"), now)).getAsJsonObject();
++        assertEquals(1, ob.getAsJsonArray("asks").size()); // the unpriced offer is left out
++        assertEquals("0.00010000", ob.getAsJsonArray("asks").get(0).getAsJsonArray().get(0).getAsString());
++        assertEquals("50.25", ob.getAsJsonArray("asks").get(0).getAsJsonArray().get(1).getAsString());
++        assertEquals(0, ob.getAsJsonArray("bids").size());
++        assertTrue(api.route("/api/v1/pairs", java.util.Map.of(), now).contains(base + "_XMR"));
++        JsonObject ticker = JsonParser.parseString(api.route("/api/v1/tickers", java.util.Map.of(), now)).getAsJsonArray().get(0).getAsJsonObject();
++        assertEquals("0.00010000", ticker.get("ask").getAsString());
++        assertTrue(ticker.get("last_price").isJsonNull());
++        assertNull(api.route("/api/v1/nothing", java.util.Map.of(), now));
++        assertThrows(IllegalArgumentException.class, () -> api.route("/api/v1/orderbook", CairnportMarketDataApi.query("ticker_id=VEY_LTC"), now));
++        assertThrows(IllegalArgumentException.class, () -> api.route("/api/v1/orderbook", java.util.Map.of(), now));
++        assertThrows(IllegalArgumentException.class, () -> CairnportMarketDataApi.limit("-1", 100, 500));
++        assertEquals(500, CairnportMarketDataApi.limit("9999", 100, 500));
++        assertEquals("BTC", CairnportMarketDataApi.market(base.toLowerCase() + "_btc"));
++        for (int k = 0; k < 60; k++) assertTrue(api.allow("1.2.3.4"));
++        assertFalse(api.allow("1.2.3.4"));
++        assertTrue(api.allow("5.6.7.8"));
++    }
+ }
+diff --git a/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java b/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java
+index e99eb9631..ff9e0a653 100644
+--- a/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java
++++ b/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java
+@@ -135,10 +135,17 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
+     @Override
+     protected void onApplicationStarted() {
+         super.onApplicationStarted();
++        // cairnport stage 5: the free market-data API, only when -Dcairnport.marketApiPort is set
++        try {
++            injector.getInstance(haveno.core.trade.cairnport.CairnportMarketDataApi.class).startIfConfigured();
++        } catch (RuntimeException e) {
++            log.error("Cairnport market-data API not started: {}", e.getMessage()); // trading goes on without it
++        }
+     }
+ 
+     @Override
+     public void gracefulShutDown(ResultHandler resultHandler, boolean exit) {
++        if (injector != null) injector.getInstance(haveno.core.trade.cairnport.CairnportMarketDataApi.class).shutDown();
+         if (loginReader != null) loginReader.cancel(); // a pending login must not read input meant for a restarted daemon
+         if (grpcServer != null) { // null if shutting down early
+             grpcServer.shutdown(); // stop accepting api calls first so clients polling during a restart cannot reach the old server
+-- 
+2.43.0
+

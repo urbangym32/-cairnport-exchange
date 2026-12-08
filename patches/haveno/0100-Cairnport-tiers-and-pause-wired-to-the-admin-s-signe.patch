@@ -1,0 +1,503 @@
+From de63010ab32a455f0e5f72225efaba2c0645d692 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 16:24:27 +0000
+Subject: [PATCH] Cairnport: tiers and pause wired to the admin's signed
+ records (fail closed until loaded); review 10 fixes
+
+M-1 tiers from SET_CONFIRMATION_TIERS, pause from the admin pause, every market paused until the rules load;
+L-1 pause re-checked right before a Monero release; L-2 tier by the seller's total waiting amount in the market;
+API: M-2 request/response time limits and connection cap; M-3 outlier trades left out; M-4 normalised cache key,
+64-entry LRU, statistics memo; L-3 IPv6 /64 buckets, bounded cleanup; L-4 one price per offer per answer;
+L-5 shutdown never builds the API; L-6 price mode UNKNOWN until loaded; L-7 errors not cacheable; I-7 BadRequest.
+---
+ .../cairnport/CairnportMarketDataApi.java     | 164 ++++++++++++++----
+ .../cairnport/CairnportPaymentWatcher.java    |  62 +++++--
+ .../cairnport/CairnportSecurityPassTest.java  |  20 ++-
+ .../haveno/daemon/app/HavenoDaemonMain.java   |   2 +-
+ 4 files changed, 196 insertions(+), 52 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index 44c56738f..41f7af59f 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -71,8 +71,11 @@ import java.util.concurrent.Executors;
+  *
+  * Off unless {@code -Dcairnport.marketApiPort} is set. It binds to 127.0.0.1 unless
+  * {@code -Dcairnport.marketApiPublic=true} (the operator normally puts it behind a web server with TLS). Only GET,
+- * no request body, at most {@code cairnport.marketApiRatePerMinute} (default 60) requests per minute per address,
+- * answers cached for 10 s, at most 2 requests served at once.
++ * no request body, at most {@code cairnport.marketApiRatePerMinute} (default 60) requests per minute per address (IPv6
++ * per /64), answers cached for 10 s, at most 2 requests served at once, a slow client is cut off after 10 s.
++ *
++ * <p>Trade statistics are what the network publishes: Haveno fuzzes their price, amount and time slightly for privacy,
++ * and any peer can publish them, so trades priced far from the market's recent median are left out (review 10 M-3).
+  */
+ @Slf4j
+ @Singleton
+@@ -86,8 +89,21 @@ public class CairnportMarketDataApi {
+ 
+     private final OfferBookService offerBookService;
+     private final TradeStatisticsManager tradeStatisticsManager;
++    static final int CACHE_ENTRIES = 64;
++    /** Review 10 M-3: trades priced outside median / 3 .. median * 3 of the last 100 are left out. */
++    static final int OUTLIER_FACTOR = 3;
++    private static volatile CairnportMarketDataApi started;
++
+     private final Map<String, long[]> rate = new ConcurrentHashMap<>(); // address -> {window start ms, count}
+-    private final Map<String, Object[]> cache = new ConcurrentHashMap<>(); // path+query -> {time ms, body}
++    private volatile long lastRateCleanup;
++    // review 10 M-4: a small LRU keyed on the normalised request
++    private final Map<String, Object[]> cache = java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, Object[]>(16, 0.75f, true) {
++        @Override
++        protected boolean removeEldestEntry(Map.Entry<String, Object[]> eldest) {
++            return size() > CACHE_ENTRIES;
++        }
++    });
++    private final Map<String, Object[]> statsMemo = new ConcurrentHashMap<>(); // market -> {time ms, list}
+     private HttpServer server;
+     private ExecutorService executor;
+     private int ratePerMinute = 60;
+@@ -105,6 +121,11 @@ public class CairnportMarketDataApi {
+         if (port < 1 || port > 65535) throw new IllegalStateException("cairnport.marketApiPort must be 1 to 65535");
+         ratePerMinute = Math.max(1, Integer.getInteger("cairnport.marketApiRatePerMinute", 60));
+         boolean pub = Boolean.getBoolean("cairnport.marketApiPublic");
++        // review 10 M-2: without these the JDK server waits forever for a slow client (slowloris); read once per JVM
++        if (System.getProperty("sun.net.httpserver.maxReqTime") == null) System.setProperty("sun.net.httpserver.maxReqTime", "10");
++        if (System.getProperty("sun.net.httpserver.maxRspTime") == null) System.setProperty("sun.net.httpserver.maxRspTime", "10");
++        if (System.getProperty("sun.net.httpserver.maxConnections") == null) System.setProperty("sun.net.httpserver.maxConnections", "64");
++        if (System.getProperty("sun.net.httpserver.maxReqHeaders") == null) System.setProperty("sun.net.httpserver.maxReqHeaders", "40");
+         try {
+             InetSocketAddress bind = pub ? new InetSocketAddress(port) : new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
+             server = HttpServer.create(bind, 16);
+@@ -116,6 +137,7 @@ public class CairnportMarketDataApi {
+             });
+             server.setExecutor(executor);
+             server.start();
++            started = this;
+             log.info("Cairnport market-data API on {}:{} ({})", pub ? "all interfaces" : "127.0.0.1", port, pub ? "public" : "loopback only");
+         } catch (IOException e) {
+             throw new IllegalStateException("Cairnport market-data API could not start on port " + port + ": " + e.getMessage(), e);
+@@ -126,6 +148,20 @@ public class CairnportMarketDataApi {
+         if (server != null) server.stop(0);
+         if (executor != null) executor.shutdownNow();
+         server = null;
++        started = null;
++    }
++
++    /** Stops the API if it was started; never builds it (review 10 L-5). */
++    public static void shutDownIfStarted() {
++        CairnportMarketDataApi api = started;
++        if (api != null) api.shutDown();
++    }
++
++    /** A request the client got wrong (review 10 I-7: only these become 400). */
++    static class BadRequest extends RuntimeException {
++        BadRequest(String message) {
++            super(message);
++        }
+     }
+ 
+     private void handle(HttpExchange ex) throws IOException {
+@@ -134,33 +170,33 @@ public class CairnportMarketDataApi {
+                 send(ex, 405, error("only GET"));
+                 return;
+             }
+-            if (!allow(ex.getRemoteAddress() == null ? "?" : ex.getRemoteAddress().getAddress().getHostAddress())) {
++            if (!allow(ex.getRemoteAddress() == null || ex.getRemoteAddress().getAddress() == null ? "?" : bucket(ex.getRemoteAddress().getAddress()))) {
+                 ex.getResponseHeaders().add("Retry-After", "60");
+                 send(ex, 429, error("too many requests"));
+                 return;
+             }
+             URI uri = ex.getRequestURI();
+-            String key = uri.getRawPath() + "?" + (uri.getRawQuery() == null ? "" : uri.getRawQuery());
+-            if (key.length() > 300) {
++            if (uri.getRawPath().length() + (uri.getRawQuery() == null ? 0 : uri.getRawQuery().length()) > 300) {
+                 send(ex, 414, error("request too long"));
+                 return;
+             }
+-            Object[] hit = cache.get(key);
++            Map<String, String> q = query(uri.getRawQuery());
++            String key = canonical(uri.getRawPath(), q);
+             long now = System.currentTimeMillis();
++            Object[] hit = key == null ? null : cache.get(key);
+             String body;
+             if (hit != null && now - (long) hit[0] < CACHE_MS) {
+                 body = (String) hit[1];
+             } else {
+-                body = route(uri.getRawPath(), query(uri.getRawQuery()), now);
++                body = route(uri.getRawPath(), q, now);
+                 if (body == null) {
+                     send(ex, 404, error("not found; see /api/v1/pairs"));
+                     return;
+                 }
+-                if (cache.size() > 1000) cache.clear();
+                 cache.put(key, new Object[] {now, body});
+             }
+             send(ex, 200, body);
+-        } catch (IllegalArgumentException e) {
++        } catch (BadRequest e) {
+             send(ex, 400, error(e.getMessage()));
+         } catch (RuntimeException e) {
+             log.warn("Cairnport market-data API error: {}", e.toString());
+@@ -189,6 +225,23 @@ public class CairnportMarketDataApi {
+         }
+     }
+ 
++    /** The cache key: path plus only the parameters that path uses, normalised; null for an unknown path. */
++    @Nullable
++    static String canonical(String path, Map<String, String> q) {
++        switch (path) {
++            case "/api/v1/pairs":
++            case "/api/v1/tickers":
++            case "/api/v1/markets":
++                return path;
++            case "/api/v1/orderbook":
++                return path + "?" + market(q.get("ticker_id")) + "&" + limit(q.get("depth"), 100, MAX_DEPTH);
++            case "/api/v1/historical_trades":
++                return path + "?" + market(q.get("ticker_id")) + "&" + limit(q.get("limit"), 100, MAX_TRADES);
++            default:
++                return null;
++        }
++    }
++
+     // ---------------------------------------------------------------------------------------------------------------
+     // Data
+     // ---------------------------------------------------------------------------------------------------------------
+@@ -203,9 +256,9 @@ public class CairnportMarketDataApi {
+ 
+     /** The internal market code (BTC or XMRM) for a ticker id such as VEY_BTC or VEY_XMR. */
+     static String market(@Nullable String tickerId) {
+-        if (tickerId == null) throw new IllegalArgumentException("ticker_id is required, e.g. " + base() + "_BTC");
++        if (tickerId == null) throw new BadRequest("ticker_id is required, e.g. " + base() + "_BTC");
+         for (String m : List.of(CairnportMarkets.BTC, CairnportMarkets.MONERO)) if (tickerId(m).equalsIgnoreCase(tickerId)) return m;
+-        throw new IllegalArgumentException("unknown ticker_id; see /api/v1/pairs");
++        throw new BadRequest("unknown ticker_id; see /api/v1/pairs");
+     }
+ 
+     static int limit(@Nullable String value, int dflt, int max) {
+@@ -215,7 +268,7 @@ public class CairnportMarketDataApi {
+             if (v < 0) throw new NumberFormatException();
+             return v == 0 ? max : Math.min(v, max);
+         } catch (NumberFormatException e) {
+-            throw new IllegalArgumentException("depth and limit must be whole numbers");
++            throw new BadRequest("depth and limit must be whole numbers");
+         }
+     }
+ 
+@@ -231,13 +284,27 @@ public class CairnportMarketDataApi {
+         return a;
+     }
+ 
+-    private List<Offer> offers(String market) {
+-        List<Offer> out = new ArrayList<>();
++    /** An offer with its price taken once, so one answer never mixes two feed prices (review 10 L-4). */
++    static final class Priced {
++        final OfferDirection direction;
++        final long price;
++        final BigInteger amount;
++
++        Priced(OfferDirection direction, long price, BigInteger amount) {
++            this.direction = direction;
++            this.price = price;
++            this.amount = amount;
++        }
++    }
++
++    private List<Priced> offers(String market) {
++        List<Priced> out = new ArrayList<>();
+         for (Offer o : offerBookService.getOffers()) {
+             if (!market.equals(o.getCounterCurrencyCode())) continue;
+             try {
+-                if (o.getPrice() == null) continue; // a fixed-price offer the feed can't price right now
+-                out.add(o);
++                Price p = o.getPrice();
++                if (p == null || p.getValue() <= 0) continue; // a fixed-price offer the feed can't price right now
++                out.add(new Priced(o.getDirection(), p.getValue(), o.getAmount()));
+             } catch (RuntimeException e) {
+                 // an offer that can't be priced is left out
+             }
+@@ -261,10 +328,10 @@ public class CairnportMarketDataApi {
+     }
+ 
+     private JsonObject orderbook(String market, int depth, long now) {
+-        List<Offer> offers = offers(market);
++        List<Priced> offers = offers(market);
+         // a maker selling VEY is an ask; a maker buying VEY is a bid
+-        JsonArray asks = levels(offers, OfferDirection.SELL, Comparator.comparingLong(o -> o.getPrice().getValue()), depth);
+-        JsonArray bids = levels(offers, OfferDirection.BUY, Comparator.comparingLong((Offer o) -> o.getPrice().getValue()).reversed(), depth);
++        JsonArray asks = levels(offers, OfferDirection.SELL, Comparator.comparingLong(o -> o.price), depth);
++        JsonArray bids = levels(offers, OfferDirection.BUY, Comparator.comparingLong((Priced o) -> o.price).reversed(), depth);
+         JsonObject o = new JsonObject();
+         o.addProperty("ticker_id", tickerId(market));
+         o.addProperty("timestamp", now);
+@@ -273,22 +340,42 @@ public class CairnportMarketDataApi {
+         return o;
+     }
+ 
+-    private static JsonArray levels(List<Offer> offers, OfferDirection dir, Comparator<Offer> order, int depth) {
++    private static JsonArray levels(List<Priced> offers, OfferDirection dir, Comparator<Priced> order, int depth) {
+         JsonArray a = new JsonArray();
+-        offers.stream().filter(o -> o.getDirection() == dir).sorted(order).limit(depth).forEach(o -> {
++        offers.stream().filter(o -> o.direction == dir).sorted(order).limit(depth).forEach(o -> {
+             JsonArray level = new JsonArray();
+-            level.add(price(o.getPrice()));
+-            level.add(vey(o.getAmount()));
++            level.add(units(o.price));
++            level.add(vey(o.amount));
+             a.add(level);
+         });
+         return a;
+     }
+ 
++    /** The market's trades, newest first, outliers left out; worked out at most every 10 s (review 10 M-4). */
++    @SuppressWarnings("unchecked")
+     private List<TradeStatistics3> statistics(String market) {
++        long now = System.currentTimeMillis();
++        Object[] memo = statsMemo.get(market);
++        if (memo != null && now - (long) memo[0] < CACHE_MS) return (List<TradeStatistics3>) memo[1];
+         List<TradeStatistics3> out = new ArrayList<>();
+         for (TradeStatistics3 t : tradeStatisticsManager.getTradeStatisticsListCopy())
+-            if (market.equals(t.getCurrency()) && t.isValid()) out.add(t);
++            if (market.equals(t.getCurrency()) && t.isValid() && t.getTradePrice().getValue() > 0) out.add(t);
+         out.sort(Comparator.comparingLong(TradeStatistics3::getDateAsLong).reversed());
++        out = withoutOutliers(out);
++        statsMemo.put(market, new Object[] {now, out});
++        return out;
++    }
++
++    /** Leaves out trades priced more than OUTLIER_FACTOR times above or below the median of the newest 100 (review 10 M-3). */
++    static List<TradeStatistics3> withoutOutliers(List<TradeStatistics3> newestFirst) {
++        if (newestFirst.size() < 3) return newestFirst;
++        long[] prices = newestFirst.stream().limit(100).mapToLong(t -> t.getTradePrice().getValue()).sorted().toArray();
++        long median = prices[prices.length / 2];
++        List<TradeStatistics3> out = new ArrayList<>();
++        for (TradeStatistics3 t : newestFirst) {
++            long p = t.getTradePrice().getValue();
++            if (p <= median * (double) OUTLIER_FACTOR && p * (double) OUTLIER_FACTOR >= median) out.add(t);
++        }
+         return out;
+     }
+ 
+@@ -321,9 +408,9 @@ public class CairnportMarketDataApi {
+                 baseVol = baseVol.add(new BigDecimal(t.getTradeAmount()).movePointLeft(12));
+                 targetVol = targetVol.add(new BigDecimal(coin(t.getTradeAmount(), t.getTradePrice())));
+             }
+-            List<Offer> offers = offers(m);
+-            Long ask = offers.stream().filter(o -> o.getDirection() == OfferDirection.SELL).map(o -> o.getPrice().getValue()).min(Long::compare).orElse(null);
+-            Long bid = offers.stream().filter(o -> o.getDirection() == OfferDirection.BUY).map(o -> o.getPrice().getValue()).max(Long::compare).orElse(null);
++            List<Priced> offers = offers(m);
++            Long ask = offers.stream().filter(o -> o.direction == OfferDirection.SELL).map(o -> o.price).min(Long::compare).orElse(null);
++            Long bid = offers.stream().filter(o -> o.direction == OfferDirection.BUY).map(o -> o.price).max(Long::compare).orElse(null);
+             JsonObject o = new JsonObject();
+             o.addProperty("ticker_id", tickerId(m));
+             o.addProperty("base_currency", base());
+@@ -350,7 +437,7 @@ public class CairnportMarketDataApi {
+             CairnportAdminState.MarketPolicy p = CairnportPolicyPricing.currentPolicy(m);
+             JsonObject o = new JsonObject();
+             o.addProperty("ticker_id", tickerId(m));
+-            o.addProperty("price_mode", p == null ? "MARKET" : p.getMode().name());
++            o.addProperty("price_mode", !CairnportPolicyPricing.isLoaded() ? "UNKNOWN" : p == null ? "MARKET" : p.getMode().name()); // review 10 L-6
+             o.addProperty("fixed_usd_price", p != null && p.getMode() == CairnportAdminState.Mode.FIXED && p.getUsdPrice() != null ? p.getUsdPrice().toPlainString() : null);
+             o.addProperty("since", p == null ? null : p.getEffectiveAt());
+             a.add(o);
+@@ -362,10 +449,23 @@ public class CairnportMarketDataApi {
+     // HTTP
+     // ---------------------------------------------------------------------------------------------------------------
+ 
+-    /** Fixed one-minute window per address. Package-private for tests. */
++    /** The rate bucket: an IPv4 address, or an IPv6 /64 (review 10 L-3). */
++    static String bucket(InetAddress address) {
++        byte[] b = address.getAddress();
++        if (b.length != 16) return address.getHostAddress();
++        StringBuilder sb = new StringBuilder("v6:");
++        for (int k = 0; k < 8; k++) sb.append(String.format("%02x", b[k]));
++        return sb.toString();
++    }
++
++    /** Fixed one-minute window per bucket. Package-private for tests. */
+     boolean allow(String address) {
+         long now = System.currentTimeMillis();
+-        if (rate.size() > 10_000) rate.entrySet().removeIf(e -> now - e.getValue()[0] > 60_000);
++        if (rate.size() > 10_000 && now - lastRateCleanup > 10_000) { // review 10 L-3: scan at most every 10 s
++            lastRateCleanup = now;
++            rate.entrySet().removeIf(e -> now - e.getValue()[0] > 60_000);
++        }
++        if (rate.size() > 50_000 && !rate.containsKey(address)) return false; // flooded with fresh addresses: refuse new ones
+         long[] w = rate.compute(address, (k, v) -> v == null || now - v[0] > 60_000 ? new long[] {now, 1} : new long[] {v[0], v[1] + 1});
+         return w[1] <= ratePerMinute;
+     }
+@@ -391,7 +491,7 @@ public class CairnportMarketDataApi {
+         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+         ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+         ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+-        ex.getResponseHeaders().set("Cache-Control", "public, max-age=10");
++        ex.getResponseHeaders().set("Cache-Control", status == 200 ? "public, max-age=10" : "no-store"); // review 10 L-7
+         ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+         ex.sendResponseHeaders(status, bytes.length);
+         try (OutputStream os = ex.getResponseBody()) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 3c266d5ae..8bbb20f02 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -69,7 +69,8 @@ import java.util.regex.Pattern;
+  *       volume to that address with {@code cairnport.btcPaidConfirmations} confirmations, the buyer's node marks the
+  *       payment as sent, with the txid;</li>
+  *   <li>seller: once the buyer's "payment sent" message is in and every configured Bitcoin node shows at least the
+- *       trade volume with {@code cairnport.btcReleaseConfirmations} confirmations, the seller's node confirms receipt,
++ *       trade volume with the confirmations its size needs (value-scaled tiers, at least
++ *       {@code cairnport.btcReleaseConfirmations}), the seller's node confirms receipt,
+  *       which releases the VEY from escrow;</li>
+  *   <li>arbitrator: in a dispute the arbitrator's node adds what its own Bitcoin node(s) see for the trade address.</li>
+  * </ul>
+@@ -126,20 +127,37 @@ public final class CairnportPaymentWatcher {
+      * releases the VEY. Each tier is {up to this amount in atomic units (sat or piconero), confirmations}; the last
+      * tier covers everything above. Admins can replace these with a signed record (see setConfirmationTierSource).
+      */
+-    static final long[][] DEFAULT_BTC_TIERS = {{5_000_000L, 3}, {50_000_000L, 6}, {Long.MAX_VALUE, 12}};          // 0.05 / 0.5 BTC
+-    static final long[][] DEFAULT_XMR_TIERS = {{5_000_000_000_000L, 10}, {50_000_000_000_000L, 15}, {Long.MAX_VALUE, 20}}; // 5 / 50 XMR
++    private static final long[][] DEFAULT_BTC_TIERS = {{5_000_000L, 3}, {50_000_000L, 6}, {Long.MAX_VALUE, 12}};          // up to 0.05 / 0.5 BTC
++    private static final long[][] DEFAULT_XMR_TIERS = {{5_000_000_000_000L, 10}, {50_000_000_000_000L, 15}, {Long.MAX_VALUE, 20}}; // up to 5 / 50 XMR
+     static final int MAX_TIER_CONFIRMATIONS = 100;
+-    private static volatile java.util.function.Function<String, List<long[]>> tierSource = market -> null;
+-    private static volatile java.util.function.Predicate<String> pauseCheck = market -> false;
++    /** The admin's signed tiers (admin stage 3 SET_CONFIRMATION_TIERS), open-ended tier as Long.MAX_VALUE; null for the defaults. */
++    static final java.util.function.Function<String, List<long[]>> ADMIN_TIERS = market -> {
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        List<haveno.core.cairnport.admin.CairnportAdminState.ConfirmationTier> tiers = admin == null ? null : admin.getState().getConfirmationTiers(market);
++        if (tiers == null) return null;
++        List<long[]> out = new ArrayList<>();
++        for (haveno.core.cairnport.admin.CairnportAdminState.ConfirmationTier t : tiers)
++            out.add(new long[] {t.getUpTo() == null || t.getUpTo().bitLength() > 63 ? Long.MAX_VALUE : t.getUpTo().longValueExact(), t.getConfirmations()});
++        return out;
++    };
++    /**
++     * The admin's emergency pause (admin stage 3). Fails closed (review 10 M-1): until this node's price and admin rules
++     * have loaded from the network, every market counts as paused, so a pause published while the node was offline,
++     * or stricter tiers, cannot be missed.
++     */
++    static final java.util.function.Predicate<String> ADMIN_PAUSE = market ->
++            !CairnportPolicyPricing.isLoaded() || haveno.core.cairnport.admin.CairnportAdminPause.isPaused(market);
++    private static volatile java.util.function.Function<String, List<long[]>> tierSource = ADMIN_TIERS;
++    private static volatile java.util.function.Predicate<String> pauseCheck = ADMIN_PAUSE;
+ 
+-    /** The admin code supplies the signed confirmation tiers per market (BTC or XMRM), or null for the defaults. */
+-    public static void setConfirmationTierSource(java.util.function.Function<String, List<long[]>> source) {
+-        tierSource = source == null ? market -> null : source;
++    /** Tests only: replaces the admin's tiers (null restores them). */
++    static void setConfirmationTierSource(java.util.function.Function<String, List<long[]>> source) {
++        tierSource = source == null ? ADMIN_TIERS : source;
+     }
+ 
+-    /** The admin code supplies the emergency pause: while it answers true for a market, no automatic release happens there. */
+-    public static void setPauseCheck(java.util.function.Predicate<String> check) {
+-        pauseCheck = check == null ? market -> false : check;
++    /** Tests only: replaces the admin's pause check (null restores it). */
++    static void setPauseCheck(java.util.function.Predicate<String> check) {
++        pauseCheck = check == null ? ADMIN_PAUSE : check;
+     }
+ 
+     static boolean isPaused(String market) {
+@@ -187,8 +205,17 @@ public final class CairnportPaymentWatcher {
+      * The confirmations this trade's release needs: fixed when the seller's node first checks the trade and stored with
+      * it, so a later admin change can raise a running trade's requirement but never lower it.
+      */
+-    private synchronized int requiredConfirmations(Trade trade, String market, long due, int minimum) {
+-        int now = tierConfirmations(market, due, minimum);
++    private synchronized int requiredConfirmations(TradeManager tradeManager, Trade trade, String market, long due, int minimum) {
++        // review 10 L-2: the tier looks at everything this seller has waiting for payment in the market, so splitting a
++        // big purchase into small trades does not lower the confirmations
++        long total = due;
++        for (Trade other : new ArrayList<>(tradeManager.getObservableList())) {
++            if (other == trade || !(other instanceof SellerTrade) || other.isPaymentReceived() || other.isPayoutPublished()) continue;
++            if (!(XMR.equals(market) ? isXmrTrade(other) : isBtcTrade(other))) continue;
++            long v = other.getVolume() == null ? 0 : other.getVolume().getValue();
++            total = Math.addExact(total, XMR.equals(market) ? Math.multiplyExact(v, PICO_PER_VOLUME_UNIT) : v);
++        }
++        int now = tierConfirmations(market, total, minimum);
+         JsonObject state = readState();
+         JsonObject entry = state.getAsJsonObject("trades").getAsJsonObject(trade.getId());
+         if (entry == null) return now;
+@@ -680,7 +707,7 @@ public final class CairnportPaymentWatcher {
+         for (CairnportBtcRpc source : sources) importDescriptor(source, entry.has("descriptor") ? entry.get("descriptor").getAsString() : sources.get(0).checkedDescriptor(legacyBtcDescriptor()));
+         Seen seen = seen(address, since, Math.max(0, since)); // labelled import so the address is listed; rescans only from its creation
+         long due = trade.getVolume().getValue();
+-        int required = requiredConfirmations(trade, BTC, due, releaseConfirmations);
++        int required = requiredConfirmations(tradeManager, trade, BTC, due, releaseConfirmations);
+         statusByTrade.put(trade.getId(), describe(seen, due, required));
+         if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return; // the protocol needs the buyer's message before release
+@@ -1088,7 +1115,7 @@ public final class CairnportPaymentWatcher {
+         }
+         Seen seen = Seen.all(perWallet);
+         long due = Math.multiplyExact(trade.getVolume().getValue(), PICO_PER_VOLUME_UNIT);
+-        int required = requiredConfirmations(trade, XMR, due, xmrReleaseConfirmations);
++        int required = requiredConfirmations(tradeManager, trade, XMR, due, xmrReleaseConfirmations);
+         statusByTrade.put(trade.getId(), describeXmr(seen, due, required));
+         if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return;
+@@ -1115,6 +1142,11 @@ public final class CairnportPaymentWatcher {
+             statusByTrade.put(trade.getId(), Status.CONFIRMING.name() + ": " + releasable + " of " + due + " pico final on every node");
+             return;
+         }
++        if (isPaused(XMR)) { // review 10 L-1: the strict check above is slow; a pause may have started meanwhile
++            actionInFlight.remove(trade.getId());
++            statusByTrade.put(trade.getId(), Status.PAUSED.name());
++            return;
++        }
+         log.info("Cairnport: trade {} Monero payment of {} pico confirmed ({}+ confirmations, final on {} node(s)), confirming receipt",
+                 trade.getShortId(), releasable, required, xmrWatchDaemons.size());
+         ((SellerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentReceived(
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 80e775fe8..b82922ec1 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -401,7 +401,8 @@ public class CairnportSecurityPassTest {
+             CairnportPaymentWatcher.setConfirmationTierSource(m -> { throw new IllegalStateException("x"); });
+             assertEquals(3, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 3));
+             // pause: answers per market; a failing check counts as paused
+-            assertFalse(CairnportPaymentWatcher.isPaused("BTC"));
++            CairnportPaymentWatcher.setPauseCheck(null);
++            assertTrue(CairnportPaymentWatcher.isPaused("BTC")); // admin rules not loaded: fails closed (review 10 M-1)
+             CairnportPaymentWatcher.setPauseCheck("XMRM"::equals);
+             assertTrue(CairnportPaymentWatcher.isPaused("XMRM"));
+             assertFalse(CairnportPaymentWatcher.isPaused("BTC"));
+@@ -441,9 +442,20 @@ public class CairnportSecurityPassTest {
+         assertEquals("0.00010000", ticker.get("ask").getAsString());
+         assertTrue(ticker.get("last_price").isJsonNull());
+         assertNull(api.route("/api/v1/nothing", java.util.Map.of(), now));
+-        assertThrows(IllegalArgumentException.class, () -> api.route("/api/v1/orderbook", CairnportMarketDataApi.query("ticker_id=VEY_LTC"), now));
+-        assertThrows(IllegalArgumentException.class, () -> api.route("/api/v1/orderbook", java.util.Map.of(), now));
+-        assertThrows(IllegalArgumentException.class, () -> CairnportMarketDataApi.limit("-1", 100, 500));
++        assertThrows(CairnportMarketDataApi.BadRequest.class, () -> api.route("/api/v1/orderbook", CairnportMarketDataApi.query("ticker_id=VEY_LTC"), now));
++        assertThrows(CairnportMarketDataApi.BadRequest.class, () -> api.route("/api/v1/orderbook", java.util.Map.of(), now));
++        assertThrows(CairnportMarketDataApi.BadRequest.class, () -> CairnportMarketDataApi.limit("-1", 100, 500));
++        // junk parameters share one cache entry (review 10 M-4)
++        assertEquals(CairnportMarketDataApi.canonical("/api/v1/orderbook", CairnportMarketDataApi.query("ticker_id=" + base + "_BTC&x=1")),
++                CairnportMarketDataApi.canonical("/api/v1/orderbook", CairnportMarketDataApi.query("depth=100&ticker_id=" + base + "_btc&y=2")));
++        // a forged trade far from the median is left out (review 10 M-3)
++        List<haveno.core.trade.statistics.TradeStatistics3> st = new java.util.ArrayList<>();
++        for (long p : new long[] {10_000L, 10_100L, 9_900L, 1_000_000L}) {
++            haveno.core.trade.statistics.TradeStatistics3 t = org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatistics3.class);
++            org.mockito.Mockito.when(t.getTradePrice()).thenReturn(haveno.core.monetary.Price.valueOf("BTC", p));
++            st.add(t);
++        }
++        assertEquals(3, CairnportMarketDataApi.withoutOutliers(st).size());
+         assertEquals(500, CairnportMarketDataApi.limit("9999", 100, 500));
+         assertEquals("BTC", CairnportMarketDataApi.market(base.toLowerCase() + "_btc"));
+         for (int k = 0; k < 60; k++) assertTrue(api.allow("1.2.3.4"));
+diff --git a/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java b/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java
+index ff9e0a653..ff49804ce 100644
+--- a/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java
++++ b/daemon/src/main/java/haveno/daemon/app/HavenoDaemonMain.java
+@@ -145,7 +145,7 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
+ 
+     @Override
+     public void gracefulShutDown(ResultHandler resultHandler, boolean exit) {
+-        if (injector != null) injector.getInstance(haveno.core.trade.cairnport.CairnportMarketDataApi.class).shutDown();
++        haveno.core.trade.cairnport.CairnportMarketDataApi.shutDownIfStarted();
+         if (loginReader != null) loginReader.cancel(); // a pending login must not read input meant for a restarted daemon
+         if (grpcServer != null) { // null if shutting down early
+             grpcServer.shutdown(); // stop accepting api calls first so clients polling during a restart cannot reach the old server
+-- 
+2.43.0
+

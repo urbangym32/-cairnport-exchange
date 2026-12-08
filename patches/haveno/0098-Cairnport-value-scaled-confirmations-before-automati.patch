@@ -1,0 +1,275 @@
+From 541dc0d3174d228e411707bb8a192b38774e7677 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 15:48:38 +0000
+Subject: [PATCH] Cairnport: value-scaled confirmations before automatic
+ release, and an emergency pause hook
+
+Tiers per coin (default BTC 3/6/12 at 0.05/0.5 BTC, XMR 10/15/20 at 5/50 XMR), replaceable by the admin's signed
+tiers through setConfirmationTierSource; a trade's requirement is fixed at its first check and can only rise.
+setPauseCheck: while paused (or the check fails) no automatic release; status PAUSED. Arbitrator checks use the
+same tiers.
+---
+ .../cairnport/CairnportPaymentWatcher.java    | 118 +++++++++++++++---
+ .../cairnport/CairnportSecurityPassTest.java  |  37 ++++++
+ 2 files changed, 138 insertions(+), 17 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 5d9e24f73..3c266d5ae 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -120,6 +120,86 @@ public final class CairnportPaymentWatcher {
+     private String xmrError;
+     static final int XMR_MAX_ACCOUNT = 49; // review 6 N-8: inside the spending wallet's default account lookahead (50)
+     private static final haveno.asset.CryptoNoteAddressValidator XMR_PRIMARY_ADDRESS = new haveno.asset.CryptoNoteAddressValidator(18); // Monero mainnet/regtest primary only
++
++    /**
++     * Value-scaled confirmations (Dave, 8 Dec 2026): bigger payments need more confirmations before the seller's node
++     * releases the VEY. Each tier is {up to this amount in atomic units (sat or piconero), confirmations}; the last
++     * tier covers everything above. Admins can replace these with a signed record (see setConfirmationTierSource).
++     */
++    static final long[][] DEFAULT_BTC_TIERS = {{5_000_000L, 3}, {50_000_000L, 6}, {Long.MAX_VALUE, 12}};          // 0.05 / 0.5 BTC
++    static final long[][] DEFAULT_XMR_TIERS = {{5_000_000_000_000L, 10}, {50_000_000_000_000L, 15}, {Long.MAX_VALUE, 20}}; // 5 / 50 XMR
++    static final int MAX_TIER_CONFIRMATIONS = 100;
++    private static volatile java.util.function.Function<String, List<long[]>> tierSource = market -> null;
++    private static volatile java.util.function.Predicate<String> pauseCheck = market -> false;
++
++    /** The admin code supplies the signed confirmation tiers per market (BTC or XMRM), or null for the defaults. */
++    public static void setConfirmationTierSource(java.util.function.Function<String, List<long[]>> source) {
++        tierSource = source == null ? market -> null : source;
++    }
++
++    /** The admin code supplies the emergency pause: while it answers true for a market, no automatic release happens there. */
++    public static void setPauseCheck(java.util.function.Predicate<String> check) {
++        pauseCheck = check == null ? market -> false : check;
++    }
++
++    static boolean isPaused(String market) {
++        try {
++            return pauseCheck.test(market);
++        } catch (RuntimeException e) {
++            log.warn("Cairnport: the pause check failed, treating {} as paused: {}", market, e.getMessage());
++            return true; // fail closed
++        }
++    }
++
++    /**
++     * Confirmations a payment of {@code amount} atomic units needs on this market: the admin's signed tiers when valid,
++     * else the defaults, and never fewer than {@code minimum} (the node's setting, at least 3 BTC / 10 XMR).
++     */
++    static int tierConfirmations(String market, long amount, int minimum) {
++        long[][] tiers = XMR.equals(market) ? DEFAULT_XMR_TIERS : DEFAULT_BTC_TIERS;
++        try {
++            List<long[]> admin = tierSource.apply(market);
++            if (admin != null) {
++                if (validTiers(admin, XMR.equals(market) ? 10 : 3)) tiers = admin.toArray(new long[0][]);
++                else log.warn("Cairnport: the admin confirmation tiers for {} are invalid; using the defaults", market);
++            }
++        } catch (RuntimeException e) {
++            log.warn("Cairnport: cannot read the admin confirmation tiers for {}: {}", market, e.getMessage());
++        }
++        for (long[] t : tiers) if (amount <= t[0]) return (int) Math.max(minimum, t[1]);
++        return (int) Math.max(minimum, tiers[tiers.length - 1][1]);
++    }
++
++    /** Amounts strictly rising, last tier open-ended, confirmations rising (not falling) from the coin's floor up to 100. */
++    static boolean validTiers(List<long[]> tiers, int floor) {
++        if (tiers.isEmpty() || tiers.size() > 10) return false;
++        long lastAmount = 0, lastConf = floor;
++        for (int k = 0; k < tiers.size(); k++) {
++            long[] t = tiers.get(k);
++            if (t == null || t.length != 2 || t[0] <= lastAmount || t[1] < lastConf || t[1] > MAX_TIER_CONFIRMATIONS) return false;
++            lastAmount = t[0];
++            lastConf = t[1];
++        }
++        return tiers.get(tiers.size() - 1)[0] == Long.MAX_VALUE;
++    }
++
++    /**
++     * The confirmations this trade's release needs: fixed when the seller's node first checks the trade and stored with
++     * it, so a later admin change can raise a running trade's requirement but never lower it.
++     */
++    private synchronized int requiredConfirmations(Trade trade, String market, long due, int minimum) {
++        int now = tierConfirmations(market, due, minimum);
++        JsonObject state = readState();
++        JsonObject entry = state.getAsJsonObject("trades").getAsJsonObject(trade.getId());
++        if (entry == null) return now;
++        if (entry.has("confirmations")) {
++            int locked = entry.get("confirmations").getAsInt();
++            if (locked >= now) return locked;
++        }
++        entry.addProperty("confirmations", now);
++        writeState(state);
++        return now;
++    }
+     private int xmrPaidConfirmations = 1;
+     private int xmrReleaseConfirmations = 10;
+ 
+@@ -600,15 +680,16 @@ public final class CairnportPaymentWatcher {
+         for (CairnportBtcRpc source : sources) importDescriptor(source, entry.has("descriptor") ? entry.get("descriptor").getAsString() : sources.get(0).checkedDescriptor(legacyBtcDescriptor()));
+         Seen seen = seen(address, since, Math.max(0, since)); // labelled import so the address is listed; rescans only from its creation
+         long due = trade.getVolume().getValue();
+-        statusByTrade.put(trade.getId(), describe(seen, due, releaseConfirmations));
+-        if (seen.atLeast(releaseConfirmations) < due) return;
++        int required = requiredConfirmations(trade, BTC, due, releaseConfirmations);
++        statusByTrade.put(trade.getId(), describe(seen, due, required));
++        if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return; // the protocol needs the buyer's message before release
+-        if (trade.isCairnportBlockingSettlement()) {
++        if (trade.isCairnportBlockingSettlement() || isPaused(BTC)) {
+             statusByTrade.put(trade.getId(), Status.PAUSED.name());
+             return;
+         }
+         if (!mayAct(trade)) return;
+-        log.info("Cairnport: trade {} payment of {} sat confirmed ({}+ confirmations on {} node(s)), confirming receipt", trade.getShortId(), seen.atLeast(releaseConfirmations), releaseConfirmations, sources.size());
++        log.info("Cairnport: trade {} payment of {} sat confirmed ({}+ confirmations on {} node(s)), confirming receipt", trade.getShortId(), seen.atLeast(required), required, sources.size());
+         ((SellerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentReceived(
+                 () -> actionInFlight.remove(trade.getId()),
+                 error -> {
+@@ -642,8 +723,9 @@ public final class CairnportPaymentWatcher {
+         long from = trade.getTakeOfferDate() == null ? System.currentTimeMillis() / 1000 - 7 * 24 * 60 * 60 : trade.getTakeOfferDate().getTime() / 1000 - 2 * 24 * 60 * 60;
+         sb.append("(scanned from ").append(java.time.Instant.ofEpochSecond(from)).append(") ");
+         Seen seen = seen(address, 0, from);
+-        sb.append(sat(seen.atLeast(1))).append(" BTC confirmed in total, ").append(sat(seen.atLeast(releaseConfirmations))).append(" BTC with ")
+-                .append(releaseConfirmations).append("+ confirmations; payments (UTC time, confirmations, BTC): ");
++        int required = tierConfirmations(BTC, trade.getVolume().getValue(), releaseConfirmations);
++        sb.append(sat(seen.atLeast(1))).append(" BTC confirmed in total, ").append(sat(seen.atLeast(required))).append(" BTC with ")
++                .append(required).append("+ confirmations (needed for this amount); payments (UTC time, confirmations, BTC): ");
+         for (String line : seen.lines) sb.append(line).append("; ");
+         sb.append("the trade needs ").append(sat(trade.getVolume().getValue())).append(" BTC");
+         if (trade.getCounterCurrencyTxId() != null) sb.append("; buyer's stated txid ").append(trade.getCounterCurrencyTxId());
+@@ -878,7 +960,7 @@ public final class CairnportPaymentWatcher {
+      * once, mined at or after the start height, and each transaction confirmed on every node: in a block with enough
+      * confirmations by that node's own height, the same block on every node, and no time lock.
+      */
+-    private long xmrReleasableAmount(int walletIndex, int account, int index, long fromHeight, Map<String, Boolean> txChecked) {
++    private long xmrReleasableAmount(int walletIndex, int account, int index, long fromHeight, Map<String, Boolean> txChecked, int required) {
+         CairnportXmrRpc wallet = xmrWatch.get(walletIndex);
+         com.google.gson.JsonArray indices = new com.google.gson.JsonArray();
+         indices.add(index);
+@@ -891,7 +973,7 @@ public final class CairnportPaymentWatcher {
+                 if (sub.get("major").getAsInt() != account || sub.get("minor").getAsInt() != index) continue;
+                 if (t.get("block_height").getAsLong() < fromHeight) continue;
+                 String txid = t.get("tx_hash").getAsString();
+-                if (!txChecked.computeIfAbsent(txid, this::xmrConfirmedOnAllNodes)) continue;
++                if (!txChecked.computeIfAbsent(txid, id -> xmrConfirmedOnAllNodes(id, required))) continue;
+                 byOutputKey.merge(t.get("pubkey").getAsString(), t.get("amount").getAsLong(), Math::min); // a reused output key counts once
+             }
+         }
+@@ -899,14 +981,14 @@ public final class CairnportPaymentWatcher {
+     }
+ 
+     /** True when the transaction is final on every watch node: same block, enough confirmations, no time lock. */
+-    private boolean xmrConfirmedOnAllNodes(String txid) {
++    private boolean xmrConfirmedOnAllNodes(String txid, int required) {
+         String blockHash = null;
+         for (CairnportXmrRpc daemon : xmrWatchDaemons) {
+             JsonObject tx = xmrDaemonTx(daemon, txid);
+             if (tx == null || tx.get("in_pool").getAsBoolean()) return false;
+             long blockHeight = tx.get("block_height").getAsLong();
+             long daemonHeight = xmrNodeInfo(daemon).get("height").getAsLong();
+-            if (daemonHeight - blockHeight < xmrReleaseConfirmations) return false;
++            if (daemonHeight - blockHeight < required) return false;
+             if (xmrUnlockTime(tx) != 0 || xmrHasDuplicateOutputKeys(tx)) {
+                 log.warn("Cairnport: Monero tx {} is time-locked or has duplicate output keys; never counted", txid);
+                 return false;
+@@ -1006,10 +1088,11 @@ public final class CairnportPaymentWatcher {
+         }
+         Seen seen = Seen.all(perWallet);
+         long due = Math.multiplyExact(trade.getVolume().getValue(), PICO_PER_VOLUME_UNIT);
+-        statusByTrade.put(trade.getId(), describeXmr(seen, due, xmrReleaseConfirmations));
+-        if (seen.atLeast(xmrReleaseConfirmations) < due) return;
++        int required = requiredConfirmations(trade, XMR, due, xmrReleaseConfirmations);
++        statusByTrade.put(trade.getId(), describeXmr(seen, due, required));
++        if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return;
+-        if (trade.isCairnportBlockingSettlement()) {
++        if (trade.isCairnportBlockingSettlement() || isPaused(XMR)) {
+             statusByTrade.put(trade.getId(), Status.PAUSED.name());
+             return;
+         }
+@@ -1021,7 +1104,7 @@ public final class CairnportPaymentWatcher {
+             for (int i = 0; i < xmrWatch.size(); i++) {
+                 if (!xmrWatch.get(i).isViewOnly()) throw new IllegalStateException("Monero watch wallet " + xmrWatch.get(i).getUrl() + " can spend now");
+                 xmrBindAndCheckSync(i, true);
+-                releasable = Math.min(releasable, xmrReleasableAmount(i, account, index, fromHeight, txChecked));
++                releasable = Math.min(releasable, xmrReleasableAmount(i, account, index, fromHeight, txChecked, required));
+             }
+         } catch (RuntimeException e) {
+             actionInFlight.remove(trade.getId());
+@@ -1033,7 +1116,7 @@ public final class CairnportPaymentWatcher {
+             return;
+         }
+         log.info("Cairnport: trade {} Monero payment of {} pico confirmed ({}+ confirmations, final on {} node(s)), confirming receipt",
+-                trade.getShortId(), releasable, xmrReleaseConfirmations, xmrWatchDaemons.size());
++                trade.getShortId(), releasable, required, xmrWatchDaemons.size());
+         ((SellerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentReceived(
+                 () -> actionInFlight.remove(trade.getId()),
+                 error -> {
+@@ -1121,7 +1204,8 @@ public final class CairnportPaymentWatcher {
+                     boolean good = r.get("good").getAsBoolean();
+                     long received = good ? r.get("received").getAsLong() : 0;
+                     long confirmations = good ? r.get("confirmations").getAsLong() : 0;
+-                    boolean proofOk = good && received >= due && confirmations >= xmrReleaseConfirmations;
++                    int required = tierConfirmations(XMR, due, xmrReleaseConfirmations);
++                    boolean proofOk = good && received >= due && confirmations >= required;
+                     // review 6 N-2: the proof alone says nothing about a time lock or reused output keys; a node does
+                     String chain;
+                     boolean chainOk = false;
+@@ -1151,7 +1235,7 @@ public final class CairnportPaymentWatcher {
+                     note = "ARBITRATOR MONERO CHECK " + verdict + ": signed proof for tx " + txid + " is " + (good ? "valid" : "INVALID") + "; it pays "
+                             + received + " pico to " + address + " with " + confirmations + " confirmations"
+                             + (good && r.get("in_pool").getAsBoolean() ? " (in pool)" : "") + "; the trade needs " + due + " pico with "
+-                            + xmrReleaseConfirmations + "+ confirmations; " + chain + ". Only this one tx is proven; a payment split over several txs needs the seller's view.";
++                            + required + "+ confirmations (for this amount); " + chain + ". Only this one tx is proven; a payment split over several txs needs the seller's view.";
+                 }
+             } catch (RuntimeException e) {
+                 note = "ARBITRATOR MONERO CHECK FAILED: " + e.getMessage();
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 4559a7b33..cd26e056f 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -375,4 +375,41 @@ public class CairnportSecurityPassTest {
+             CairnportPolicyPricing.policyForTest = null;
+         }
+     }
++
++    @Test
++    public void testCairnportConfirmationTiersAndPause() {
++        try {
++            // defaults: BTC 3 up to 0.05, 6 up to 0.5, 12 above; XMR 10 up to 5, 15 up to 50, 20 above
++            assertEquals(3, CairnportPaymentWatcher.tierConfirmations("BTC", 5_000_000L, 3));
++            assertEquals(6, CairnportPaymentWatcher.tierConfirmations("BTC", 5_000_001L, 3));
++            assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++            assertEquals(10, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 10));
++            assertEquals(15, CairnportPaymentWatcher.tierConfirmations("XMRM", 6_000_000_000_000L, 10));
++            assertEquals(20, CairnportPaymentWatcher.tierConfirmations("XMRM", Long.MAX_VALUE, 10));
++            assertEquals(8, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 8)); // the node's own minimum wins
++            // admin tiers replace the defaults when valid
++            CairnportPaymentWatcher.setConfirmationTierSource(m -> "BTC".equals(m) ? List.of(new long[] {1_000_000L, 4}, new long[] {Long.MAX_VALUE, 30}) : null);
++            assertEquals(4, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_000L, 3));
++            assertEquals(30, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_001L, 3));
++            assertEquals(10, CairnportPaymentWatcher.tierConfirmations("XMRM", 1L, 10));
++            // invalid admin tiers fall back to the defaults: below the floor, falling, not open-ended, over 100, failing source
++            for (List<long[]> bad : List.of(List.of(new long[] {Long.MAX_VALUE, 2}), List.of(new long[] {10L, 9}, new long[] {Long.MAX_VALUE, 5}),
++                    List.of(new long[] {10L, 5}), List.of(new long[] {Long.MAX_VALUE, 101}), List.<long[]>of())) {
++                CairnportPaymentWatcher.setConfirmationTierSource(m -> bad);
++                assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++            }
++            CairnportPaymentWatcher.setConfirmationTierSource(m -> { throw new IllegalStateException("x"); });
++            assertEquals(3, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 3));
++            // pause: answers per market; a failing check counts as paused
++            assertFalse(CairnportPaymentWatcher.isPaused("BTC"));
++            CairnportPaymentWatcher.setPauseCheck("XMRM"::equals);
++            assertTrue(CairnportPaymentWatcher.isPaused("XMRM"));
++            assertFalse(CairnportPaymentWatcher.isPaused("BTC"));
++            CairnportPaymentWatcher.setPauseCheck(m -> { throw new IllegalStateException("x"); });
++            assertTrue(CairnportPaymentWatcher.isPaused("BTC"));
++        } finally {
++            CairnportPaymentWatcher.setConfirmationTierSource(null);
++            CairnportPaymentWatcher.setPauseCheck(null);
++        }
++    }
+ }
+-- 
+2.43.0
+
