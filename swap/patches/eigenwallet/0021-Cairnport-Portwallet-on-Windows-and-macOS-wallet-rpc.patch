@@ -1,0 +1,1056 @@
+From f40f1b526c91f356a3a72c6bee210546542b91e6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 17:08:59 +0000
+Subject: [PATCH 21/23] Cairnport: Portwallet on Windows and macOS (wallet-rpc
+ process handling)
+
+- Port ownership check on macOS/Windows (netstat2): the RPC port must be held by our wallet-rpc
+  and by no other process (also not a wildcard listener sharing the port on Windows).
+- Windows has no SIGTERM: stop_wallet over authenticated RPC (stores the wallet), also from Drop
+  with a small blocking digest-auth client; close() uses stop_wallet there.
+- Windows: wallet-rpc runs in a kill-on-close job object (dies with the app), no console window.
+- Orphan wallet-rpc cleanup on macOS/Windows (sysinfo), same rules as the Linux /proc version.
+- Pinned wallet-rpc path check uses Path::is_absolute (Windows paths).
+- Tests on Linux exercise the macOS/Windows code paths against a real wallet-rpc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                        | 182 ++++++++++--
+ monero-sys/Cargo.toml             |   7 +
+ monero-sys/src/lib.rs             | 468 +++++++++++++++++++++++++++++-
+ src-tauri/tauri.windows.conf.json |   9 -
+ 4 files changed, 618 insertions(+), 48 deletions(-)
+ delete mode 100644 src-tauri/tauri.windows.conf.json
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 512b96f..69725c5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -978,6 +978,26 @@ dependencies = [
+  "virtue",
+ ]
+ 
++[[package]]
++name = "bindgen"
++version = "0.72.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
++dependencies = [
++ "bitflags 2.11.0",
++ "cexpr",
++ "clang-sys",
++ "itertools 0.13.0",
++ "log",
++ "prettyplease",
++ "proc-macro2",
++ "quote",
++ "regex",
++ "rustc-hash",
++ "shlex",
++ "syn 2.0.117",
++]
++
+ [[package]]
+ name = "bit-set"
+ version = "0.8.0"
+@@ -1517,6 +1537,15 @@ version = "1.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
+ 
++[[package]]
++name = "cexpr"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
++dependencies = [
++ "nom 7.1.3",
++]
++
+ [[package]]
+ name = "cfb"
+ version = "0.14.0"
+@@ -1622,6 +1651,17 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "clang-sys"
++version = "1.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
++dependencies = [
++ "glob",
++ "libc",
++ "libloading 0.8.9",
++]
++
+ [[package]]
+ name = "clap"
+ version = "2.34.0"
+@@ -2579,7 +2619,7 @@ checksum = "36e10ac4bd47bf8d24a4852f001df23b7acbbca6e59d0adec0c2e2c4409dfe5b"
+ dependencies = [
+  "heck 0.5.0",
+  "indexmap 2.13.0",
+- "itertools",
++ "itertools 0.15.0",
+  "proc-macro-crate 3.5.0",
+  "proc-macro2",
+  "quote",
+@@ -4819,7 +4859,7 @@ dependencies = [
+  "if-addrs",
+  "ipnet",
+  "log",
+- "netlink-packet-core",
++ "netlink-packet-core 0.8.2",
+  "netlink-packet-route",
+  "netlink-proto",
+  "netlink-sys",
+@@ -5026,6 +5066,15 @@ version = "1.70.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+ 
++[[package]]
++name = "itertools"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
++dependencies = [
++ "either",
++]
++
+ [[package]]
+ name = "itertools"
+ version = "0.15.0"
+@@ -5498,7 +5547,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6e9ec52138abedcc58dc17a7c6c0c00a2bdb4f3427c7f63fa97fd0d859155caf"
+ dependencies = [
+  "gtk-sys",
+- "libloading",
++ "libloading 0.7.4",
+  "once_cell",
+ ]
+ 
+@@ -5545,6 +5594,16 @@ dependencies = [
+  "winapi",
+ ]
+ 
++[[package]]
++name = "libloading"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
++dependencies = [
++ "cfg-if",
++ "windows-link 0.2.1",
++]
++
+ [[package]]
+ name = "liblzma"
+ version = "0.4.9"
+@@ -6718,12 +6777,14 @@ dependencies = [
+  "libc",
+  "monero-address",
+  "monero-oxide-ext",
++ "netstat2",
+  "reqwest 0.12.28",
+  "serde",
+  "serde_json",
+  "sha2 0.10.9",
+  "sqlx",
+  "swap-serde",
++ "sysinfo",
+  "tempfile",
+  "thiserror 2.0.18",
+  "throttle",
+@@ -6733,6 +6794,7 @@ dependencies = [
+  "typeshare",
+  "url",
+  "uuid",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -6945,6 +7007,17 @@ dependencies = [
+  "jni-sys 0.3.1",
+ ]
+ 
++[[package]]
++name = "netlink-packet-core"
++version = "0.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "72724faf704479d67b388da142b186f916188505e7e0b26719019c525882eda4"
++dependencies = [
++ "anyhow",
++ "byteorder",
++ "netlink-packet-utils",
++]
++
+ [[package]]
+ name = "netlink-packet-core"
+ version = "0.8.2"
+@@ -6963,7 +7036,34 @@ dependencies = [
+  "bitflags 2.11.0",
+  "libc",
+  "log",
+- "netlink-packet-core",
++ "netlink-packet-core 0.8.2",
++]
++
++[[package]]
++name = "netlink-packet-sock-diag"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a495cb1de50560a7cd12fdcf023db70eec00e340df81be31cedbbfd4aadd6b76"
++dependencies = [
++ "anyhow",
++ "bitflags 1.3.2",
++ "byteorder",
++ "libc",
++ "netlink-packet-core 0.7.0",
++ "netlink-packet-utils",
++ "smallvec",
++]
++
++[[package]]
++name = "netlink-packet-utils"
++version = "0.5.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0ede8a08c71ad5a95cdd0e4e52facd37190977039a4704eb82a283f713747d34"
++dependencies = [
++ "anyhow",
++ "byteorder",
++ "paste",
++ "thiserror 1.0.69",
+ ]
+ 
+ [[package]]
+@@ -6976,7 +7076,7 @@ dependencies = [
+  "futures-channel",
+  "futures-util",
+  "log",
+- "netlink-packet-core",
++ "netlink-packet-core 0.8.2",
+  "netlink-sys",
+  "thiserror 2.0.18",
+ ]
+@@ -6994,6 +7094,24 @@ dependencies = [
+  "tokio",
+ ]
+ 
++[[package]]
++name = "netstat2"
++version = "0.11.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "496f264d3ead4870d6b366deb9d20597592d64aac2a907f3e7d07c2325ba4663"
++dependencies = [
++ "bindgen",
++ "bitflags 2.11.0",
++ "byteorder",
++ "netlink-packet-core 0.7.0",
++ "netlink-packet-sock-diag",
++ "netlink-packet-utils",
++ "netlink-sys",
++ "num-derive",
++ "num-traits",
++ "thiserror 2.0.18",
++]
++
+ [[package]]
+ name = "new_debug_unreachable"
+ version = "1.0.6"
+@@ -7134,6 +7252,17 @@ version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+ 
++[[package]]
++name = "num-derive"
++version = "0.3.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "876a53fff98e03a936a674b29568b0e605f06b29372c2489ff4de23f1949743d"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 1.0.109",
++]
++
+ [[package]]
+ name = "num-integer"
+ version = "0.1.47"
+@@ -8178,6 +8307,7 @@ dependencies = [
+  "serde_json",
+  "swap",
+  "swap-p2p",
++ "sysinfo",
+  "tauri",
+  "tauri-build",
+  "tauri-plugin-cli",
+@@ -9184,7 +9314,7 @@ dependencies = [
+  "futures-channel",
+  "futures-util",
+  "log",
+- "netlink-packet-core",
++ "netlink-packet-core 0.8.2",
+  "netlink-packet-route",
+  "netlink-proto",
+  "netlink-sys",
+@@ -12339,7 +12469,7 @@ dependencies = [
+  "extend",
+  "getrandom 0.4.2",
+  "hex",
+- "itertools",
++ "itertools 0.15.0",
+  "libc",
+  "paste",
+  "rand 0.10.4",
+@@ -12380,7 +12510,7 @@ dependencies = [
+  "derive-deftly",
+  "derive_more 2.1.1",
+  "educe",
+- "itertools",
++ "itertools 0.15.0",
+  "paste",
+  "rand 0.10.4",
+  "smallvec",
+@@ -12460,7 +12590,7 @@ name = "tor-checkable"
+ version = "0.47.0"
+ dependencies = [
+  "humantime",
+- "itertools",
++ "itertools 0.15.0",
+  "signature",
+  "thiserror 2.0.18",
+  "tor-llcrypto",
+@@ -12482,7 +12612,7 @@ dependencies = [
+  "educe",
+  "futures",
+  "humantime-serde",
+- "itertools",
++ "itertools 0.15.0",
+  "once_cell",
+  "oneshot-fused-workaround",
+  "pin-project",
+@@ -12530,7 +12660,7 @@ dependencies = [
+  "fs-mistrust",
+  "futures",
+  "humantime-serde",
+- "itertools",
++ "itertools 0.15.0",
+  "notify",
+  "paste",
+  "postage",
+@@ -12587,7 +12717,7 @@ dependencies = [
+  "http 1.4.0",
+  "httparse",
+  "httpdate",
+- "itertools",
++ "itertools 0.15.0",
+  "thiserror 2.0.18",
+  "tor-circmgr",
+  "tor-error",
+@@ -12637,7 +12767,7 @@ dependencies = [
+  "hex",
+  "humantime",
+  "humantime-serde",
+- "itertools",
++ "itertools 0.15.0",
+  "memmap2",
+  "oneshot-fused-workaround",
+  "paste",
+@@ -12714,7 +12844,7 @@ dependencies = [
+  "futures",
+  "humantime",
+  "humantime-serde",
+- "itertools",
++ "itertools 0.15.0",
+  "num_enum",
+  "oneshot-fused-workaround",
+  "pin-project",
+@@ -12753,7 +12883,7 @@ dependencies = [
+  "educe",
+  "either",
+  "futures",
+- "itertools",
++ "itertools 0.15.0",
+  "oneshot-fused-workaround",
+  "postage",
+  "rand 0.10.4",
+@@ -12800,7 +12930,7 @@ dependencies = [
+  "equix",
+  "hex",
+  "humantime",
+- "itertools",
++ "itertools 0.15.0",
+  "paste",
+  "rand 0.10.4",
+  "safelog",
+@@ -12840,7 +12970,7 @@ dependencies = [
+  "growable-bloom-filter",
+  "hex",
+  "humantime",
+- "itertools",
++ "itertools 0.15.0",
+  "k12",
+  "num-traits",
+  "once_cell",
+@@ -12918,7 +13048,7 @@ dependencies = [
+  "glob-match",
+  "humantime",
+  "inventory",
+- "itertools",
++ "itertools 0.15.0",
+  "rand 0.10.4",
+  "safelog",
+  "serde",
+@@ -12952,7 +13082,7 @@ dependencies = [
+  "derive_builder_fork_arti",
+  "derive_more 2.1.1",
+  "hex",
+- "itertools",
++ "itertools 0.15.0",
+  "safelog",
+  "serde",
+  "serde_with 3.25.0",
+@@ -13032,7 +13162,7 @@ dependencies = [
+  "educe",
+  "extend",
+  "futures",
+- "itertools",
++ "itertools 0.15.0",
+  "paste",
+  "pin-project",
+  "serde",
+@@ -13056,7 +13186,7 @@ name = "tor-memquota-cost"
+ version = "0.47.0"
+ dependencies = [
+  "derive-deftly",
+- "itertools",
++ "itertools 0.15.0",
+  "paste",
+  "void",
+ ]
+@@ -13072,7 +13202,7 @@ dependencies = [
+  "futures",
+  "hex",
+  "humantime",
+- "itertools",
++ "itertools 0.15.0",
+  "num_enum",
+  "rand 0.10.4",
+  "serde",
+@@ -13111,7 +13241,7 @@ dependencies = [
+  "humantime",
+  "ipnet",
+  "iprange",
+- "itertools",
++ "itertools 0.15.0",
+  "memchr",
+  "paste",
+  "phf 0.14.0",
+@@ -13155,7 +13285,7 @@ dependencies = [
+  "fs-mistrust",
+  "fslock-guard",
+  "futures",
+- "itertools",
++ "itertools 0.15.0",
+  "oneshot-fused-workaround",
+  "paste",
+  "sanitize-filename",
+@@ -13195,7 +13325,7 @@ dependencies = [
+  "futures-util",
+  "hkdf",
+  "hmac",
+- "itertools",
++ "itertools 0.15.0",
+  "nonany",
+  "oneshot-fused-workaround",
+  "pin-project",
+@@ -13309,7 +13439,7 @@ dependencies = [
+  "educe",
+  "futures",
+  "humantime",
+- "itertools",
++ "itertools 0.15.0",
+  "oneshot-fused-workaround",
+  "pin-project",
+  "priority-queue",
+diff --git a/monero-sys/Cargo.toml b/monero-sys/Cargo.toml
+index c2384fd..a3508c4 100644
+--- a/monero-sys/Cargo.toml
++++ b/monero-sys/Cargo.toml
+@@ -34,6 +34,13 @@ monero-oxide-ext = { path = "../monero-oxide-ext" }
+ swap-serde = { path = "../swap-serde" }
+ throttle = { path = "../throttle" }
+ 
++# Cairnport: process/socket ownership checks on macOS and Windows (see lib.rs `portable`).
++netstat2 = "0.11"
++sysinfo = { version = "0.38", default-features = false, features = ["system"] }
++
++[target.'cfg(windows)'.dependencies]
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
++
+ [dev-dependencies]
+ anyhow = { workspace = true }
+ futures = { workspace = true }
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index 941a85a..685a40f 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -279,8 +279,9 @@ impl Drop for Inner {
+     fn drop(&mut self) {
+         if let Ok(mut guard) = self.process.try_lock() {
+             if let Some(child) = guard.take() {
+-                // SIGTERM makes wallet-rpc store the wallet and exit; SIGKILL after 15 s.
+-                stop_child(child);
++                // SIGTERM makes wallet-rpc store the wallet and exit (on Windows: an
++                // authenticated stop_wallet call); killed after 15 s.
++                stop_child(child, Some(self.graceful_stop()));
+             }
+         }
+     }
+@@ -290,14 +291,45 @@ fn wallet_rpc_binary() -> String {
+     std::env::var("CAIRNPORT_VEY_WALLET_RPC").unwrap_or_else(|_| "veylorah-wallet-rpc".to_string())
+ }
+ 
+-/// Ask a wallet-rpc to stop (it stores the wallet on SIGTERM), kill it if it has not exited
++/// What is needed to ask a wallet-rpc to stop over its RPC (Windows has no SIGTERM).
++#[cfg_attr(unix, allow(dead_code))]
++struct GracefulStop {
++    pid: u32,
++    port: u16,
++    login: (String, String),
++}
++
++impl Inner {
++    fn graceful_stop(&self) -> GracefulStop {
++        GracefulStop {
++            pid: self.pid,
++            port: self.port,
++            login: self.login.clone(),
++        }
++    }
++}
++
++/// Ask a wallet-rpc to stop (it stores the wallet first), kill it if it has not exited
+ /// within 15 seconds, and reap it. Does not block the caller.
+-fn stop_child(mut child: Child) {
++/// Unix: SIGTERM. Other systems: an authenticated `stop_wallet` call on the RPC port, sent only
++/// while that port still belongs to the child.
++fn stop_child(mut child: Child, graceful: Option<GracefulStop>) {
+     #[cfg(unix)]
+-    unsafe {
+-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
++    {
++        let _ = &graceful;
++        unsafe {
++            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
++        }
+     }
+     std::thread::spawn(move || {
++        #[cfg(not(unix))]
++        if let Some(g) = graceful {
++            if port_owned_by(g.pid, g.port) {
++                if let Err(e) = stop_wallet_blocking(g.port, &g.login) {
++                    tracing::debug!(error = %e, "wallet-rpc stop_wallet call failed; will kill");
++                }
++            }
++        }
+         for _ in 0..150 {
+             if let Ok(Some(_)) = child.try_wait() {
+                 return;
+@@ -309,6 +341,88 @@ fn stop_child(mut child: Child) {
+     });
+ }
+ 
++/// Blocking, dependency-free `stop_wallet` call with HTTP digest authentication on one TCP
++/// connection to 127.0.0.1:`port` (used from `Drop`, where no async runtime may be available).
++/// The first request is a harmless `get_version` that must be refused with a digest challenge,
++/// as in `rpc()`; the authenticated `stop_wallet` follows on the same connection (epee keeps
++/// digest nonces per connection).
++#[cfg_attr(unix, allow(dead_code))]
++fn stop_wallet_blocking(port: u16, login: &(String, String)) -> Result<()> {
++    use std::io::{BufRead, BufReader, Read, Write};
++    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
++    let stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
++    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
++    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
++    let mut reader = BufReader::new(stream.try_clone()?);
++    let mut writer = stream;
++
++    fn request(w: &mut std::net::TcpStream, port: u16, body: &[u8], auth: Option<&str>) -> Result<()> {
++        let mut head = format!(
++            "POST /json_rpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
++            body.len()
++        );
++        if let Some(a) = auth {
++            head.push_str(&format!("Authorization: {a}\r\n"));
++        }
++        head.push_str("\r\n");
++        w.write_all(head.as_bytes())?;
++        w.write_all(body)?;
++        w.flush()?;
++        Ok(())
++    }
++    /// Returns (status, digest challenge if any); reads and drops the body.
++    fn response(r: &mut BufReader<std::net::TcpStream>) -> Result<(u16, Option<String>)> {
++        let mut line = String::new();
++        r.read_line(&mut line)?;
++        let status: u16 = line
++            .split_whitespace()
++            .nth(1)
++            .and_then(|s| s.parse().ok())
++            .ok_or_else(|| anyhow!("bad HTTP status line from wallet-rpc"))?;
++        let mut len = 0usize;
++        let mut challenge = None;
++        for _ in 0..100 {
++            line.clear();
++            if r.read_line(&mut line)? == 0 {
++                break;
++            }
++            let l = line.trim_end();
++            if l.is_empty() {
++                break;
++            }
++            if let Some((k, v)) = l.split_once(':') {
++                let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
++                if k == "content-length" {
++                    len = v.parse().unwrap_or(0).min(1 << 20);
++                } else if k == "www-authenticate" && v.to_ascii_lowercase().starts_with("digest") {
++                    challenge.get_or_insert_with(|| v.to_string());
++                }
++            }
++        }
++        let mut body = vec![0u8; len];
++        r.read_exact(&mut body)?;
++        Ok((status, challenge))
++    }
++
++    let probe = br#"{"jsonrpc":"2.0","id":0,"method":"get_version"}"#;
++    request(&mut writer, port, probe, None)?;
++    let (status, challenge) = response(&mut reader)?;
++    if status != 401 {
++        bail!("wallet-rpc did not require authentication (HTTP {status}); refusing");
++    }
++    let challenge = challenge.ok_or_else(|| anyhow!("wallet-rpc sent no digest challenge"))?;
++    let body = br#"{"jsonrpc":"2.0","id":0,"method":"stop_wallet"}"#;
++    let mut prompt = digest_auth::parse(&challenge).map_err(|e| anyhow!("bad digest challenge: {e}"))?;
++    let ctx = digest_auth::AuthContext::new_post(&login.0, &login.1, "/json_rpc", Some(&body[..]));
++    let answer = prompt.respond(&ctx).map_err(|e| anyhow!("digest auth failed: {e}"))?;
++    request(&mut writer, port, body, Some(&answer.to_header_string()))?;
++    let (status, _) = response(&mut reader)?;
++    if !(200..300).contains(&status) {
++        bail!("wallet-rpc stop_wallet HTTP {status}");
++    }
++    Ok(())
++}
++
+ /// 256 random bits as hex (two v4 UUIDs; getrandom-backed).
+ fn random_secret() -> String {
+     format!(
+@@ -396,7 +510,7 @@ fn check_wallet_rpc_binary(network: monero_address::Network, regtest_verified: b
+         return Ok(());
+     };
+     let bin = wallet_rpc_binary();
+-    let path = if bin.starts_with('/') {
++    let path = if Path::new(&bin).is_absolute() {
+         PathBuf::from(&bin)
+     } else {
+         bail!("CAIRNPORT_VEY_WALLET_RPC must be an absolute path when a hash is pinned");
+@@ -477,9 +591,176 @@ fn port_owned_by(pid: u32, port: u16) -> bool {
+ }
+ 
+ #[cfg(not(target_os = "linux"))]
+-fn port_owned_by(_pid: u32, _port: u16) -> bool {
+-    // TODO(cairnport): macOS/Windows ownership check; until then other OSes are unsupported.
+-    false
++fn port_owned_by(pid: u32, port: u16) -> bool {
++    portable::port_owned_by(pid, port)
++}
++
++#[cfg(windows)]
++mod windows_job {
++    use std::os::windows::io::AsRawHandle;
++    use std::sync::OnceLock;
++    use windows_sys::Win32::Foundation::HANDLE;
++    use windows_sys::Win32::System::JobObjects::{
++        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
++        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
++    };
++
++    struct Job(HANDLE);
++    // SAFETY: a job handle is a kernel handle usable from any thread.
++    unsafe impl Send for Job {}
++    unsafe impl Sync for Job {}
++
++    fn job() -> Option<&'static Job> {
++        static JOB: OnceLock<Option<Job>> = OnceLock::new();
++        JOB.get_or_init(|| unsafe {
++            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
++            if h.is_null() {
++                return None;
++            }
++            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
++            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++            let ok = SetInformationJobObject(
++                h,
++                JobObjectExtendedLimitInformation,
++                &info as *const _ as *const core::ffi::c_void,
++                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
++            );
++            // The handle is deliberately never closed: it must live as long as this process.
++            (ok != 0).then_some(Job(h))
++        })
++        .as_ref()
++    }
++
++    pub fn bind(child: &std::process::Child) {
++        let Some(job) = job() else {
++            tracing::warn!("Could not create a job object; wallet-rpc may outlive a crash");
++            return;
++        };
++        let ok = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
++        if ok == 0 {
++            tracing::warn!("Could not add wallet-rpc to the job object; it may outlive a crash");
++        }
++    }
++}
++
++/// Cairnport: process and socket checks for macOS and Windows (built on every OS, so the Linux
++/// test run covers them too). Linux keeps its /proc versions above.
++#[cfg_attr(target_os = "linux", allow(dead_code))]
++mod portable {
++    use std::net::{IpAddr, Ipv4Addr};
++    use std::path::Path;
++    use std::time::Duration;
++
++    /// True if a TCP listener on 127.0.0.1:`port` belongs to `pid` and no other process listens
++    /// on that port on 127.0.0.1 or 0.0.0.0 (on Windows a wildcard listener could share it).
++    pub fn port_owned_by(pid: u32, port: u16) -> bool {
++        use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
++        let Ok(sockets) = netstat2::get_sockets_info(AddressFamilyFlags::IPV4, ProtocolFlags::TCP) else {
++            return false;
++        };
++        let mut ours = false;
++        for s in sockets {
++            let ProtocolSocketInfo::Tcp(t) = &s.protocol_socket_info else { continue };
++            if t.state != TcpState::Listen || t.local_port != port {
++                continue;
++            }
++            let relevant = matches!(t.local_addr, IpAddr::V4(a) if a == Ipv4Addr::LOCALHOST || a.is_unspecified());
++            if !relevant {
++                continue;
++            }
++            // A listener whose owner we cannot see, or that another process holds, fails the check.
++            if s.associated_pids.is_empty() || s.associated_pids.iter().any(|p| *p != pid) {
++                return false;
++            }
++            ours |= t.local_addr == IpAddr::V4(Ipv4Addr::LOCALHOST);
++        }
++        ours
++    }
++
++    /// Process `pid` if it still runs: (command line, parent pid).
++    fn process_info(pid: u32) -> Option<(Vec<String>, Option<u32>)> {
++        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
++        let mut sys = System::new();
++        let p = Pid::from_u32(pid);
++        sys.refresh_processes_specifics(
++            ProcessesToUpdate::Some(&[p]),
++            true,
++            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
++        );
++        let proc_ = sys.process(p)?;
++        let cmd = proc_
++            .cmd()
++            .iter()
++            .map(|a| a.to_string_lossy().into_owned())
++            .collect();
++        Some((cmd, proc_.parent().map(|pp| pp.as_u32())))
++    }
++
++    fn alive(pid: u32) -> bool {
++        process_info(pid).is_some()
++    }
++
++    fn signal(pid: u32, hard: bool) {
++        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System};
++        let mut sys = System::new();
++        let p = Pid::from_u32(pid);
++        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[p]), true, ProcessRefreshKind::nothing());
++        if let Some(proc_) = sys.process(p) {
++            if hard || proc_.kill_with(Signal::Term).is_none() {
++                // No SIGTERM on Windows: wallet-rpc there cannot store on a signal, so the
++                // reaper can only end it (the wallet's keys file is unaffected).
++                proc_.kill();
++            }
++        }
++    }
++
++    /// See `reap_orphan_by_pid_file`; same rules, with process data from the OS instead of /proc.
++    pub fn reap_orphan_by_pid_file(pid_file: &Path, dir: &Path, name: &str) -> bool {
++        let Ok(content) = std::fs::read_to_string(pid_file) else { return false };
++        let mut parts = content.split_whitespace();
++        let Some(pid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else { return false };
++        let owner = parts.next().and_then(|p| p.parse::<u32>().ok());
++        if pid <= 1 || pid == std::process::id() {
++            return false;
++        }
++        let Some((args, ppid)) = process_info(pid) else {
++            let _ = std::fs::remove_file(pid_file);
++            return false;
++        };
++        let is_wallet_rpc = args.first().is_some_and(|a| {
++            let a = a.strip_suffix(".exe").unwrap_or(a);
++            a.ends_with("wallet-rpc")
++        });
++        let same_dir = args.windows(2).any(|w| w[0] == "--wallet-dir" && Path::new(&w[1]) == dir);
++        let log_name = format!("{name}.wallet-rpc.log");
++        let same_log = args
++            .windows(2)
++            .any(|w| w[0] == "--log-file" && Path::new(&w[1]).file_name().is_some_and(|f| f == log_name.as_str()));
++        if !(is_wallet_rpc && same_dir && same_log) {
++            return false;
++        }
++        let owner_alive_and_parent = match owner {
++            Some(o) => alive(o) && ppid == Some(o),
++            None => ppid.is_some_and(|pp| alive(pp) && pp != 1),
++        };
++        if owner_alive_and_parent {
++            return false;
++        }
++        tracing::warn!(pid, wallet = name, "Stopping wallet-rpc left over from a crashed run");
++        signal(pid, false);
++        for _ in 0..100 {
++            if !alive(pid) {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        if alive(pid) {
++            signal(pid, true);
++            std::thread::sleep(Duration::from_millis(500));
++        }
++        let _ = std::fs::remove_file(pid_file);
++        true
++    }
+ }
+ 
+ fn free_port() -> Result<u16> {
+@@ -595,6 +876,12 @@ impl WalletHandle {
+                 });
+             }
+         }
++        #[cfg(windows)]
++        {
++            use std::os::windows::process::CommandExt;
++            // CREATE_NO_WINDOW: the GUI app has no console; do not open one for wallet-rpc.
++            cmd.creation_flags(0x0800_0000);
++        }
+         if let Some(flag) = network_flag(network)? {
+             cmd.arg(flag);
+         }
+@@ -609,6 +896,10 @@ impl WalletHandle {
+         let child = spawn_child(cmd)
+             .with_context(|| format!("Failed to start {}", wallet_rpc_binary()))?;
+         let child_pid = child.id();
++        // Windows has no PR_SET_PDEATHSIG: put the child in a job object that ends it when this
++        // program exits or crashes (the job handle closes with the process).
++        #[cfg(windows)]
++        windows_job::bind(&child);
+         let _ = std::fs::write(
+             rpc_pid_file(&dir, &name),
+             format!("{child_pid} {}", std::process::id()),
+@@ -886,9 +1177,15 @@ impl WalletHandle {
+ 
+     /// Close the wallet-rpc process now (stores first) instead of waiting for the last handle drop.
+     pub async fn close(&self) -> Result<()> {
++        // Unix: close_wallet stores, then SIGTERM ends the process. Windows has no SIGTERM:
++        // stop_wallet stores the open wallet and makes wallet-rpc exit (it needs an open wallet,
++        // so it replaces close_wallet there).
++        #[cfg(unix)]
+         let _ = self.rpc("close_wallet", json!({})).await;
++        #[cfg(not(unix))]
++        let _ = self.rpc("stop_wallet", json!({})).await;
+         if let Some(child) = self.inner.process.lock().await.take() {
+-            stop_child(child);
++            stop_child(child, None);
+         }
+         Ok(())
+     }
+@@ -1731,8 +2028,7 @@ pub fn reap_orphan_by_pid_file(pid_file: &std::path::Path, dir: &std::path::Path
+     }
+     #[cfg(not(target_os = "linux"))]
+     {
+-        let _ = (pid_file, dir, name);
+-        false
++        portable::reap_orphan_by_pid_file(pid_file, dir, name)
+     }
+ }
+ 
+@@ -1779,3 +2075,149 @@ pub fn harden_data_dir(data_dir: Option<&Path>) {
+     #[cfg(not(unix))]
+     let _ = data_dir;
+ }
++
++/// Cairnport: the macOS/Windows process and socket checks, exercised on Linux.
++/// `CAIRNPORT_TEST_WALLET_RPC` (a veylorah-wallet-rpc binary) enables the tests that start one.
++#[cfg(test)]
++mod portable_tests {
++    use super::*;
++
++    /// These tests start processes; a fork in a parallel test briefly holds copies of our
++    /// sockets and would make the ownership check (correctly) fail, so they run one at a time.
++    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    fn serial() -> std::sync::MutexGuard<'static, ()> {
++        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    #[test]
++    fn port_owner_is_this_process() {
++        let _serial = serial();
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = l.local_addr().unwrap().port();
++        assert!(portable::port_owned_by(std::process::id(), port));
++        assert!(!portable::port_owned_by(std::process::id() + 1, port));
++        drop(l);
++        assert!(!portable::port_owned_by(std::process::id(), port));
++    }
++
++    #[test]
++    fn wildcard_listener_of_another_process_fails_check() {
++        let _serial = serial();
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = l.local_addr().unwrap().port();
++        // A python child listening on 0.0.0.0:port beside our 127.0.0.1:port (SO_REUSEADDR does not
++        // allow that on Linux, so only run when the bind succeeds).
++        let mut child = std::process::Command::new("python3")
++            .arg("-c")
++            .arg(format!(
++                "import socket,time\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\ntry:\n s.bind(('0.0.0.0',{port}));s.listen();print('ok',flush=True)\nexcept Exception:\n print('no',flush=True)\ntime.sleep(5)"
++            ))
++            .stdout(std::process::Stdio::piped())
++            .spawn()
++            .unwrap();
++        use std::io::BufRead;
++        let mut line = String::new();
++        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
++        if line.trim() == "ok" {
++            assert!(!portable::port_owned_by(std::process::id(), port));
++        }
++        let _ = child.kill();
++        let _ = child.wait();
++    }
++
++    fn start_wallet_rpc(dir: &Path, name: &str) -> Option<(Child, u16, (String, String))> {
++        let bin = std::env::var("CAIRNPORT_TEST_WALLET_RPC").ok()?;
++        let port = free_port().unwrap();
++        let login = ("cairnport".to_string(), random_secret());
++        let login_file = dir.join("login");
++        write_private_file(&login_file, &format!("{}:{}", login.0, login.1)).unwrap();
++        let child = Command::new(bin)
++            .args(["--testnet", "--offline", "--non-interactive", "--rpc-bind-ip", "127.0.0.1"])
++            .arg("--rpc-bind-port")
++            .arg(port.to_string())
++            .arg("--rpc-login-file")
++            .arg(&login_file)
++            .arg("--wallet-dir")
++            .arg(dir)
++            .arg("--log-file")
++            .arg(dir.join(format!("{name}.wallet-rpc.log")))
++            .arg("--daemon-address")
++            .arg("127.0.0.1:1")
++            .stdout(std::process::Stdio::null())
++            .stderr(std::process::Stdio::null())
++            .spawn()
++            .unwrap();
++        for _ in 0..100 {
++            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
++                return Some((child, port, login));
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        panic!("wallet-rpc did not start");
++    }
++
++    #[test]
++    fn blocking_stop_wallet_stores_and_exits() {
++        let _serial = serial();
++        let dir = tempfile::tempdir().unwrap();
++        let Some((mut child, port, login)) = start_wallet_rpc(dir.path(), "w") else { return };
++        assert!(portable::port_owned_by(child.id(), port));
++        // Wrong password: refused, process keeps running.
++        assert!(stop_wallet_blocking(port, &("cairnport".into(), "wrong".into())).is_err());
++        assert!(child.try_wait().unwrap().is_none());
++        // No wallet open: wallet-rpc answers "not open" (HTTP 200 with a JSON error) and keeps
++        // running; the app always has a wallet open when it uses this path.
++        let rt = tokio::runtime::Runtime::new().unwrap();
++        let client = reqwest::Client::builder().no_proxy().build().unwrap();
++        let create = rt.block_on(async {
++            let url = format!("http://127.0.0.1:{port}/json_rpc");
++            let body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":0,"method":"create_wallet","params":{"filename":"w","password":"p","language":"English"}})).unwrap();
++            let r = client.post(&url).body(body.clone()).send().await.unwrap();
++            let ch = r.headers()["www-authenticate"].to_str().unwrap().to_string();
++            let mut prompt = digest_auth::parse(&ch).unwrap();
++            let ctx = digest_auth::AuthContext::new_post(&login.0, &login.1, "/json_rpc", Some(&body));
++            let a = prompt.respond(&ctx).unwrap().to_header_string();
++            client.post(&url).header("Authorization", a).body(body).send().await.unwrap().text().await.unwrap()
++        });
++        assert!(create.contains("\"result\""), "{create}");
++        stop_wallet_blocking(port, &login).unwrap();
++        let mut exited = false;
++        for _ in 0..150 {
++            if child.try_wait().unwrap().is_some() {
++                exited = true;
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        assert!(exited, "wallet-rpc did not exit after stop_wallet");
++        assert!(dir.path().join("w.keys").exists());
++    }
++
++    #[test]
++    fn portable_reaper_stops_only_matching_orphan() {
++        let _serial = serial();
++        let dir = tempfile::tempdir().unwrap();
++        let Some((mut child, _port, _login)) = start_wallet_rpc(dir.path(), "w") else { return };
++        let pid_file = rpc_pid_file(dir.path(), "w");
++        // Owner alive and parent: kept.
++        std::fs::write(&pid_file, format!("{} {}", child.id(), std::process::id())).unwrap();
++        assert!(!portable::reap_orphan_by_pid_file(&pid_file, dir.path(), "w"));
++        // Other wallet name / other dir: kept.
++        std::fs::write(&pid_file, format!("{} 999999", child.id())).unwrap();
++        assert!(!portable::reap_orphan_by_pid_file(&pid_file, dir.path(), "other"));
++        assert!(!portable::reap_orphan_by_pid_file(&pid_file, Path::new("/tmp"), "w"));
++        assert!(child.try_wait().unwrap().is_none());
++        // Recorded owner gone: reaped.
++        assert!(portable::reap_orphan_by_pid_file(&pid_file, dir.path(), "w"));
++        let mut exited = false;
++        for _ in 0..50 {
++            if child.try_wait().unwrap().is_some() {
++                exited = true;
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        assert!(exited);
++        assert!(!pid_file.exists());
++    }
++}
+diff --git a/src-tauri/tauri.windows.conf.json b/src-tauri/tauri.windows.conf.json
+deleted file mode 100644
+index 9ecc296..0000000
+--- a/src-tauri/tauri.windows.conf.json
++++ /dev/null
+@@ -1,9 +0,0 @@
+-{
+-  "bundle": {
+-    "resources": [
+-      "libstdc++-6.dll",
+-      "libgcc_s_seh-1.dll",
+-      "libwinpthread-1.dll"
+-    ]
+-  }
+-}
+-- 
+2.43.0
+

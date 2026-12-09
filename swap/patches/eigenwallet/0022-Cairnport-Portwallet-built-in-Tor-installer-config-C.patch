@@ -1,0 +1,916 @@
+From d22473c17209169e6e380191f5a436fbae3b65d8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 17:08:59 +0000
+Subject: [PATCH 22/23] Cairnport: Portwallet built-in Tor, installer config,
+ Cairnport Electrum servers
+
+- Built-in Tor (Tor Expert Bundle shipped in the installer's tor/ folder): started before
+  anything else with a SOCKS port that Tor picks itself (127.0.0.1:auto, no port race), owned by
+  the app (__OwningControllerProcess, killed on exit, leftover from a crash stopped at start),
+  bootstrap progress shown while connecting; nothing connects until Tor reports 100%.
+  Settings: Which Tor = Built-in (default) or My own Tor (address as before). If the built-in
+  Tor cannot start, the Tor setup screen says why; there is no silent fallback.
+- tauri.release.conf.json bundles release-bin/tor/ and the veylorah-wallet-rpc sidecar
+  (used by the Cairnport installer workflow). tauri.windows.conf.json removed (the libstdc++ DLLs
+  were for the old in-process Monero C++ library).
+- VITE_CAIRNPORT_ELECTRUM_MAINNET: build-time list of Cairnport's own Electrum servers; when
+  set, fresh installs use only those for mainnet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitignore                                    |   1 +
+ .../modal/context-error/TorSetup.tsx          |  35 +-
+ .../components/pages/help/SettingsBox.tsx     |  60 ++-
+ src-gui/src/store/defaults.ts                 |  16 +-
+ src-gui/src/store/features/settingsSlice.ts   |  11 +-
+ src-tauri/Cargo.toml                          |   2 +
+ src-tauri/src/builtin_tor.rs                  | 362 ++++++++++++++++++
+ src-tauri/src/commands.rs                     |  68 ++++
+ src-tauri/src/lib.rs                          |   6 +
+ src-tauri/src/main.rs                         |  55 ++-
+ src-tauri/tauri.release.conf.json             |   8 +
+ 11 files changed, 598 insertions(+), 26 deletions(-)
+ create mode 100644 src-tauri/src/builtin_tor.rs
+ create mode 100644 src-tauri/tauri.release.conf.json
+
+diff --git a/.gitignore b/.gitignore
+index ee64328..75c4ab1 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -29,3 +29,4 @@ rust-libp2p/
+ bdk/
+ 
+ .direnv/
++/release-bin/
+diff --git a/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx b/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
+index 320cf23..11b11c1 100644
+--- a/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
++++ b/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
+@@ -10,7 +10,12 @@ import {
+ import { relaunch } from "@tauri-apps/plugin-process";
+ import { useState } from "react";
+ import { BRAND } from "brand";
+-import { setTorEnabled, setTorSocksAddress } from "store/features/settingsSlice";
++import {
++  setTorEnabled,
++  setTorMode,
++  setTorSocksAddress,
++  TorMode,
++} from "store/features/settingsSlice";
+ import { useAppDispatch, useSettings } from "store/hooks";
+ import { persistor } from "renderer/store/storeRenderer";
+ 
+@@ -40,9 +45,10 @@ export default function TorSetup({ detail }: { detail: string }) {
+   const [saving, setSaving] = useState(false);
+   const valid = isTorSocksAddress(address);
+ 
+-  async function apply(useTor: boolean) {
++  async function apply(useTor: boolean, mode: TorMode = "custom") {
+     setSaving(true);
+-    dispatch(setTorSocksAddress(address.trim()));
++    if (mode === "custom") dispatch(setTorSocksAddress(address.trim()));
++    dispatch(setTorMode(mode));
+     dispatch(setTorEnabled(useTor));
+     await persistor.flush();
+     await relaunch();
+@@ -52,13 +58,24 @@ export default function TorSetup({ detail }: { detail: string }) {
+     <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
+       <Typography variant="body2" color="text.secondary">
+         {BRAND.appName} sends all its traffic through Tor, so sellers, servers
+-        and nodes don't see your IP address. It needs Tor running on this
+-        computer: install Tor (it listens on 127.0.0.1:9050), or keep Tor
+-        Browser open and use 127.0.0.1:9150.
++        and nodes don't see your IP address. Normally it uses the Tor that
++        comes with the app. You can also use your own Tor: install Tor (it
++        listens on 127.0.0.1:9050), or keep Tor Browser open and use
++        127.0.0.1:9150.
+       </Typography>
+       <Alert severity="info">
+         {detail.slice(detail.indexOf(TOR_SETUP_MARKER) + TOR_SETUP_MARKER.length).replace(/^:\s*/, "")}
+       </Alert>
++      <Box>
++        <Button
++          variant="contained"
++          disabled={saving}
++          onClick={() => apply(true, "builtin")}
++        >
++          Retry with the built-in Tor
++        </Button>
++      </Box>
++      <Typography variant="subtitle2">Or use your own Tor</Typography>
+       <TextField
+         label="Tor address (SOCKS)"
+         value={address}
+@@ -69,11 +86,11 @@ export default function TorSetup({ detail }: { detail: string }) {
+       />
+       <Box>
+         <Button
+-          variant="contained"
++          variant="outlined"
+           disabled={!valid || saving}
+-          onClick={() => apply(true)}
++          onClick={() => apply(true, "custom")}
+         >
+-          Save and retry with Tor
++          Use my own Tor and retry
+         </Button>
+       </Box>
+       <Alert severity="warning">
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index 815b2de..da2c990 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -47,6 +47,7 @@ import {
+   UI_ZOOM_PERCENT_STEP,
+   setTorEnabled,
+   setTorSocksAddress,
++  setTorMode,
+   setAllowOnionDials,
+   setEnableMoneroTor,
+   setUseMoneroRpcPool,
+@@ -767,28 +768,52 @@ function OnionDialSettings() {
+   );
+ }
+ 
++/** Cairnport: state of the built-in Tor (src-tauri builtin_tor.rs `Status`). */
++export type BuiltinTorStatus = {
++  wanted: boolean;
++  running_builtin: boolean;
++  start_error: string | null;
++  progress: number;
++  summary: string;
++  exited: string | null;
++  log_tail: string[];
++};
++
+ export function TorSettings() {
+   const dispatch = useAppDispatch();
+   const torEnabled = useSettings((settings) => settings.enableTor);
+   const socks = useSettings((settings) => settings.torSocksAddress);
++  const torMode = useSettings((settings) => settings.torMode ?? "builtin");
+   // What the engine is really using (fixed at start), so a mismatch is visible (P3-2).
+   const [running, setRunning] = useState<string | null>(null);
++  const [builtin, setBuiltin] = useState<BuiltinTorStatus | null>(null);
+   useEffect(() => {
+     invoke<string>("get_network_mode")
+       .then(setRunning)
+       .catch(() => setRunning(null));
++    invoke<BuiltinTorStatus>("get_builtin_tor_status")
++      .then(setBuiltin)
++      .catch(() => setBuiltin(null));
+   }, []);
+   const runningText =
+     running === null
+       ? null
+-      : running.startsWith("tor ")
+-        ? `Now: everything goes through Tor at ${running.slice(4)}.`
+-        : running === "clearnet"
+-          ? "Now: Tor is off. Connections are direct."
+-          : `Now: network setting error (${running.slice(6)}).`;
++      : running.startsWith("tor-builtin ")
++        ? `Now: everything goes through the built-in Tor${
++            builtin && builtin.progress < 100 ? ` (connecting, ${builtin.progress}%)` : ""
++          }.`
++        : running.startsWith("tor ")
++          ? `Now: everything goes through Tor at ${running.slice(4)}.`
++          : running === "clearnet"
++            ? "Now: Tor is off. Connections are direct."
++            : `Now: network setting error (${running.slice(6)}).`;
+   const pending =
+     running !== null &&
+-    (running.startsWith("tor ") ? !torEnabled || running.slice(4) !== socks : torEnabled);
++    (running.startsWith("tor-builtin ")
++      ? !torEnabled || torMode !== "builtin"
++      : running.startsWith("tor ")
++        ? !torEnabled || torMode !== "custom" || running.slice(4) !== socks
++        : torEnabled);
+   const handleChange = (event: React.ChangeEvent<HTMLInputElement>) =>
+     dispatch(setTorEnabled(event.target.checked));
+ 
+@@ -818,6 +843,29 @@ export function TorSettings() {
+         </TableCell>
+       </TableRow>
+       {torEnabled && (
++        <TableRow>
++          <TableCell>
++            <SettingLabel
++              label="Which Tor"
++              tooltip="Built-in Tor: the Tor program that comes with the app starts and stops with it. Nothing to install. My own Tor: use Tor or Tor Browser that you run yourself. Restart the app to apply."
++            />
++          </TableCell>
++          <TableCell>
++            <Select
++              value={torMode}
++              onChange={(e) =>
++                dispatch(setTorMode(e.target.value as "builtin" | "custom"))
++              }
++              variant="outlined"
++              fullWidth
++            >
++              <MenuItem value="builtin">Built-in Tor (recommended)</MenuItem>
++              <MenuItem value="custom">My own Tor</MenuItem>
++            </Select>
++          </TableCell>
++        </TableRow>
++      )}
++      {torEnabled && torMode === "custom" && (
+         <TableRow>
+           <TableCell>
+             <SettingLabel
+diff --git a/src-gui/src/store/defaults.ts b/src-gui/src/store/defaults.ts
+index 1c84c15..4d581e5 100644
+--- a/src-gui/src/store/defaults.ts
++++ b/src-gui/src/store/defaults.ts
+@@ -45,6 +45,20 @@ export const NEGATIVE_NODES_TESTNET = [
+   "ssl://testnet.aranguren.org:51002",
+ ];
+ 
++/**
++ * Cairnport: the operator's own Bitcoin (Electrum) servers, fixed at build time with
++ * VITE_CAIRNPORT_ELECTRUM_MAINNET (comma-separated, e.g. "tcp://<onion>.onion:50001"; see
++ * docs/wallet/ELECTRUM-SERVERS.md in the Cairnport repository). When set, they replace the public
++ * server list for mainnet, so the wallet asks only Cairnport's servers about its addresses.
++ * Users can still change the list in Settings.
++ */
++export const CAIRNPORT_ELECTRUM_MAINNET: string[] = (
++  (import.meta.env.VITE_CAIRNPORT_ELECTRUM_MAINNET as string | undefined) ?? ""
++)
++  .split(",")
++  .map((u) => u.trim())
++  .filter((u) => /^(tcp|ssl):\/\/[^\s/]+:\d{1,5}$/.test(u));
++
+ export const DEFAULT_NODES: Record<Network, Record<Blockchain, string[]>> = {
+   [Network.Testnet]: {
+     [Blockchain.Bitcoin]: [
+@@ -56,7 +70,7 @@ export const DEFAULT_NODES: Record<Network, Record<Blockchain, string[]>> = {
+     [Blockchain.Monero]: [],
+   },
+   [Network.Mainnet]: {
+-    [Blockchain.Bitcoin]: [
++    [Blockchain.Bitcoin]: CAIRNPORT_ELECTRUM_MAINNET.length > 0 ? CAIRNPORT_ELECTRUM_MAINNET : [
+       "ssl://electrum.blockstream.info:50002",
+       "ssl://bitcoin.stackwallet.com:50002",
+       "tcp://bitcoin.lu.ke:50001",
+diff --git a/src-gui/src/store/features/settingsSlice.ts b/src-gui/src/store/features/settingsSlice.ts
+index b99873c..05c270b 100644
+--- a/src-gui/src/store/features/settingsSlice.ts
++++ b/src-gui/src/store/features/settingsSlice.ts
+@@ -25,6 +25,8 @@ export function clampUiZoomPercent(percent: number): number {
+ const MIN_TIME_BETWEEN_DEFAULT_NODES_APPLY = 7 * 24 * 60 * 60 * 1000; // 7 days
+ const MIN_TIME_BETWEEN_DEFAULT_RENDEZVOUS_APPLY = 7 * 24 * 60 * 60 * 1000; // 7 days
+ 
++export type TorMode = "builtin" | "custom";
++
+ export interface SettingsState {
+   /// This is an ordered list of node urls for each network and blockchain
+   nodesV2: Record<Network, Record<Blockchain, string[]>>;
+@@ -37,8 +39,10 @@ export interface SettingsState {
+   fiatCurrency: FiatCurrency;
+   /// Whether to enable Tor for p2p connections
+   enableTor: boolean;
+-  /** Cairnport: SOCKS address of the separate Tor process used in Tor mode. */
++  /** Cairnport: SOCKS address of the user's own Tor (used when torMode is "custom"). */
+   torSocksAddress: string;
++  /** Cairnport: "builtin" = the Tor shipped with the app (default); "custom" = the user's own Tor. */
++  torMode: TorMode;
+   allowOnionDials: boolean;
+   /// Whether to route Monero wallet traffic through Tor
+   enableMoneroTor: boolean;
+@@ -139,6 +143,7 @@ const initialState: SettingsState = {
+   fiatCurrency: FiatCurrency.Usd,
+   enableTor: true,
+   torSocksAddress: "127.0.0.1:9050",
++  torMode: "builtin",
+   allowOnionDials: true, // Cairnport: sellers are reached as onion services over Tor
+   enableMoneroTor: true, // Cairnport: not used yet; the VEY node connection is direct until the Tor work lands
+   useMoneroRpcPool: false, // Cairnport: never; VEY uses the user's own node
+@@ -254,6 +259,9 @@ const alertsSlice = createSlice({
+     setTorSocksAddress(slice, action: PayloadAction<string>) {
+       slice.torSocksAddress = action.payload;
+     },
++    setTorMode(slice, action: PayloadAction<TorMode>) {
++      slice.torMode = action.payload;
++    },
+     setTorEnabled(slice, action: PayloadAction<boolean>) {
+       slice.enableTor = action.payload;
+     },
+@@ -407,6 +415,7 @@ export const {
+   setFiatCurrency,
+   setTorEnabled,
+   setTorSocksAddress,
++  setTorMode,
+   setAllowOnionDials,
+   setEnableMoneroTor,
+   setUseMoneroRpcPool,
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index ff61da0..6453c9b 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -20,6 +20,8 @@ rustls = { version = "0.23.26", default-features = false, features = ["ring"] }
+ serde = { version = "1", features = [ "derive" ] }
+ serde_json = "1"
+ dirs = "6"
++# Cairnport: stop a built-in Tor left over from an earlier run (builtin_tor.rs).
++sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+ cairnport-net = { path = "../cairnport-net" }
+ url = "2"
+ 
+diff --git a/src-tauri/src/builtin_tor.rs b/src-tauri/src/builtin_tor.rs
+new file mode 100644
+index 0000000..92b580a
+--- /dev/null
++++ b/src-tauri/src/builtin_tor.rs
+@@ -0,0 +1,362 @@
++//! Cairnport: the Tor program shipped inside Portwallet ("built-in Tor").
++//!
++//! The installer carries the Tor Project's own `tor` program (Tor Expert Bundle, checked against
++//! the Tor Project's signature when the release is built) in a `tor` folder beside the app's
++//! resources. At start, before any other thread exists, `start()` launches it with a SOCKS port
++//! that only this computer can reach and that Tor chooses itself (no port race), waits until the
++//! port is open, and hands its address to the rest of the app through CAIRNPORT_TOR_SOCKS, the
++//! same way a user's own Tor is used. The swap engine and wallet never connect anywhere else.
++//!
++//! Tor ends with the app: it is told our process id (`__OwningControllerProcess`) and is killed
++//! when the app exits. A Tor left over from an earlier run (pid file) is stopped first.
++//!
++//! Advanced users can put bridge lines (for censored networks) into `torrc` in the Tor data
++//! folder; nothing else reads that file.
++
++use std::collections::VecDeque;
++use std::io::{BufRead, BufReader};
++use std::net::SocketAddr;
++use std::path::{Path, PathBuf};
++use std::process::{Child, Command, Stdio};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++/// Name of the Tor program inside the `tor` resource folder.
++pub const TOR_PROGRAM: &str = if cfg!(windows) { "tor.exe" } else { "tor" };
++/// Product name (tauri.conf.json `productName`): Linux packages keep resources in
++/// /usr/lib/<productName>.
++const PRODUCT_NAME: &str = "Portwallet";
++/// How long to wait for Tor to open its SOCKS port.
++const SOCKS_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
++/// How many log lines to keep for the error screen.
++const LOG_LINES: usize = 40;
++
++#[derive(Debug, Clone, Default, serde::Serialize)]
++pub struct Status {
++    /// True when the saved settings ask for the built-in Tor (Tor on, "built-in" chosen).
++    pub wanted: bool,
++    /// True once start() has launched the built-in Tor in this process.
++    pub running_builtin: bool,
++    /// Why the built-in Tor could not be started, if it was wanted.
++    pub start_error: Option<String>,
++    /// Bootstrap progress 0-100 (from Tor's "Bootstrapped N%" notices).
++    pub progress: u8,
++    /// Tor's own words for the current bootstrap step.
++    pub summary: String,
++    /// Set if Tor exited, with the reason.
++    pub exited: Option<String>,
++    /// Last log lines (Tor's notices; SafeLogging keeps addresses out).
++    pub log_tail: Vec<String>,
++}
++
++struct Shared {
++    status: Status,
++    log: VecDeque<String>,
++}
++
++static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
++static CHILD: Mutex<Option<Child>> = Mutex::new(None);
++
++fn with_shared<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
++    let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
++    let shared = guard.get_or_insert_with(|| Shared {
++        status: Status::default(),
++        log: VecDeque::new(),
++    });
++    f(shared)
++}
++
++/// Current state of the built-in Tor (all defaults if it was not started).
++pub fn status() -> Status {
++    with_shared(|s| {
++        let mut st = s.status.clone();
++        st.log_tail = s.log.iter().cloned().collect();
++        st
++    })
++}
++
++/// The folder holding the shipped Tor program, if this installation has one.
++/// `PORTWALLET_TOR_DIR` (an absolute path) overrides the search, for packagers and tests.
++pub fn tor_dir() -> Option<PathBuf> {
++    if let Some(dir) = std::env::var_os("PORTWALLET_TOR_DIR").map(PathBuf::from) {
++        return (dir.is_absolute() && dir.join(TOR_PROGRAM).is_file()).then_some(dir);
++    }
++    let exe = std::env::current_exe().ok()?;
++    let exe_dir = exe.parent()?;
++    let mut candidates = vec![
++        // Windows installs and development builds: resources beside the program.
++        exe_dir.join("tor"),
++        // macOS app bundle: Contents/MacOS/<app> -> Contents/Resources/tor.
++        exe_dir.join("../Resources/tor"),
++        // Debian package: /usr/bin/<app> -> /usr/lib/<productName>/tor.
++        exe_dir.join(format!("../lib/{PRODUCT_NAME}/tor")),
++    ];
++    // AppImage: $APPDIR/usr/lib/<productName>/tor.
++    if let Some(appdir) = std::env::var_os("APPDIR") {
++        candidates.push(PathBuf::from(appdir).join(format!("usr/lib/{PRODUCT_NAME}/tor")));
++    }
++    candidates
++        .into_iter()
++        .filter_map(|d| d.canonicalize().ok())
++        .find(|d| d.join(TOR_PROGRAM).is_file())
++}
++
++fn push_log(line: &str) {
++    with_shared(|s| {
++        if s.log.len() == LOG_LINES {
++            s.log.pop_front();
++        }
++        s.log.push_back(line.to_string());
++    });
++}
++
++/// Parses "... Bootstrapped 45% (requesting_descriptors): Asking for relay descriptors".
++fn parse_bootstrap(line: &str) -> Option<(u8, String)> {
++    let rest = &line[line.find("Bootstrapped ")? + "Bootstrapped ".len()..];
++    let (pct, rest) = rest.split_once('%')?;
++    let pct: u8 = pct.trim().parse().ok()?;
++    let summary = rest.split_once(": ").map(|(_, s)| s.trim().to_string()).unwrap_or_default();
++    Some((pct.min(100), summary))
++}
++
++/// Parses "... Opened Socks listener connection (ready) on 127.0.0.1:41234".
++fn parse_socks_listener(line: &str) -> Option<SocketAddr> {
++    let rest = &line[line.find("Opened Socks listener")?..];
++    let addr = rest.rsplit(" on ").next()?.trim();
++    let addr: SocketAddr = addr.parse().ok()?;
++    addr.ip().is_loopback().then_some(addr)
++}
++
++fn private_dir(dir: &Path) -> std::io::Result<()> {
++    std::fs::create_dir_all(dir)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
++    }
++    Ok(())
++}
++
++/// Stops a Tor that an earlier run of this app left behind (it would hold the data folder's
++/// lock). Only a process whose command line is our Tor with our data folder is touched.
++fn stop_leftover(pid_file: &Path, data_dir: &Path) {
++    let Ok(text) = std::fs::read_to_string(pid_file) else { return };
++    let Ok(pid) = text.trim().parse::<u32>() else { return };
++    if pid <= 1 || pid == std::process::id() {
++        return;
++    }
++    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
++    let p = Pid::from_u32(pid);
++    let mut sys = System::new();
++    let refresh = |sys: &mut System| {
++        sys.refresh_processes_specifics(
++            ProcessesToUpdate::Some(&[p]),
++            true,
++            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
++        );
++    };
++    refresh(&mut sys);
++    let Some(proc_) = sys.process(p) else {
++        let _ = std::fs::remove_file(pid_file);
++        return;
++    };
++    let args: Vec<String> = proc_.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
++    let is_tor = args.first().is_some_and(|a| {
++        Path::new(a)
++            .file_name()
++            .is_some_and(|f| f == TOR_PROGRAM)
++    });
++    let ours = args
++        .windows(2)
++        .any(|w| w[0] == "--DataDirectory" && Path::new(&w[1]) == data_dir);
++    if !(is_tor && ours) {
++        return;
++    }
++    proc_.kill();
++    for _ in 0..50 {
++        refresh(&mut sys);
++        if sys.process(p).is_none() {
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    let _ = std::fs::remove_file(pid_file);
++}
++
++fn spawn_tor(tor: &Path, data_dir: &Path) -> std::io::Result<Child> {
++    let dir = tor.parent().unwrap_or(Path::new("."));
++    let mut cmd = Command::new(tor);
++    cmd.arg("-f")
++        .arg(data_dir.join("torrc"))
++        .arg("--ignore-missing-torrc")
++        .arg("--defaults-torrc")
++        .arg(data_dir.join("torrc-defaults"))
++        .arg("--DataDirectory")
++        .arg(data_dir)
++        // Only this computer, port chosen by Tor; every app connection uses its own
++        // username/password, which keeps different servers on different circuits.
++        .arg("--SocksPort")
++        .arg("127.0.0.1:auto IsolateSOCKSAuth")
++        .arg("--ControlPort")
++        .arg("0")
++        .arg("--ClientOnly")
++        .arg("1")
++        .arg("--SafeLogging")
++        .arg("1")
++        .arg("--Log")
++        .arg("notice stdout")
++        .arg("--__OwningControllerProcess")
++        .arg(std::process::id().to_string())
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null());
++    if dir.join("geoip").is_file() {
++        cmd.arg("--GeoIPFile").arg(dir.join("geoip"));
++    }
++    if dir.join("geoip6").is_file() {
++        cmd.arg("--GeoIPv6File").arg(dir.join("geoip6"));
++    }
++    // The Tor Expert Bundle keeps its libraries beside the program.
++    #[cfg(target_os = "linux")]
++    cmd.env("LD_LIBRARY_PATH", dir);
++    #[cfg(target_os = "macos")]
++    cmd.env("DYLD_LIBRARY_PATH", dir);
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        // CREATE_NO_WINDOW: no console window for Tor.
++        cmd.creation_flags(0x0800_0000);
++    }
++    cmd.spawn()
++}
++
++/// Launches the built-in Tor and waits until its SOCKS port is open.
++/// Must run before the async runtime starts: the caller then sets CAIRNPORT_TOR_SOCKS.
++/// The only extra thread this starts reads Tor's output; it never touches the environment.
++pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<SocketAddr, String> {
++    let tor = tor_dir.join(TOR_PROGRAM);
++    private_dir(data_dir).map_err(|e| format!("Cannot create the Tor data folder: {e}"))?;
++    let pid_file = data_dir.join("portwallet-tor.pid");
++    stop_leftover(&pid_file, data_dir);
++
++    let mut last_error = String::new();
++    // A Tor from a moment ago (in-app restart) may still hold the data folder lock: retry.
++    for _attempt in 0..10 {
++        let mut child = spawn_tor(&tor, data_dir).map_err(|e| format!("Cannot start Tor: {e}"))?;
++        let _ = std::fs::write(&pid_file, child.id().to_string());
++        let stdout = child.stdout.take().expect("piped stdout");
++        let (tx, rx) = std::sync::mpsc::channel::<SocketAddr>();
++        std::thread::Builder::new()
++            .name("portwallet-tor-log".into())
++            .spawn(move || {
++                let mut tx = Some(tx);
++                for line in BufReader::new(stdout).lines() {
++                    let Ok(line) = line else { break };
++                    push_log(&line);
++                    if let Some(addr) = parse_socks_listener(&line) {
++                        if let Some(tx) = tx.take() {
++                            let _ = tx.send(addr);
++                        }
++                    }
++                    if let Some((pct, summary)) = parse_bootstrap(&line) {
++                        with_shared(|s| {
++                            s.status.progress = s.status.progress.max(pct);
++                            s.status.summary = summary;
++                        });
++                    }
++                }
++                with_shared(|s| {
++                    if s.status.exited.is_none() {
++                        s.status.exited = Some("Tor stopped".to_string());
++                    }
++                });
++            })
++            .map_err(|e| format!("Cannot read Tor's output: {e}"))?;
++
++        let deadline = Instant::now() + SOCKS_OPEN_TIMEOUT;
++        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
++            Ok(addr) => {
++                with_shared(|s| {
++                    s.status.running_builtin = true;
++                    s.status.exited = None;
++                });
++                *CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
++                return Ok(addr);
++            }
++            Err(_) => {
++                let _ = child.kill();
++                let _ = child.wait();
++                last_error = status().log_tail.last().cloned().unwrap_or_else(|| "no output".into());
++                let lock_busy = status()
++                    .log_tail
++                    .iter()
++                    .any(|l| l.contains("lock") || l.contains("another Tor process"));
++                with_shared(|s| s.status = Status::default());
++                if !lock_busy {
++                    break;
++                }
++                std::thread::sleep(Duration::from_secs(1));
++            }
++        }
++    }
++    let _ = std::fs::remove_file(&pid_file);
++    Err(format!("Built-in Tor did not start: {last_error}"))
++}
++
++/// Records that the settings ask for the built-in Tor, and why it did not start (if so).
++/// The app then refuses to connect (initialize_context) instead of using another route.
++pub fn record_wanted(start_error: Option<String>) {
++    with_shared(|s| {
++        s.status.wanted = true;
++        s.status.start_error = start_error;
++    });
++}
++
++/// True while the built-in Tor process runs; records its exit otherwise.
++pub fn check_alive() -> bool {
++    let mut guard = CHILD.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(child) = guard.as_mut() else { return false };
++    match child.try_wait() {
++        Ok(None) => true,
++        Ok(Some(code)) => {
++            with_shared(|s| s.status.exited = Some(format!("Tor exited ({code})")));
++            false
++        }
++        Err(e) => {
++            with_shared(|s| s.status.exited = Some(format!("Tor state unknown: {e}")));
++            false
++        }
++    }
++}
++
++/// Ends the built-in Tor (app exit).
++pub fn stop() {
++    if let Some(mut child) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() {
++        let _ = child.kill();
++        let _ = child.wait();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_tor_notices() {
++        assert_eq!(
++            parse_bootstrap("Dec 09 18:00:01.000 [notice] Bootstrapped 45% (requesting_descriptors): Asking for relay descriptors"),
++            Some((45, "Asking for relay descriptors".to_string()))
++        );
++        assert_eq!(parse_bootstrap("[notice] Bootstrapped 100% (done): Done").map(|x| x.0), Some(100));
++        assert_eq!(parse_bootstrap("[notice] nothing here"), None);
++        assert_eq!(
++            parse_socks_listener("Dec 09 [notice] Opened Socks listener connection (ready) on 127.0.0.1:41234"),
++            Some("127.0.0.1:41234".parse().unwrap())
++        );
++        // Never a listener off this computer.
++        assert_eq!(
++            parse_socks_listener("[notice] Opened Socks listener connection (ready) on 10.0.0.2:9050"),
++            None
++        );
++    }
++}
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 2513ccf..33af682 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -53,6 +53,7 @@ macro_rules! generate_command_handlers {
+             cancel_and_refund,
+             initialize_context,
+             get_network_mode,
++            get_builtin_tor_status,
+             check_monero_node,
+             check_electrum_node,
+             get_wallet_descriptor,
+@@ -199,6 +200,16 @@ pub async fn initialize_context(
+                      this computer (127.0.0.1:9050, or 127.0.0.1:9150 for Tor Browser)."
+                 ));
+             }
++            let builtin = crate::builtin_tor::status();
++            if builtin.wanted {
++                if let Some(e) = builtin.start_error {
++                    return Err(format!(
++                        "{TOR_SETUP_MARKER}: {e}. Use your own Tor (Tor Browser or the Tor service) \
++                         in the Tor settings below, or turn Tor off to connect directly."
++                    ));
++                }
++                wait_for_builtin_tor(&state.handle).await?;
++            }
+             let reachable = tokio::time::timeout(
+                 std::time::Duration::from_secs(5),
+                 tokio::net::TcpStream::connect(socks),
+@@ -502,6 +513,60 @@ tauri_command!(refresh_p2p, RefreshP2PArgs, no_args);
+ /// Cairnport: start-up errors that begin with this text open the Tor setup dialog.
+ pub const TOR_SETUP_MARKER: &str = "Tor setup needed";
+ 
++/// How long the first connection of the built-in Tor to the Tor network may take.
++const BUILTIN_TOR_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
++
++/// Cairnport: waits until the built-in Tor has a full connection to the Tor network, showing
++/// its progress like the old embedded Tor did. Fails (Tor setup screen) if Tor exits or takes
++/// too long; nothing connects before this returns.
++async fn wait_for_builtin_tor(
++    handle: &swap::cli::api::tauri_bindings::TauriHandle,
++) -> Result<(), String> {
++    use swap::cli::api::tauri_bindings::{
++        TauriBackgroundProgress, TauriEmitter, TorBootstrapStatus,
++    };
++    let progress = Some(handle.clone())
++        .new_background_process(TauriBackgroundProgress::EstablishingTorCircuits);
++    let started = std::time::Instant::now();
++    loop {
++        let alive = crate::builtin_tor::check_alive();
++        let st = crate::builtin_tor::status();
++        progress.update(TorBootstrapStatus {
++            frac: f32::from(st.progress) / 100.0,
++            ready_for_traffic: st.progress == 100,
++            blockage: (!st.summary.is_empty()).then(|| st.summary.clone()),
++        });
++        if st.progress == 100 {
++            progress.finish();
++            return Ok(());
++        }
++        let last = st.log_tail.last().cloned().unwrap_or_default();
++        if !alive {
++            progress.finish();
++            return Err(format!(
++                "{TOR_SETUP_MARKER}: The built-in Tor stopped ({}). Last message: {last}",
++                st.exited.unwrap_or_default()
++            ));
++        }
++        if started.elapsed() > BUILTIN_TOR_BOOTSTRAP_TIMEOUT {
++            progress.finish();
++            return Err(format!(
++                "{TOR_SETUP_MARKER}: The built-in Tor could not reach the Tor network ({}% after {} s). \
++                 Your network may block Tor. Last message: {last}",
++                st.progress,
++                BUILTIN_TOR_BOOTSTRAP_TIMEOUT.as_secs()
++            ));
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
++    }
++}
++
++/// Cairnport: state of the built-in Tor for the Settings page.
++#[tauri::command]
++pub fn get_builtin_tor_status() -> crate::builtin_tor::Status {
++    crate::builtin_tor::status()
++}
++
+ /// Cairnport: start-up errors that contain this text open the VEY node setup (same text as
+ /// NO_VEY_NODE_MARKER in src-gui VeyNodeSetup.tsx).
+ pub const VEY_NODE_SETUP_MARKER: &str = "Add your VEY node in Settings";
+@@ -510,6 +575,9 @@ pub const VEY_NODE_SETUP_MARKER: &str = "Add your VEY node in Settings";
+ #[tauri::command]
+ pub fn get_network_mode() -> String {
+     match cairnport_net::check_mode() {
++        Ok(cairnport_net::Mode::Tor(socks)) if crate::builtin_tor::status().running_builtin => {
++            format!("tor-builtin {socks}")
++        }
+         Ok(cairnport_net::Mode::Tor(socks)) => format!("tor {socks}"),
+         Ok(cairnport_net::Mode::Clearnet) => "clearnet".to_string(),
+         Err(e) => format!("error {e}"),
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index ebf3586..62eb591 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -4,6 +4,7 @@ use swap::cli::api::{Context, tauri_bindings::TauriHandle};
+ use tauri::{Manager, RunEvent};
+ use tokio::sync::Mutex;
+ 
++pub mod builtin_tor;
+ mod commands;
+ 
+ use commands::*;
+@@ -129,6 +130,11 @@ pub fn run() {
+         .expect("error while building tauri application")
+         .run(|app, event| match event {
+             RunEvent::Exit | RunEvent::ExitRequested { .. } => {
++                // Cairnport: the built-in Tor ends with the app (it also watches our process
++                // id, so it ends after a crash too).
++                if matches!(event, RunEvent::Exit) {
++                    builtin_tor::stop();
++                }
+                 // Here we cleanup the Context when the application is closed
+                 // This is necessary to among other things stop the monero-wallet-rpc process
+                 // If the application is forcibly closed, this may not be called.
+diff --git a/src-tauri/src/main.rs b/src-tauri/src/main.rs
+index e1eb5cb..926e93a 100644
+--- a/src-tauri/src/main.rs
++++ b/src-tauri/src/main.rs
+@@ -45,11 +45,12 @@ const APP_IDENTIFIER: &str = "com.cairnport.portwallet";
+ /// Default Tor SOCKS port (system Tor). Tor Browser uses 127.0.0.1:9150.
+ const DEFAULT_TOR_SOCKS: &str = "127.0.0.1:9050";
+ 
+-/// Network mode from the saved settings: (use_tor, socks address).
+-/// Missing or unreadable settings mean Tor with the default port: Tor is the default.
+-fn saved_network_setting() -> (bool, String) {
+-    let saved = dirs::data_dir()
+-        .map(|d| d.join(APP_IDENTIFIER).join("settings.bin"))
++/// Network mode from the saved settings: (use_tor, use built-in Tor, socks address of the
++/// user's own Tor). Missing or unreadable settings mean Tor through the built-in Tor: Tor is the
++/// default.
++fn saved_network_setting() -> (bool, bool, String) {
++    let saved = app_data_dir()
++        .map(|d| d.join("settings.bin"))
+         .and_then(|p| std::fs::read(p).ok())
+         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+     let settings = saved.as_ref().and_then(|v| v.get("persist:settings"));
+@@ -65,7 +66,15 @@ fn saved_network_setting() -> (bool, String) {
+         .and_then(|v| v.as_str().map(str::to_string))
+         .filter(|s| !s.trim().is_empty())
+         .unwrap_or_else(|| DEFAULT_TOR_SOCKS.to_string());
+-    (use_tor, socks)
++    let builtin = field("torMode")
++        .and_then(|v| v.as_str().map(str::to_string))
++        .map_or(true, |m| m != "custom");
++    (use_tor, builtin, socks)
++}
++
++/// The app's data folder (where tauri-plugin-store keeps settings.bin).
++fn app_data_dir() -> Option<std::path::PathBuf> {
++    dirs::data_dir().map(|d| d.join(APP_IDENTIFIER))
+ }
+ 
+ /// Marks CAIRNPORT_NETWORK / CAIRNPORT_TOR_SOCKS values that this app wrote itself. An in-app
+@@ -82,7 +91,7 @@ const SELF_SET_MARK: &str = "PORTWALLET_NETWORK_FROM_SETTINGS";
+ /// (review P3-2).
+ fn apply_network_setting() {
+     let self_set = std::env::var_os(SELF_SET_MARK).is_some();
+-    let (saved_tor, saved_socks) = saved_network_setting();
++    let (saved_tor, saved_builtin, saved_socks) = saved_network_setting();
+     let env_mode = if self_set {
+         None
+     } else {
+@@ -94,11 +103,39 @@ fn apply_network_setting() {
+         std::env::var("CAIRNPORT_TOR_SOCKS").ok()
+     };
+     let use_tor = saved_tor || env_mode.as_deref() == Some("tor");
+-    // SAFETY: called first thing in `main`, before the async runtime or any other thread starts.
++    // Which Tor: an operator's CAIRNPORT_TOR_SOCKS wins; else the built-in Tor unless the user
++    // chose their own Tor in Settings. If the built-in Tor is wanted but cannot start, the
++    // address of the user's own Tor is set (still Tor only) and initialize_context refuses to
++    // connect with the reason, so nothing silently changes route.
++    let socks = match env_socks {
++        Some(s) => s,
++        None if use_tor && saved_builtin => {
++            let started = match (portwallet_lib::builtin_tor::tor_dir(), app_data_dir()) {
++                (Some(tor_dir), Some(data)) => {
++                    portwallet_lib::builtin_tor::start(&tor_dir, &data.join("tor"))
++                }
++                (None, _) => Err("Built-in Tor is not included in this build".to_string()),
++                (_, None) => Err("No app data folder for Tor".to_string()),
++            };
++            match started {
++                Ok(addr) => {
++                    portwallet_lib::builtin_tor::record_wanted(None);
++                    addr.to_string()
++                }
++                Err(e) => {
++                    portwallet_lib::builtin_tor::record_wanted(Some(e));
++                    saved_socks
++                }
++            }
++        }
++        None => saved_socks,
++    };
++    // SAFETY: called first thing in `main`, before the async runtime starts. The only other
++    // thread (the built-in Tor's log reader) never reads or writes the environment.
+     unsafe {
+         if use_tor {
+             std::env::set_var("CAIRNPORT_NETWORK", "tor");
+-            std::env::set_var("CAIRNPORT_TOR_SOCKS", env_socks.unwrap_or(saved_socks));
++            std::env::set_var("CAIRNPORT_TOR_SOCKS", socks);
+         } else {
+             std::env::set_var("CAIRNPORT_NETWORK", "clearnet");
+             std::env::remove_var("CAIRNPORT_TOR_SOCKS");
+diff --git a/src-tauri/tauri.release.conf.json b/src-tauri/tauri.release.conf.json
+new file mode 100644
+index 0000000..5c3c4ce
+--- /dev/null
++++ b/src-tauri/tauri.release.conf.json
+@@ -0,0 +1,8 @@
++{
++  "bundle": {
++    "externalBin": ["../release-bin/veylorah-wallet-rpc"],
++    "resources": {
++      "../release-bin/tor/": "tor/"
++    }
++  }
++}
+-- 
+2.43.0
+
