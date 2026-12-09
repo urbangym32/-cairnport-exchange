@@ -1,0 +1,1317 @@
+From 3c7988ad95dee9f0f555a4f1fb43acd1e4187bdb Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Tue, 8 Dec 2026 23:11:17 +0000
+Subject: [PATCH] Cairnport: Tor mode by default for the swap programs
+ (separate Tor process over SOCKS, fail closed, coin nodes only on this
+ machine or onion)
+
+---
+ Cargo.lock                          |  15 ++
+ Cargo.toml                          |   1 +
+ bitcoin-wallet/Cargo.toml           |   1 +
+ bitcoin-wallet/src/wallet.rs        |   3 +-
+ cairnport-net/Cargo.toml            |  13 ++
+ cairnport-net/src/lib.rs            | 333 ++++++++++++++++++++++++++++
+ electrum-pool/Cargo.toml            |   1 +
+ electrum-pool/src/lib.rs            |  19 ++
+ monero-sys/Cargo.toml               |   1 +
+ monero-sys/src/lib.rs               |  51 ++++-
+ monero-wallet/Cargo.toml            |   1 +
+ monero-wallet/src/wallets.rs        |  15 +-
+ swap-asb/Cargo.toml                 |   1 +
+ swap-asb/src/main.rs                |  42 +++-
+ swap/Cargo.toml                     |   1 +
+ swap/src/asb/metrics.rs             |   6 +-
+ swap/src/bin/cairnport-swap.rs      |   7 +
+ swap/src/cli/api.rs                 |  62 +++---
+ swap/src/cli/api/request.rs         |   7 +-
+ swap/src/common/mod.rs              |   7 +-
+ swap/src/network.rs                 |   1 +
+ swap/src/network/cairnport_socks.rs | 201 +++++++++++++++++
+ swap/src/network/swarm.rs           |  47 +++-
+ 23 files changed, 777 insertions(+), 59 deletions(-)
+ create mode 100644 cairnport-net/Cargo.toml
+ create mode 100644 cairnport-net/src/lib.rs
+ create mode 100644 swap/src/network/cairnport_socks.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index af2d31896..fcc582e2a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -952,6 +952,7 @@ dependencies = [
+  "bdk_wallet",
+  "bitcoin 0.32.8",
+  "bitcoin-harness",
++ "cairnport-net",
+  "derive_builder",
+  "electrum-pool",
+  "futures",
+@@ -1199,6 +1200,15 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "cairnport-net"
++version = "0.1.0"
++dependencies = [
++ "reqwest 0.12.28",
++ "tokio",
++ "url",
++]
++
+ [[package]]
+ name = "cairo-rs"
+ version = "0.18.5"
+@@ -2715,6 +2725,7 @@ version = "0.1.0"
+ dependencies = [
+  "bdk_electrum",
+  "bitcoin 0.32.8",
++ "cairnport-net",
+  "futures",
+  "once_cell",
+  "tokio",
+@@ -5990,6 +6001,7 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "backoff",
++ "cairnport-net",
+  "chrono",
+  "digest_auth",
+  "futures",
+@@ -6020,6 +6032,7 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "backoff",
++ "cairnport-net",
+  "curve25519-dalek",
+  "hex",
+  "monero-address",
+@@ -9591,6 +9604,7 @@ dependencies = [
+  "bitcoin-harness",
+  "bitcoin-wallet",
+  "bmrng",
++ "cairnport-net",
+  "chacha20poly1305",
+  "config",
+  "curve25519-dalek",
+@@ -9679,6 +9693,7 @@ dependencies = [
+  "anyhow",
+  "bitcoin 0.32.8",
+  "bitcoin-wallet",
++ "cairnport-net",
+  "comfy-table",
+  "curve25519-dalek",
+  "libp2p",
+diff --git a/Cargo.toml b/Cargo.toml
+index 6b289698a..911f6877c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,7 @@
+ resolver = "2"
+ members = [
+   "bitcoin-wallet",
++  "cairnport-net",
+   "electrum-pool",
+   "libp2p-rendezvous-node",
+   "libp2p-tor",
+diff --git a/bitcoin-wallet/Cargo.toml b/bitcoin-wallet/Cargo.toml
+index 8bf5f0fc8..66fc54583 100644
+--- a/bitcoin-wallet/Cargo.toml
++++ b/bitcoin-wallet/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++cairnport-net = { path = "../cairnport-net" }
+ anyhow = { workspace = true }
+ async-trait = { workspace = true }
+ backoff = { workspace = true }
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index a0dacb483..adc533424 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -3412,7 +3412,8 @@ mod mempool_client {
+                 _ => bail!("mempool.space fee estimation unsupported for network"),
+             };
+ 
+-            let client = reqwest::Client::builder()
++            // Cairnport: over Tor in Tor mode (cairnport-net)
++            let client = cairnport_net::reqwest_builder(reqwest::Client::builder())
+                 .timeout(HTTP_TIMEOUT)
+                 .build()
+                 .context("Failed to build mempool.space HTTP client")?;
+diff --git a/cairnport-net/Cargo.toml b/cairnport-net/Cargo.toml
+new file mode 100644
+index 000000000..e4ea4f612
+--- /dev/null
++++ b/cairnport-net/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "cairnport-net"
++version = "0.1.0"
++edition = "2024"
++description = "Cairnport network mode: Tor (default, via a separate Tor process's SOCKS port) or clearnet"
++
++[dependencies]
++reqwest = { workspace = true, features = ["socks"] }
++tokio = { workspace = true, features = ["net", "io-util", "time"] }
++url = { workspace = true }
++
++[dev-dependencies]
++tokio = { workspace = true, features = ["full"] }
+diff --git a/cairnport-net/src/lib.rs b/cairnport-net/src/lib.rs
+new file mode 100644
+index 000000000..ec0989fdf
+--- /dev/null
++++ b/cairnport-net/src/lib.rs
+@@ -0,0 +1,333 @@
++//! Cairnport network mode for the swap programs.
++//!
++//! * `CAIRNPORT_NETWORK=tor` (the default): every connection that leaves this machine goes through the
++//!   SOCKS port of a Tor process running outside this program (`CAIRNPORT_TOR_SOCKS=host:port`), with host
++//!   names resolved by Tor. Keeping Tor in its own process means a fault in the Tor code cannot reach the
++//!   wallets or a running swap. Connections to this machine (127.0.0.0/8, ::1, localhost) go direct.
++//!   Without a SOCKS port the program refuses to start; it never falls back to a direct connection.
++//! * `CAIRNPORT_NETWORK=clearnet`: the operator or user chose normal connections (upstream behaviour).
++
++use std::net::{IpAddr, SocketAddr};
++use std::sync::OnceLock;
++
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::TcpStream;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Mode {
++    /// Everything off this machine through this Tor SOCKS port.
++    Tor(SocketAddr),
++    Clearnet,
++}
++
++static MODE: OnceLock<Result<Mode, String>> = OnceLock::new();
++
++fn read_env() -> Result<Mode, String> {
++    let network = std::env::var("CAIRNPORT_NETWORK").unwrap_or_else(|_| "tor".to_string());
++    match network.trim().to_ascii_lowercase().as_str() {
++        "clearnet" => Ok(Mode::Clearnet),
++        "tor" | "" => {
++            let socks = std::env::var("CAIRNPORT_TOR_SOCKS").map_err(|_| {
++                "Tor mode (the default) needs CAIRNPORT_TOR_SOCKS=host:port, the SOCKS port of a running Tor; \
++                 set CAIRNPORT_NETWORK=clearnet to use normal connections instead"
++                    .to_string()
++            })?;
++            let addr: SocketAddr = socks
++                .trim()
++                .parse()
++                .map_err(|_| format!("CAIRNPORT_TOR_SOCKS must be ip:port, not '{socks}'"))?;
++            let ip = addr.ip();
++            let local = ip.is_loopback()
++                || match ip {
++                    IpAddr::V4(v4) => v4.is_private(),
++                    IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
++                };
++            if !local {
++                return Err(format!(
++                    "CAIRNPORT_TOR_SOCKS {addr} must be on this machine or the local network"
++                ));
++            }
++            Ok(Mode::Tor(addr))
++        }
++        other => Err(format!(
++            "CAIRNPORT_NETWORK must be tor or clearnet, not '{other}'"
++        )),
++    }
++}
++
++/// The mode, read once from the environment. An invalid setting is an error (fail closed).
++pub fn mode() -> Result<Mode, String> {
++    MODE.get_or_init(read_env).clone()
++}
++
++/// Call at program start: exits the decision early with a clear message.
++pub fn check_mode() -> Result<Mode, String> {
++    mode()
++}
++
++pub fn is_tor() -> bool {
++    matches!(mode(), Ok(Mode::Tor(_)) | Err(_))
++}
++
++pub fn tor_socks() -> Option<SocketAddr> {
++    match mode() {
++        Ok(Mode::Tor(a)) => Some(a),
++        _ => None,
++    }
++}
++
++/// True only for this machine, decided from the text (no DNS lookup).
++pub fn is_loopback_host(host: &str) -> bool {
++    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
++    if h.eq_ignore_ascii_case("localhost") {
++        return true;
++    }
++    h.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
++}
++
++pub fn is_onion_host(host: &str) -> bool {
++    host.trim().trim_end_matches('.').to_ascii_lowercase().ends_with(".onion")
++}
++
++/// How a connection to `host` must be made.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Route {
++    Direct,
++    Socks(SocketAddr),
++}
++
++/// The route for a connection to `host`, or why it is refused.
++pub fn route(host: &str) -> Result<Route, String> {
++    if is_loopback_host(host) {
++        return Ok(Route::Direct);
++    }
++    match mode()? {
++        Mode::Tor(s) => Ok(Route::Socks(s)),
++        Mode::Clearnet if is_onion_host(host) => Err(format!(
++            "{host} is an onion address; it needs CAIRNPORT_NETWORK=tor"
++        )),
++        Mode::Clearnet => Ok(Route::Direct),
++    }
++}
++
++/// The route for a connection to a coin node (a daemon or wallet backend that speaks plain HTTP/TCP).
++/// In Tor mode such a node must be on this machine or an onion address: through a Tor exit, an unencrypted
++/// connection could be read and its replies changed by the exit.
++pub fn node_route(host: &str) -> Result<Route, String> {
++    if is_tor() && !is_loopback_host(host) && !is_onion_host(host) {
++        return Err(format!(
++            "in Tor mode a node must be on this machine or an onion address, not {host}: \
++             a Tor exit could read and change the replies of a plain connection \
++             (or set CAIRNPORT_NETWORK=clearnet)"
++        ));
++    }
++    route(host)
++}
++
++/// The route for an Electrum server URL (`tcp://host:port` or `ssl://host:port`, scheme optional = tcp).
++/// In Tor mode `tcp://` is allowed only on this machine or to an onion address; `ssl://` may use a Tor exit
++/// because TLS protects it end to end.
++pub fn electrum_route(url: &str) -> Result<Route, String> {
++    // exact lower-case schemes only, as the Electrum client matches them (review T1-11)
++    let (scheme, rest) = match url.split_once("://") {
++        Some((s, r)) => (s.to_string(), r),
++        None => ("tcp".to_string(), url),
++    };
++    let host = match rest.rsplit_once(':') {
++        Some((h, _)) => h,
++        None => rest,
++    };
++    let host = host.trim_start_matches('[').trim_end_matches(']');
++    match scheme.as_str() {
++        "ssl" => route(host),
++        "tcp" => node_route(host),
++        other => Err(format!("unknown Electrum URL scheme '{other}'")),
++    }
++}
++
++/// SOCKS user name and password for Tor stream isolation: one circuit set per destination host (the password is a
++/// random value of this process). URL-safe characters only.
++pub fn isolation_login(host: &str) -> (String, String) {
++    static SECRET: OnceLock<String> = OnceLock::new();
++    let pass = SECRET
++        .get_or_init(|| {
++            use std::hash::{BuildHasher, Hasher};
++            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
++            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
++            h.write_u32(std::process::id());
++            format!("{:016x}", h.finish())
++        })
++        .clone();
++    let user: String = format!("cairnport-{}", host.to_ascii_lowercase())
++        .chars()
++        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
++        .take(255)
++        .collect();
++    (user, pass)
++}
++
++/// Opens a TCP connection by the allowed route. In Tor mode the host name is sent to Tor unresolved.
++pub async fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
++    let h = host.trim_start_matches('[').trim_end_matches(']');
++    match route(h).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))? {
++        // "localhost" is connected as 127.0.0.1, never looked up (review T1-11)
++        Route::Direct if h.eq_ignore_ascii_case("localhost") => TcpStream::connect(("127.0.0.1", port)).await,
++        Route::Direct => TcpStream::connect((h, port)).await,
++        Route::Socks(proxy) => socks5_connect(proxy, h, port).await,
++    }
++}
++
++/// SOCKS5 CONNECT with the target as a domain name (ATYP 3), no authentication.
++pub async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> std::io::Result<TcpStream> {
++    use std::io::{Error, ErrorKind};
++    let name = host.as_bytes();
++    if name.is_empty() || name.len() > 255 {
++        return Err(Error::new(ErrorKind::InvalidInput, "host name too long for SOCKS5"));
++    }
++    let mut s = tokio::time::timeout(std::time::Duration::from_secs(30), TcpStream::connect(proxy))
++        .await
++        .map_err(|_| Error::new(ErrorKind::TimedOut, "Tor SOCKS port timed out"))??;
++    let handshake = async {
++        // per-host isolation login (review T1-7/T2-5): Tor's IsolateSOCKSAuth (default) keeps each host on its own circuits
++        s.write_all(&[5, 2, 0, 2]).await?;
++        let mut r = [0u8; 2];
++        s.read_exact(&mut r).await?;
++        match r {
++            [5, 0] => {}
++            [5, 2] => {
++                let (user, pass) = isolation_login(host);
++                let mut auth = vec![1u8, user.len() as u8];
++                auth.extend_from_slice(user.as_bytes());
++                auth.push(pass.len() as u8);
++                auth.extend_from_slice(pass.as_bytes());
++                s.write_all(&auth).await?;
++                let mut a = [0u8; 2];
++                s.read_exact(&mut a).await?;
++                if a != [1, 0] {
++                    return Err(Error::other("Tor SOCKS port refused the login"));
++                }
++            }
++            _ => return Err(Error::other("Tor SOCKS port refused the handshake")),
++        }
++        let mut req = vec![5u8, 1, 0, 3, name.len() as u8];
++        req.extend_from_slice(name);
++        req.extend_from_slice(&port.to_be_bytes());
++        s.write_all(&req).await?;
++        let mut head = [0u8; 4];
++        s.read_exact(&mut head).await?;
++        if head[0] != 5 {
++            return Err(Error::other("bad SOCKS5 reply"));
++        }
++        let skip = match head[3] {
++            1 => 4,
++            4 => 16,
++            3 => s.read_u8().await? as usize,
++            t => return Err(Error::other(format!("bad SOCKS5 address type {t}"))),
++        };
++        let mut rest = vec![0u8; skip + 2];
++        s.read_exact(&mut rest).await?;
++        if head[1] != 0 {
++            return Err(Error::new(
++                ErrorKind::ConnectionRefused,
++                format!("Tor could not connect to {host}:{port} (SOCKS error {})", head[1]),
++            ));
++        }
++        Ok(())
++    };
++    tokio::time::timeout(std::time::Duration::from_secs(120), handshake)
++        .await
++        .map_err(|_| Error::new(ErrorKind::TimedOut, "Tor circuit timed out"))??;
++    Ok(s)
++}
++
++/// Applies the mode to a reqwest client: in Tor mode every request off this machine goes through Tor's SOCKS
++/// port (`socks5h`, so Tor resolves the name); loopback stays direct. This also turns off reqwest's use of the
++/// system proxy settings. In clearnet mode the builder is returned unchanged.
++pub fn reqwest_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
++    // Review T1-6: a redirect may never lead to this machine, and in Tor mode never to plain http off an onion.
++    let builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
++        let url = attempt.url();
++        let host = url.host_str().unwrap_or("");
++        if attempt.previous().len() >= 5 {
++            attempt.error("too many redirects")
++        } else if is_loopback_host(host) {
++            attempt.error("refusing a redirect to this machine")
++        } else if is_tor() && url.scheme() != "https" && !is_onion_host(host) {
++            attempt.error("refusing a redirect to plain http in Tor mode")
++        } else {
++            attempt.follow()
++        }
++    }));
++    match mode() {
++        Ok(Mode::Clearnet) => builder,
++        Ok(Mode::Tor(socks)) => {
++            builder.proxy(reqwest::Proxy::custom(move |url| {
++                let host = url.host_str().unwrap_or("");
++                if is_loopback_host(host) {
++                    None
++                } else {
++                    let (user, pass) = isolation_login(host);
++                    Some(format!("socks5h://{user}:{pass}@{socks}"))
++                }
++            }))
++        }
++        // invalid setting: every remote request goes to a closed local port (fails, never direct)
++        Err(_) => builder.proxy(reqwest::Proxy::custom(move |url| {
++            if is_loopback_host(url.host_str().unwrap_or("")) {
++                None
++            } else {
++                Some("socks5h://127.0.0.1:9".to_string())
++            }
++        })),
++    }
++}
++
++/// For clients that must never use the system proxy settings: in Tor mode the Tor routing of
++/// [`reqwest_builder`] (which replaces the system proxies), otherwise no proxy at all.
++pub fn reqwest_builder_no_system_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
++    match mode() {
++        Ok(Mode::Clearnet) => builder.no_proxy(),
++        _ => reqwest_builder(builder),
++    }
++}
++
++/// `--proxy` arguments for monero-wallet-rpc / veylorah-wallet-rpc talking to `daemon_host`.
++pub fn wallet_rpc_proxy_args(daemon_host: &str) -> Result<Vec<String>, String> {
++    match node_route(daemon_host)? {
++        Route::Direct => Ok(vec![]),
++        Route::Socks(s) => Ok(vec!["--proxy".to_string(), s.to_string()]),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn loopback_is_text_only() {
++        assert!(is_loopback_host("127.0.0.1"));
++        assert!(is_loopback_host("127.8.9.10"));
++        assert!(is_loopback_host("[::1]"));
++        assert!(is_loopback_host("localhost"));
++        assert!(!is_loopback_host("10.0.0.1"));
++        assert!(!is_loopback_host("0.0.0.0"));
++        assert!(!is_loopback_host("localhost.example.com"));
++        assert!(!is_loopback_host("127.0.0.1.nip.io"));
++    }
++
++    #[test]
++    fn electrum_urls_parse() {
++        // mode-independent parts only (the mode is read once per process)
++        assert!(electrum_route("ftp://x:1").is_err());
++        assert!(electrum_route("TCP://127.0.0.1:1").is_err(), "scheme must be lower case, as the client expects");
++        assert!(matches!(electrum_route("tcp://127.0.0.1:50001"), Ok(Route::Direct)));
++        assert!(matches!(electrum_route("[::1]:50001"), Ok(Route::Direct)));
++    }
++
++    #[test]
++    fn onion() {
++        assert!(is_onion_host("abc.onion"));
++        assert!(is_onion_host("ABC.ONION."));
++        assert!(!is_onion_host("onion.example"));
++    }
++}
+diff --git a/electrum-pool/Cargo.toml b/electrum-pool/Cargo.toml
+index 61fb96d4b..0971d29bc 100644
+--- a/electrum-pool/Cargo.toml
++++ b/electrum-pool/Cargo.toml
+@@ -5,6 +5,7 @@ authors = ["eigenwallet Team <help@unstoppableswap.net>"]
+ edition = "2024"
+ 
+ [dependencies]
++cairnport-net = { path = "../cairnport-net" }
+ bdk_electrum = { workspace = true, features = ["use-rustls-ring"] }
+ bitcoin = { workspace = true }
+ futures = { workspace = true }
+diff --git a/electrum-pool/src/lib.rs b/electrum-pool/src/lib.rs
+index 3040beb42..7645e4da6 100644
+--- a/electrum-pool/src/lib.rs
++++ b/electrum-pool/src/lib.rs
+@@ -551,6 +551,24 @@ impl ElectrumClientFactory<BdkElectrumClient<Client>> for BdkElectrumClientFacto
+         url: &str,
+         config: &ElectrumBalancerConfig,
+     ) -> Result<Arc<BdkElectrumClient<Client>>, Error> {
++        // Cairnport: in Tor mode an Electrum server off this machine is reached through Tor's SOCKS port
++        // (the host name is passed to Tor unresolved); loopback stays direct.
++        let socks = match cairnport_net::electrum_route(url) {
++            Ok(cairnport_net::Route::Direct) => None,
++            Ok(cairnport_net::Route::Socks(addr)) => {
++                // per-host Tor circuit isolation (review T2-5)
++                let host = url.split("://").last().unwrap_or(url).rsplit_once(':').map(|(h, _)| h).unwrap_or(url);
++                let (user, pass) = cairnport_net::isolation_login(host);
++                Some(bdk_electrum::electrum_client::Socks5Config::with_credentials(addr, user, pass))
++            }
++            Err(e) => {
++                tracing::error!(%url, reason = %e, "Cairnport: refused Electrum server");
++                return Err(Error::IOError(std::io::Error::new(
++                    std::io::ErrorKind::PermissionDenied,
++                    format!("Cairnport: refused Electrum server {url}: {e}"),
++                )));
++            }
++        };
+         let client_config = ConfigBuilder::new()
+             .timeout(Some(config.request_timeout))
+             // TODO: Why is this set to 1?
+@@ -559,6 +577,7 @@ impl ElectrumClientFactory<BdkElectrumClient<Client>> for BdkElectrumClientFacto
+             //
+             // Setting it to 0 causes some bugs, see: https://github.com/bitcoindevkit/rust-electrum-client/issues/186
+             .retry(1)
++            .socks5(socks)
+             .build();
+ 
+         let client = Client::from_config(url, client_config).map_err(|e| {
+diff --git a/monero-sys/Cargo.toml b/monero-sys/Cargo.toml
+index cfaae620e..c2384fd88 100644
+--- a/monero-sys/Cargo.toml
++++ b/monero-sys/Cargo.toml
+@@ -8,6 +8,7 @@ edition = "2024"
+ cairnport-attack-tests = []
+ 
+ [dependencies]
++cairnport-net = { path = "../cairnport-net" }
+ anyhow = { workspace = true }
+ digest_auth = { version = "0.3", default-features = false }
+ libc = "0.2"
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index d85b95942..2d716760f 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -353,9 +353,11 @@ async fn regtest_mainnet_verified(daemon: &Daemon, network: monero_address::Netw
+     if !(test_regtest() && network == monero_address::Network::Mainnet) {
+         return Ok(false);
+     }
+-    let client = reqwest::Client::builder()
++    // Cairnport: a daemon off this machine only over Tor in Tor mode (cairnport-net), and then only an onion
++    cairnport_net::node_route(&daemon.hostname)
++        .map_err(|e| anyhow::anyhow!("Cairnport: refused daemon {}: {e}", daemon.hostname))?;
++    let client = cairnport_net::reqwest_builder_no_system_proxy(reqwest::Client::builder())
+         .timeout(Duration::from_secs(30))
+-        .no_proxy()
+         .redirect(reqwest::redirect::Policy::none())
+         .build()?;
+     let info: Value = client
+@@ -430,20 +432,30 @@ fn spawn_child(cmd: Command) -> std::io::Result<Child> {
+ #[cfg(target_os = "linux")]
+ fn port_owned_by(pid: u32, port: u16) -> bool {
+     let want = format!("0100007F:{port:04X}");
++    let my_uid = unsafe { libc::geteuid() }.to_string();
+     let mut inodes = Vec::new();
++    let mut listener_uid_is_ours = false;
+     if let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") {
+         for line in tcp.lines().skip(1) {
+             let f: Vec<&str> = line.split_whitespace().collect();
+             if f.len() > 9 && f[1] == want && f[3] == "0A" {
+                 inodes.push(format!("socket:[{}]", f[9]));
++                listener_uid_is_ours |= f[7] == my_uid;
+             }
+         }
+     }
+     if inodes.is_empty() {
+         return false;
+     }
+-    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+-        return false;
++    let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
++        Ok(fds) => fds,
++        // wallet-rpc makes itself non-dumpable, so for a normal (non-root) user its fd list is root-owned
++        // and unreadable. Then accept a listener owned by our own user while our child process exists
++        // (another program of the same user could read our files anyway).
++        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
++            return listener_uid_is_ours && std::path::Path::new(&format!("/proc/{pid}")).exists();
++        }
++        Err(_) => return false,
+     };
+     fds.flatten().any(|fd| {
+         std::fs::read_link(fd.path())
+@@ -529,7 +541,12 @@ impl WalletHandle {
+         let login_file = runtime_dir.join(format!("{name}.{}.login", uuid::Uuid::new_v4().simple()));
+         write_private_file(&login_file, &format!("{}:{}", login.0, login.1))?;
+         let port = free_port()?;
++        // Cairnport: wallet-rpc talks to the daemon itself; in Tor mode a daemon off this machine is
++        // reached through Tor's SOCKS port (--proxy), and an invalid network setting refuses to start.
++        let proxy_args = cairnport_net::wallet_rpc_proxy_args(&daemon.hostname)
++            .map_err(|e| anyhow::anyhow!("Cairnport: refused daemon {}: {e}", daemon.hostname))?;
+         let mut cmd = Command::new(wallet_rpc_binary());
++        cmd.args(&proxy_args);
+         cmd.arg("--daemon-address")
+             .arg(daemon.host_port())
+             .arg("--rpc-bind-ip")
+@@ -779,10 +796,19 @@ impl WalletHandle {
+     }
+ 
+     async fn daemon_call(&self, path: &str, params: Value) -> Result<Value> {
+-        let daemon = self.inner.daemon.lock().await.to_url_string();
+-        let response: Value = self
+-            .inner
+-            .client
++        let (daemon, host) = {
++            let d = self.inner.daemon.lock().await;
++            (d.to_url_string(), d.hostname.clone())
++        };
++        // Cairnport: never the loopback-only wallet-rpc client (it connects directly); in Tor mode the daemon
++        // must be on this machine or an onion and is reached through Tor (cairnport-net).
++        cairnport_net::node_route(&host).map_err(|e| anyhow!("Cairnport: refused daemon {host}: {e}"))?;
++        let client = cairnport_net::reqwest_builder_no_system_proxy(reqwest::Client::builder())
++            .timeout(Duration::from_secs(120))
++            .redirect(reqwest::redirect::Policy::none())
++            .build()
++            .context("Failed to build HTTP client")?;
++        let response: Value = client
+             .post(format!("{daemon}/{path}"))
+             .json(&params)
+             .send()
+@@ -864,6 +890,15 @@ impl WalletHandle {
+     }
+ 
+     pub async fn set_daemon(&self, daemon: &Daemon) -> Result<()> {
++        // Cairnport (review T1-2): the new node must pass the network-mode rule, and the running wallet-rpc's
++        // route (direct or via Tor's SOCKS port, fixed when it started) must fit the new node; otherwise refuse.
++        let new_route = cairnport_net::node_route(&daemon.hostname)
++            .map_err(|e| anyhow!("Cairnport: refused daemon {}: {e}", daemon.hostname))?;
++        let old_host = self.inner.daemon.lock().await.hostname.clone();
++        let old_route = cairnport_net::node_route(&old_host).ok();
++        if old_route != Some(new_route) {
++            bail!("Cairnport: switching to {} needs a different route than the current node; restart the wallet with the new node", daemon.hostname);
++        }
+         self.rpc(
+             "set_daemon",
+             json!({"address": daemon.host_port(), "trusted": false}),
+diff --git a/monero-wallet/Cargo.toml b/monero-wallet/Cargo.toml
+index 6f78b82e6..5883fc42a 100644
+--- a/monero-wallet/Cargo.toml
++++ b/monero-wallet/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++cairnport-net = { path = "../cairnport-net" }
+ # Error handling
+ anyhow = { workspace = true }
+ backoff = { workspace = true }
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 4ddc3e6ac..89444da42 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -52,9 +52,16 @@ pub enum TxPresence {
+ 
+ impl VeyDaemonRpc {
+     pub fn new(url: String) -> Result<Self> {
++        let host = reqwest::Url::parse(&url)
++            .context("bad daemon URL")?
++            .host_str()
++            .unwrap_or("")
++            .to_string();
++        cairnport_net::node_route(&host).map_err(|e| anyhow::anyhow!("Cairnport: refused daemon {url}: {e}"))?;
+         Ok(Self {
+             url,
+-            client: reqwest::Client::builder()
++            // Cairnport: a daemon off this machine is reached over Tor in Tor mode (cairnport-net)
++            client: cairnport_net::reqwest_builder(reqwest::Client::builder())
+                 .timeout(Duration::from_secs(120))
+                 .build()
+                 .context("Failed to build HTTP client")?,
+@@ -242,8 +249,10 @@ impl Wallets {
+     }
+ 
+     pub async fn change_monero_node(&self, new_daemon: Daemon) -> Result<()> {
+-        *self.daemon.write().await = new_daemon.clone();
+-        self.main_wallet.set_daemon(&new_daemon).await
++        // Cairnport (review T2-4): switch the main wallet first; keep the old node if the switch is refused
++        self.main_wallet.set_daemon(&new_daemon).await?;
++        *self.daemon.write().await = new_daemon;
++        Ok(())
+     }
+ }
+ 
+diff --git a/swap-asb/Cargo.toml b/swap-asb/Cargo.toml
+index 246142fff..d607cead9 100644
+--- a/swap-asb/Cargo.toml
++++ b/swap-asb/Cargo.toml
+@@ -13,6 +13,7 @@ path = "src/main.rs"
+ cairnport-attack-tests = ["swap/cairnport-attack-tests"]
+ 
+ [dependencies]
++cairnport-net = { path = "../cairnport-net" }
+ # Core
+ anyhow = { workspace = true }
+ bitcoin = { workspace = true }
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index 71e183e84..25ddcd1af 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -131,6 +131,15 @@ pub async fn main() -> Result<()> {
+         }
+     };
+ 
++    // Cairnport network mode (default Tor through a separate Tor process); an invalid or incomplete
++    // setting stops here instead of falling back to direct connections.
++    match cairnport_net::check_mode() {
++        Ok(cairnport_net::Mode::Tor(socks)) => tracing::info!(%socks, "Cairnport Tor mode: every connection off this machine goes through Tor"),
++        Ok(cairnport_net::Mode::Clearnet) => tracing::warn!("Cairnport clearnet mode: connections are not anonymised (CAIRNPORT_NETWORK=clearnet)"),
++        Err(e) if !matches!(cmd, Command::Config | Command::History { .. } | Command::Logs { .. }) => bail!("Cairnport: {e}"),
++        Err(_) => {}
++    }
++
+     // Check in the background if there's a new version available
+     tokio::spawn(async move { warn_if_outdated(env!("CARGO_PKG_VERSION")).await });
+ 
+@@ -254,6 +263,8 @@ pub async fn main() -> Result<()> {
+                     std::sync::Arc::new(std::sync::RwLock::new(price));
+                 operator_price = Some((handle.clone(), price_file));
+                 ExchangeRate::operator_fixed(handle, config.maker.ask_spread)
++            } else if cairnport_net::is_tor() {
++                bail!("Cairnport Tor mode needs the operator fixed price (maker.cairnport_fixed_price_btc_per_vey): the live exchange price feeds connect outside Tor");
+             } else {
+             // Connect to each enabled price feed. Each source is
+                 // independently toggleable via config; Exolix additionally
+@@ -331,8 +342,9 @@ pub async fn main() -> Result<()> {
+             let namespace = XmrBtcNamespace::from_is_testnet(testnet);
+ 
+             // Initialize and bootstrap Tor client
+-            // Cairnport: the private test setup runs without Tor (loopback only).
+-            let tor_client = if swap_env::env::cairnport_regtest() {
++            // Cairnport: the private test setup runs without Tor (loopback only). In Cairnport Tor mode
++            // Tor is a separate process (CAIRNPORT_TOR_SOCKS), so no Tor client runs in here.
++            let tor_client = if swap_env::env::cairnport_regtest() || cairnport_net::is_tor() {
+                 None
+             } else {
+                 let tor_client = create_tor_client(&config.data.dir).await?;
+@@ -367,7 +379,26 @@ pub async fn main() -> Result<()> {
+                 metrics_registry.as_mut(),
+             )?;
+ 
+-            for listen in config.network.listen.clone() {
++            // Cairnport: CAIRNPORT_LISTEN / CAIRNPORT_EXTERNAL_ADDRESS (comma lists) replace the config
++            // values, for a seller the app starts with an onion service it publishes itself.
++            let mut listen_addresses = config.network.listen.clone();
++            let mut external_addresses = config.network.external_addresses.clone();
++            if let Ok(v) = std::env::var("CAIRNPORT_LISTEN") {
++                listen_addresses = v.split(',').filter(|a| !a.trim().is_empty()).map(|a| a.trim().parse()).collect::<Result<_, _>>().context("CAIRNPORT_LISTEN")?;
++            }
++            if let Ok(v) = std::env::var("CAIRNPORT_EXTERNAL_ADDRESS") {
++                external_addresses = v.split(',').filter(|a| !a.trim().is_empty()).map(|a| a.trim().parse()).collect::<Result<_, _>>().context("CAIRNPORT_EXTERNAL_ADDRESS")?;
++            }
++            if cairnport_net::is_tor() {
++                for a in &listen_addresses {
++                    swap::network::cairnport_socks::check_listen_address(a).map_err(|e| anyhow::anyhow!("Cairnport: {e}"))?;
++                }
++                for a in &external_addresses {
++                    swap::network::cairnport_socks::check_external_address(a).map_err(|e| anyhow::anyhow!("Cairnport: {e}"))?;
++                }
++            }
++
++            for listen in listen_addresses {
+                 if let Err(e) = Swarm::listen_on(&mut swarm, listen.clone()) {
+                     tracing::warn!(
+                         "Failed to listen on network interface {}: {}. Consider removing it from the config.",
+@@ -394,7 +425,7 @@ pub async fn main() -> Result<()> {
+ 
+             tracing::info!(peer_id = %swarm.local_peer_id(), "Network layer initialized");
+ 
+-            for external_address in &config.network.external_addresses {
++            for external_address in &external_addresses {
+                 swarm.add_external_address(external_address.clone());
+             }
+ 
+@@ -791,6 +822,9 @@ async fn init_monero_wallet(
+                 .context("Failed to convert daemon URL to Daemon")?
+         }
+         // If no daemon URL is provided, start the monero-rpc-pool and use it
++        None if cairnport_net::is_tor() => {
++            bail!("Cairnport Tor mode needs monero.daemon_url (your own node): the public node pool connects outside Tor")
++        }
+         None => {
+             let (server_info, _status_receiver, _pool_handle) =
+                 monero_rpc_pool::start_server_with_random_port(
+diff --git a/swap/Cargo.toml b/swap/Cargo.toml
+index 75e3ecfed..32ecc3ee1 100644
+--- a/swap/Cargo.toml
++++ b/swap/Cargo.toml
+@@ -14,6 +14,7 @@ tauri = ["dep:tauri"]
+ cairnport-attack-tests = ["monero-sys/cairnport-attack-tests"]
+ 
+ [dependencies]
++cairnport-net = { path = "../cairnport-net" }
+ # Bitcoin Dev Kit
+ bdk = { workspace = true }
+ bdk_wallet = { workspace = true }
+diff --git a/swap/src/asb/metrics.rs b/swap/src/asb/metrics.rs
+index d1ce050be..b9762bd19 100644
+--- a/swap/src/asb/metrics.rs
++++ b/swap/src/asb/metrics.rs
+@@ -28,10 +28,12 @@ const METRICS_CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0;
+ pub struct MetricsServer;
+ 
+ impl MetricsServer {
+-    /// Binds the metrics HTTP server on `0.0.0.0:port` and serves the registry
++    /// Binds the metrics HTTP server on `0.0.0.0:port` (`127.0.0.1:port` in Cairnport Tor mode) and serves the registry
+     /// at `/metrics`. The returned handle aborts the server when dropped.
+     pub async fn start(port: u16, registry: Registry) -> Result<AbortOnDropHandle<()>> {
+-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
++        // Cairnport (review T1-11): in Tor mode the metrics server listens on this machine only
++        let ip = if cairnport_net::is_tor() { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
++        let listener = TcpListener::bind((ip, port))
+             .await
+             .with_context(|| format!("Failed to bind Prometheus metrics server on port {port}"))?;
+         let addr = listener.local_addr()?;
+diff --git a/swap/src/bin/cairnport-swap.rs b/swap/src/bin/cairnport-swap.rs
+index b118df789..e2ff486d8 100644
+--- a/swap/src/bin/cairnport-swap.rs
++++ b/swap/src/bin/cairnport-swap.rs
+@@ -21,6 +21,13 @@ pub async fn main() -> Result<()> {
+         .install_default()
+         .expect("failed to install default rustls provider");
+ 
++    // Cairnport network mode (default Tor through a separate Tor process); an invalid or incomplete
++    // setting stops here instead of falling back to direct connections.
++    let help = env::args().any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-V" || a == "help");
++    if let Err(e) = cairnport_net::check_mode().map(|_| ()).or_else(|e| if help { Ok(()) } else { Err(e) }) {
++        anyhow::bail!("Cairnport: {e}");
++    }
++
+     match parse_args_and_apply_defaults(env::args_os()).await? {
+         ParseResult::Success(context) => {
+             context.tasks.wait_for_tasks().await?;
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index 47a872b6a..8ff914548 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -633,10 +633,17 @@ mod builder {
+                 }
+             };
+ 
++            let wants_pool = !matches!(self.monero_config, Some(MoneroNodeConfig::SingleNode { .. }));
+             let future_unbootstrapped_tor_client_rpc_pool = {
+                 let tauri_handle = self.tauri_handle.clone();
+                 async move {
+-                    let unbootstrapped_tor_client = if self.tor {
++                    // Cairnport Tor mode: Tor runs as its own process (CAIRNPORT_TOR_SOCKS); no Tor
++                    // code runs inside this program, and no public node pool is started.
++                    let cairnport_tor = cairnport_net::is_tor();
++                    let unbootstrapped_tor_client = if cairnport_tor {
++                        tracing::info!("Cairnport Tor mode: using the separate Tor process at CAIRNPORT_TOR_SOCKS");
++                        None
++                    } else if self.tor {
+                         match create_tor_client(&base_data_dir).await.inspect_err(|err| {
+                             tracing::warn!(%err, "Failed to create Tor client. We will continue without Tor");
+                         }) {
+@@ -648,9 +655,12 @@ mod builder {
+                         None
+                     };
+ 
+-                    // Start Monero RPC pool server
+-                    let (server_info, status_receiver, pool_handle) =
+-                        monero_rpc_pool::start_server_with_random_port(
++                    // Start Monero RPC pool server only when the user asked for the pool, and never in Cairnport
++                    // Tor mode: it contacts a list of public Monero nodes in the background.
++                    let pool = if cairnport_tor || !wants_pool {
++                        None
++                    } else {
++                        Some(monero_rpc_pool::start_server_with_random_port(
+                             monero_rpc_pool::config::Config::new_random_port_with_tor_client(
+                                 base_data_dir.join("monero-rpc-pool"),
+                                 if self.enable_monero_tor {
+@@ -664,7 +674,8 @@ mod builder {
+                                 },
+                             ),
+                         )
+-                        .await?;
++                        .await?)
++                    };
+ 
+                     // Bootstrap Tor client in background
+                     let bootstrap_tor_client_task = AbortOnDropHandle::new(tokio::spawn({
+@@ -686,22 +697,14 @@ mod builder {
+                     anyhow::Result::<_>::Ok((
+                         unbootstrapped_tor_client,
+                         bootstrap_tor_client_task,
+-                        server_info,
+-                        status_receiver,
+-                        pool_handle,
++                        pool,
+                     ))
+                 }
+             };
+ 
+             let (
+                 (wallet_database, seed_choice),
+-                (
+-                    unbootstrapped_tor_client,
+-                    bootstrap_tor_client_task,
+-                    server_info,
+-                    mut status_receiver,
+-                    pool_handle,
+-                ),
++                (unbootstrapped_tor_client, bootstrap_tor_client_task, pool),
+             ) = tokio::try_join!(
+                 future_seed_choice_and_database,
+                 future_unbootstrapped_tor_client_rpc_pool
+@@ -710,24 +713,29 @@ mod builder {
+             *context.tor_client.write().await = unbootstrapped_tor_client.clone();
+ 
+             // Forward pool status updates to frontend
+-            let pool_tauri_handle = self.tauri_handle.clone();
+-            tokio::spawn(async move {
+-                while let Ok(status) = status_receiver.recv().await {
+-                    pool_tauri_handle.emit_pool_status_update(status);
++            let (server_info, pool_handle) = match pool {
++                Some((server_info, mut status_receiver, pool_handle)) => {
++                    let pool_tauri_handle = self.tauri_handle.clone();
++                    tokio::spawn(async move {
++                        while let Ok(status) = status_receiver.recv().await {
++                            pool_tauri_handle.emit_pool_status_update(status);
++                        }
++                    });
++                    (Some(server_info), Some(pool_handle))
+                 }
+-            });
++                None => (None, None),
++            };
+ 
+             // Determine Monero daemon to use
+-            let (monero_node_address, monero_rpc_pool_handle) = match &self.monero_config {
+-                Some(MoneroNodeConfig::Pool) => {
+-                    let rpc_url = server_info.into();
+-                    (rpc_url, Some(Arc::new(pool_handle)))
+-                }
+-                Some(MoneroNodeConfig::SingleNode { url }) => (url.clone(), None),
+-                None => {
++            let (monero_node_address, monero_rpc_pool_handle) = match (&self.monero_config, server_info, pool_handle) {
++                (Some(MoneroNodeConfig::SingleNode { url }), _, _) => (url.clone(), None),
++                (_, Some(server_info), Some(pool_handle)) => {
+                     let rpc_url = server_info.into();
+                     (rpc_url, Some(Arc::new(pool_handle)))
+                 }
++                _ => anyhow::bail!(
++                    "Cairnport needs your own node here (--monero-node-address); in Tor mode the public node pool is not used"
++                ),
+             };
+ 
+             *context.monero_rpc_pool_handle.write().await = monero_rpc_pool_handle.clone();
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 29a79bfde..ee35e7747 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1842,7 +1842,7 @@ impl CheckMoneroNodeArgs {
+         };
+ 
+         static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+-            reqwest::Client::builder()
++            cairnport_net::reqwest_builder(reqwest::Client::builder())
+                 // This function is called very frequently, so we set the timeout to be short
+                 .timeout(Duration::from_secs(5))
+                 .https_only(false)
+@@ -1850,6 +1850,11 @@ impl CheckMoneroNodeArgs {
+                 .expect("reqwest client to work")
+         });
+ 
++        // Cairnport (review T1-2): never probe a node the network mode would refuse
++        let host = reqwest::Url::parse(&self.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
++        if cairnport_net::node_route(&host).is_err() {
++            return Ok(CheckMoneroNodeResponse { available: false });
++        }
+         let Ok(monero_daemon) = MoneroDaemon::from_str(self.url, network) else {
+             return Ok(CheckMoneroNodeResponse { available: false });
+         };
+diff --git a/swap/src/common/mod.rs b/swap/src/common/mod.rs
+index 7129bb383..9f30fb3c1 100644
+--- a/swap/src/common/mod.rs
++++ b/swap/src/common/mod.rs
+@@ -21,7 +21,12 @@ pub async fn warn_if_outdated(current_version: &str) -> anyhow::Result<()> {
+         return Ok(());
+     }
+     // Visit the Github releases page and check which url we are redirected to
+-    let response = reqwest::get(LATEST_RELEASE_URL).await?;
++    // Cairnport: over Tor in Tor mode (cairnport-net)
++    let response = cairnport_net::reqwest_builder(reqwest::Client::builder())
++        .build()?
++        .get(LATEST_RELEASE_URL)
++        .send()
++        .await?;
+     let download_url = response.url();
+ 
+     let segments = download_url
+diff --git a/swap/src/network.rs b/swap/src/network.rs
+index 7b73b996c..1b876ec6a 100644
+--- a/swap/src/network.rs
++++ b/swap/src/network.rs
+@@ -8,6 +8,7 @@ pub use swap_p2p::protocols::rendezvous;
+ pub use swap_p2p::protocols::swap_setup;
+ pub use swap_p2p::protocols::transfer_proof;
+ 
++pub mod cairnport_socks;
+ pub mod swarm;
+ pub mod transport;
+ pub mod wormhole;
+diff --git a/swap/src/network/cairnport_socks.rs b/swap/src/network/cairnport_socks.rs
+new file mode 100644
+index 000000000..3639afc14
+--- /dev/null
++++ b/swap/src/network/cairnport_socks.rs
+@@ -0,0 +1,201 @@
++//! Cairnport Tor mode transport: libp2p dials go through the SOCKS port of a separate Tor process
++//! (`CAIRNPORT_TOR_SOCKS`), with the host name resolved by Tor. Only addresses on this machine are
++//! dialled or listened on directly. There is no DNS transport and no websocket transport, so nothing
++//! is resolved or connected outside Tor.
++
++use std::net::SocketAddr;
++use std::pin::Pin;
++use std::task::{Context, Poll};
++
++use futures::future::BoxFuture;
++use libp2p::core::muxing::StreamMuxerBox;
++use libp2p::core::transport::{Boxed, DialOpts, ListenerId, TransportError, TransportEvent};
++use libp2p::multiaddr::Protocol;
++use libp2p::{Multiaddr, PeerId, Transport, identity, tcp};
++
++use crate::network::transport::{AUTH_AND_MULTIPLEX_TIMEOUT, authenticate_and_multiplex};
++use libp2p::core::transport::timeout::TransportTimeout;
++
++/// Host and port to dial through Tor: /onion3, /dns*, or a non-loopback /ip4|ip6, followed by /tcp
++/// (onion3 carries its port) and at most a /p2p suffix. Anything else (websockets, circuits, QUIC) is
++/// not for this transport.
++pub fn tor_target(addr: &Multiaddr) -> Option<(String, u16)> {
++    let mut it = addr.iter();
++    let (host, port) = match it.next()? {
++        Protocol::Onion3(a) => {
++            let text = Protocol::Onion3(a.clone()).to_string(); // "/onion3/<56 chars>:<port>"
++            let body = text.strip_prefix("/onion3/")?;
++            let (hash, _) = body.rsplit_once(':')?;
++            (format!("{}.onion", hash.to_ascii_lowercase()), a.port())
++        }
++        Protocol::Dns(h) | Protocol::Dns4(h) | Protocol::Dns6(h) => match it.next()? {
++            Protocol::Tcp(p) => (h.to_string(), p),
++            _ => return None,
++        },
++        Protocol::Ip4(ip) if !ip.is_loopback() => match it.next()? {
++            Protocol::Tcp(p) => (ip.to_string(), p),
++            _ => return None,
++        },
++        Protocol::Ip6(ip) if !ip.is_loopback() => match it.next()? {
++            Protocol::Tcp(p) => (ip.to_string(), p),
++            _ => return None,
++        },
++        _ => return None,
++    };
++    for rest in it {
++        match rest {
++            Protocol::P2p(_) => {}
++            _ => return None,
++        }
++    }
++    Some((host, port))
++}
++
++fn is_loopback_tcp(addr: &Multiaddr) -> bool {
++    let mut it = addr.iter();
++    let ok = match it.next() {
++        Some(Protocol::Ip4(ip)) => ip.is_loopback(),
++        Some(Protocol::Ip6(ip)) => ip.is_loopback(),
++        _ => false,
++    };
++    ok && matches!(it.next(), Some(Protocol::Tcp(_)))
++        && it.all(|p| matches!(p, Protocol::P2p(_)))
++}
++
++/// Dials through Tor's SOCKS5 port. Never listens.
++#[derive(Debug, Clone, Copy)]
++pub struct SocksTransport {
++    proxy: SocketAddr,
++}
++
++impl SocksTransport {
++    pub fn new(proxy: SocketAddr) -> Self {
++        Self { proxy }
++    }
++}
++
++impl Transport for SocksTransport {
++    type Output = tcp::tokio::TcpStream;
++    type Error = std::io::Error;
++    type ListenerUpgrade = futures::future::Pending<Result<Self::Output, Self::Error>>;
++    type Dial = BoxFuture<'static, Result<Self::Output, Self::Error>>;
++
++    fn listen_on(&mut self, _id: ListenerId, addr: Multiaddr) -> Result<(), TransportError<Self::Error>> {
++        Err(TransportError::MultiaddrNotSupported(addr))
++    }
++
++    fn remove_listener(&mut self, _id: ListenerId) -> bool {
++        false
++    }
++
++    fn dial(&mut self, addr: Multiaddr, _opts: DialOpts) -> Result<Self::Dial, TransportError<Self::Error>> {
++        let (host, port) = tor_target(&addr).ok_or(TransportError::MultiaddrNotSupported(addr.clone()))?;
++        let proxy = self.proxy;
++        Ok(Box::pin(async move {
++            let stream = cairnport_net::socks5_connect(proxy, &host, port).await?;
++            let _ = stream.set_nodelay(true);
++            tracing::debug!(%addr, "Cairnport: connected to peer through Tor");
++            Ok(tcp::tokio::TcpStream(stream))
++        }))
++    }
++
++    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
++        Poll::Pending
++    }
++}
++
++/// Plain TCP limited to this machine (listen and dial on 127.0.0.0/8 and ::1 only).
++pub struct LoopbackTcp {
++    inner: tcp::tokio::Transport,
++}
++
++impl LoopbackTcp {
++    pub fn new() -> Self {
++        Self { inner: tcp::tokio::Transport::new(tcp::Config::new().nodelay(true)) }
++    }
++}
++
++impl Default for LoopbackTcp {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Transport for LoopbackTcp {
++    type Output = <tcp::tokio::Transport as Transport>::Output;
++    type Error = <tcp::tokio::Transport as Transport>::Error;
++    type ListenerUpgrade = <tcp::tokio::Transport as Transport>::ListenerUpgrade;
++    type Dial = <tcp::tokio::Transport as Transport>::Dial;
++
++    fn listen_on(&mut self, id: ListenerId, addr: Multiaddr) -> Result<(), TransportError<Self::Error>> {
++        if !is_loopback_tcp(&addr) {
++            return Err(TransportError::MultiaddrNotSupported(addr));
++        }
++        self.inner.listen_on(id, addr)
++    }
++
++    fn remove_listener(&mut self, id: ListenerId) -> bool {
++        self.inner.remove_listener(id)
++    }
++
++    fn dial(&mut self, addr: Multiaddr, opts: DialOpts) -> Result<Self::Dial, TransportError<Self::Error>> {
++        if !is_loopback_tcp(&addr) {
++            return Err(TransportError::MultiaddrNotSupported(addr));
++        }
++        self.inner.dial(addr, opts)
++    }
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
++        Pin::new(&mut self.get_mut().inner).poll(cx)
++    }
++}
++
++/// The whole Tor-mode transport: loopback TCP or Tor, authenticated and multiplexed.
++pub fn transport(identity: &identity::Keypair, proxy: SocketAddr) -> anyhow::Result<Boxed<(PeerId, StreamMuxerBox)>> {
++    let transport = LoopbackTcp::new().or_transport(SocksTransport::new(proxy)).boxed();
++    let transport = authenticate_and_multiplex(transport, identity)?;
++    Ok(TransportTimeout::new(transport, AUTH_AND_MULTIPLEX_TIMEOUT).boxed())
++}
++
++/// Tor mode: a listen address must be on this machine (the onion service of the separate Tor process
++/// forwards to it).
++pub fn check_listen_address(addr: &Multiaddr) -> Result<(), String> {
++    if is_loopback_tcp(addr) {
++        Ok(())
++    } else {
++        Err(format!(
++            "listen address {addr} is not on this machine; in Cairnport Tor mode the seller listens on 127.0.0.1 and is reached through an onion service"
++        ))
++    }
++}
++
++/// Tor mode: an advertised address must be an onion address.
++pub fn check_external_address(addr: &Multiaddr) -> Result<(), String> {
++    match addr.iter().next() {
++        Some(Protocol::Onion3(_)) => Ok(()),
++        Some(Protocol::Dns(h) | Protocol::Dns4(h) | Protocol::Dns6(h)) if cairnport_net::is_onion_host(&h) => Ok(()),
++        _ => Err(format!(
++            "external address {addr} is not an onion address; in Cairnport Tor mode the seller only advertises its onion service"
++        )),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::str::FromStr;
++
++    #[test]
++    fn targets() {
++        let onion = Multiaddr::from_str("/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:9939").unwrap();
++        assert_eq!(tor_target(&onion).unwrap(), ("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion".to_string(), 9939));
++        assert_eq!(tor_target(&Multiaddr::from_str("/dns4/example.org/tcp/1").unwrap()).unwrap(), ("example.org".to_string(), 1));
++        assert_eq!(tor_target(&Multiaddr::from_str("/ip4/198.51.100.1/tcp/2").unwrap()).unwrap(), ("198.51.100.1".to_string(), 2));
++        assert!(tor_target(&Multiaddr::from_str("/ip4/127.0.0.1/tcp/2").unwrap()).is_none());
++        assert!(tor_target(&Multiaddr::from_str("/dns4/example.org/tcp/1/ws").unwrap()).is_none());
++        assert!(is_loopback_tcp(&Multiaddr::from_str("/ip4/127.0.0.1/tcp/2").unwrap()));
++        assert!(!is_loopback_tcp(&Multiaddr::from_str("/ip4/0.0.0.0/tcp/2").unwrap()));
++        assert!(check_external_address(&onion).is_ok());
++        assert!(check_external_address(&Multiaddr::from_str("/ip4/198.51.100.1/tcp/2").unwrap()).is_err());
++    }
++}
+diff --git a/swap/src/network/swarm.rs b/swap/src/network/swarm.rs
+index fabf26661..c1cf5374e 100644
+--- a/swap/src/network/swarm.rs
++++ b/swap/src/network/swarm.rs
+@@ -74,16 +74,29 @@ where
+         // A single peer only needs one connection; allow 4 for brief overlap during reconnects
+         .with_max_established_per_peer(Some(4));
+ 
++    // Cairnport Tor mode: dials go through the separate Tor process and the seller listens only on
++    // this machine (its onion service lives in that Tor process). No in-process Tor, so no wormholes.
+     let (transport, onion_addresses, wormhole_channels, onion_service_handle) =
+-        asb::transport::new(
+-            &identity,
+-            maybe_tor_client,
+-            register_hidden_service,
+-            num_intro_points,
+-            max_concurrent_rend_requests,
+-            wormhole_max_concurrent_rend_requests,
+-            wormhole_num_intro_points,
+-        )?;
++        if let Some(proxy) = cairnport_net::tor_socks() {
++            (
++                crate::network::cairnport_socks::transport(&identity, proxy)?,
++                vec![],
++                None,
++                None,
++            )
++        } else if cairnport_net::is_tor() {
++            anyhow::bail!("{}", cairnport_net::check_mode().err().unwrap_or_default());
++        } else {
++            asb::transport::new(
++                &identity,
++                maybe_tor_client,
++                register_hidden_service,
++                num_intro_points,
++                max_concurrent_rend_requests,
++                wormhole_max_concurrent_rend_requests,
++                wormhole_num_intro_points,
++            )?
++        };
+ 
+     let mut metrics_registry = metrics_registry;
+ 
+@@ -146,10 +159,19 @@ where
+     T: NetworkBehaviour,
+     B: FnOnce(relay::client::Behaviour, Option<DialPriorityTracker>) -> T,
+ {
++    // Cairnport Tor mode: every dial goes through the separate Tor process (cairnport-net).
++    let cairnport_socks = cairnport_net::tor_socks();
++    if cairnport_net::is_tor() && cairnport_socks.is_none() {
++        anyhow::bail!("{}", cairnport_net::check_mode().err().unwrap_or_default());
++    }
++
+     // The transport can dial onion addresses only with a Tor client.
+-    let tor_enabled = maybe_tor_client.is_some();
++    let tor_enabled = maybe_tor_client.is_some() || cairnport_socks.is_some();
+ 
+-    let (transport, tor_priority_tracker) = cli::transport::new(&identity, maybe_tor_client, allow_onion_dials)?;
++    let (transport, tor_priority_tracker) = match cairnport_socks {
++        Some(proxy) => (crate::network::cairnport_socks::transport(&identity, proxy)?, None),
++        None => cli::transport::new(&identity, maybe_tor_client, allow_onion_dials)?,
++    };
+ 
+     let swarm = SwarmBuilder::with_existing_identity(identity)
+         .with_tokio()
+@@ -158,7 +180,8 @@ where
+         .with_behaviour(|_, relay| {
+             TorDialFilter::new(
+                 build_behaviour(relay, tor_priority_tracker.clone()),
+-                tor_enabled && allow_onion_dials,
++                // Cairnport Tor mode: onion addresses are always dialable (through the separate Tor process)
++                tor_enabled && (allow_onion_dials || cairnport_socks.is_some()),
+             )
+         })?
+         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT))
+-- 
+2.43.0
+

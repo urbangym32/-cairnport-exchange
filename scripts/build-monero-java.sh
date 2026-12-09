@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build monero-java 0.8.65 (woodser/monero-java v0.8.65, 6cdb4efd) with the VEY address-prefix patch as
-# 0.8.65-vey6 (0002: top fee tier for deposits under backlog; 0003-0006: Phase 5 FCMP++ incomplete multisig sets, Carrot outputs, provable self-payments, proposals without key images) and install it into <haveno>/.localnet/m2, where the patched Haveno resolves it.
+# 0.8.65-vey7 (0007: Tor mode guard for direct requests) (0002: top fee tier for deposits under backlog; 0003-0006: Phase 5 FCMP++ incomplete multisig sets, Carrot outputs, provable self-payments, proposals without key images) and install it into <haveno>/.localnet/m2, where the patched Haveno resolves it.
 # Only the Java classes are used by Haveno (it talks to monero-wallet-rpc over RPC; the JNI library is not built).
 set -euo pipefail
 HAVENO=${1:?usage: build-monero-java.sh <haveno checkout> [workdir]}
@@ -19,10 +19,11 @@ git -C "$d" apply "$HERE/patches/monero-java/0003-cairnport-phase-5-incomplete-F
 git -C "$d" apply "$HERE/patches/monero-java/0004-cairnport-phase-5-parse-FCMP-Carrot-output-targets-c.patch"
 git -C "$d" apply "$HERE/patches/monero-java/0005-cairnport-phase-5-provable-self-payments.patch"
 git -C "$d" apply "$HERE/patches/monero-java/0006-cairnport-phase-5-fcmp-multisig-proposal-no-key-images.patch"
-grep -q "<version>0.8.65-vey6</version>" "$d/pom.xml" || { echo "patch did not set version 0.8.65-vey6" >&2; exit 1; }
+git -C "$d" apply "$HERE/patches/monero-java/0007-cairnport-tor-mode-direct-request-guard.patch"
+grep -q "<version>0.8.65-vey7</version>" "$d/pom.xml" || { echo "patch did not set version 0.8.65-vey7" >&2; exit 1; }
 (cd "$d" && mvn -B -q -Dmaven.test.skip=true -Dmaven.javadoc.skip=true -Dgpg.skip -Dmaven.repo.local="$WORK/m2" \
    -Dproject.build.outputTimestamp=2026-11-17T00:00:00Z package)
-mvn -B -q install:install-file -Dfile="$d/target/monero-java-0.8.65-vey6.jar" -DpomFile="$d/pom.xml" \
+mvn -B -q install:install-file -Dfile="$d/target/monero-java-0.8.65-vey7.jar" -DpomFile="$d/pom.xml" \
    -DlocalRepositoryPath="$OUT" -Dmaven.repo.local="$WORK/m2"
-sha256sum "$OUT/io/github/woodser/monero-java/0.8.65-vey6/monero-java-0.8.65-vey6.jar"
-echo "expected (verification-metadata.xml, Haveno patch 0038): 8c76bc0225f86a10e9a7ef30c3dbc7821057f5406d637cae61fd62515acb2d82 (Phase 5 vey6)"
+sha256sum "$OUT/io/github/woodser/monero-java/0.8.65-vey7/monero-java-0.8.65-vey7.jar"
+echo "expected (verification-metadata.xml, Haveno Tor patch): ea1a0ab2d40bcd031f251c1fdd02dd630f7fe03e5f2dd1f96bff5c38d8e17e10 (vey7)"
