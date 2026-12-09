@@ -1,0 +1,288 @@
+# Portwallet installers for Linux, Windows and macOS.
+#
+# 1. wallet-rpc: veylorah-wallet-rpc from Veylorah's pinned source + patches/veylorah-fcmp, built with
+#    Veylorah's own reproducible "depends" system (static), for each platform.
+# 2. tor:        the Tor Project's Tor Expert Bundle, checked against the Tor Project's signature
+#                (swap/portwallet/fetch-tor.sh).
+# 3. app:        eigenwallet core at the pinned commit + swap/patches/eigenwallet, bundled with the two
+#                above. The wallet-rpc's SHA-256 is compiled into the app (it refuses another binary).
+#
+# Runs by hand (Actions > Portwallet installers > Run workflow), on tags portwallet-v*, and on pull
+# requests that change the build inputs. macOS runner minutes cost more on private repositories.
+# Installers are not code-signed yet (needs Cairnport's Apple Developer and Windows signing accounts).
+name: Portwallet installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      tor_version:
+        description: "Tor Browser release whose Tor Expert Bundle to ship"
+        required: false
+        default: "15.0.3"
+  push:
+    tags: ["portwallet-v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/portwallet-installers.yml"
+      - "swap/portwallet/**"
+      - "swap/patches/eigenwallet/**"
+      - "patches/veylorah-fcmp/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portwallet-installers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VEYLORAH_REPO: https://github.com/Veylorahlab/veylorah
+  VEYLORAH_COMMIT: 806e8a8cd3b2ab0c6a1811bec77461189ed5c85d
+  TOR_VERSION: ${{ github.event.inputs.tor_version || '15.0.3' }}
+
+jobs:
+  wallet-rpc:
+    name: wallet-rpc ${{ matrix.host }}
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.container }}
+      env:
+        DEBIAN_FRONTEND: noninteractive
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: x86_64-unknown-linux-gnu
+            rust_host: x86_64-unknown-linux-gnu
+            container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+            packages: ""
+          - host: x86_64-w64-mingw32
+            rust_host: x86_64-pc-windows-gnu
+            container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+            packages: g++-mingw-w64-x86-64
+          - host: x86_64-apple-darwin
+            rust_host: x86_64-apple-darwin
+            container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+            packages: clang-19 lld-19
+          - host: arm64-apple-darwin
+            rust_host: aarch64-apple-darwin
+            container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+            packages: clang-19 lld-19
+    steps:
+      - name: Base packages
+        run: apt-get update && apt-get -y install ca-certificates curl git gnupg patch build-essential cmake pkg-config ccache python3
+      - name: LLVM 19 (macOS cross builds; package key pinned)
+        if: contains(matrix.host, 'apple-darwin')
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/llvm.asc
+          test "$(gpg --batch --show-keys --with-colons /tmp/llvm.asc | awk -F: '$1=="fpr"{print $10; exit}')" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          install -d -m 0755 /etc/apt/keyrings && install -m 0644 /tmp/llvm.asc /etc/apt/keyrings/apt.llvm.org.asc
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" > /etc/apt/sources.list.d/llvm.list
+          echo "/usr/lib/llvm-19/bin/" >> "$GITHUB_PATH"
+      - name: Toolchain packages
+        if: matrix.packages != ''
+        run: apt-get update && apt-get -y install ${{ matrix.packages }}
+      - name: MinGW POSIX threads
+        if: matrix.host == 'x86_64-w64-mingw32'
+        run: |
+          update-alternatives --set x86_64-w64-mingw32-g++ "$(which x86_64-w64-mingw32-g++-posix)"
+          update-alternatives --set x86_64-w64-mingw32-gcc "$(which x86_64-w64-mingw32-gcc-posix)"
+      - name: Rust (FCMP++ library)
+        run: |
+          set -euo pipefail
+          curl -fsSLO https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init
+          echo "4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10  rustup-init" | sha256sum -c
+          chmod +x rustup-init && ./rustup-init -y --default-toolchain 1.93 --target ${{ matrix.rust_host }}
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: cairnport
+      - name: Veylorah source at the pinned commit + Cairnport patches
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          git init -q veylorah && cd veylorah
+          git fetch -q --depth 1 "$VEYLORAH_REPO" "$VEYLORAH_COMMIT"
+          git -c advice.detachedHead=false checkout -q "$VEYLORAH_COMMIT"
+          git submodule update -q --init --recursive --depth 1
+          for p in ../cairnport/patches/veylorah-fcmp/0*.patch; do patch -p1 --forward --batch --fuzz=0 < "$p"; done
+      - name: Restore depends cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: veylorah/contrib/depends/built
+          key: vey-depends-${{ matrix.host }}-${{ env.VEYLORAH_COMMIT }}-${{ hashFiles('cairnport/patches/veylorah-fcmp/*.patch') }}
+      - name: Build (Veylorah depends, static)
+        working-directory: veylorah
+        run: make depends target=${{ matrix.host }} -j"$(nproc)"
+      - name: Collect veylorah-wallet-rpc
+        run: |
+          set -euo pipefail
+          mkdir out
+          cp veylorah/build/${{ matrix.host }}/release/bin/veylorah-wallet-rpc* out/
+          sha256sum out/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wallet-rpc-${{ matrix.host }}
+          path: out/
+          if-no-files-found: error
+
+  tor:
+    name: Tor Expert Bundle (signature-checked)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Fetch and verify
+        run: |
+          set -euo pipefail
+          for p in linux-x86_64 windows-x86_64 macos-aarch64 macos-x86_64; do
+            swap/portwallet/fetch-tor.sh "$TOR_VERSION" "$p" "tor-$p"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tor
+          path: tor-*/
+          if-no-files-found: error
+
+  app:
+    name: Portwallet ${{ matrix.target }}
+    needs: [wallet-rpc, tor]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            rpc_host: x86_64-unknown-linux-gnu
+            tor: linux-x86_64
+            bundles: deb,appimage
+          - runner: ubuntu-24.04 # Windows is cross-built from Linux (as upstream does)
+            target: x86_64-pc-windows-gnu
+            rpc_host: x86_64-w64-mingw32
+            tor: windows-x86_64
+            bundles: nsis
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            rpc_host: arm64-apple-darwin
+            tor: macos-aarch64
+            bundles: app,dmg
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            rpc_host: x86_64-apple-darwin
+            tor: macos-x86_64
+            bundles: app,dmg
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: cairnport
+      - name: Linux build packages
+        if: startsWith(matrix.runner, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libjavascriptcoregtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf protobuf-compiler \
+            nsis lld llvm g++-mingw-w64-x86-64 file
+      - name: macOS build packages
+        if: startsWith(matrix.runner, 'macos')
+        run: brew install protobuf
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, pinned
+        with:
+          toolchain: "1.92.0"
+          targets: ${{ matrix.target }}
+      - name: Portwallet source (eigenwallet 5.1.0 + Cairnport patches)
+        run: cairnport/swap/portwallet/prepare-tree.sh "$RUNNER_TEMP/pw"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: wallet-rpc-${{ matrix.rpc_host }}
+          path: ${{ runner.temp }}/rpc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tor
+          path: ${{ runner.temp }}/tor
+      - name: Place wallet-rpc and Tor; pin the wallet-rpc hash
+        shell: bash
+        run: |
+          set -euo pipefail
+          core="$RUNNER_TEMP/pw/core"; rb="$core/release-bin"
+          mkdir -p "$rb/tor"
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          src="$RUNNER_TEMP/rpc/veylorah-wallet-rpc$ext"
+          cp "$src" "$rb/veylorah-wallet-rpc-${{ matrix.target }}$ext"
+          chmod +x "$rb/veylorah-wallet-rpc-${{ matrix.target }}$ext"
+          cp -p "$RUNNER_TEMP/tor/tor-${{ matrix.tor }}/"* "$rb/tor/"
+          chmod +x "$rb/tor/tor$ext"
+          h=$( (sha256sum "$src" 2>/dev/null || shasum -a 256 "$src") | awk '{print $1}')
+          echo "PORTWALLET_VEY_WALLET_RPC_SHA256=$h" >> "$GITHUB_ENV"
+          echo "wallet-rpc sha256 $h"; cat "$rb/tor/VERSION.txt"
+      - name: Windows cross toolchain
+        if: contains(matrix.target, 'windows')
+        run: |
+          echo "CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix" >> "$GITHUB_ENV"
+          echo "CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-g++-posix" >> "$GITHUB_ENV"
+      - name: Build installer
+        working-directory: ${{ runner.temp }}/pw/core/src-gui
+        env:
+          RUST_MIN_STACK: "67108864"
+          # Cairnport's own Electrum servers (deploy/electrum), set as a repository variable.
+          VITE_CAIRNPORT_ELECTRUM_MAINNET: ${{ vars.CAIRNPORT_ELECTRUM_MAINNET }}
+        run: |
+          corepack enable
+          yarn install --immutable
+          yarn tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} \
+            --config ../src-tauri/tauri.release.conf.json -- --locked
+      - name: "Windows: only system DLLs may be needed"
+        if: contains(matrix.target, 'windows')
+        working-directory: ${{ runner.temp }}/pw/core
+        run: |
+          set -euo pipefail
+          for exe in target/${{ matrix.target }}/release/portwallet.exe release-bin/veylorah-wallet-rpc-${{ matrix.target }}.exe release-bin/tor/tor.exe; do
+            echo "== $exe"; x86_64-w64-mingw32-objdump -p "$exe" | awk '/DLL Name/{print $3}' | tee /tmp/dlls
+            if grep -viE '^(kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|ws2_32|bcrypt|crypt32|ntdll|msvcrt|ucrtbase|api-ms-win-.*|userenv|iphlpapi|secur32|dwmapi|uxtheme|comctl32|comdlg32|shlwapi|winmm|version|propsys|dbghelp|imm32|rpcrt4|setupapi|wininet|winhttp|powrprof|psapi|mswsock|ncrypt|dnsapi|netapi32|wtsapi32|shcore|d2d1|dwrite|d3d11|dxgi|windowscodecs|bcryptprimitives|oleacc|hid|cfgmgr32|winspool\.drv|webview2loader|combase|ktmw32|pdh)\.dll$' /tmp/dlls; then
+              echo "::error::$exe needs a DLL that is not part of Windows"; exit 1
+            fi
+          done
+      - name: The installed wallet-rpc must match the pinned hash
+        shell: bash
+        working-directory: ${{ runner.temp }}/pw/core/target/${{ matrix.target }}/release/bundle
+        run: |
+          set -euo pipefail
+          want="$PORTWALLET_VEY_WALLET_RPC_SHA256"; x=$(mktemp -d)
+          sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | awk '{print $1}'; }
+          check() { got=$(sha "$1"); echo "$1 $got"; [ "$got" = "$want" ] || { echo "::error::$1 does not match the pinned wallet-rpc hash"; exit 1; }; }
+          case "${{ matrix.target }}" in
+            *linux*)
+              dpkg-deb -x deb/*.deb "$x/deb"; check "$(find "$x/deb" -name veylorah-wallet-rpc -type f)"
+              test -x "$(find "$x/deb" -path '*/tor/tor' -type f)"
+              ai=$(ls appimage/*.AppImage); chmod +x "$ai"; (cd "$x" && "$OLDPWD/$ai" --appimage-extract >/dev/null)
+              check "$(find "$x/squashfs-root" -name veylorah-wallet-rpc -type f | head -1)"
+              test -x "$(find "$x/squashfs-root" -path '*/tor/tor' -type f | head -1)" ;;
+            *darwin*)
+              check macos/*.app/Contents/MacOS/veylorah-wallet-rpc
+              test -x macos/*.app/Contents/Resources/tor/tor ;;
+            *windows*)
+              sudo apt-get install -y p7zip-full >/dev/null
+              7z x -y -o"$x/nsis" nsis/*-setup.exe >/dev/null
+              check "$(find "$x/nsis" -iname 'veylorah-wallet-rpc.exe' -type f | head -1)"
+              test -f "$(find "$x/nsis" -ipath '*tor/tor.exe' -type f | head -1)"
+              f=$(find "$x/nsis" -iname 'WebView2Loader.dll' | head -1); [ -n "$f" ] || echo "::warning::WebView2Loader.dll not found in the installer" ;;
+          esac
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          b="$RUNNER_TEMP/pw/core/target/${{ matrix.target }}/release/bundle"
+          mkdir -p out
+          find "$b" -maxdepth 2 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) -exec cp {} out/ \;
+          ls out | grep -q . || { echo "::error::no installer produced"; exit 1; }
+          (cd out && (sha256sum * 2>/dev/null || shasum -a 256 *) > SHA256SUMS-${{ matrix.target }}.txt; cat SHA256SUMS-*)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: portwallet-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error

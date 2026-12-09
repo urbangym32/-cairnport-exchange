@@ -41,17 +41,25 @@ On top of the swap engine series (`swap/patches/eigenwallet` 0001-0012) and the 
 | 0018 | Fixes from security review P2 |
 | 0019 | Tor by default in the app (uses 0013's Tor mode) |
 | 0020 | Fixes from Tor review P3 |
+| 0021 | Windows and macOS: wallet-rpc stop over authenticated RPC, port ownership and orphan checks (netstat2/sysinfo), Windows job object |
+| 0022 | Built-in Tor (Tor Expert Bundle in the installer), installer config `tauri.release.conf.json`, build-time Cairnport Electrum servers |
+| 0023 | Fixes from review P4 |
 
 ## Build
 
+Installers for Linux (deb, AppImage), Windows (NSIS) and macOS (Intel and Apple Silicon
+dmg) come from the workflow `.github/workflows/portwallet-installers.yml`; see
+[INSTALLERS.md](INSTALLERS.md). By hand:
+
 ```
-cd src-gui && yarn install && yarn build      # frontend
+swap/portwallet/prepare-tree.sh /tmp/pw        # eigenwallet 93839a2 + patches + arti + monero-oxide
+cd /tmp/pw/core/src-gui && yarn install && yarn build
 cargo build -p portwallet --release --features tauri/custom-protocol
 ```
 
-Put `veylorah-wallet-rpc` next to the `portwallet` binary. Set
-`PORTWALLET_VEY_WALLET_RPC_SHA256` at build time; on mainnet the engine refuses an
-unpinned wallet-rpc.
+Put `veylorah-wallet-rpc` next to the `portwallet` binary and Tor in a `tor/` folder
+(or set `PORTWALLET_TOR_DIR`). Set `PORTWALLET_VEY_WALLET_RPC_SHA256` at build time; on
+mainnet the engine refuses an unpinned wallet-rpc.
 
 ## Security choices
 
@@ -83,6 +91,9 @@ unpinned wallet-rpc.
 - [P3](reviews/REVIEW-P3-TOR.md): Tor wiring. 1 high (in-app restart kept the old
   network mode), 3 medium (mode shown vs used, Tor on another computer, refused node
   gave a generic error), lows. Fixed in 0020. No leak path found in the engine routing.
+- [P4](reviews/REVIEW-P4-FINISH.md): built-in Tor, Windows/macOS, installer workflow,
+  Electrum servers. 2 high (a second launch stopped the first app's Tor; nothing noticed
+  Tor dying later), 4 medium, lows. Fixed in 0023 and the build/deploy files.
 
 ## Test record (private test chains)
 
@@ -109,23 +120,41 @@ Seller: `cairnport-swap-seller` at 0.0001 BTC/VEY.
 | All app connections during the swap went to the Tor SOCKS port (strace of the app: 64/64) | PASS |
 | In-app restart applies a changed Tor setting; outside clearnet value can't override Tor | PASS |
 | Tor address on another computer refused; refused VEY node reopens node setup | PASS |
+| **Built-in Tor and Windows/macOS work (0021-0023)** | |
+| Built-in Tor starts with the app (port chosen by Tor), wallet opens through it, Settings shows "built-in Tor" | PASS |
+| App killed, started again at once: the old Tor is stopped, new one starts | PASS |
+| Second launch while the app runs: running app's Tor untouched | PASS |
+| Built-in Tor killed while the app runs: wallet saved, app closes | PASS |
+| Built-in Tor fails to start: setup screen with the reason, no SOCKS address set; "Use my own Tor" restarts with own Tor | PASS |
+| CLI swap 0.0012 BTC → VEY over Tor with the 0023 engine | PASS (VEY redeemed) |
+| macOS/Windows process code run on Linux against a real wallet-rpc (port owner, wildcard listener, stop_wallet, orphan cleanup) | 4/4 PASS |
+| Full Windows build (x86_64-pc-windows-gnu) links; needs only Windows system DLLs + WebView2Loader | PASS |
+| Tor bundle check (good, wrong key, changed bundle, changed list, inline signature, bad version) | 6/6 PASS |
+| Electrum server stack on regtest: cookie permissions, electrs indexes and answers; onion `torrc` valid | PASS |
 
 ![First run](img/first-run-node.png)
 ![Wallet](img/wallet-home.png)
 ![Swap offer](img/swap-confirm.png)
 ![Settings](img/settings.png)
 ![Connect to Tor](img/connect-to-tor.png)
+![Built-in Tor](img/settings-builtin-tor.png)
+![Built-in Tor failed](img/builtin-tor-failed.png)
 ![Swap over Tor](img/swap-done-tor.png)
 
 ## Open
 
-- Ship Tor with the installer (now the user installs Tor or uses Tor Browser).
 - Explorer and help links open the normal browser, outside Tor (off by default).
 - https nodes with certificate pinning (fingerprint field).
-- Linux only for now: macOS/Windows bundles need the wallet-rpc path and
-  port-ownership checks ported (review P1-4).
-- `veylorah-wallet-rpc` is not yet bundled by the installer (`externalBin`).
+- Windows and macOS builds are not yet run on real machines (cross-checked and built
+  here for Windows; the workflow builds all four). First run on each system is a manual check.
+- Code signing: macOS (Apple Developer ID + notarization) and Windows (code-signing
+  certificate) need Cairnport's own accounts; unsigned installers show system warnings.
+- macOS: a crash (not a normal exit) leaves wallet-rpc running until the next start,
+  which stops it (no parent-death signal on macOS).
+- Bridges for censored networks: advanced users can add them to `torrc` in the Tor data
+  folder; pluggable transports are not shipped yet.
 - Upstream BTC send/history screens (#748) to port by hand (PR too stale).
-- Electrum: the mainnet default list is upstream's public servers; `tcp://` ones are
-  refused in Tor mode. Replace with Cairnport's own (onion) servers before release.
+- Electrum: Cairnport's own servers are ready to deploy (`deploy/electrum`); they need a
+  server/hosting account, then their addresses go into the repository variable
+  `CAIRNPORT_ELECTRUM_MAINNET`. Until then mainnet builds use upstream's public list.
 - Outside audit before any mainnet release.

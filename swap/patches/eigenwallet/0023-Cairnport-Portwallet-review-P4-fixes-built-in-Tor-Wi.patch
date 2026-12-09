@@ -1,0 +1,480 @@
+From d1d73aea952ae8c5b033ed67c1f0a2eb5e00e13a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 17:40:45 +0000
+Subject: [PATCH 23/23] Cairnport: Portwallet review P4 fixes (built-in Tor,
+ Windows/macOS)
+
+- F1: one instance lock per Tor data folder; a second launch never stops the running app's Tor
+  (also skipped when its owning app is alive).
+- F2: if the built-in Tor stops while the app runs, wallets are stored and stopped and the app
+  exits at once (its SOCKS port could otherwise be taken by another program).
+- F3: if the built-in Tor cannot start, no SOCKS address is set at all (every connection fails),
+  and the Tor setup screen says why.
+- F4: macOS socket list read retried (a socket closing mid-read fails the whole call).
+- F9: monero_sys::stop_all_blocking at exit: each wallet-rpc stores and exits (Windows/macOS).
+- F10: windows-sys Win32_System_Threading feature; F11: environment written before any thread;
+  F12: per-attempt Tor status, exact lock message, 60 s cap; F13: no DYLD_LIBRARY_PATH.
+- Build-time Electrum list: plain tcp:// only for .onion addresses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                    |   1 +
+ monero-sys/Cargo.toml         |   2 +-
+ monero-sys/src/lib.rs         |  59 ++++++++++++++++++-
+ src-gui/src/store/defaults.ts |   7 ++-
+ src-tauri/Cargo.toml          |   1 +
+ src-tauri/src/builtin_tor.rs  | 107 +++++++++++++++++++++++++++-------
+ src-tauri/src/commands.rs     |  20 ++++---
+ src-tauri/src/lib.rs          |   3 +
+ src-tauri/src/main.rs         |  30 +++++++---
+ 9 files changed, 190 insertions(+), 40 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 69725c5..fa7ef01 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8302,6 +8302,7 @@ version = "5.1.0"
+ dependencies = [
+  "cairnport-net",
+  "dirs 6.0.0",
++ "monero-sys",
+  "rustls 0.23.37",
+  "serde",
+  "serde_json",
+diff --git a/monero-sys/Cargo.toml b/monero-sys/Cargo.toml
+index a3508c4..97b7beb 100644
+--- a/monero-sys/Cargo.toml
++++ b/monero-sys/Cargo.toml
+@@ -39,7 +39,7 @@ netstat2 = "0.11"
+ sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+ 
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+ 
+ [dev-dependencies]
+ anyhow = { workspace = true }
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index 685a40f..138e73b 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -341,12 +341,56 @@ fn stop_child(mut child: Child, graceful: Option<GracefulStop>) {
+     });
+ }
+ 
++/// Every wallet-rpc this process started (for `stop_all_blocking` at exit).
++fn live_wallets() -> &'static std::sync::Mutex<Vec<std::sync::Weak<Inner>>> {
++    static LIVE: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<Inner>>>> =
++        std::sync::OnceLock::new();
++    LIVE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
++}
++
++/// Cairnport: call at program exit. A normal exit does not run `Drop` for wallets still held
++/// elsewhere, and only Linux ends child processes with their parent (PR_SET_PDEATHSIG): on
++/// Windows the job object would kill wallet-rpc without saving, on macOS it would keep running.
++/// This asks each running wallet-rpc to store and exit (authenticated `stop_wallet`, only while
++/// its port is still ours), waits up to 10 s in total, then kills what is left.
++pub fn stop_all_blocking() {
++    let wallets: Vec<Arc<Inner>> = live_wallets()
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .drain(..)
++        .filter_map(|w| w.upgrade())
++        .collect();
++    let mut children = Vec::new();
++    for inner in &wallets {
++        let Ok(mut guard) = inner.process.try_lock() else { continue };
++        let Some(child) = guard.take() else { continue };
++        if port_owned_by(inner.pid, inner.port) {
++            if let Err(e) = stop_wallet_blocking(inner.port, &inner.login) {
++                tracing::debug!(error = %e, "stop_wallet at exit failed; will kill");
++            }
++        }
++        children.push(child);
++    }
++    let deadline = std::time::Instant::now() + Duration::from_secs(10);
++    for mut child in children {
++        while std::time::Instant::now() < deadline {
++            if let Ok(Some(_)) = child.try_wait() {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        if let Ok(None) = child.try_wait() {
++            let _ = child.kill();
++        }
++        let _ = child.wait();
++    }
++}
++
+ /// Blocking, dependency-free `stop_wallet` call with HTTP digest authentication on one TCP
+ /// connection to 127.0.0.1:`port` (used from `Drop`, where no async runtime may be available).
+ /// The first request is a harmless `get_version` that must be refused with a digest challenge,
+ /// as in `rpc()`; the authenticated `stop_wallet` follows on the same connection (epee keeps
+ /// digest nonces per connection).
+-#[cfg_attr(unix, allow(dead_code))]
+ fn stop_wallet_blocking(port: u16, login: &(String, String)) -> Result<()> {
+     use std::io::{BufRead, BufReader, Read, Write};
+     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+@@ -655,7 +699,14 @@ mod portable {
+     /// on that port on 127.0.0.1 or 0.0.0.0 (on Windows a wildcard listener could share it).
+     pub fn port_owned_by(pid: u32, port: u16) -> bool {
+         use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
+-        let Ok(sockets) = netstat2::get_sockets_info(AddressFamilyFlags::IPV4, ProtocolFlags::TCP) else {
++        // A socket that closes while the OS list is read can make the whole call fail (macOS):
++        // try again a few times before refusing.
++        let Some(sockets) = (0..3).find_map(|attempt| {
++            if attempt > 0 {
++                std::thread::sleep(Duration::from_millis(20));
++            }
++            netstat2::get_sockets_info(AddressFamilyFlags::IPV4, ProtocolFlags::TCP).ok()
++        }) else {
+             return false;
+         };
+         let mut ours = false;
+@@ -930,6 +981,10 @@ impl WalletHandle {
+                 listeners: std::sync::Mutex::new(Vec::new()),
+             }),
+         };
++        live_wallets()
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(Arc::downgrade(&handle.inner));
+ 
+         let started = handle.wait_for_rpc().await;
+         let _ = std::fs::remove_file(&login_file);
+diff --git a/src-gui/src/store/defaults.ts b/src-gui/src/store/defaults.ts
+index 4d581e5..30626e6 100644
+--- a/src-gui/src/store/defaults.ts
++++ b/src-gui/src/store/defaults.ts
+@@ -57,7 +57,12 @@ export const CAIRNPORT_ELECTRUM_MAINNET: string[] = (
+ )
+   .split(",")
+   .map((u) => u.trim())
+-  .filter((u) => /^(tcp|ssl):\/\/[^\s/]+:\d{1,5}$/.test(u));
++  // ssl:// any host; plain tcp:// only for onion addresses (Tor encrypts those end to end).
++  .filter(
++    (u) =>
++      /^ssl:\/\/[^\s/]+:\d{1,5}$/.test(u) ||
++      /^tcp:\/\/[a-z2-7]{56}\.onion:\d{1,5}$/.test(u),
++  );
+ 
+ export const DEFAULT_NODES: Record<Network, Record<Blockchain, string[]>> = {
+   [Network.Testnet]: {
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 6453c9b..74bfc94 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -14,6 +14,7 @@ tauri-build = { version = "2.*", features = ["config-json5"] }
+ 
+ [dependencies]
+ swap = { path = "../swap", features = [ "tauri" ] }
++monero-sys = { path = "../monero-sys" }
+ swap-p2p = { path = "../swap-p2p" }
+ 
+ rustls = { version = "0.23.26", default-features = false, features = ["ring"] }
+diff --git a/src-tauri/src/builtin_tor.rs b/src-tauri/src/builtin_tor.rs
+index 92b580a..7a765cf 100644
+--- a/src-tauri/src/builtin_tor.rs
++++ b/src-tauri/src/builtin_tor.rs
+@@ -172,6 +172,20 @@ fn stop_leftover(pid_file: &Path, data_dir: &Path) {
+     if !(is_tor && ours) {
+         return;
+     }
++    // A Tor whose owning app still runs belongs to that app (normally prevented by the
++    // instance lock in start(); checked again here so a running wallet never loses its Tor).
++    let owner = args
++        .windows(2)
++        .find(|w| w[0] == "--__OwningControllerProcess")
++        .and_then(|w| w[1].parse::<u32>().ok());
++    if let Some(owner) = owner {
++        let o = Pid::from_u32(owner);
++        let mut osys = System::new();
++        osys.refresh_processes_specifics(ProcessesToUpdate::Some(&[o]), true, ProcessRefreshKind::nothing());
++        if owner != std::process::id() && osys.process(o).is_some() {
++            return;
++        }
++    }
+     proc_.kill();
+     for _ in 0..50 {
+         refresh(&mut sys);
+@@ -216,11 +230,10 @@ fn spawn_tor(tor: &Path, data_dir: &Path) -> std::io::Result<Child> {
+     if dir.join("geoip6").is_file() {
+         cmd.arg("--GeoIPv6File").arg(dir.join("geoip6"));
+     }
+-    // The Tor Expert Bundle keeps its libraries beside the program.
++    // The Linux Tor Expert Bundle keeps its libraries beside the program (the macOS one finds
++    // them by itself; Windows looks beside the program first).
+     #[cfg(target_os = "linux")]
+     cmd.env("LD_LIBRARY_PATH", dir);
+-    #[cfg(target_os = "macos")]
+-    cmd.env("DYLD_LIBRARY_PATH", dir);
+     #[cfg(windows)]
+     {
+         use std::os::windows::process::CommandExt;
+@@ -230,22 +243,53 @@ fn spawn_tor(tor: &Path, data_dir: &Path) -> std::io::Result<Child> {
+     cmd.spawn()
+ }
+ 
++/// Outcome of `start`.
++pub enum Started {
++    /// The built-in Tor runs and listens on this SOCKS address.
++    Running(SocketAddr),
++    /// Another Portwallet already runs with this data folder (and its Tor). This process is a
++    /// second launch that the single-instance check will end; it must not touch that Tor.
++    OtherInstance,
++}
++
++/// Held for the life of the process: only one Portwallet uses a Tor data folder at a time.
++static INSTANCE_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
++
+ /// Launches the built-in Tor and waits until its SOCKS port is open.
+ /// Must run before the async runtime starts: the caller then sets CAIRNPORT_TOR_SOCKS.
+ /// The only extra thread this starts reads Tor's output; it never touches the environment.
+-pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<SocketAddr, String> {
++///
++/// If the built-in Tor stops later, this process exits at once (fail closed): its SOCKS port
++/// would be free for any other program to take and pose as Tor.
++pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<Started, String> {
+     let tor = tor_dir.join(TOR_PROGRAM);
+     private_dir(data_dir).map_err(|e| format!("Cannot create the Tor data folder: {e}"))?;
++    let lock = std::fs::OpenOptions::new()
++        .create(true)
++        .truncate(false)
++        .write(true)
++        .open(data_dir.join("portwallet-instance.lock"))
++        .map_err(|e| format!("Cannot open the Tor lock file: {e}"))?;
++    match lock.try_lock() {
++        Ok(()) => *INSTANCE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock),
++        Err(std::fs::TryLockError::WouldBlock) => return Ok(Started::OtherInstance),
++        Err(std::fs::TryLockError::Error(e)) => return Err(format!("Cannot lock the Tor data folder: {e}")),
++    }
+     let pid_file = data_dir.join("portwallet-tor.pid");
+     stop_leftover(&pid_file, data_dir);
+ 
+     let mut last_error = String::new();
++    let give_up = Instant::now() + Duration::from_secs(60);
+     // A Tor from a moment ago (in-app restart) may still hold the data folder lock: retry.
+-    for _attempt in 0..10 {
++    for attempt in 1u32.. {
+         let mut child = spawn_tor(&tor, data_dir).map_err(|e| format!("Cannot start Tor: {e}"))?;
+         let _ = std::fs::write(&pid_file, child.id().to_string());
+         let stdout = child.stdout.take().expect("piped stdout");
+         let (tx, rx) = std::sync::mpsc::channel::<SocketAddr>();
++        with_shared(|s| {
++            s.status = Status::default();
++            s.log.clear();
++        });
+         std::thread::Builder::new()
+             .name("portwallet-tor-log".into())
+             .spawn(move || {
+@@ -265,34 +309,28 @@ pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<SocketAddr, String> {
+                         });
+                     }
+                 }
+-                with_shared(|s| {
+-                    if s.status.exited.is_none() {
+-                        s.status.exited = Some("Tor stopped".to_string());
+-                    }
+-                });
++                // Tor's output closed: Tor has exited (or is about to).
++                tor_gone(attempt);
+             })
+             .map_err(|e| format!("Cannot read Tor's output: {e}"))?;
+ 
+-        let deadline = Instant::now() + SOCKS_OPEN_TIMEOUT;
+-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
++        match rx.recv_timeout(SOCKS_OPEN_TIMEOUT) {
+             Ok(addr) => {
+                 with_shared(|s| {
+                     s.status.running_builtin = true;
+                     s.status.exited = None;
+                 });
++                RUNNING_ATTEMPT.store(attempt, std::sync::atomic::Ordering::SeqCst);
+                 *CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+-                return Ok(addr);
++                return Ok(Started::Running(addr));
+             }
+             Err(_) => {
+                 let _ = child.kill();
+                 let _ = child.wait();
+-                last_error = status().log_tail.last().cloned().unwrap_or_else(|| "no output".into());
+-                let lock_busy = status()
+-                    .log_tail
+-                    .iter()
+-                    .any(|l| l.contains("lock") || l.contains("another Tor process"));
+-                with_shared(|s| s.status = Status::default());
+-                if !lock_busy {
++                let log = status().log_tail;
++                last_error = log.last().cloned().unwrap_or_else(|| "no output".into());
++                let lock_busy = log.iter().any(|l| l.contains("another Tor process"));
++                if !lock_busy || Instant::now() > give_up {
+                     break;
+                 }
+                 std::thread::sleep(Duration::from_secs(1));
+@@ -303,6 +341,34 @@ pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<SocketAddr, String> {
+     Err(format!("Built-in Tor did not start: {last_error}"))
+ }
+ 
++/// Which start attempt's Tor is the running one (0 = none).
++static RUNNING_ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++/// Set by `stop()`: the app is exiting and ended Tor itself.
++static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Called when a Tor's output closes. For a Tor that never opened its port this only records
++/// the exit; for the running one it ends the app (fail closed, see `start`).
++fn tor_gone(attempt: u32) {
++    use std::sync::atomic::Ordering;
++    let running = RUNNING_ATTEMPT.load(Ordering::SeqCst);
++    if running == 0 || running != attempt {
++        return;
++    }
++    with_shared(|s| s.status.exited = Some("Tor stopped".to_string()));
++    if STOPPING.load(Ordering::SeqCst) {
++        return;
++    }
++    let last = status().log_tail.last().cloned().unwrap_or_default();
++    // Not tracing: this must reach the log even if the subscriber is not set up yet.
++    eprintln!(
++        "Portwallet: the built-in Tor stopped unexpectedly ({last}). Closing the app so nothing \
++         can connect without Tor. Start the app again."
++    );
++    // Wallets store and stop (Windows/macOS do not end children with their parent).
++    monero_sys::stop_all_blocking();
++    std::process::exit(3);
++}
++
+ /// Records that the settings ask for the built-in Tor, and why it did not start (if so).
+ /// The app then refuses to connect (initialize_context) instead of using another route.
+ pub fn record_wanted(start_error: Option<String>) {
+@@ -331,6 +397,7 @@ pub fn check_alive() -> bool {
+ 
+ /// Ends the built-in Tor (app exit).
+ pub fn stop() {
++    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+     if let Some(mut child) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+         let _ = child.kill();
+         let _ = child.wait();
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 33af682..15f8581 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -189,6 +189,17 @@ pub async fn initialize_context(
+     // Cairnport: the network mode is fixed at start (main.rs). In Tor mode, check that the Tor
+     // SOCKS port answers before anything connects, so the user gets a clear message instead of
+     // a wall of refused connections. Nothing falls back to a direct connection.
++    // The built-in Tor was wanted but did not start: no SOCKS address is set at all, so
++    // nothing can connect; say why (before the generic "no SOCKS address" error).
++    let builtin = crate::builtin_tor::status();
++    if builtin.wanted {
++        if let Some(e) = builtin.start_error {
++            return Err(format!(
++                "{TOR_SETUP_MARKER}: {e}. Use your own Tor (Tor Browser or the Tor service) \
++                 in the Tor settings below, or turn Tor off to connect directly."
++            ));
++        }
++    }
+     match cairnport_net::check_mode() {
+         Err(e) => return Err(format!("{TOR_SETUP_MARKER}: {e}")),
+         Ok(cairnport_net::Mode::Tor(socks)) => {
+@@ -200,14 +211,7 @@ pub async fn initialize_context(
+                      this computer (127.0.0.1:9050, or 127.0.0.1:9150 for Tor Browser)."
+                 ));
+             }
+-            let builtin = crate::builtin_tor::status();
+-            if builtin.wanted {
+-                if let Some(e) = builtin.start_error {
+-                    return Err(format!(
+-                        "{TOR_SETUP_MARKER}: {e}. Use your own Tor (Tor Browser or the Tor service) \
+-                         in the Tor settings below, or turn Tor off to connect directly."
+-                    ));
+-                }
++            if crate::builtin_tor::status().wanted {
+                 wait_for_builtin_tor(&state.handle).await?;
+             }
+             let reachable = tokio::time::timeout(
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 62eb591..1baea65 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -133,6 +133,9 @@ pub fn run() {
+                 // Cairnport: the built-in Tor ends with the app (it also watches our process
+                 // id, so it ends after a crash too).
+                 if matches!(event, RunEvent::Exit) {
++                    // Wallets first: each wallet-rpc stores its wallet and exits (on Windows
++                    // and macOS nothing else would do that at exit).
++                    monero_sys::stop_all_blocking();
+                     builtin_tor::stop();
+                 }
+                 // Here we cleanup the Context when the application is closed
+diff --git a/src-tauri/src/main.rs b/src-tauri/src/main.rs
+index 926e93a..5bf43aa 100644
+--- a/src-tauri/src/main.rs
++++ b/src-tauri/src/main.rs
+@@ -107,8 +107,8 @@ fn apply_network_setting() {
+     // chose their own Tor in Settings. If the built-in Tor is wanted but cannot start, the
+     // address of the user's own Tor is set (still Tor only) and initialize_context refuses to
+     // connect with the reason, so nothing silently changes route.
+-    let socks = match env_socks {
+-        Some(s) => s,
++    let socks: Option<String> = match env_socks {
++        Some(s) => Some(s),
+         None if use_tor && saved_builtin => {
+             let started = match (portwallet_lib::builtin_tor::tor_dir(), app_data_dir()) {
+                 (Some(tor_dir), Some(data)) => {
+@@ -118,24 +118,36 @@ fn apply_network_setting() {
+                 (_, None) => Err("No app data folder for Tor".to_string()),
+             };
+             match started {
+-                Ok(addr) => {
++                Ok(portwallet_lib::builtin_tor::Started::Running(addr)) => {
+                     portwallet_lib::builtin_tor::record_wanted(None);
+-                    addr.to_string()
++                    Some(addr.to_string())
++                }
++                // A second launch: the single-instance check hands over to the running app
++                // and ends this process. Leave the other app's Tor alone; connect nowhere.
++                Ok(portwallet_lib::builtin_tor::Started::OtherInstance) => {
++                    portwallet_lib::builtin_tor::record_wanted(Some(
++                        "Portwallet is already running".to_string(),
++                    ));
++                    None
+                 }
+                 Err(e) => {
+                     portwallet_lib::builtin_tor::record_wanted(Some(e));
+-                    saved_socks
++                    // No SOCKS address at all: every connection fails (review P4-F3).
++                    None
+                 }
+             }
+         }
+-        None => saved_socks,
++        None => Some(saved_socks),
+     };
+     // SAFETY: called first thing in `main`, before the async runtime starts. The only other
+     // thread (the built-in Tor's log reader) never reads or writes the environment.
+     unsafe {
+         if use_tor {
+             std::env::set_var("CAIRNPORT_NETWORK", "tor");
+-            std::env::set_var("CAIRNPORT_TOR_SOCKS", socks);
++            match socks {
++                Some(socks) => std::env::set_var("CAIRNPORT_TOR_SOCKS", socks),
++                None => std::env::remove_var("CAIRNPORT_TOR_SOCKS"),
++            }
+         } else {
+             std::env::set_var("CAIRNPORT_NETWORK", "clearnet");
+             std::env::remove_var("CAIRNPORT_TOR_SOCKS");
+@@ -145,7 +157,9 @@ fn apply_network_setting() {
+ }
+ 
+ fn main() {
+-    apply_network_setting();
++    // Both write environment variables: run them before any other thread exists (the built-in
++    // Tor's log reader, started in apply_network_setting, never touches the environment).
+     use_bundled_wallet_rpc();
++    apply_network_setting();
+     portwallet_lib::run()
+ }
+-- 
+2.43.0
+
