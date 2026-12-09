@@ -25,7 +25,7 @@ Each job uploads its installers with a `SHA256SUMS-<target>.txt`.
    carries a good detached signature from the Tor Browser signing key
    `EF6E 286D DA85 EA2A 4BA7 DE68 4E2C 6E87 9329 8290` and the bundle's SHA-256 is in that list.
    `swap/portwallet/test-fetch-tor.sh` tests that check offline.
-3. **The app**: eigenwallet core `93839a2` plus `swap/patches/eigenwallet/0001-0023`, with
+3. **The app**: eigenwallet core `93839a2` plus `swap/patches/eigenwallet/0001-0024`, with
    arti `0f225bd` and monero-oxide `c8be5d3` + `swap/patches/monero-oxide/0001` beside it
    (`swap/portwallet/prepare-tree.sh`). Cargo runs with `--locked`. All GitHub actions are
    pinned to commit SHAs and build containers to image digests.
