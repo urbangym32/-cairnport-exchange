@@ -1,0 +1,98 @@
+From 7015748d9be1f25d3f629a1bbf964341a01ef597 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Tue, 8 Dec 2026 23:36:05 +0000
+Subject: [PATCH 5/5] Cairnport XMR: hash-checked daemon copy fetched through
+ the Cairnport network mode (Tor by default), not simple-request
+
+---
+ monero-wallet/src/wallets.rs | 69 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 922469278..a865c23d3 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -724,11 +724,10 @@ impl Wallets {
+     /// A monero-oxide daemon client. Its transaction fetches are hash-checked: the returned
+     /// transaction must hash to the requested txid, so the daemon cannot substitute outputs,
+     /// amounts or unlock_time (wallet2 does not re-hash block transactions; see review S6/S7).
+-    async fn hash_checked_daemon(
+-        &self,
+-    ) -> Result<monero_daemon_rpc::MoneroDaemon<monero_simple_request_rpc::SimpleRequestTransport>> {
++    async fn hash_checked_daemon(&self) -> Result<monero_daemon_rpc::MoneroDaemon<CairnportDaemonTransport>> {
+         let url = self.daemon.read().await.to_url_string();
+-        monero_simple_request_rpc::SimpleRequestTransport::new(url)
++        let transport = CairnportDaemonTransport::new(url)?;
++        monero_daemon_rpc::MoneroDaemon::new(transport)
+             .await
+             .map_err(|e| anyhow!("Monero daemon connection failed: {e:?}"))
+     }
+@@ -1035,3 +1034,65 @@ mod tests {
+         assert!(any_confirmed_spent(&[KeyImageSpentStatus::SpentInBlockchain]));
+     }
+ }
++
++
++/// HTTP transport for monero-oxide's daemon client that follows the Cairnport network mode: in Tor mode the
++/// daemon must be on this machine or an onion address and is reached through Tor's SOCKS port (host names are
++/// resolved by Tor, never locally); in clearnet mode it connects normally. System proxy settings are never used.
++#[derive(Clone)]
++pub struct CairnportDaemonTransport {
++    url: String,
++    client: reqwest::Client,
++}
++
++impl CairnportDaemonTransport {
++    pub fn new(url: String) -> Result<Self> {
++        let parsed = reqwest::Url::parse(&url).context("bad daemon URL")?;
++        if !parsed.username().is_empty() || parsed.password().is_some() {
++            bail!("a daemon login in the URL is not supported for the hash-checked transaction check; use a node without login");
++        }
++        let host = parsed.host_str().unwrap_or("").to_string();
++        cairnport_net::node_route(&host).map_err(|e| anyhow!("Cairnport: refused daemon {host}: {e}"))?;
++        let client = cairnport_net::reqwest_builder_no_system_proxy(reqwest::Client::builder())
++            .timeout(Duration::from_secs(120))
++            .redirect(reqwest::redirect::Policy::none())
++            .build()
++            .context("Failed to build HTTP client")?;
++        Ok(Self { url: url.trim_end_matches('/').to_string(), client })
++    }
++}
++
++impl monero_daemon_rpc::HttpTransport for CairnportDaemonTransport {
++    fn post(
++        &self,
++        route: &str,
++        body: Vec<u8>,
++        response_size_limit: Option<usize>,
++    ) -> impl Send + std::future::Future<Output = Result<Vec<u8>, monero_interface::InterfaceError>> {
++        let request = self.client.post(format!("{}/{}", self.url, route)).body(body);
++        async move {
++            use monero_interface::InterfaceError;
++            let mut response = request
++                .send()
++                .await
++                .map_err(|e| InterfaceError::InterfaceError(format!("daemon request failed: {e}")))?;
++            if !response.status().is_success() {
++                return Err(InterfaceError::InterfaceError(format!("daemon answered HTTP {}", response.status())));
++            }
++            let mut out = Vec::new();
++            while let Some(chunk) = response
++                .chunk()
++                .await
++                .map_err(|e| InterfaceError::InterfaceError(format!("daemon response failed: {e}")))?
++            {
++                out.extend_from_slice(&chunk);
++                if let Some(limit) = response_size_limit {
++                    if out.len() > limit {
++                        return Err(InterfaceError::InterfaceError("daemon response too large".to_string()));
++                    }
++                }
++            }
++            Ok(out)
++        }
++    }
++}
+-- 
+2.43.0
+

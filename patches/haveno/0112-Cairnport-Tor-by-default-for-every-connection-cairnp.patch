@@ -1,0 +1,1662 @@
+From 74b4e4867696940968287586b8f81daf01104e75 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Tue, 8 Dec 2026 23:37:34 +0000
+Subject: [PATCH] Cairnport: Tor by default for every connection
+ (--cairnportNetwork=tor|clearnet), fail closed, coin nodes only on this
+ machine or onion
+
+Every outgoing connection of the app either goes to this machine or through Tor with the host name resolved by Tor; when Tor is not ready the connection is refused. Clearnet is an explicit operator/user choice. In Tor mode a coin node (VEY/Monero daemon, Bitcoin node, rollback witness over http) must be on this machine or an onion address. The market-data API is published as an onion service, the in-app XMR seller listens on loopback behind an onion service, updates download over Tor, and the payment watchers and witness client use CairnportHttp (no java.net.http). monero-java direct-request guard (monero-java patch 0007) stops monero-java from connecting directly in Tor mode.
+---
+ .../common/cairnport/CairnportHttp.java       | 391 ++++++++++++++++++
+ .../haveno/common/cairnport/CairnportNet.java | 247 +++++++++++
+ .../java/haveno/common/config/Config.java     |  19 +
+ .../common/cairnport/CairnportNetTest.java    | 133 ++++++
+ .../haveno/core/api/XmrConnectionService.java |  18 +
+ .../java/haveno/core/api/XmrLocalNode.java    |   7 +
+ .../swaps/CairnportSwapUserService.java       |  74 +++-
+ .../core/trade/cairnport/CairnportBtcRpc.java |  22 +-
+ .../cairnport/CairnportMarketDataApi.java     |  44 ++
+ .../cairnport/CairnportPaymentWatcher.java    |   6 +-
+ .../trade/cairnport/CairnportTradeSafety.java |  38 +-
+ .../core/trade/cairnport/CairnportXmrRpc.java |  41 +-
+ .../java/haveno/core/user/Preferences.java    |   2 +
+ .../haveno/core/xmr/wallet/XmrWalletBase.java |   8 +
+ .../core/xmr/wallet/XmrWalletService.java     |  16 +
+ .../windows/downloadupdate/DownloadTask.java  |  10 +-
+ gradle/libs.versions.toml                     |   2 +-
+ gradle/verification-metadata.xml              |   6 +-
+ .../haveno/network/http/HttpClientImpl.java   |  18 +-
+ .../p2p/network/TorNetworkNodeNetlayer.java   |  42 +-
+ 20 files changed, 1070 insertions(+), 74 deletions(-)
+ create mode 100644 common/src/main/java/haveno/common/cairnport/CairnportHttp.java
+ create mode 100644 common/src/main/java/haveno/common/cairnport/CairnportNet.java
+ create mode 100644 common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+
+diff --git a/common/src/main/java/haveno/common/cairnport/CairnportHttp.java b/common/src/main/java/haveno/common/cairnport/CairnportHttp.java
+new file mode 100644
+index 000000000..b98ff44e2
+--- /dev/null
++++ b/common/src/main/java/haveno/common/cairnport/CairnportHttp.java
+@@ -0,0 +1,391 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.common.cairnport;
++
++import java.io.BufferedInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.Closeable;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.Socket;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import javax.net.ssl.SNIHostName;
++import javax.net.ssl.SSLParameters;
++import javax.net.ssl.SSLSocket;
++import javax.net.ssl.SSLSocketFactory;
++
++/**
++ * A small HTTP/1.1 client for Cairnport's own RPC calls (bitcoind, monero-wallet-rpc, monerod, the rollback
++ * witness, update downloads). Every connection is opened by {@link CairnportNet#connect}, so in Tor mode it goes
++ * over Tor (or stays on this machine) and is refused rather than sent direct. One instance keeps one connection
++ * alive between requests, which monero-wallet-rpc's digest login needs (the challenge is tied to the connection).
++ * https is verified against the system trust store with host name checking.
++ */
++public final class CairnportHttp implements Closeable {
++
++    public static final int MAX_BODY = 32 * 1024 * 1024;
++    private static final int MAX_HEADER_BYTES = 64 * 1024;
++
++    public static final class Response {
++        public final int status;
++        public final Map<String, List<String>> headers; // lower-case names
++        public final byte[] body;
++
++        Response(int status, Map<String, List<String>> headers, byte[] body) {
++            this.status = status;
++            this.headers = headers;
++            this.body = body;
++        }
++
++        public String body() {
++            return new String(body, StandardCharsets.UTF_8);
++        }
++
++        public List<String> headers(String name) {
++            return headers.getOrDefault(name.toLowerCase(Locale.ROOT), Collections.emptyList());
++        }
++
++        public String header(String name) {
++            List<String> v = headers(name);
++            return v.isEmpty() ? null : v.get(0);
++        }
++    }
++
++    private final String scheme;
++    private final String host;
++    private final int port;
++    private final int connectTimeoutMs;
++    private Socket socket;
++    private InputStream in;
++
++    public CairnportHttp(URI base, Duration connectTimeout) {
++        String s = base.getScheme() == null ? "" : base.getScheme().toLowerCase(Locale.ROOT);
++        if (!s.equals("http") && !s.equals("https")) throw new IllegalArgumentException("only http and https are supported: " + base);
++        if (base.getHost() == null) throw new IllegalArgumentException("no host in " + base);
++        this.scheme = s;
++        this.host = base.getHost();
++        this.port = base.getPort() > 0 ? base.getPort() : (s.equals("https") ? 443 : 80);
++        this.connectTimeoutMs = (int) connectTimeout.toMillis();
++    }
++
++    public String host() {
++        return host;
++    }
++
++    /**
++     * Sends one request and reads the whole answer. A request that fails on a reused connection before any answer
++     * arrived is sent once more on a fresh connection (the server closed the idle connection).
++     */
++    public synchronized Response send(String method, String pathAndQuery, Map<String, String> headers, byte[] body, Duration timeout) throws IOException {
++        boolean reused = socket != null;
++        try {
++            return exchange(method, pathAndQuery, headers, body, timeout, null);
++        } catch (StaleConnection e) {
++            close();
++            if (!reused) throw e.cause;
++            return exchange(method, pathAndQuery, headers, body, timeout, null);
++        }
++    }
++
++    /** Receives a 2xx body: total bytes so far and the announced length (-1 if unknown). */
++    public interface Progress {
++        void update(long done, long total);
++    }
++
++    /**
++     * Downloads url into out, following up to 5 redirects (https only after the first hop, never from https to http).
++     * Every hop goes through {@link CairnportNet#connect}, so in Tor mode the whole download is over Tor.
++     */
++    public static void download(URI url, OutputStream out, long maxBytes, Progress progress) throws IOException {
++        URI current = url;
++        for (int hop = 0; hop <= 5; hop++) {
++            try (CairnportHttp c = new CairnportHttp(current, Duration.ofSeconds(30))) {
++                String path = current.getRawPath() == null || current.getRawPath().isEmpty() ? "/" : current.getRawPath();
++                if (current.getRawQuery() != null) path += "?" + current.getRawQuery();
++                Response r = c.exchange("GET", path, null, null, Duration.ofSeconds(120), new Sink(out, maxBytes, progress));
++                if (r.status >= 300 && r.status < 400 && r.header("Location") != null) {
++                    URI next = current.resolve(r.header("Location").trim());
++                    // review T1-6: after the first hop only https (or http to an onion address), never to this machine
++                    boolean nextHttps = "https".equalsIgnoreCase(next.getScheme());
++                    boolean nextOnionHttp = "http".equalsIgnoreCase(next.getScheme()) && CairnportNet.isOnionHost(next.getHost());
++                    if (!nextHttps && !nextOnionHttp)
++                        throw new IOException("refusing a redirect to " + next.getScheme() + " (only https, or http to an onion address)");
++                    if ("https".equalsIgnoreCase(current.getScheme()) && !nextHttps)
++                        throw new IOException("refusing a redirect from https to " + next.getScheme());
++                    if (next.getHost() == null || CairnportNet.isLoopbackHost(next.getHost()))
++                        throw new IOException("refusing a redirect to this machine");
++                    current = next;
++                    continue;
++                }
++                if (r.status < 200 || r.status > 299) throw new IOException("download failed: HTTP " + r.status);
++                return;
++            }
++        }
++        throw new IOException("too many redirects");
++    }
++
++    private static final class Sink {
++        final OutputStream out;
++        final long max;
++        final Progress progress;
++
++        Sink(OutputStream out, long max, Progress progress) {
++            this.out = out;
++            this.max = max;
++            this.progress = progress;
++        }
++    }
++
++    private static final class StaleConnection extends IOException {
++        final IOException cause;
++
++        StaleConnection(IOException cause) {
++            super(cause);
++            this.cause = cause;
++        }
++    }
++
++    private Response exchange(String method, String pathAndQuery, Map<String, String> headers, byte[] body, Duration timeout, Sink sink) throws IOException {
++        if (socket == null) open();
++        socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, timeout.toMillis()));
++        StringBuilder req = new StringBuilder();
++        req.append(method).append(' ').append(pathAndQuery.isEmpty() ? "/" : pathAndQuery).append(" HTTP/1.1\r\n");
++        boolean defaultPort = port == (scheme.equals("https") ? 443 : 80);
++        String hostHeader = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
++        req.append("Host: ").append(hostHeader).append(defaultPort ? "" : ":" + port).append("\r\n");
++        req.append("User-Agent: Cairnport\r\n");
++        if (headers != null) for (Map.Entry<String, String> h : headers.entrySet()) {
++            if (h.getKey().indexOf('\r') >= 0 || h.getKey().indexOf('\n') >= 0 || h.getValue().indexOf('\r') >= 0 || h.getValue().indexOf('\n') >= 0)
++                throw new IllegalArgumentException("bad header");
++            req.append(h.getKey()).append(": ").append(h.getValue()).append("\r\n");
++        }
++        if (body != null || method.equals("POST") || method.equals("PUT")) req.append("Content-Length: ").append(body == null ? 0 : body.length).append("\r\n");
++        req.append("\r\n");
++        int status;
++        Map<String, List<String>> respHeaders;
++        // Review T1-5: only a reused connection that the server had already closed (write failed, or end of stream
++        // before any answer byte) counts as stale and may be retried; a timeout or a bad answer is never retried,
++        // because the server may have run the request.
++        try {
++            OutputStream out = socket.getOutputStream();
++            out.write(req.toString().getBytes(StandardCharsets.ISO_8859_1));
++            if (body != null) out.write(body);
++            out.flush();
++        } catch (IOException e) {
++            throw new StaleConnection(e);
++        }
++        // Review T2-2: stale only if the server closed the connection before sending a single byte of an answer
++        // (end of stream or a reset on the first read). Once any byte has arrived, or on a timeout, the request may
++        // have run, so it is never sent again.
++        String statusLine;
++        try {
++            in.mark(1);
++            int first = in.read();
++            if (first < 0) throw new StaleConnection(new IOException("connection closed before an answer"));
++            in.reset();
++        } catch (StaleConnection e) {
++            throw e;
++        } catch (java.net.SocketTimeoutException e) {
++            close();
++            throw e;
++        } catch (IOException e) {
++            throw new StaleConnection(e);
++        }
++        try {
++            statusLine = readLine(true);
++            if (statusLine == null) throw new IOException("connection closed during the answer");
++            String[] parts = statusLine.split(" ", 3);
++            if (parts.length < 2 || !parts[0].startsWith("HTTP/1.")) throw new IOException("not an HTTP answer");
++            status = Integer.parseInt(parts[1]);
++            respHeaders = readHeaders();
++            return readBody(method, status, respHeaders, sink);
++        } catch (IOException | RuntimeException e) {
++            close(); // the connection is out of step now
++            throw e;
++        }
++    }
++
++    private Response readBody(String method, int status, Map<String, List<String>> respHeaders, Sink sink) throws IOException {
++        byte[] respBody;
++        String te = first(respHeaders, "transfer-encoding");
++        String cl = first(respHeaders, "content-length");
++        boolean noBody = method.equals("HEAD") || status == 204 || status == 304 || (status >= 100 && status < 200);
++        boolean closeAfter = "close".equalsIgnoreCase(first(respHeaders, "connection"));
++        if (noBody) {
++            respBody = new byte[0];
++        } else if (sink != null && status >= 200 && status <= 299) {
++            stream(te != null && te.toLowerCase(Locale.ROOT).contains("chunked"), cl == null ? -1 : Long.parseLong(cl.trim()), sink);
++            respBody = new byte[0];
++            closeAfter = true;
++        } else if (te != null && te.toLowerCase(Locale.ROOT).contains("chunked")) {
++            respBody = readChunked();
++        } else if (cl != null) {
++            long n = Long.parseLong(cl.trim());
++            if (n < 0 || n > MAX_BODY) throw new IOException("answer too large");
++            respBody = in.readNBytes((int) n);
++            if (respBody.length != n) throw new IOException("answer cut short");
++        } else {
++            respBody = readToEnd();
++            closeAfter = true;
++        }
++        if (closeAfter) close();
++        return new Response(status, respHeaders, respBody);
++    }
++
++    private void open() throws IOException {
++        Socket s = CairnportNet.connect(host, port, connectTimeoutMs);
++        try {
++            if (scheme.equals("https")) {
++                SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault()).createSocket(s, host, port, true);
++                SSLParameters params = ssl.getSSLParameters();
++                params.setEndpointIdentificationAlgorithm("HTTPS");
++                if (!host.matches("[0-9.]+") && !host.contains(":")) params.setServerNames(List.of(new SNIHostName(host)));
++                ssl.setSSLParameters(params);
++                ssl.setSoTimeout(Math.max(connectTimeoutMs, 30000));
++                ssl.startHandshake();
++                s = ssl;
++            }
++        } catch (IOException | RuntimeException e) {
++            try { s.close(); } catch (IOException ignored) {}
++            throw e;
++        }
++        socket = s;
++        in = new BufferedInputStream(s.getInputStream());
++    }
++
++    private String readLine(boolean allowEof) throws IOException {
++        ByteArrayOutputStream b = new ByteArrayOutputStream();
++        while (true) {
++            int c = in.read();
++            if (c < 0) {
++                if (allowEof && b.size() == 0) return null;
++                throw new IOException("connection closed in the middle of a line");
++            }
++            if (c == '\n') break;
++            if (c != '\r') b.write(c);
++            if (b.size() > MAX_HEADER_BYTES) throw new IOException("header line too long");
++        }
++        return b.toString(StandardCharsets.ISO_8859_1);
++    }
++
++    private Map<String, List<String>> readHeaders() throws IOException {
++        Map<String, List<String>> h = new LinkedHashMap<>();
++        int total = 0;
++        while (true) {
++            String line = readLine(false);
++            if (line.isEmpty()) return h;
++            total += line.length();
++            if (total > MAX_HEADER_BYTES) throw new IOException("headers too long");
++            int i = line.indexOf(':');
++            if (i <= 0) continue;
++            h.computeIfAbsent(line.substring(0, i).trim().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(line.substring(i + 1).trim());
++        }
++    }
++
++    private static String first(Map<String, List<String>> h, String name) {
++        List<String> v = h.get(name);
++        return v == null || v.isEmpty() ? null : v.get(0);
++    }
++
++    private byte[] readChunked() throws IOException {
++        ByteArrayOutputStream b = new ByteArrayOutputStream();
++        while (true) {
++            String line = readLine(false);
++            int semi = line.indexOf(';');
++            int n = Integer.parseInt((semi >= 0 ? line.substring(0, semi) : line).trim(), 16);
++            if (n < 0 || b.size() + (long) n > MAX_BODY) throw new IOException("answer too large");
++            if (n == 0) {
++                while (!readLine(false).isEmpty()) { /* trailers */ }
++                return b.toByteArray();
++            }
++            byte[] chunk = in.readNBytes(n);
++            if (chunk.length != n) throw new IOException("answer cut short");
++            b.write(chunk);
++            readLine(false);
++        }
++    }
++
++    private void stream(boolean chunked, long length, Sink sink) throws IOException {
++        if (length > sink.max) throw new IOException("download too large");
++        byte[] buf = new byte[65536];
++        long done = 0;
++        long chunkLeft = chunked ? -2 : length;
++        while (true) {
++            if (chunked && chunkLeft <= 0) {
++                if (chunkLeft == 0) readLine(false); // CRLF after a chunk
++                String line = readLine(false);
++                int semi = line.indexOf(';');
++                chunkLeft = Long.parseLong((semi >= 0 ? line.substring(0, semi) : line).trim(), 16);
++                if (chunkLeft == 0) {
++                    while (!readLine(false).isEmpty()) { /* trailers */ }
++                    break;
++                }
++            }
++            if (!chunked && length >= 0 && done == length) break;
++            int want = (int) Math.min(buf.length, chunkLeft >= 0 ? chunkLeft : buf.length);
++            int n = in.read(buf, 0, want);
++            if (n < 0) {
++                if (!chunked && length < 0) break;
++                throw new IOException("download cut short");
++            }
++            sink.out.write(buf, 0, n);
++            done += n;
++            if (chunkLeft > 0) chunkLeft -= n;
++            if (done > sink.max) throw new IOException("download too large");
++            if (sink.progress != null) sink.progress.update(done, length);
++        }
++    }
++
++    private byte[] readToEnd() throws IOException {
++        ByteArrayOutputStream b = new ByteArrayOutputStream();
++        byte[] buf = new byte[8192];
++        int n;
++        while ((n = in.read(buf)) >= 0) {
++            b.write(buf, 0, n);
++            if (b.size() > MAX_BODY) throw new IOException("answer too large");
++        }
++        return b.toByteArray();
++    }
++
++    @Override
++    public synchronized void close() {
++        if (socket != null) {
++            try { socket.close(); } catch (IOException ignored) {}
++        }
++        socket = null;
++        in = null;
++    }
++
++    /** One request on its own connection. */
++    public static Response request(String method, URI url, Map<String, String> headers, byte[] body, Duration connectTimeout, Duration timeout) throws IOException {
++        try (CairnportHttp c = new CairnportHttp(url, connectTimeout)) {
++            String path = url.getRawPath() == null || url.getRawPath().isEmpty() ? "/" : url.getRawPath();
++            if (url.getRawQuery() != null) path += "?" + url.getRawQuery();
++            return c.send(method, path, headers, body, timeout);
++        }
++    }
++}
+diff --git a/common/src/main/java/haveno/common/cairnport/CairnportNet.java b/common/src/main/java/haveno/common/cairnport/CairnportNet.java
+new file mode 100644
+index 000000000..e4d2efd9a
+--- /dev/null
++++ b/common/src/main/java/haveno/common/cairnport/CairnportNet.java
+@@ -0,0 +1,247 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.common.cairnport;
++
++import java.io.DataInputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.Socket;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.util.Locale;
++import java.util.function.Supplier;
++
++/**
++ * Cairnport network mode: where the app's own outgoing connections may go.
++ *
++ * <ul>
++ * <li>{@link Mode#TOR} (default): a connection goes to this machine (loopback) directly, and to anything else only
++ * through Tor's SOCKS port with the host name resolved by Tor (no local DNS). If Tor is not ready, the connection is
++ * refused; there is never a quiet fallback to a direct connection.</li>
++ * <li>{@link Mode#CLEARNET}: the operator or user chose normal connections ({@code --cairnportNetwork=clearnet}).
++ * Connections go direct, except .onion addresses, which still need Tor.</li>
++ * </ul>
++ */
++public final class CairnportNet {
++
++    public enum Mode { TOR, CLEARNET }
++
++    private static volatile Mode mode = Mode.TOR;
++    private static volatile Supplier<InetSocketAddress> socks = () -> null;
++
++    private CairnportNet() {}
++
++    public static Mode mode() {
++        return mode;
++    }
++
++    public static boolean torMode() {
++        return mode == Mode.TOR;
++    }
++
++    public static void setMode(Mode m) {
++        if (m == null) throw new IllegalArgumentException("mode");
++        mode = m;
++    }
++
++    /** Parses tor | clearnet (case-insensitive). */
++    public static Mode parseMode(String value) {
++        String v = value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
++        switch (v) {
++            case "tor": return Mode.TOR;
++            case "clearnet": return Mode.CLEARNET;
++            default: throw new IllegalArgumentException("Cairnport network mode must be tor or clearnet, not '" + value + "'");
++        }
++    }
++
++    /** The Tor SOCKS5 port, once Tor is running (null before that). */
++    public static void setSocksSupplier(Supplier<InetSocketAddress> supplier) {
++        socks = supplier == null ? () -> null : supplier;
++    }
++
++    public static InetSocketAddress socksAddress() {
++        try {
++            return socks.get();
++        } catch (RuntimeException e) {
++            return null;
++        }
++    }
++
++    /**
++     * True for this machine only: localhost, 127.0.0.0/8, ::1. Decided from the text alone (no DNS lookup); other
++     * names, private LAN addresses and 0.0.0.0 are not loopback.
++     */
++    public static boolean isLoopbackHost(String host) {
++        if (host == null) return false;
++        String h = host.trim().toLowerCase(Locale.ROOT);
++        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
++        if (h.equals("localhost") || h.equals("::1") || h.equals("0:0:0:0:0:0:0:1")) return true;
++        if (h.matches("127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}")) {
++            for (String part : h.split("\\.")) if (Integer.parseInt(part) > 255) return false;
++            return true;
++        }
++        return false;
++    }
++
++    public static boolean isOnionHost(String host) {
++        return host != null && host.trim().toLowerCase(Locale.ROOT).endsWith(".onion");
++    }
++
++    /** Whether a connection to this host may be made without Tor. */
++    public static boolean allowsDirect(String host) {
++        if (isLoopbackHost(host)) return true;
++        if (isOnionHost(host)) return false;
++        return mode == Mode.CLEARNET;
++    }
++
++    public static boolean allowsDirect(URI uri) {
++        return uri != null && allowsDirect(uri.getHost());
++    }
++
++    /**
++     * Tor mode rule for a coin node (VEY/Monero daemon, wallet RPC): it must be on this machine or an onion service.
++     * A node reached through a Tor exit could be impersonated by that exit (node links are plain http, and the
++     * wallet only accepts a proxied clearnet node with a pinned certificate), so it is refused rather than used.
++     * Returns why, or null if allowed.
++     */
++    public static String nodeRefusal(String host) {
++        if (mode != Mode.TOR || isLoopbackHost(host) || isOnionHost(host)) return null;
++        return "in Tor mode a node must be on this machine or an onion address (" + host + " would be reached through a Tor exit, "
++                + "which could impersonate it); use the node's .onion address, or --cairnportNetwork=clearnet";
++    }
++
++    /** Why a connection to host cannot be made now, or null if it can. */
++    public static String refusal(String host) {
++        if (host == null || host.isEmpty()) return "no host";
++        if (allowsDirect(host)) return null;
++        if (socksAddress() == null) {
++            return "Tor is not running yet; Cairnport " + (isOnionHost(host) ? "needs Tor to reach " : "does not connect to ") + host
++                    + (isOnionHost(host) ? "" : " outside Tor (network mode " + mode.name().toLowerCase(Locale.ROOT) + ")");
++        }
++        return null;
++    }
++
++    /**
++     * Opens a TCP connection to host:port by the route the mode allows: loopback directly, otherwise through Tor
++     * (SOCKS5, host name sent to Tor unresolved), or directly in clearnet mode. Never resolves a remote name locally
++     * in Tor mode.
++     */
++    public static Socket connect(String host, int port, int timeoutMs) throws IOException {
++        if (host == null || host.isEmpty()) throw new IOException("no host");
++        if (port <= 0 || port > 65535) throw new IOException("bad port " + port);
++        String h = host.startsWith("[") && host.endsWith("]") ? host.substring(1, host.length() - 1) : host;
++        if (isLoopbackHost(h)) {
++            Socket s = new Socket(java.net.Proxy.NO_PROXY);
++            InetAddress addr = h.equalsIgnoreCase("localhost") ? InetAddress.getLoopbackAddress() : InetAddress.getByName(h); // literal, no lookup
++            s.connect(new InetSocketAddress(addr, port), timeoutMs);
++            return s;
++        }
++        if (allowsDirect(h)) {
++            Socket s = new Socket(java.net.Proxy.NO_PROXY);
++            s.connect(new InetSocketAddress(h, port), timeoutMs);
++            return s;
++        }
++        InetSocketAddress proxy = socksAddress();
++        if (proxy == null) throw new IOException("Cairnport: " + refusal(h));
++        if (!proxy.isUnresolved() && !proxy.getAddress().isLoopbackAddress() && !proxy.getAddress().isSiteLocalAddress())
++            throw new IOException("Cairnport: the Tor SOCKS port must be on this machine or the local network, not " + proxy);
++        return socks5(proxy, h, port, timeoutMs);
++    }
++
++    /** SOCKS5 CONNECT with the target as a domain name (ATYP 3), so Tor resolves it; per-host isolation login. */
++    private static final String ISOLATION_SECRET = java.util.HexFormat.of().formatHex(randomBytes(8));
++
++    private static byte[] randomBytes(int n) {
++        byte[] b = new byte[n];
++        new java.security.SecureRandom().nextBytes(b);
++        return b;
++    }
++
++    private static byte[] isolationUser(String host) {
++        String u = "cairnport-" + host.toLowerCase(Locale.ROOT);
++        byte[] b = u.getBytes(StandardCharsets.US_ASCII);
++        return b.length <= 255 ? b : java.util.Arrays.copyOf(b, 255);
++    }
++
++    static Socket socks5(InetSocketAddress proxy, String host, int port, int timeoutMs) throws IOException {
++        byte[] name = host.getBytes(StandardCharsets.US_ASCII);
++        if (name.length == 0 || name.length > 255) throw new IOException("host name too long for SOCKS5");
++        Socket s = new Socket(java.net.Proxy.NO_PROXY);
++        boolean ok = false;
++        try {
++            s.connect(proxy, timeoutMs);
++            s.setSoTimeout(Math.max(timeoutMs, 30000)); // Tor circuits can take a while
++            OutputStream out = s.getOutputStream();
++            DataInputStream in = new DataInputStream(s.getInputStream());
++            // Review T1-7: offer username/password so Tor (IsolateSOCKSAuth, on by default) puts each destination host
++            // on its own circuits; the user name is the host, the password a random value of this run.
++            out.write(new byte[]{5, 2, 0, 2});
++            out.flush();
++            if (in.readUnsignedByte() != 5) throw new IOException("Tor SOCKS port refused the handshake");
++            int method = in.readUnsignedByte();
++            if (method == 2) {
++                byte[] user = isolationUser(host);
++                byte[] pass = ISOLATION_SECRET.getBytes(StandardCharsets.US_ASCII);
++                byte[] auth = new byte[3 + user.length + pass.length];
++                auth[0] = 1; auth[1] = (byte) user.length;
++                System.arraycopy(user, 0, auth, 2, user.length);
++                auth[2 + user.length] = (byte) pass.length;
++                System.arraycopy(pass, 0, auth, 3 + user.length, pass.length);
++                out.write(auth);
++                out.flush();
++                if (in.readUnsignedByte() != 1 || in.readUnsignedByte() != 0) throw new IOException("Tor SOCKS port refused the login");
++            } else if (method != 0) {
++                throw new IOException("Tor SOCKS port refused the handshake");
++            }
++            byte[] req = new byte[7 + name.length];
++            req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = (byte) name.length;
++            System.arraycopy(name, 0, req, 5, name.length);
++            req[5 + name.length] = (byte) (port >> 8);
++            req[6 + name.length] = (byte) port;
++            out.write(req);
++            out.flush();
++            if (in.readUnsignedByte() != 5) throw new IOException("bad SOCKS5 reply");
++            int rep = in.readUnsignedByte();
++            in.readUnsignedByte();
++            int atyp = in.readUnsignedByte();
++            int skip = atyp == 1 ? 4 : atyp == 4 ? 16 : atyp == 3 ? in.readUnsignedByte() : -1;
++            if (skip < 0) throw new IOException("bad SOCKS5 reply address type " + atyp);
++            in.readFully(new byte[skip + 2]);
++            if (rep != 0) throw new IOException("Tor could not connect to " + host + ":" + port + " (" + socksError(rep) + ")");
++            s.setSoTimeout(0);
++            ok = true;
++            return s;
++        } finally {
++            if (!ok) try { s.close(); } catch (IOException ignored) {}
++        }
++    }
++
++    private static String socksError(int rep) {
++        switch (rep) {
++            case 1: return "general failure";
++            case 2: return "not allowed by the exit policy";
++            case 3: return "network unreachable";
++            case 4: return "host unreachable";
++            case 5: return "connection refused";
++            case 6: return "TTL expired / timed out";
++            default: return "SOCKS error " + rep;
++        }
++    }
++}
+diff --git a/common/src/main/java/haveno/common/config/Config.java b/common/src/main/java/haveno/common/config/Config.java
+index 79a2fd296..1cb240731 100644
+--- a/common/src/main/java/haveno/common/config/Config.java
++++ b/common/src/main/java/haveno/common/config/Config.java
+@@ -106,6 +106,7 @@ public class Config {
+     public static final String SEND_MSG_THROTTLE_TRIGGER = "sendMsgThrottleTrigger";
+     public static final String SEND_MSG_THROTTLE_SLEEP = "sendMsgThrottleSleep";
+     public static final String IGNORE_LOCAL_XMR_NODE = "ignoreLocalXmrNode";
++    public static final String CAIRNPORT_NETWORK = "cairnportNetwork";
+     public static final String BRAND_NAME = "brandName";
+     public static final String BRAND_THEME = "brandTheme";
+     public static final String BRAND_WEB_URL = "brandWebUrl";
+@@ -185,6 +186,7 @@ public class Config {
+     public final BaseCurrencyNetwork baseCurrencyNetwork;
+     public final NetworkParameters networkParameters;
+     public final boolean ignoreLocalXmrNode;
++    public final haveno.common.cairnport.CairnportNet.Mode cairnportNetwork;
+     public final String brandName;
+     public final String brandTheme;
+     public final String brandWebUrl;
+@@ -403,6 +405,13 @@ public class Config {
+                         .ofType(Boolean.class)
+                         .defaultsTo(false);
+ 
++        ArgumentAcceptingOptionSpec<String> cairnportNetworkOpt =
++                parser.accepts(CAIRNPORT_NETWORK, "tor (default): every connection that leaves this machine goes over Tor, or is refused; " +
++                        "clearnet: connect to nodes and services directly (the P2P network itself always uses Tor)")
++                        .withRequiredArg()
++                        .ofType(String.class)
++                        .defaultsTo("tor");
++
+         ArgumentAcceptingOptionSpec<String> brandNameOpt =
+                 parser.accepts(BRAND_NAME, "Operator brand name shown in the desktop app (window title, header)")
+                         .withRequiredArg()
+@@ -871,6 +880,12 @@ public class Config {
+             if (this.baseCurrencyNetwork != BaseCurrencyNetwork.VEY_TESTNET) {
+                 throw new ConfigException("Cairnport Exchange: base currency network %s is disabled. Only VEY_TESTNET is enabled; mainnet trading and real deposits are disabled.", this.baseCurrencyNetwork);
+             }
++            try {
++                this.cairnportNetwork = haveno.common.cairnport.CairnportNet.parseMode(options.valueOf(cairnportNetworkOpt));
++            } catch (IllegalArgumentException e) {
++                throw new ConfigException(e.getMessage());
++            }
++            haveno.common.cairnport.CairnportNet.setMode(this.cairnportNetwork);
+             this.networkParameters = baseCurrencyNetwork.getParameters();
+             this.ignoreLocalXmrNode = options.valueOf(ignoreLocalXmrNodeOpt);
+             this.brandName = options.valueOf(brandNameOpt).trim().isEmpty() ? "Cairnport Exchange" : options.valueOf(brandNameOpt).trim();
+@@ -904,6 +919,10 @@ public class Config {
+             this.seedNodes = options.valuesOf(seedNodesOpt);
+             this.banList = options.valuesOf(banListOpt);
+             this.useLocalhostForP2P = !this.baseCurrencyNetwork.isMainnet() && options.valueOf(useLocalhostForP2POpt);
++            // Cairnport: localhost P2P runs without Tor, so in Tor mode only the isolated test harness may use it
++            if (this.useLocalhostForP2P && this.cairnportNetwork == haveno.common.cairnport.CairnportNet.Mode.TOR
++                    && !(this.baseCurrencyNetwork == BaseCurrencyNetwork.VEY_TESTNET && "true".equals(System.getProperty("cairnport.testHarness"))))
++                throw new ConfigException("--useLocalhostForP2P runs the P2P network without Tor; it needs --cairnportNetwork=clearnet (or the test harness)");
+             this.maxConnections = options.valueOf(maxConnectionsOpt);
+             this.envelopeLimitsGlobalDefault = options.valueOf(envelopeLimitsGlobalDefaultOpt);
+             this.envelopeLimitsGlobalUnknownPeers = options.valueOf(envelopeLimitsGlobalUnknownPeersOpt);
+diff --git a/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+new file mode 100644
+index 000000000..d3e437052
+--- /dev/null
++++ b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+@@ -0,0 +1,133 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.common.cairnport;
++
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import java.io.DataInputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.util.concurrent.atomic.AtomicReference;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++public class CairnportNetTest {
++
++    @AfterEach
++    public void reset() {
++        CairnportNet.setMode(CairnportNet.Mode.TOR);
++        CairnportNet.setSocksSupplier(null);
++    }
++
++    @Test
++    public void parsesOnlyTheTwoModes() {
++        assertEquals(CairnportNet.Mode.TOR, CairnportNet.parseMode(" TOR "));
++        assertEquals(CairnportNet.Mode.CLEARNET, CairnportNet.parseMode("clearnet"));
++        assertThrows(IllegalArgumentException.class, () -> CairnportNet.parseMode("torr"));
++        assertThrows(IllegalArgumentException.class, () -> CairnportNet.parseMode(""));
++    }
++
++    @Test
++    public void loopbackIsDecidedFromTheTextOnly() {
++        assertTrue(CairnportNet.isLoopbackHost("127.0.0.1"));
++        assertTrue(CairnportNet.isLoopbackHost("127.4.5.6"));
++        assertTrue(CairnportNet.isLoopbackHost("localhost"));
++        assertTrue(CairnportNet.isLoopbackHost("[::1]"));
++        assertFalse(CairnportNet.isLoopbackHost("127.0.0.1.nip.io"));
++        assertFalse(CairnportNet.isLoopbackHost("localhost.example.com"));
++        assertFalse(CairnportNet.isLoopbackHost("10.0.0.1"));
++        assertFalse(CairnportNet.isLoopbackHost("0.0.0.0"));
++    }
++
++    @Test
++    public void torModeAllowsOnlyLoopbackDirect() {
++        assertTrue(CairnportNet.allowsDirect("127.0.0.1"));
++        assertFalse(CairnportNet.allowsDirect("node.example.com"));
++        assertFalse(CairnportNet.allowsDirect("abc.onion"));
++        assertFalse(CairnportNet.allowsDirect(URI.create("http://192.168.1.5:18081")));
++        CairnportNet.setMode(CairnportNet.Mode.CLEARNET);
++        assertTrue(CairnportNet.allowsDirect("node.example.com"));
++        assertFalse(CairnportNet.allowsDirect("abc.onion"), "an onion address always needs Tor");
++    }
++
++    @Test
++    public void torModeNodesMustBeLocalOrOnion() {
++        assertNull(CairnportNet.nodeRefusal("127.0.0.1"));
++        assertNull(CairnportNet.nodeRefusal("abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion"));
++        assertNotNull(CairnportNet.nodeRefusal("node.example.com"));
++        assertNotNull(CairnportNet.nodeRefusal("203.0.113.7"));
++        CairnportNet.setMode(CairnportNet.Mode.CLEARNET);
++        assertNull(CairnportNet.nodeRefusal("node.example.com"));
++    }
++
++    @Test
++    public void torModeWithoutTorRefusesInsteadOfConnectingDirect() {
++        IOException e = assertThrows(IOException.class, () -> CairnportNet.connect("example.com", 80, 2000));
++        assertTrue(e.getMessage().contains("Tor"), e.getMessage());
++    }
++
++    @Test
++    public void torModeSendsTheHostNameToTorUnresolved() throws Exception {
++        AtomicReference<String> seen = new AtomicReference<>();
++        AtomicReference<String> seenUser = new AtomicReference<>();
++        try (ServerSocket fakeTor = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
++            Thread t = new Thread(() -> {
++                try (Socket s = fakeTor.accept()) {
++                    DataInputStream in = new DataInputStream(s.getInputStream());
++                    OutputStream out = s.getOutputStream();
++                    byte[] greet = new byte[4];
++                    in.readFully(greet);
++                    assertArrayEquals(new byte[]{5, 2, 0, 2}, greet, "offers no-auth and the isolation login");
++                    out.write(new byte[]{5, 2});
++                    assertEquals(1, in.readUnsignedByte());
++                    byte[] user = new byte[in.readUnsignedByte()];
++                    in.readFully(user);
++                    byte[] pass = new byte[in.readUnsignedByte()];
++                    in.readFully(pass);
++                    seenUser.set(new String(user, StandardCharsets.US_ASCII));
++                    out.write(new byte[]{1, 0});
++                    byte[] head = new byte[4];
++                    in.readFully(head);
++                    assertEquals(3, head[3], "address type must be a domain name (resolved by Tor)");
++                    byte[] name = new byte[in.readUnsignedByte()];
++                    in.readFully(name);
++                    int port = in.readUnsignedShort();
++                    seen.set(new String(name, StandardCharsets.US_ASCII) + ":" + port);
++                    out.write(new byte[]{5, 0, 0, 1, 127, 0, 0, 1, 0, 80});
++                    out.flush();
++                } catch (Throwable ignored) {
++                }
++            });
++            t.start();
++            CairnportNet.setSocksSupplier(() -> new InetSocketAddress(InetAddress.getLoopbackAddress(), fakeTor.getLocalPort()));
++            try (Socket s = CairnportNet.connect("does-not-resolve.invalid", 8333, 5000)) {
++                assertNotNull(s);
++            }
++            t.join(5000);
++        }
++        assertEquals("does-not-resolve.invalid:8333", seen.get());
++        assertEquals("cairnport-does-not-resolve.invalid", seenUser.get(), "one Tor circuit set per destination host");
++    }
++}
+diff --git a/core/src/main/java/haveno/core/api/XmrConnectionService.java b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+index 14d81ebfe..26180f245 100644
+--- a/core/src/main/java/haveno/core/api/XmrConnectionService.java
++++ b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+@@ -197,6 +197,13 @@ public final class XmrConnectionService {
+         this.connectionList = connectionList;
+         this.socks5ProxyProvider = socks5ProxyProvider;
+ 
++        // Cairnport: one source of the Tor SOCKS port for the app's own clients, and no direct node request in Tor mode
++        haveno.common.cairnport.CairnportNet.setSocksSupplier(() -> {
++            com.runjva.sourceforge.jsocks.protocol.Socks5Proxy p = socks5ProxyProvider.getSocks5Proxy();
++            return p == null || p.getInetAddress() == null ? null : new java.net.InetSocketAddress(p.getInetAddress(), p.getPort());
++        });
++        MoneroRpcConnection.setDirectRequestGuard(haveno.common.cairnport.CairnportNet::allowsDirect);
++
+         // set static references in HavenoUtils // TODO: better way?
+         HavenoUtils.xmrConnectionService = this;
+         HavenoUtils.preferences = preferences;
+@@ -1066,11 +1073,22 @@ public final class XmrConnectionService {
+ 
+     protected static boolean isProxyApplied(MoneroRpcConnection connection) {
+         if (connection == null) return false;
++        // Cairnport: in Tor mode every node that is not on this machine is reached over Tor (LAN addresses too)
++        if (haveno.common.cairnport.CairnportNet.torMode()) return !NetworkUtils.isLocalHost(connection.getUri()) || connection.isOnion();
+         return connection.isOnion() || (HavenoUtils.preferences.getUseTorForXmr().isUseTorForXmr() && !NetworkUtils.isPrivateIp(connection.getUri()));
+     }
+ 
+     protected static void checkConnection(MoneroRpcConnection connection) {
+         long startTime = System.currentTimeMillis();
++        // Cairnport Tor mode: a node must be on this machine or an onion service; any other is never contacted
++        String nodeRefusal = connection == null || connection.getUri() == null ? null
++                : haveno.common.cairnport.CairnportNet.nodeRefusal(java.net.URI.create(connection.getUri()).getHost());
++        if (nodeRefusal != null) {
++            log.warn("Cairnport: not using node {}: {}", connection.getUri(), nodeRefusal);
++            connection.setOnline(false);
++            connection.setAuthenticated(null);
++            return;
++        }
+         try {
+             connection.setTimeout(getTimeoutMs(connection));
+             MoneroDaemonRpc monerod = new MoneroDaemonRpc(connection);
+diff --git a/core/src/main/java/haveno/core/api/XmrLocalNode.java b/core/src/main/java/haveno/core/api/XmrLocalNode.java
+index 7f117f3fd..aa1fb1d05 100644
+--- a/core/src/main/java/haveno/core/api/XmrLocalNode.java
++++ b/core/src/main/java/haveno/core/api/XmrLocalNode.java
+@@ -232,6 +232,13 @@ public class XmrLocalNode {
+      */
+     public void start(XmrNodeSettings settings) throws IOException {
+         if (isDetected()) throw new IllegalStateException("Local Monero node already online");
++        // Cairnport Tor mode: a node started from here would use clearnet (its own peer connections, DNS seeds,
++        // checkpoints and bootstrap daemon do not go through Tor). Start the node yourself with the Tor settings
++        // from the operator guide (docs/TOR.md); the app then uses it on this machine.
++        if (haveno.common.cairnport.CairnportNet.torMode()) {
++            throw new IllegalStateException("In Tor mode the app does not start a local node itself, because the node would connect outside Tor. "
++                    + "Start it yourself with its Tor settings (see the Tor guide), or use --cairnportNetwork=clearnet.");
++        }
+ 
+         log.info(Utilities.redactSensitiveInfo("Starting local Monero node: " + settings));
+ 
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+index 99a97a262..ddc932a25 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+@@ -424,6 +424,8 @@ public class CairnportSwapUserService {
+         long procStart;
+         /** The seller wallet's primary XMR address; it never changes for one data folder (review A5 N3). */
+         @Nullable String xmrAddress;
++        /** Tor mode: the seller's loopback libp2p port behind its onion service (0 = none). */
++        int p2pPort;
+     }
+ 
+     private File sellerDir() {
+@@ -455,12 +457,30 @@ public class CairnportSwapUserService {
+             File sd = sellerDir();
+             mkdirPrivate(sd);
+             SellerInfo info = loadSellerInfo();
+-            if (info != null && info.password != null && info.port > 0 && sellerProcessAlive(info) && ownsPort(info.pid, info.port)) {
++            boolean torMode = haveno.common.cairnport.CairnportNet.torMode();
++            boolean alive = info != null && sellerProcessAlive(info);
++            if (alive && info.password != null && info.port > 0 && ownsPort(info.pid, info.port)
++                    && torMode == (info.p2pPort > 0) && (!torMode || ownsPort(info.pid, info.p2pPort))) { // review T2-3 // review T1-3: only a seller started in the current network mode
++                if (haveno.common.cairnport.CairnportNet.torMode()) publishSellerOnion(info.p2pPort); // this app's Tor may have restarted
+                 xmrSellerClient = new CairnportSwapSellerClient("http://127.0.0.1:" + info.port, info.password);
+                 xmrSellerAdopted = ProcessHandle.of(info.pid).orElse(null);
+                 j.leg1 = "Your XMR swap wallet is running";
+                 return;
+             }
++            if (alive) {
++                // review T1-3: a live seller from an earlier run that is not adopted (other network mode, or its port
++                // is no longer its own) is stopped, so it cannot keep listening or connecting in the old mode
++                // review T2-3: wait for it to exit before a new seller opens the same data folder
++                ProcessHandle.of(info.pid).ifPresent(h -> {
++                    h.destroy();
++                    try {
++                        h.onExit().get(30, java.util.concurrent.TimeUnit.SECONDS);
++                    } catch (Exception e) {
++                        h.destroyForcibly();
++                        try { h.onExit().get(10, java.util.concurrent.TimeUnit.SECONDS); } catch (Exception ignored) {}
++                    }
++                });
++            }
+             SellerInfo fresh = new SellerInfo();
+             byte[] pw = new byte[32];
+             new SecureRandom().nextBytes(pw);
+@@ -489,7 +509,21 @@ public class CairnportSwapUserService {
+             createPrivateFile(log);
+             ProcessBuilder pb = new ProcessBuilder(cmd).directory(sd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(log));
+             env(pb);
+-            xmrSeller = pb.start();
++            if (haveno.common.cairnport.CairnportNet.torMode()) {
++                // the swap peer reaches the user's seller through an onion service on this app's Tor, which
++                // forwards to the seller's loopback port; the seller listens nowhere else
++                int p2pPort = freeLoopbackPort();
++                fresh.p2pPort = p2pPort;
++                String onion = publishSellerOnion(p2pPort);
++                pb.environment().put("CAIRNPORT_LISTEN", "/ip4/127.0.0.1/tcp/" + p2pPort);
++                pb.environment().put("CAIRNPORT_EXTERNAL_ADDRESS", "/onion3/" + onion.replace(".onion", "") + ":" + SELLER_ONION_PORT);
++            }
++            try {
++                xmrSeller = pb.start();
++            } catch (IOException | RuntimeException e) {
++                stopXmrSeller(); // review T2-3: takes the onion service down again
++                throw e;
++            }
+             xmrSellerAdopted = null;
+             xmrSellerStartedAt = System.currentTimeMillis();
+             fresh.pid = xmrSeller.pid();
+@@ -545,12 +579,31 @@ public class CairnportSwapUserService {
+         synchronized (sellerLock) {
+             if (xmrSeller != null) xmrSeller.destroy();
+             if (xmrSellerAdopted != null) xmrSellerAdopted.destroy(); // review A5 N7: an adopted seller is stopped too
++            // review T1-3: take the onion service down too, so nothing that later takes its loopback port is reachable
++            haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
++            if (node != null && haveno.common.cairnport.CairnportNet.torMode()) node.unpublishHiddenService("cairnport-xmr-seller");
+             xmrSeller = null;
+             xmrSellerAdopted = null;
+             xmrSellerClient = null;
+         }
+     }
+ 
++    static final int SELLER_ONION_PORT = 9939;
++
++    /** Publishes (or re-publishes) the user's seller onion service on this app's Tor; returns its host name. */
++    private String publishSellerOnion(int localPort) throws IOException {
++        haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
++        if (node == null) throw new IllegalStateException("Tor is not running yet; the swap starts once it is");
++        try {
++            return node.publishHiddenService("cairnport-xmr-seller", SELLER_ONION_PORT, localPort).get(5, java.util.concurrent.TimeUnit.MINUTES);
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            throw new IOException("interrupted while publishing the seller's onion service", e);
++        } catch (Exception e) {
++            throw new IOException("could not publish the seller's onion service: " + e.getMessage(), e);
++        }
++    }
++
+     private static int freeLoopbackPort() throws IOException {
+         try (java.net.ServerSocket s = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+             return s.getLocalPort();
+@@ -703,6 +756,23 @@ public class CairnportSwapUserService {
+         if (xmrRpc != null) env.put("CAIRNPORT_XMR_WALLET_RPC", xmrRpc);
+         if (CairnportSettings.looseningAllowed() && Boolean.getBoolean("cairnport.swapRegtest")) env.put("CAIRNPORT_SWAP_REGTEST", "1");
+         else env.remove("CAIRNPORT_SWAP_REGTEST");
++        // Cairnport network mode: the swap programs use this app's Tor (a separate process, never Tor code
++        // inside the swap program); in Tor mode they are not started until Tor is up.
++        env.remove("CAIRNPORT_LISTEN");
++        env.remove("CAIRNPORT_EXTERNAL_ADDRESS");
++        if (haveno.common.cairnport.CairnportNet.torMode()) {
++            java.net.InetSocketAddress socks = haveno.common.cairnport.CairnportNet.socksAddress();
++            if (socks == null || socks.getAddress() == null) throw new IllegalStateException("Tor is not running yet; the swap starts once it is");
++            env.put("CAIRNPORT_NETWORK", "tor");
++            String ip = socks.getAddress().getHostAddress();
++            if (socks.getAddress() instanceof java.net.Inet6Address) ip = "[" + ip.replaceAll("%.*$", "") + "]"; // review T1-11
++            env.put("CAIRNPORT_TOR_SOCKS", ip + ":" + socks.getPort());
++        } else {
++            env.put("CAIRNPORT_NETWORK", "clearnet");
++            env.remove("CAIRNPORT_TOR_SOCKS");
++        }
++        // the swap programs make their own connections; never hand them this JVM's or the shell's HTTP proxy
++        for (String k : List.of("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")) env.remove(k);
+     }
+ 
+     private static ScheduledExecutorService daemonExecutor(String name) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java
+index d5444ba7c..2b941a273 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportBtcRpc.java
+@@ -25,9 +25,6 @@ import com.google.gson.JsonParser;
+ 
+ import java.io.IOException;
+ import java.net.URI;
+-import java.net.http.HttpClient;
+-import java.net.http.HttpRequest;
+-import java.net.http.HttpResponse;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+@@ -43,7 +40,6 @@ public final class CairnportBtcRpc {
+ 
+     public static final String WATCH_WALLET = "cairnport-watch";
+ 
+-    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+     private static final Gson GSON = new Gson();
+ 
+     private final String url;
+@@ -75,26 +71,20 @@ public final class CairnportBtcRpc {
+         for (Object param : params) jsonParams.add(param instanceof JsonElement ? (JsonElement) param : GSON.toJsonTree(param));
+         body.add("params", jsonParams);
+         String target = wallet == null ? url : url + "/wallet/" + wallet;
+-        HttpRequest request = HttpRequest.newBuilder(URI.create(target))
+-                .timeout(Duration.ofSeconds(60))
+-                .header("Authorization", auth)
+-                .header("Content-Type", "application/json")
+-                .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+-                .build();
+-        HttpResponse<String> response;
++        // Cairnport Tor mode: CairnportHttp reaches a node off this machine only over Tor
++        haveno.common.cairnport.CairnportHttp.Response response;
+         try {
+-            response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
++            response = haveno.common.cairnport.CairnportHttp.request("POST", URI.create(target),
++                    java.util.Map.of("Authorization", auth, "Content-Type", "application/json"),
++                    body.toString().getBytes(StandardCharsets.UTF_8), Duration.ofSeconds(10), Duration.ofSeconds(60));
+         } catch (IOException e) {
+             throw new IllegalStateException("Cairnport: Bitcoin node " + url + " unreachable: " + e.getMessage(), e);
+-        } catch (InterruptedException e) {
+-            Thread.currentThread().interrupt();
+-            throw new IllegalStateException("interrupted", e);
+         }
+         JsonObject reply;
+         try {
+             reply = JsonParser.parseString(response.body()).getAsJsonObject();
+         } catch (RuntimeException e) {
+-            throw new IllegalStateException("Cairnport: Bitcoin node " + url + " answered HTTP " + response.statusCode() + " without JSON");
++            throw new IllegalStateException("Cairnport: Bitcoin node " + url + " answered HTTP " + response.status + " without JSON");
+         }
+         if (reply.has("error") && !reply.get("error").isJsonNull()) {
+             JsonObject error = reply.getAsJsonObject("error");
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index 41f7af59f..d3287cfa5 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -121,6 +121,9 @@ public class CairnportMarketDataApi {
+         if (port < 1 || port > 65535) throw new IllegalStateException("cairnport.marketApiPort must be 1 to 65535");
+         ratePerMinute = Math.max(1, Integer.getInteger("cairnport.marketApiRatePerMinute", 60));
+         boolean pub = Boolean.getBoolean("cairnport.marketApiPublic");
++        // Cairnport Tor mode: no clearnet listener; the API is offered as an onion service instead
++        if (pub && haveno.common.cairnport.CairnportNet.torMode())
++            throw new IllegalStateException("cairnport.marketApiPublic needs --cairnportNetwork=clearnet; in Tor mode publish the API as an onion service with -Dcairnport.marketApiOnion=true");
+         // review 10 M-2: without these the JDK server waits forever for a slow client (slowloris); read once per JVM
+         if (System.getProperty("sun.net.httpserver.maxReqTime") == null) System.setProperty("sun.net.httpserver.maxReqTime", "10");
+         if (System.getProperty("sun.net.httpserver.maxRspTime") == null) System.setProperty("sun.net.httpserver.maxRspTime", "10");
+@@ -139,11 +142,52 @@ public class CairnportMarketDataApi {
+             server.start();
+             started = this;
+             log.info("Cairnport market-data API on {}:{} ({})", pub ? "all interfaces" : "127.0.0.1", port, pub ? "public" : "loopback only");
++            if (Boolean.parseBoolean(System.getProperty("cairnport.marketApiOnion", "false")))
++                publishOnion(port);
+         } catch (IOException e) {
+             throw new IllegalStateException("Cairnport market-data API could not start on port " + port + ": " + e.getMessage(), e);
+         }
+     }
+ 
++    private volatile String onionAddress;
++
++    /** The onion address the API is published at (port 80), or null. */
++    public static String onionAddress() {
++        CairnportMarketDataApi api = started;
++        return api == null ? null : api.onionAddress;
++    }
++
++    /**
++     * Publishes the loopback API as an onion service (port 80 -> 127.0.0.1:port) on the app's Tor, once Tor is up.
++     * Opt-in (-Dcairnport.marketApiOnion=true, review T1-4). Every onion visitor arrives from 127.0.0.1, so they share one
++     * rate-limit bucket with local tools on this machine; a busy onion can slow the operator's own local reads.
++     */
++    private void publishOnion(int port) {
++        Thread t = new Thread(() -> {
++            for (int i = 0; i < 600 && server != null; i++) {
++                try {
++                    haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
++                    if (node != null) {
++                        onionAddress = node.publishHiddenService("cairnport-market-api", 80, port).get(5, java.util.concurrent.TimeUnit.MINUTES);
++                        log.info("Cairnport market-data API onion service: http://{}/api/v1/", onionAddress);
++                        return;
++                    }
++                } catch (InterruptedException e) {
++                    return;
++                } catch (Throwable e) {
++                    log.warn("Cairnport market-data API onion service not published yet: {}", e.getMessage());
++                }
++                try {
++                    Thread.sleep(5000);
++                } catch (InterruptedException e) {
++                    return;
++                }
++            }
++        }, "CairnportMarketApiOnion");
++        t.setDaemon(true);
++        t.start();
++    }
++
+     public synchronized void shutDown() {
+         if (server != null) server.stop(0);
+         if (executor != null) executor.shutdownNow();
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 8bbb20f02..9a39e2c74 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -369,8 +369,10 @@ public final class CairnportPaymentWatcher {
+         URI uri = URI.create(url);
+         String host = uri.getHost() == null ? "" : uri.getHost();
+         boolean loopback = host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1") || host.equals("[::1]");
+-        if (!"https".equalsIgnoreCase(uri.getScheme()) && !("http".equalsIgnoreCase(uri.getScheme()) && loopback))
+-            throw new IllegalStateException("payment node " + url + " must use https, or http on 127.0.0.1 only");
++        // Cairnport Tor mode: an onion service is end-to-end encrypted and authenticated by its address, so plain http is fine there
++        boolean onion = haveno.common.cairnport.CairnportNet.isOnionHost(host);
++        if (!"https".equalsIgnoreCase(uri.getScheme()) && !("http".equalsIgnoreCase(uri.getScheme()) && (loopback || onion)))
++            throw new IllegalStateException("payment node " + url + " must use https, or http on 127.0.0.1 or an onion address only");
+     }
+ 
+     static void requireLoopback(String url) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index df4d68829..bfe8c4f95 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -24,9 +24,6 @@ import java.io.File;
+ import java.io.IOException;
+ import java.math.BigInteger;
+ import java.net.URI;
+-import java.net.http.HttpClient;
+-import java.net.http.HttpRequest;
+-import java.net.http.HttpResponse;
+ import java.time.Duration;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.AtomicMoveNotSupportedException;
+@@ -242,6 +239,8 @@ public final class CairnportTradeSafety {
+         if (!scheme.equals("http")) return "the external witness URL must be https";
+         String host = uri.getHost();
+         if (host.equals("127.0.0.1") || host.equals("[::1]") || host.equals("::1") || host.equals("localhost")) return null;
++        // Cairnport Tor mode: an onion service is end-to-end encrypted and authenticated by its address
++        if (haveno.common.cairnport.CairnportNet.isOnionHost(host)) return null;
+         if (CairnportSettings.looseningAllowed()) return null; // isolated test network only
+         return "the external witness on " + host + " must be reached over https";
+     }
+@@ -567,7 +566,6 @@ public final class CairnportTradeSafety {
+             transient String problem;
+         }
+ 
+-        private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+ 
+         private static final java.security.SecureRandom NONCES = new java.security.SecureRandom();
+ 
+@@ -586,31 +584,33 @@ public final class CairnportTradeSafety {
+             return HexFormat.of().formatHex(m.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+         }
+ 
+-        private static HttpResponse<String> send(String method, String node, String trade, String body) throws Exception {
++        private static haveno.common.cairnport.CairnportHttp.Response send(String method, String node, String trade, String body) throws Exception {
+             String path = "/v1/" + node + "/" + trade;
+             byte[] n = new byte[16];
+             NONCES.nextBytes(n);
+             String nonce = HexFormat.of().formatHex(n);
+             String time = Long.toString(System.currentTimeMillis() / 1000);
+             String bodyHash = sha256(body == null ? "" : body);
+-            HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(WITNESS_URL + path)).timeout(Duration.ofSeconds(10))
+-                    .header("X-Cairnport-Time", time).header("X-Cairnport-Nonce", nonce)
+-                    .header("X-Cairnport-Mac", mac("cairnport-witness-v2|req|" + method + "|" + path + "|" + time + "|" + nonce + "|" + bodyHash));
+-            if (body == null) b.GET();
+-            else b.header("Content-Type", "application/json").PUT(HttpRequest.BodyPublishers.ofString(body));
+-            HttpResponse<String> r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString());
+-            String expected = mac("cairnport-witness-v2|resp|" + method + "|" + path + "|" + nonce + "|" + r.statusCode() + "|" + sha256(r.body() == null ? "" : r.body()));
+-            String got = r.headers().firstValue("X-Cairnport-Mac").orElse("");
++            java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
++            headers.put("X-Cairnport-Time", time);
++            headers.put("X-Cairnport-Nonce", nonce);
++            headers.put("X-Cairnport-Mac", mac("cairnport-witness-v2|req|" + method + "|" + path + "|" + time + "|" + nonce + "|" + bodyHash));
++            if (body != null) headers.put("Content-Type", "application/json");
++            // Cairnport Tor mode: a witness off this machine is reached only over Tor
++            haveno.common.cairnport.CairnportHttp.Response r = haveno.common.cairnport.CairnportHttp.request(method, URI.create(WITNESS_URL + path), headers,
++                    body == null ? null : body.getBytes(StandardCharsets.UTF_8), Duration.ofSeconds(5), Duration.ofSeconds(10));
++            String expected = mac("cairnport-witness-v2|resp|" + method + "|" + path + "|" + nonce + "|" + r.status + "|" + sha256(r.body()));
++            String got = r.header("X-Cairnport-Mac") == null ? "" : r.header("X-Cairnport-Mac");
+             if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), got.getBytes(StandardCharsets.UTF_8))) {
+-                throw new IOException("witness response not authenticated (HTTP " + r.statusCode() + "): not the witness holding this node's key, or altered");
++                throw new IOException("witness response not authenticated (HTTP " + r.status + "): not the witness holding this node's key, or altered");
+             }
+             return r;
+         }
+ 
+         static Entry get(String node, String trade) throws Exception {
+-            HttpResponse<String> r = send("GET", node, trade, null);
+-            if (r.statusCode() == 404) return new Entry();
+-            if (r.statusCode() != 200) throw new IOException("witness HTTP " + r.statusCode());
++            haveno.common.cairnport.CairnportHttp.Response r = send("GET", node, trade, null);
++            if (r.status == 404) return new Entry();
++            if (r.status != 200) throw new IOException("witness HTTP " + r.status);
+             Entry e = new Gson().fromJson(r.body(), Entry.class);
+             return e == null ? new Entry() : e;
+         }
+@@ -622,8 +622,8 @@ public final class CairnportTradeSafety {
+             e.seq = seq;
+             e.digest = digest;
+             e.payouts = payoutsJson;
+-            HttpResponse<String> r = send("PUT", node, trade, new Gson().toJson(e));
+-            return r.statusCode();
++            haveno.common.cairnport.CairnportHttp.Response r = send("PUT", node, trade, new Gson().toJson(e));
++            return r.status;
+         }
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java
+index 4f28a5e1f..66fa03dd1 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportXmrRpc.java
+@@ -23,9 +23,6 @@ import com.google.gson.JsonParser;
+ 
+ import java.io.IOException;
+ import java.net.URI;
+-import java.net.http.HttpClient;
+-import java.net.http.HttpRequest;
+-import java.net.http.HttpResponse;
+ import java.time.Duration;
+ 
+ /**
+@@ -35,7 +32,6 @@ import java.time.Duration;
+  */
+ public final class CairnportXmrRpc {
+ 
+-    private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(10)).build(); // the wallet ties its login challenge to the connection
+ 
+     private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
+ 
+@@ -43,6 +39,9 @@ public final class CairnportXmrRpc {
+     private final String user;
+     private final String password;
+     private final boolean loginRequired;
++    // one kept-alive connection: the wallet ties its login challenge to the connection. Cairnport Tor mode:
++    // CairnportHttp reaches a wallet or node off this machine only over Tor.
++    private final haveno.common.cairnport.CairnportHttp http;
+ 
+     /**
+      * monero-wallet-rpc with {@code --rpc-login user:password} (HTTP digest). Review 6 N-1: a wallet that answers
+@@ -63,6 +62,7 @@ public final class CairnportXmrRpc {
+             throw new IllegalStateException("Monero wallet RPC " + url + " needs a login (monero-wallet-rpc --rpc-login); set cairnport.xmrRpcUser and cairnport.xmrRpcPasswordFile");
+         this.user = user;
+         this.password = password;
++        this.http = new haveno.common.cairnport.CairnportHttp(URI.create(this.url), Duration.ofSeconds(10));
+     }
+ 
+     public static CairnportXmrRpc fromPasswordFile(String url, String user, String passwordFile) {
+@@ -106,46 +106,43 @@ public final class CairnportXmrRpc {
+      * the wallet ties its login challenge to the connection.
+      */
+     public synchronized JsonObject post(String path, JsonObject body) {
+-        HttpResponse<String> response;
++        haveno.common.cairnport.CairnportHttp.Response response;
+         try {
+             if (loginRequired && !askedForLogin(path)) throw new IllegalStateException("Monero wallet " + url + " has no RPC login (started with --disable-rpc-login?); Cairnport refuses it");
+             response = send(path, body.toString(), null);
+-            if (loginRequired && response.statusCode() != 401) { // the wallet lost its login since the first check
++            if (loginRequired && response.status != 401) { // the wallet lost its login since the first check
+                 loginChecked = false;
+                 throw new IllegalStateException("Monero wallet " + url + " answered without asking for its RPC login; Cairnport refuses it");
+             }
+-            for (int attempt = 0; attempt < 3 && response.statusCode() == 401; attempt++) {
++            for (int attempt = 0; attempt < 3 && response.status == 401; attempt++) {
+                 if (user == null || password == null) throw new IllegalStateException("Monero RPC " + url + " asks for a login, but none is set");
+                 response = send(path, body.toString(), digest(path, challenge(response)));
+             }
+-            if (response.statusCode() == 401) throw new IllegalStateException("Monero RPC " + url + " refused the login");
++            if (response.status == 401) throw new IllegalStateException("Monero RPC " + url + " refused the login");
+         } catch (IOException e) {
+             throw new IllegalStateException("Cairnport: Monero RPC " + url + " unreachable: " + e.getMessage(), e);
+-        } catch (InterruptedException e) {
+-            Thread.currentThread().interrupt();
+-            throw new IllegalStateException("interrupted", e);
+         }
+         try {
+             return JsonParser.parseString(response.body()).getAsJsonObject();
+         } catch (RuntimeException e) {
+-            throw new IllegalStateException("Cairnport: Monero RPC " + url + " answered HTTP " + response.statusCode() + " without JSON");
++            throw new IllegalStateException("Cairnport: Monero RPC " + url + " answered HTTP " + response.status + " without JSON");
+         }
+     }
+ 
+     private boolean loginChecked;
+ 
+     /** True once the wallet has answered an empty request without credentials with a login challenge (401); probed before the first real request. */
+-    private boolean askedForLogin(String path) throws IOException, InterruptedException {
++    private boolean askedForLogin(String path) throws IOException {
+         if (loginChecked) return true;
+-        int status = send(path, "{}", null).statusCode();
++        int status = send(path, "{}", null).status;
+         loginChecked = status == 401;
+         return loginChecked;
+     }
+ 
+     /** Picks the plain MD5 digest challenge (review 6 N-5); monero-wallet-rpc also offers MD5-sess. */
+-    private String challenge(HttpResponse<String> response) {
++    private String challenge(haveno.common.cairnport.CairnportHttp.Response response) {
+         String any = null;
+-        for (String h : response.headers().allValues("WWW-Authenticate")) {
++        for (String h : response.headers("WWW-Authenticate")) {
+             if (!h.regionMatches(true, 0, "Digest", 0, 6)) continue;
+             java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)algorithm=\"?([\\w-]+)").matcher(h);
+             String algorithm = m.find() ? m.group(1) : null;
+@@ -155,13 +152,11 @@ public final class CairnportXmrRpc {
+         throw new IllegalStateException("Monero RPC " + url + (any == null ? " asked for an unknown login method" : " offers no plain MD5 digest login"));
+     }
+ 
+-    private HttpResponse<String> send(String path, String body, String authorization) throws IOException, InterruptedException {
+-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url + path))
+-                .timeout(Duration.ofSeconds(120))
+-                .header("Content-Type", "application/json")
+-                .POST(HttpRequest.BodyPublishers.ofString(body));
+-        if (authorization != null) builder.header("Authorization", authorization);
+-        return HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
++    private haveno.common.cairnport.CairnportHttp.Response send(String path, String body, String authorization) throws IOException {
++        java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
++        headers.put("Content-Type", "application/json");
++        if (authorization != null) headers.put("Authorization", authorization);
++        return http.send("POST", path, headers, body.getBytes(java.nio.charset.StandardCharsets.UTF_8), Duration.ofSeconds(120));
+     }
+ 
+     /** RFC 2617 digest answer (MD5, qop=auth), as monero-wallet-rpc's --rpc-login expects. */
+diff --git a/core/src/main/java/haveno/core/user/Preferences.java b/core/src/main/java/haveno/core/user/Preferences.java
+index 2d3a39f7c..8c2edd18a 100644
+--- a/core/src/main/java/haveno/core/user/Preferences.java
++++ b/core/src/main/java/haveno/core/user/Preferences.java
+@@ -1069,6 +1069,8 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
+     }
+ 
+     public UseTorForXmr getUseTorForXmr() {
++        // Cairnport: in Tor mode node connections always use Tor (no first sync over clearnet)
++        if (haveno.common.cairnport.CairnportNet.torMode()) return UseTorForXmr.ON;
+         return getEffectiveNetworkSettings().tor();
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java
+index a4b39bc89..0ee1de3ea 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletBase.java
+@@ -445,6 +445,14 @@ public abstract class XmrWalletBase {
+ 
+     // marks the daemon trusted if applicable, which monero-wallet-rpc requires for commands like rescan spent
+     protected void setDaemonConnection(MoneroWallet wallet, MoneroRpcConnection connection, boolean trustDaemon) {
++        // Cairnport: the wallet connects to its node itself, so in Tor mode a node off this machine needs the Tor proxy
++        String nodeRefusal = connection == null || connection.getUri() == null ? null
++                : haveno.common.cairnport.CairnportNet.nodeRefusal(java.net.URI.create(connection.getUri()).getHost());
++        if (nodeRefusal != null) throw new IllegalStateException("Cairnport: " + nodeRefusal);
++        if (connection != null && connection.getUri() != null && connection.getProxyUri() == null
++                && !haveno.common.cairnport.CairnportNet.allowsDirect(java.net.URI.create(connection.getUri()))) {
++            throw new IllegalStateException("Cairnport: not pointing a wallet at " + connection.getUri() + " without Tor (Tor is not ready yet)");
++        }
+         if (wallet instanceof MoneroWalletRpc) ((MoneroWalletRpc) wallet).setDaemonConnection(connection, trustDaemon, null);
+         else wallet.setDaemonConnection(connection); // native wallets infer trust from a local address
+     }
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 9c14ac7b1..5bb0af47a 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -2160,6 +2160,17 @@ public class XmrWalletService extends XmrWalletBase {
+         }
+     }
+ 
++    // Cairnport: a native wallet connects to its node itself; in Tor mode a node off this machine needs the Tor proxy
++    private static void checkCairnportRoute(MoneroRpcConnection connection) {
++        String nodeRefusal = connection == null || connection.getUri() == null ? null
++                : haveno.common.cairnport.CairnportNet.nodeRefusal(java.net.URI.create(connection.getUri()).getHost());
++        if (nodeRefusal != null) throw new IllegalStateException("Cairnport: " + nodeRefusal);
++        if (connection != null && connection.getUri() != null && connection.getProxyUri() == null
++                && !haveno.common.cairnport.CairnportNet.allowsDirect(java.net.URI.create(connection.getUri()))) {
++            throw new IllegalStateException("Cairnport: not connecting a wallet to " + connection.getUri() + " without Tor (Tor is not ready yet)");
++        }
++    }
++
+     private MoneroWalletFull createWalletFull(MoneroWalletConfig config, boolean applyProxyUri) {
+         awaitPendingWalletClose(config.getPath());
+ 
+@@ -2177,6 +2188,7 @@ public class XmrWalletService extends XmrWalletBase {
+             // create wallet
+             log.debug("Creating full wallet '{}' with monerod={}, proxyUri={}", Utilities.redactSensitiveInfo(config.getPath()), connection.getUri(), connection.getProxyUri());
+             long time = System.currentTimeMillis();
++            checkCairnportRoute(connection);
+             config.setServer(connection);
+             walletFull = MoneroWalletFull.createWallet(config);
+             walletFull.getDaemonConnection().setPrintStackTrace(PRINT_RPC_STACK_TRACE);
+@@ -2215,6 +2227,7 @@ public class XmrWalletService extends XmrWalletBase {
+                 openFailure = e;
+                 throw e;
+             }
++            checkCairnportRoute(connection);
+             walletFull.setDaemonConnection(connection, config.isTrustedDaemon());
+             if (walletFull.getDaemonConnection() != null) walletFull.getDaemonConnection().setPrintStackTrace(PRINT_RPC_STACK_TRACE);
+             log.debug("Done opening full wallet " + Utilities.redactSensitiveInfo(config.getPath()));
+@@ -2384,6 +2397,9 @@ public class XmrWalletService extends XmrWalletBase {
+ 
+         // set connection flags
+         if (connection != null) {
++            // Cairnport: the wallet process talks to its node itself; in Tor mode it may reach a node that is not on
++            // this machine only through Tor
++            checkCairnportRoute(connection);
+             cmd.add("--daemon-address");
+             cmd.add(connection.getUri());
+             boolean allowAnyCert = !connection.getSslVerify() && !connection.isOnion();
+diff --git a/desktop/src/main/java/haveno/desktop/main/overlays/windows/downloadupdate/DownloadTask.java b/desktop/src/main/java/haveno/desktop/main/overlays/windows/downloadupdate/DownloadTask.java
+index 4d4550174..4a382a91f 100644
+--- a/desktop/src/main/java/haveno/desktop/main/overlays/windows/downloadupdate/DownloadTask.java
++++ b/desktop/src/main/java/haveno/desktop/main/overlays/windows/downloadupdate/DownloadTask.java
+@@ -30,7 +30,6 @@ import java.io.FileOutputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
+ import java.net.URL;
+-import java.net.URLConnection;
+ import java.util.List;
+ import java.util.stream.Collectors;
+ 
+@@ -110,10 +109,11 @@ public class DownloadTask extends Task<List<HavenoInstaller.FileDescriptor>> {
+             FileUtil.renameFile(outputFile, new File(outputFile.getAbsolutePath() + ".backup"));
+         }
+ 
+-        URLConnection urlConnection = url.openConnection();
+-        urlConnection.connect();
+-        int fileSize = urlConnection.getContentLength();
+-        copyInputStreamToFileNew(urlConnection.getInputStream(), outputFile, fileSize);
++        // Cairnport: the download goes through CairnportHttp, so in Tor mode it is made over Tor (never direct)
++        try (java.io.OutputStream output = FileUtils.openOutputStream(outputFile)) {
++            haveno.common.cairnport.CairnportHttp.download(java.net.URI.create(url.toString()), output, 2L * 1024 * 1024 * 1024,
++                    (done, total) -> updateProgress(done, total));
++        }
+     }
+ 
+     public void copyInputStreamToFileNew(final InputStream source, final File destination, int fileSize) throws IOException {
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 4ed768d21..79feafa56 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -14,7 +14,7 @@ grpc = "1.81.0"
+ gson = "2.14.0"
+ guava = "33.7.2-jre" # Cairnport security pass: GHSA-xxph-c9ww-hj94
+ guice = "7.0.0"
+-monero-java = "0.8.65-vey6"
++monero-java = "0.8.65-vey7"
+ httpclient5 = "5.6.4"
+ httpcore5 = "5.4.3"
+ hamcrest = "3.0"
+diff --git a/gradle/verification-metadata.xml b/gradle/verification-metadata.xml
+index 60b314d12..7105cdbea 100644
+--- a/gradle/verification-metadata.xml
++++ b/gradle/verification-metadata.xml
+@@ -600,9 +600,9 @@
+             <sha256 value="084b7158f36fe8533de4fe7df19c09c343727bc944ac608d4fd9124937c579d6" origin="Generated by Gradle"/>
+          </artifact>
+       </component>
+-      <component group="io.github.woodser" name="monero-java" version="0.8.65-vey6">
+-         <artifact name="monero-java-0.8.65-vey6.jar">
+-            <sha256 value="8c76bc0225f86a10e9a7ef30c3dbc7821057f5406d637cae61fd62515acb2d82" origin="Cairnport: monero-java v0.8.65 (6cdb4efd) + patches/monero-java/0001-0006, built with outputTimestamp 2026-11-17T00:00:00Z"/>
++      <component group="io.github.woodser" name="monero-java" version="0.8.65-vey7">
++         <artifact name="monero-java-0.8.65-vey7.jar">
++            <sha256 value="ea1a0ab2d40bcd031f251c1fdd02dd630f7fe03e5f2dd1f96bff5c38d8e17e10" origin="Cairnport: monero-java v0.8.65 (6cdb4efd) + patches/monero-java/0001-0007, built with outputTimestamp 2026-11-17T00:00:00Z"/>
+          </artifact>
+       </component>
+       <component group="io.grpc" name="grpc-alts" version="1.76.3">
+diff --git a/p2p/src/main/java/haveno/network/http/HttpClientImpl.java b/p2p/src/main/java/haveno/network/http/HttpClientImpl.java
+index 5f2b25cee..27090888a 100644
+--- a/p2p/src/main/java/haveno/network/http/HttpClientImpl.java
++++ b/p2p/src/main/java/haveno/network/http/HttpClientImpl.java
+@@ -170,6 +170,15 @@ public class HttpClientImpl implements HttpClient {
+         try {
+             Socks5Proxy socks5Proxy = getSocks5Proxy(socks5ProxyProvider);
+             if (ignoreSocks5Proxy || socks5Proxy == null || NetworkUtils.isLoopbackUrl(requestBaseUrl)) {
++                // Cairnport: in Tor mode a request that would leave this machine without Tor is refused, never sent direct
++                String cairnportHost;
++                try {
++                    cairnportHost = java.net.URI.create(requestBaseUrl).getHost();
++                } catch (IllegalArgumentException e) {
++                    cairnportHost = null;
++                }
++                if (!NetworkUtils.isLoopbackUrl(requestBaseUrl) && !haveno.common.cairnport.CairnportNet.allowsDirect(cairnportHost))
++                    throw new IOException("Cairnport: refused a direct request to " + cairnportHost + " (Tor mode: only Tor or this machine)");
+                 return requestWithoutProxy(requestBaseUrl, param, httpMethod, headerKey, headerValue, gen);
+             } else {
+                 return doRequestWithProxy(requestBaseUrl, param, httpMethod, socks5Proxy, headerKey, headerValue, gen);
+@@ -201,7 +210,14 @@ public class HttpClientImpl implements HttpClient {
+         try {
+             String spec = httpMethod == HttpMethod.GET ? baseUrl + param : baseUrl;
+             URL url = new URL(spec);
+-            connection = (HttpURLConnection) url.openConnection();
++            if (haveno.common.cairnport.CairnportNet.torMode()) {
++                // Cairnport (review T1-6): the direct path is for this machine only: no JVM proxy settings and no
++                // redirects (a redirect could lead elsewhere without the route check)
++                connection = (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
++                connection.setInstanceFollowRedirects(false);
++            } else {
++                connection = (HttpURLConnection) url.openConnection();
++            }
+             connection.setRequestMethod(httpMethod.name());
+             connection.setConnectTimeout(connectTimeoutMs);
+             connection.setReadTimeout(readTimeoutMs);
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+index 0355411b4..dbbf8a4ba 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+@@ -81,6 +81,15 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+         this.torControlHost = torControlHost;
+         this.streamIsolation = useStreamIsolation;
+         this.torMode = torMode;
++        current = this;
++    }
++
++    private static volatile TorNetworkNodeNetlayer current;
++
++    /** The app's Tor network node, or null before it is created (Cairnport: extra onion services use it). */
++    @Nullable
++    public static TorNetworkNodeNetlayer current() {
++        return current;
+     }
+ 
+     @Override
+@@ -242,6 +251,18 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+      * port, starting tor if needed. Completes with the onion hostname once tor has accepted it.
+      */
+     public CompletableFuture<String> publishHiddenService(String name, int port) {
++        return publishHiddenService(name, port, port);
++    }
++
++    /**
++     * Publishes an additional hidden service: onion port {@code onionPort} forwards to 127.0.0.1:{@code localPort}.
++     * The key lives in the node's hidden service directory under {@code name}, so the address stays the same.
++     */
++    // Cairnport: onion host names of the additional services, by name (for removal and re-publishing)
++    private final Map<String, String> extraServices = new java.util.concurrent.ConcurrentHashMap<>();
++
++    public CompletableFuture<String> publishHiddenService(String name, int onionPort, int localPort) {
++        unpublishHiddenService(name); // review T2-1: re-publishing the same key would collide with the old service
+         CompletableFuture<String> result = new CompletableFuture<>();
+         try {
+             executor.submit(() -> {
+@@ -250,12 +271,13 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+                     HsContainer hs;
+                     synchronized (torLock) { // exclude shut down while the service is added
+                         if (isShutDownStarted) throw new IllegalStateException("Shut down started while publishing hidden service");
+-                        hs = tor.publishHiddenService(torMode.getHiddenServiceDirectory(name), port, port);
++                        hs = tor.publishHiddenService(torMode.getHiddenServiceDirectory(name), onionPort, localPort);
+                     }
+                     hs.getHandler().attachHSReadyListener(hs.getHostname(), () -> {
+-                        log.info("Hidden service {}:{} published", hs.getHostname(), port);
++                        log.info("Hidden service {}:{} published", hs.getHostname(), onionPort);
+                         return null;
+                     });
++                    extraServices.put(name, hs.getHostname());
+                     result.complete(hs.getHostname());
+                 } catch (Throwable t) {
+                     result.completeExceptionally(t);
+@@ -267,6 +289,22 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+         return result;
+     }
+ 
++    /** Removes an additional hidden service published with {@link #publishHiddenService(String, int, int)}. */
++    public void unpublishHiddenService(String name) {
++        try {
++            String host = extraServices.remove(name);
++            Tor t = tor;
++            if (host != null && t != null) {
++                synchronized (torLock) {
++                    // review T2-1: netlayer removes a service by its onion host name (DEL_ONION), not its folder
++                    if (!isShutDownStarted) t.unpublishHiddenService(host);
++                }
++            }
++        } catch (Throwable e) {
++            log.warn("Could not remove hidden service {}: {}", name, e.getMessage());
++        }
++    }
++
+     // starts tor on first use so the p2p and any additional hidden services share one instance
+     private Tor getOrStartTor() throws IOException, TorCtlException {
+         if (tor == null) {
+-- 
+2.43.0
+
