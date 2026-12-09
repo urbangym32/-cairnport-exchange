@@ -1,0 +1,525 @@
+From ee51ff8b529ba4dd78e6ee4a62ce3a0797e12677 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 02:30:50 +0000
+Subject: [PATCH 19/20] Cairnport: Portwallet Tor by default (app side of patch
+ 0013)
+
+- main.rs sets CAIRNPORT_NETWORK / CAIRNPORT_TOR_SOCKS from the saved
+  settings before anything starts (Tor unless the user turned it off;
+  values already in the environment win). No in-process arti.
+- Start-up checks that the Tor SOCKS port answers; if not, a 'Connect to
+  Tor' screen asks for the Tor address (9050 Tor, 9150 Tor Browser) or an
+  explicit, acknowledged switch to clearnet. Nothing falls back silently.
+- Settings: 'Use Tor' now covers everything (sellers, Electrum, VEY node),
+  new 'Tor address' field, warning when off.
+- VEY node forms: with Tor on, a node elsewhere must be .onion (refused
+  otherwise, said up front); .onion nodes need no remote-node warning.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                                    |  2 +
+ .../context-error/ContextErrorDialog.tsx      | 13 +++
+ .../modal/context-error/TorSetup.tsx          | 97 +++++++++++++++++++
+ .../modal/context-error/VeyNodeSetup.tsx      | 25 ++++-
+ .../components/pages/help/SettingsBox.tsx     | 67 ++++++++++---
+ src-gui/src/store/features/settingsSlice.ts   |  7 ++
+ src-tauri/Cargo.toml                          |  2 +
+ src-tauri/src/commands.rs                     | 29 +++++-
+ src-tauri/src/main.rs                         | 51 ++++++++++
+ 9 files changed, 273 insertions(+), 20 deletions(-)
+ create mode 100644 src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b4a1ed4..5c22679 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8171,6 +8171,8 @@ dependencies = [
+ name = "portwallet"
+ version = "5.1.0"
+ dependencies = [
++ "cairnport-net",
++ "dirs 6.0.0",
+  "rustls 0.23.37",
+  "serde",
+  "serde_json",
+diff --git a/src-gui/src/renderer/components/modal/context-error/ContextErrorDialog.tsx b/src-gui/src/renderer/components/modal/context-error/ContextErrorDialog.tsx
+index ac2ada8..ce798a6 100644
+--- a/src-gui/src/renderer/components/modal/context-error/ContextErrorDialog.tsx
++++ b/src-gui/src/renderer/components/modal/context-error/ContextErrorDialog.tsx
+@@ -15,6 +15,7 @@ import ActionableMonospaceTextBox from "renderer/components/other/ActionableMono
+ import ContactInfoBox from "renderer/components/other/ContactInfoBox";
+ import { ContextStatusType } from "store/features/rpcSlice";
+ import VeyNodeSetup, { NO_VEY_NODE_MARKER } from "./VeyNodeSetup";
++import TorSetup, { TOR_SETUP_MARKER } from "./TorSetup";
+ 
+ export default function ContextErrorDialog() {
+   const logs = useAppSelector((state) => state.logs.state.logs);
+@@ -28,6 +29,18 @@ export default function ContextErrorDialog() {
+     return null;
+   }
+ 
++  // Cairnport: Tor mode (the default) without a running Tor is a setup step too.
++  if (errorMessage.includes(TOR_SETUP_MARKER)) {
++    return (
++      <Dialog open={true} maxWidth="sm" fullWidth disableEscapeKeyDown>
++        <DialogTitle>Connect to Tor</DialogTitle>
++        <DialogContent>
++          <TorSetup detail={errorMessage} />
++        </DialogContent>
++      </Dialog>
++    );
++  }
++
+   // Cairnport: first run without a VEY node is a setup step, not a failure.
+   if (errorMessage.includes(NO_VEY_NODE_MARKER)) {
+     return (
+diff --git a/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx b/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
+new file mode 100644
+index 0000000..3d199ca
+--- /dev/null
++++ b/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
+@@ -0,0 +1,97 @@
++import {
++  Alert,
++  Box,
++  Button,
++  Checkbox,
++  FormControlLabel,
++  TextField,
++  Typography,
++} from "@mui/material";
++import { relaunch } from "@tauri-apps/plugin-process";
++import { useState } from "react";
++import { BRAND } from "brand";
++import { setTorEnabled, setTorSocksAddress } from "store/features/settingsSlice";
++import { useAppDispatch, useSettings } from "store/hooks";
++import { persistor } from "renderer/store/storeRenderer";
++
++/** Same marker the start-up code returns when Tor is missing (src-tauri commands.rs). */
++export const TOR_SETUP_MARKER = "Tor setup needed";
++
++/** host:port of a Tor SOCKS port (IPv4, [IPv6] or a name), no scheme. */
++export function isTorSocksAddress(value: string): boolean {
++  return /^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):\d{1,5}$/.test(value.trim());
++}
++
++// Cairnport: shown when the wallet starts in Tor mode (the default) and no Tor answers.
++// Everything goes through a separate Tor program; nothing falls back to a direct connection
++// unless the user turns Tor off here on purpose.
++export default function TorSetup({ detail }: { detail: string }) {
++  const dispatch = useAppDispatch();
++  const saved = useSettings((s) => s.torSocksAddress);
++  const [address, setAddress] = useState(saved);
++  const [clearnetOk, setClearnetOk] = useState(false);
++  const [saving, setSaving] = useState(false);
++  const valid = isTorSocksAddress(address);
++
++  async function apply(useTor: boolean) {
++    setSaving(true);
++    dispatch(setTorSocksAddress(address.trim()));
++    dispatch(setTorEnabled(useTor));
++    await persistor.flush();
++    await relaunch();
++  }
++
++  return (
++    <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
++      <Typography variant="body2" color="text.secondary">
++        {BRAND.appName} sends all its traffic through Tor, so sellers, servers
++        and nodes don't see your IP address. It needs Tor running on this
++        computer: install Tor (it listens on 127.0.0.1:9050), or keep Tor
++        Browser open and use 127.0.0.1:9150.
++      </Typography>
++      <Alert severity="info">
++        {detail.slice(detail.indexOf(TOR_SETUP_MARKER) + TOR_SETUP_MARKER.length).replace(/^:\s*/, "")}
++      </Alert>
++      <TextField
++        label="Tor address (SOCKS)"
++        value={address}
++        onChange={(e) => setAddress(e.target.value)}
++        error={address !== "" && !valid}
++        helperText={address !== "" && !valid ? "Use host:port, e.g. 127.0.0.1:9050" : " "}
++        fullWidth
++      />
++      <Box>
++        <Button
++          variant="contained"
++          disabled={!valid || saving}
++          onClick={() => apply(true)}
++        >
++          Save and retry with Tor
++        </Button>
++      </Box>
++      <Alert severity="warning">
++        Without Tor, sellers, Bitcoin servers and your VEY node see your IP
++        address.
++        <FormControlLabel
++          control={
++            <Checkbox
++              checked={clearnetOk}
++              onChange={(e) => setClearnetOk(e.target.checked)}
++            />
++          }
++          label="I understand. Connect without Tor."
++        />
++        <Box>
++          <Button
++            variant="outlined"
++            color="warning"
++            disabled={!clearnetOk || saving}
++            onClick={() => apply(false)}
++          >
++            Turn Tor off and restart
++          </Button>
++        </Box>
++      </Alert>
++    </Box>
++  );
++}
+diff --git a/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx b/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
+index 941d52c..d5470c3 100644
+--- a/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
++++ b/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
+@@ -12,7 +12,7 @@ import { useState } from "react";
+ import { BRAND } from "brand";
+ import { getNetwork } from "store/config";
+ import { addNode } from "store/features/settingsSlice";
+-import { useAppDispatch } from "store/hooks";
++import { useAppDispatch, useSettings } from "store/hooks";
+ import { persistor } from "renderer/store/storeRenderer";
+ import { Blockchain } from "store/types";
+ 
+@@ -38,6 +38,8 @@ export function needsRemoteNodeWarning(url: string): boolean {
+   const host = hostOf(url);
+   if (host === null) return true;
+   if (host === "localhost" || host === "[::1]") return false;
++  // An onion address is reached through Tor, which authenticates and encrypts the link.
++  if (host.endsWith(".onion")) return false;
+   // An IPv4 loopback address, exactly (not a name like 127.0.0.1.example.com).
+   return !/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+ }
+@@ -55,7 +57,11 @@ export default function VeyNodeSetup() {
+   const [saving, setSaving] = useState(false);
+   const [accepted, setAccepted] = useState(false);
+   const valid = isVeyNodeUrl(url);
+-  const remote = valid && needsRemoteNodeWarning(url);
++  const torOn = useSettings((s) => s.enableTor);
++  // In Tor mode the engine refuses a clearnet node off this machine (it would have to go
++  // through a Tor exit unencrypted); say so here instead of failing at start.
++  const refusedInTor = valid && torOn && needsRemoteNodeWarning(url);
++  const remote = valid && !torOn && needsRemoteNodeWarning(url);
+ 
+   async function save() {
+     setSaving(true);
+@@ -77,8 +83,10 @@ export default function VeyNodeSetup() {
+       </Typography>
+       <Typography variant="body2" color="text.secondary">
+         Enter the address of a VEY node you run or trust, for example
+-        http://127.0.0.1:48081. The wallet syncs through it and uses it to
+-        confirm that a seller really locked your VEY during a swap.
++        http://127.0.0.1:48081, or your node&apos;s http://….onion address.
++        With Tor on (the default), a node elsewhere must be a .onion address.
++        The wallet syncs through it and uses it to confirm that a seller really
++        locked your VEY during a swap.
+       </Typography>
+       <TextField
+         label="VEY node URL"
+@@ -90,6 +98,13 @@ export default function VeyNodeSetup() {
+         }
+         fullWidth
+       />
++      {refusedInTor && (
++        <Alert severity="error">
++          With Tor on, a node on another computer must be a .onion address.
++          Use your node&apos;s onion address, a node on this computer, or turn
++          Tor off in Settings.
++        </Alert>
++      )}
+       {remote && (
+         <Alert severity="warning">
+           This node is on another computer and the connection is not
+@@ -111,7 +126,7 @@ export default function VeyNodeSetup() {
+       <Box>
+         <Button
+           variant="contained"
+-          disabled={!valid || saving || (remote && !accepted)}
++          disabled={!valid || saving || refusedInTor || (remote && !accepted)}
+           onClick={save}
+         >
+           Save and restart
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index 6812111..8225941 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -1,3 +1,4 @@
++import { isTorSocksAddress } from "renderer/components/modal/context-error/TorSetup";
+ import { isVeyNodeUrl, needsRemoteNodeWarning } from "renderer/components/modal/context-error/VeyNodeSetup";
+ import {
+   Table,
+@@ -44,6 +45,7 @@ import {
+   UI_ZOOM_PERCENT_MIN,
+   UI_ZOOM_PERCENT_STEP,
+   setTorEnabled,
++  setTorSocksAddress,
+   setAllowOnionDials,
+   setEnableMoneroTor,
+   setUseMoneroRpcPool,
+@@ -285,6 +287,7 @@ function MoneroNodeUrlSetting() {
+   const network = getNetwork();
+   // Cairnport: the public node pool is never used; ignore any old stored value.
+   const useMoneroRpcPool = false;
++  const torOn = useSettings((s) => s.enableTor);
+   const moneroNodeUrl = useSettings(
+     (s) => s.nodesV2[network][Blockchain.Monero][0] || "",
+   );
+@@ -401,7 +404,13 @@ function MoneroNodeUrlSetting() {
+             </Tooltip>
+           </>
+         </Box>
+-        {moneroNodeUrl && needsRemoteNodeWarning(moneroNodeUrl) && (
++        {moneroNodeUrl && torOn && needsRemoteNodeWarning(moneroNodeUrl) && (
++          <Typography variant="caption" color="error.main">
++            With Tor on, a node on another computer must be a .onion address.
++            This node will be refused.
++          </Typography>
++        )}
++        {moneroNodeUrl && !torOn && needsRemoteNodeWarning(moneroNodeUrl) && (
+           <Typography variant="caption" color="warning.main">
+             This node is on another computer and the connection is not
+             encrypted. Anyone on the network path could fake swap data and you
+@@ -760,23 +769,53 @@ function OnionDialSettings() {
+ export function TorSettings() {
+   const dispatch = useAppDispatch();
+   const torEnabled = useSettings((settings) => settings.enableTor);
++  const socks = useSettings((settings) => settings.torSocksAddress);
+   const handleChange = (event: React.ChangeEvent<HTMLInputElement>) =>
+     dispatch(setTorEnabled(event.target.checked));
+-  const status = (state: boolean) => (state === true ? "enabled" : "disabled");
+ 
+   return (
+-    <TableRow>
+-      <TableCell>
+-        <SettingLabel
+-          label="Use Tor"
+-          tooltip="On by default. Connections to swap sellers go through Tor, so sellers do not see your IP address. In this build your Bitcoin (Electrum) servers and your VEY node are still reached directly and can see your IP address: use servers and a node you run yourself. Turning this off also connects to sellers directly (clearnet)."
+-        />
+-      </TableCell>
+-
+-      <TableCell>
+-        <Switch checked={torEnabled} onChange={handleChange} color="primary" />
+-      </TableCell>
+-    </TableRow>
++    <>
++      <TableRow>
++        <TableCell>
++          <SettingLabel
++            label="Use Tor"
++            tooltip="On by default. All connections (sellers, Bitcoin servers, your VEY node) go through Tor, so none of them see your IP address. Your VEY node and plain tcp:// Electrum servers must then be on this computer or at a .onion address; anything else is refused, never connected directly. Turning Tor off connects directly and shows your IP address. Restart the app to apply."
++          />
++        </TableCell>
++        <TableCell>
++          <Switch checked={torEnabled} onChange={handleChange} color="primary" />
++          {!torEnabled && (
++            <Typography variant="caption" color="warning.main" display="block">
++              Tor is off: sellers, Bitcoin servers and your VEY node will see
++              your IP address. Restart the app to apply.
++            </Typography>
++          )}
++        </TableCell>
++      </TableRow>
++      {torEnabled && (
++        <TableRow>
++          <TableCell>
++            <SettingLabel
++              label="Tor address"
++              tooltip="SOCKS address of the Tor program on this computer: 127.0.0.1:9050 for Tor, 127.0.0.1:9150 for Tor Browser. Restart the app to apply."
++            />
++          </TableCell>
++          <TableCell>
++            <ValidatedTextField
++              value={socks}
++              onValidatedChange={(value) =>
++                value && dispatch(setTorSocksAddress(value.trim()))
++              }
++              placeholder="127.0.0.1:9050"
++              fullWidth
++              isValid={isTorSocksAddress}
++              variant="outlined"
++              noErrorWhenEmpty
++            />
++          </TableCell>
++        </TableRow>
++      )}
++    </>
+   );
+ }
+ 
+diff --git a/src-gui/src/store/features/settingsSlice.ts b/src-gui/src/store/features/settingsSlice.ts
+index 398cddb..b99873c 100644
+--- a/src-gui/src/store/features/settingsSlice.ts
++++ b/src-gui/src/store/features/settingsSlice.ts
+@@ -37,6 +37,8 @@ export interface SettingsState {
+   fiatCurrency: FiatCurrency;
+   /// Whether to enable Tor for p2p connections
+   enableTor: boolean;
++  /** Cairnport: SOCKS address of the separate Tor process used in Tor mode. */
++  torSocksAddress: string;
+   allowOnionDials: boolean;
+   /// Whether to route Monero wallet traffic through Tor
+   enableMoneroTor: boolean;
+@@ -136,6 +138,7 @@ const initialState: SettingsState = {
+   fetchFiatPrices: false,
+   fiatCurrency: FiatCurrency.Usd,
+   enableTor: true,
++  torSocksAddress: "127.0.0.1:9050",
+   allowOnionDials: true, // Cairnport: sellers are reached as onion services over Tor
+   enableMoneroTor: true, // Cairnport: not used yet; the VEY node connection is direct until the Tor work lands
+   useMoneroRpcPool: false, // Cairnport: never; VEY uses the user's own node
+@@ -248,6 +251,9 @@ const alertsSlice = createSlice({
+     setAllowOnionDials(slice, action: PayloadAction<boolean>) {
+       slice.allowOnionDials = action.payload;
+     },
++    setTorSocksAddress(slice, action: PayloadAction<string>) {
++      slice.torSocksAddress = action.payload;
++    },
+     setTorEnabled(slice, action: PayloadAction<boolean>) {
+       slice.enableTor = action.payload;
+     },
+@@ -400,6 +406,7 @@ export const {
+   setEnableApollo,
+   setFiatCurrency,
+   setTorEnabled,
++  setTorSocksAddress,
+   setAllowOnionDials,
+   setEnableMoneroTor,
+   setUseMoneroRpcPool,
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 1a282ea..22542b2 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -19,6 +19,8 @@ swap-p2p = { path = "../swap-p2p" }
+ rustls = { version = "0.23.26", default-features = false, features = ["ring"] }
+ serde = { version = "1", features = [ "derive" ] }
+ serde_json = "1"
++dirs = "6"
++cairnport-net = { path = "../cairnport-net" }
+ 
+ tracing = "0.1"
+ zip = "4.0.0"
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 390bdc8..28e4327 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -184,6 +184,29 @@ pub async fn initialize_context(
+         );
+     }
+ 
++    // Cairnport: the network mode is fixed at start (main.rs). In Tor mode, check that the Tor
++    // SOCKS port answers before anything connects, so the user gets a clear message instead of
++    // a wall of refused connections. Nothing falls back to a direct connection.
++    match cairnport_net::check_mode() {
++        Err(e) => return Err(format!("{TOR_SETUP_MARKER}: {e}")),
++        Ok(cairnport_net::Mode::Tor(socks)) => {
++            let reachable = tokio::time::timeout(
++                std::time::Duration::from_secs(5),
++                tokio::net::TcpStream::connect(socks),
++            )
++            .await
++            .map(|r| r.is_ok())
++            .unwrap_or(false);
++            if !reachable {
++                return Err(format!(
++                    "{TOR_SETUP_MARKER}: Tor is not running at {socks}. Start Tor, or set the Tor address \
++                     (Tor Browser uses 127.0.0.1:9150), or turn Tor off to connect directly."
++                ));
++            }
++        }
++        Ok(_) => {}
++    }
++
+     // Get tauri handle from the state
+     let tauri_handle = state.handle.clone();
+ 
+@@ -198,7 +221,8 @@ pub async fn initialize_context(
+         })
+         .with_monero(settings.monero_node_config)
+         .with_json(false)
+-        .with_tor(settings.use_tor)
++        // Cairnport: no in-process Tor (arti). Tor mode uses the separate Tor process above.
++        .with_tor(false)
+         .with_onion_dials(settings.allow_onion_dials)
+         .with_enable_monero_tor(settings.enable_monero_tor)
+         .with_rendezvous_points(rendezvous_points)
+@@ -451,3 +475,6 @@ tauri_command!(create_monero_subaddress, CreateMoneroSubaddressArgs);
+ tauri_command!(set_monero_subaddress_label, SetMoneroSubaddressLabelArgs);
+ tauri_command!(get_monero_seed, GetMoneroSeedArgs, no_args);
+ tauri_command!(refresh_p2p, RefreshP2PArgs, no_args);
++
++/// Cairnport: start-up errors that begin with this text open the Tor setup dialog.
++pub const TOR_SETUP_MARKER: &str = "Tor setup needed";
+diff --git a/src-tauri/src/main.rs b/src-tauri/src/main.rs
+index f005c6c..7fb9517 100644
+--- a/src-tauri/src/main.rs
++++ b/src-tauri/src/main.rs
+@@ -40,7 +40,58 @@ fn use_bundled_wallet_rpc() {
+     }
+ }
+ 
++/// App id (tauri.conf.json `identifier`); the settings store lives in this data folder.
++const APP_IDENTIFIER: &str = "com.cairnport.portwallet";
++/// Default Tor SOCKS port (system Tor). Tor Browser uses 127.0.0.1:9150.
++const DEFAULT_TOR_SOCKS: &str = "127.0.0.1:9050";
++
++/// Network mode from the saved settings: (use_tor, socks address).
++/// Missing or unreadable settings mean Tor with the default port: Tor is the default.
++fn saved_network_setting() -> (bool, String) {
++    let saved = dirs::data_dir()
++        .map(|d| d.join(APP_IDENTIFIER).join("settings.bin"))
++        .and_then(|p| std::fs::read(p).ok())
++        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
++    let settings = saved.as_ref().and_then(|v| v.get("persist:settings"));
++    // redux-persist stores every field as a JSON string inside the object.
++    let field = |name: &str| -> Option<serde_json::Value> {
++        settings
++            .and_then(|s| s.get(name))
++            .and_then(|v| v.as_str())
++            .and_then(|s| serde_json::from_str(s).ok())
++    };
++    let use_tor = field("enableTor").and_then(|v| v.as_bool()).unwrap_or(true);
++    let socks = field("torSocksAddress")
++        .and_then(|v| v.as_str().map(str::to_string))
++        .filter(|s| !s.trim().is_empty())
++        .unwrap_or_else(|| DEFAULT_TOR_SOCKS.to_string());
++    (use_tor, socks)
++}
++
++/// Cairnport: the whole engine reads its network mode once from CAIRNPORT_NETWORK /
++/// CAIRNPORT_TOR_SOCKS (cairnport-net). Set them from the user's saved choice before anything
++/// else runs; values already in the environment (operator override) win. Tor is the default;
++/// clearnet only when the user turned Tor off in Settings.
++fn apply_network_setting() {
++    if std::env::var_os("CAIRNPORT_NETWORK").is_some() {
++        return;
++    }
++    let (use_tor, socks) = saved_network_setting();
++    // SAFETY: called first thing in `main`, before the async runtime or any other thread starts.
++    unsafe {
++        if use_tor {
++            std::env::set_var("CAIRNPORT_NETWORK", "tor");
++            if std::env::var_os("CAIRNPORT_TOR_SOCKS").is_none() {
++                std::env::set_var("CAIRNPORT_TOR_SOCKS", socks);
++            }
++        } else {
++            std::env::set_var("CAIRNPORT_NETWORK", "clearnet");
++        }
++    }
++}
++
+ fn main() {
++    apply_network_setting();
+     use_bundled_wallet_rpc();
+     portwallet_lib::run()
+ }
+-- 
+2.43.0
+

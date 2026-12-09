@@ -1,0 +1,242 @@
+From c88fb2185b33071c04d9d42d73759c020271f026 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 00:13:51 +0000
+Subject: [PATCH 17/20] bitcoin-wallet: child pays for unconfirmed parents
+ (port of eigenwallet PR #977)
+
+Upstream PR #977 no longer applies to master (max_giveable was reworked for
+Apollo). This ports its idea: when a send or a swap lock spends outputs of
+our own unconfirmed transactions, the fee lifts parent + grandparent to the
+target rate, within the usual caps (20% of amount, 1000 sat min, 100000 sat
+max). Uses this tree's signed-weight estimate. max_giveable now drops the
+wallet lock before the fee lookup.
+
+Tested: unit tests; regtest swap whose BTC lock spent an unconfirmed
+deposit (lock in mempool beside its parent, swap completed).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs | 168 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 164 insertions(+), 4 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index adc5334..f615b72 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -1743,8 +1743,9 @@ where
+                 .context("Failed to select transaction inputs")?
+         };
+ 
+-        let weight = estimated_signed_wallet_weight(&psbt)?;
+-        let fee = self.estimate_fee(weight, Some(amount)).await?;
++        // Cairnport: upstream PR #977 (CPFP): when the selected inputs come from our own
++        // unconfirmed transactions, pay enough for the whole package to reach the target rate.
++        let fee = self.estimate_fee_for_psbt(&psbt, Some(amount)).await?;
+ 
+         self.send_to_address(address, amount, fee, change_override, max_inputs)
+             .await
+@@ -2015,6 +2016,7 @@ where
+         // If we increase the fee, the output amount simply will decrease
+         //
+         // The inputs are constant, so only the output amount changes.
++        let mut ancestors = (Amount::ZERO, Weight::ZERO);
+         let (dummy_max_giveable, dummy_weight) = match tx_builder.finish() {
+             Ok(psbt) => {
+                 let drain_output = psbt
+@@ -2029,6 +2031,8 @@ where
+                 }
+ 
+                 let weight = estimated_signed_wallet_weight(&psbt)? + change_weight;
++                // Cairnport (eigenwallet PR #977): our unconfirmed parents ride along (CPFP).
++                ancestors = unconfirmed_ancestors(&wallet, &psbt);
+                 match drain_output {
+                     Some(output) => Ok((Some(output.value), weight)),
+                     // With another recipient, BDK drops a drain output below dust instead of failing.
+@@ -2128,8 +2132,12 @@ where
+             Err(e) => Err(e)
+         }.context("Failed to build transaction to figure out max giveable")?;
+ 
+-        // Estimate the fee rate using our real fee rate estimation
+-        let fee = self.estimate_fee(dummy_weight, dummy_max_giveable).await?;
++        drop(wallet);
++        // Estimate the fee rate using our real fee rate estimation, lifting any unconfirmed
++        // parents of the drained inputs to the same rate (CPFP, eigenwallet PR #977).
++        let fee = self
++            .fee_with_ancestors(dummy_weight, dummy_max_giveable, ancestors.0, ancestors.1)
++            .await?;
+ 
+         Ok(match dummy_max_giveable {
+             // If the max giveable is less than the dust amount, we return 0
+@@ -2189,6 +2197,55 @@ where
+         estimate_fee(weight, transfer_amount, fee_rate, min_relay_fee)
+     }
+ 
++    /// Fee for `psbt` (signed weight estimate) that also lifts its unconfirmed parents
++    /// (and grandparents) to the target fee rate: child pays for parent.
++    /// Ported from eigenwallet PR #977; uses the signed-weight estimate of this tree.
++    async fn estimate_fee_for_psbt(
++        &self,
++        psbt: &Psbt,
++        transfer_amount: Option<Amount>,
++    ) -> Result<Amount> {
++        let child_weight = estimated_signed_wallet_weight(psbt)?;
++        let (ancestor_fee, ancestor_weight) = {
++            let wallet = self.wallet.lock().await;
++            unconfirmed_ancestors(&wallet, psbt)
++        };
++        self.fee_with_ancestors(child_weight, transfer_amount, ancestor_fee, ancestor_weight)
++            .await
++    }
++
++    /// Child fee so that child + unconfirmed ancestors reach the target rate, within the
++    /// normal fee caps. Without ancestors this is the normal estimate.
++    async fn fee_with_ancestors(
++        &self,
++        child_weight: Weight,
++        transfer_amount: Option<Amount>,
++        ancestor_fee: Amount,
++        ancestor_weight: Weight,
++    ) -> Result<Amount> {
++        let fee_rate = self.combined_fee_rate().await?;
++        let min_relay_fee = self.combined_min_relay_fee().await?;
++        let child_only_fee = estimate_fee(child_weight, transfer_amount, fee_rate, min_relay_fee)?;
++        if ancestor_weight == Weight::ZERO {
++            return Ok(child_only_fee);
++        }
++
++        let target_rate = cpfp_target_rate(fee_rate, min_relay_fee)?;
++        let package_fee = target_rate
++            .checked_mul_by_weight(child_weight + ancestor_weight)
++            .context("Failed to compute package fee")?;
++        let required_child_fee = package_fee.checked_sub(ancestor_fee).unwrap_or(Amount::ZERO);
++        let fee = clamp_cpfp_fee(child_only_fee.max(required_child_fee), transfer_amount);
++        if fee > child_only_fee {
++            tracing::info!(
++                child_only = child_only_fee.to_sat(),
++                with_parents = fee.to_sat(),
++                "Raising fee to also confirm unconfirmed parent transactions (CPFP)"
++            );
++        }
++        Ok(fee)
++    }
++
+     /// Estimates the total fee for a transaction of the given weight to confirm within
+     /// `target_block` blocks. The configured target is not used.
+     pub async fn estimate_fee_for_target(
+@@ -3261,6 +3318,75 @@ fn estimated_signed_wallet_weight(psbt: &Psbt) -> Result<Weight> {
+ /// - We never go below the minimum relay fee rate (from the fee estimation source)
+ ///
+ /// We also add a constant safety margin to the fee
++/// Fee and weight of the unconfirmed parents and grandparents of `psbt`'s inputs that are
++/// in our wallet. Confirmed ones, unknown ones and ones whose fee can't be computed are
++/// skipped (local lookups only, no network). Eigenwallet PR #977.
++fn unconfirmed_ancestors<P>(wallet: &PersistedWallet<P>, psbt: &Psbt) -> (Amount, Weight) {
++    const MAX_ANCESTOR_DEPTH: usize = 1;
++    let mut seen = HashSet::<Txid>::new();
++    let mut stack: Vec<(Txid, usize)> = psbt
++        .unsigned_tx
++        .input
++        .iter()
++        .map(|input| (input.previous_output.txid, 0))
++        .collect();
++    let mut total_fee = Amount::ZERO;
++    let mut total_weight = Weight::ZERO;
++
++    while let Some((txid, depth)) = stack.pop() {
++        if depth > MAX_ANCESTOR_DEPTH || !seen.insert(txid) {
++            continue;
++        }
++        let Some(wallet_tx) = wallet.get_tx(txid) else {
++            continue;
++        };
++        if matches!(wallet_tx.chain_position, ChainPosition::Confirmed { .. }) {
++            continue;
++        }
++        let tx = wallet_tx.tx_node.tx.clone();
++        let Ok(fee) = wallet.calculate_fee(&tx) else {
++            tracing::debug!(%txid, "Cannot compute fee for unconfirmed ancestor; skipping it");
++            continue;
++        };
++        total_fee = total_fee.checked_add(fee).unwrap_or(Amount::MAX_MONEY);
++        total_weight = total_weight + tx.weight();
++        stack.extend(
++            tx.input
++                .iter()
++                .map(|input| (input.previous_output.txid, depth + 1)),
++        );
++    }
++    (total_fee, total_weight)
++}
++
++/// Package target rate for CPFP: the higher of the estimate, the relay minimum and the
++/// broadcast minimum (eigenwallet PR #977).
++fn cpfp_target_rate(fee_rate: FeeRate, min_relay_fee: FeeRate) -> Result<FeeRate> {
++    FeeRate::from_sat_per_vb(
++        fee_rate
++            .to_sat_per_vb_ceil()
++            .max(min_relay_fee.to_sat_per_vb_ceil())
++            .max(FeeRate::BROADCAST_MIN.to_sat_per_vb_ceil()),
++    )
++    .context("Failed to compute CPFP fee rate")
++}
++
++/// Same caps as a normal send: at most 20% of the amount, at least the absolute minimum,
++/// never above the absolute maximum.
++fn clamp_cpfp_fee(fee: Amount, transfer_amount: Option<Amount>) -> Amount {
++    let mut fee = fee;
++    if let Some(amount) = transfer_amount {
++        let relative_max = MAX_RELATIVE_TX_FEE
++            .saturating_mul(Decimal::from(amount.to_sat()))
++            .ceil()
++            .to_u64()
++            .map(Amount::from_sat)
++            .unwrap_or(MAX_ABSOLUTE_TX_FEE);
++        fee = fee.min(relative_max);
++    }
++    fee.max(MIN_ABSOLUTE_TX_FEE).min(MAX_ABSOLUTE_TX_FEE)
++}
++
+ pub fn estimate_fee(
+     weight: Weight,
+     transfer_amount: Option<Amount>,
+@@ -4285,3 +4411,37 @@ mod apollo_builder_tests {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod cpfp_fee_tests {
++    use super::*;
++
++    #[test]
++    fn clamp_keeps_fee_inside_caps() {
++        // Relative cap: 20% of 10_000 sat.
++        assert_eq!(
++            clamp_cpfp_fee(Amount::from_sat(5_000), Some(Amount::from_sat(10_000))),
++            Amount::from_sat(2_000)
++        );
++        // Minimum absolute fee wins over a tiny relative cap.
++        assert_eq!(
++            clamp_cpfp_fee(Amount::from_sat(5_000), Some(Amount::from_sat(1_000))),
++            MIN_ABSOLUTE_TX_FEE
++        );
++        // Hard cap.
++        assert_eq!(
++            clamp_cpfp_fee(Amount::from_sat(10_000_000), Some(Amount::from_sat(1_000_000_000))),
++            MAX_ABSOLUTE_TX_FEE
++        );
++        assert_eq!(clamp_cpfp_fee(Amount::from_sat(5_000), None), Amount::from_sat(5_000));
++    }
++
++    #[test]
++    fn target_rate_is_at_least_relay_and_broadcast_minimum() {
++        let low = FeeRate::from_sat_per_vb(1).unwrap();
++        let high = FeeRate::from_sat_per_vb(7).unwrap();
++        assert_eq!(cpfp_target_rate(low, high).unwrap(), high);
++        assert_eq!(cpfp_target_rate(high, low).unwrap(), high);
++        assert!(cpfp_target_rate(FeeRate::ZERO, FeeRate::ZERO).unwrap() >= FeeRate::BROADCAST_MIN);
++    }
++}
+-- 
+2.43.0
+
