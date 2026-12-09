@@ -1,0 +1,413 @@
+From da4f8ec18b3eaabf314ea291f4d068a1d94a1437 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 00:22:30 +0000
+Subject: [PATCH 18/20] Cairnport: Portwallet review P2 fixes
+
+- VEY node: plain http only for now. wallet-rpc cannot authenticate an
+  https node here (host names are only checked against system CAs), so
+  https is refused with a clear message instead of failing obscurely;
+  --daemon-ssl disabled and set_daemon ssl_support disabled are explicit.
+- Node URL checks parse the host (new URL), refuse user:pass@ and only
+  treat exact loopback addresses as local (warning bypass, P2-4).
+- CPFP: only our own (signed) unconfirmed parents count, so a stranger's
+  low-fee payment can't raise our fee (P2-3); the surcharge never passes
+  the 20%/absolute caps and never goes below the normal estimate (P2-5).
+- Node status dot: check the node against VEY testnet (was Monero stagenet,
+  so it always showed red) (the check keeps the Tor routing of cairnport-net).
+- yarn.lock without the updater plugin; stale comments and pool branch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs                  | 69 +++++++++++--------
+ monero-sys/src/lib.rs                         | 25 +++++--
+ .../modal/context-error/VeyNodeSetup.tsx      | 37 +++++++---
+ .../components/pages/help/SettingsBox.tsx     |  8 +--
+ src-gui/src/renderer/rpc.ts                   |  7 +-
+ src-gui/src/store/features/settingsSlice.ts   |  2 +-
+ src-gui/yarn.lock                             | 12 +---
+ swap/src/cli/api/request.rs                   |  4 +-
+ 8 files changed, 97 insertions(+), 67 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index f615b72..cb9e928 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -2235,7 +2235,9 @@ where
+             .checked_mul_by_weight(child_weight + ancestor_weight)
+             .context("Failed to compute package fee")?;
+         let required_child_fee = package_fee.checked_sub(ancestor_fee).unwrap_or(Amount::ZERO);
+-        let fee = clamp_cpfp_fee(child_only_fee.max(required_child_fee), transfer_amount);
++        // The CPFP surcharge never takes the fee past the normal caps, and never below the
++        // normal estimate (review P2-5).
++        let fee = child_only_fee.max(clamp_cpfp_fee(required_child_fee, transfer_amount));
+         if fee > child_only_fee {
+             tracing::info!(
+                 child_only = child_only_fee.to_sat(),
+@@ -3298,28 +3300,9 @@ fn estimated_signed_wallet_weight(psbt: &Psbt) -> Result<Weight> {
+     Ok(estimated_signed_p2wpkh_weight(&psbt.unsigned_tx))
+ }
+ 
+-/// Estimate the absolute fee for a transaction.
+-///
+-/// This function takes the following parameters:
+-/// - `weight`: The weight of the transaction
+-/// - `transfer_amount`: The amount of the transfer. Can be `None` if we don't know the transfer amount yet.
+-///    If the transfer amount is `None`, we will not check the relative fee bound.
+-/// - `fee_rate_estimation`: The fee rate provided by the user (from fee estimation source)
+-/// - `min_relay_fee_rate`: The minimum relay fee rate (from fee estimation source, might vary depending on mempool congestion)
+-///
+-/// This function will fail if:
+-/// - The transfer amount is less than the dust amount
+-/// - The fee rate / min relay fee rate provided by the user is greater than 100M sat/vbyte (sanity check)
+-///
+-/// This functions ensures:
+-/// - We never spend more than MAX_RELATIVE_TX_FEE of the transfer amount on fees
+-/// - We never use a fee rate higher than MAX_TX_FEE_RATE (100M sat/vbyte)
+-/// - We never go below 1000 sats (absolute minimum relay fee)
+-/// - We never go below the minimum relay fee rate (from the fee estimation source)
+-///
+-/// We also add a constant safety margin to the fee
+ /// Fee and weight of the unconfirmed parents and grandparents of `psbt`'s inputs that are
+-/// in our wallet. Confirmed ones, unknown ones and ones whose fee can't be computed are
++/// in our wallet and that we signed (they spend our coins). Confirmed ones, unknown ones,
++/// strangers' payments to us and ones whose fee can't be computed are
+ /// skipped (local lookups only, no network). Eigenwallet PR #977.
+ fn unconfirmed_ancestors<P>(wallet: &PersistedWallet<P>, psbt: &Psbt) -> (Amount, Weight) {
+     const MAX_ANCESTOR_DEPTH: usize = 1;
+@@ -3344,6 +3327,12 @@ fn unconfirmed_ancestors<P>(wallet: &PersistedWallet<P>, psbt: &Psbt) -> (Amount
+             continue;
+         }
+         let tx = wallet_tx.tx_node.tx.clone();
++        // Only transactions we signed (they spend our coins). A stranger's low-fee payment to
++        // us must not make us pay for their whole transaction (review P2-3).
++        let (sent, _) = wallet.sent_and_received(&tx);
++        if sent == Amount::ZERO {
++            continue;
++        }
+         let Ok(fee) = wallet.calculate_fee(&tx) else {
+             tracing::debug!(%txid, "Cannot compute fee for unconfirmed ancestor; skipping it");
+             continue;
+@@ -3371,22 +3360,43 @@ fn cpfp_target_rate(fee_rate: FeeRate, min_relay_fee: FeeRate) -> Result<FeeRate
+     .context("Failed to compute CPFP fee rate")
+ }
+ 
+-/// Same caps as a normal send: at most 20% of the amount, at least the absolute minimum,
+-/// never above the absolute maximum.
++/// Caps the CPFP fee: at most 20% of the amount and never above the absolute maximum.
++/// The caller takes the larger of this and the normal estimate, so the minimum fee still
++/// applies through the normal estimate.
+ fn clamp_cpfp_fee(fee: Amount, transfer_amount: Option<Amount>) -> Amount {
+-    let mut fee = fee;
++    let mut fee = fee.min(MAX_ABSOLUTE_TX_FEE);
+     if let Some(amount) = transfer_amount {
+         let relative_max = MAX_RELATIVE_TX_FEE
+             .saturating_mul(Decimal::from(amount.to_sat()))
+-            .ceil()
++            .floor()
+             .to_u64()
+             .map(Amount::from_sat)
+             .unwrap_or(MAX_ABSOLUTE_TX_FEE);
+         fee = fee.min(relative_max);
+     }
+-    fee.max(MIN_ABSOLUTE_TX_FEE).min(MAX_ABSOLUTE_TX_FEE)
++    fee
+ }
+ 
++/// Estimate the absolute fee for a transaction.
++///
++/// This function takes the following parameters:
++/// - `weight`: The weight of the transaction
++/// - `transfer_amount`: The amount of the transfer. Can be `None` if we don't know the transfer amount yet.
++///    If the transfer amount is `None`, we will not check the relative fee bound.
++/// - `fee_rate_estimation`: The fee rate provided by the user (from fee estimation source)
++/// - `min_relay_fee_rate`: The minimum relay fee rate (from fee estimation source, might vary depending on mempool congestion)
++///
++/// This function will fail if:
++/// - The transfer amount is less than the dust amount
++/// - The fee rate / min relay fee rate provided by the user is greater than 100M sat/vbyte (sanity check)
++///
++/// This functions ensures:
++/// - We never spend more than MAX_RELATIVE_TX_FEE of the transfer amount on fees
++/// - We never use a fee rate higher than MAX_TX_FEE_RATE (100M sat/vbyte)
++/// - We never go below 1000 sats (absolute minimum relay fee)
++/// - We never go below the minimum relay fee rate (from the fee estimation source)
++///
++/// We also add a constant safety margin to the fee
+ pub fn estimate_fee(
+     weight: Weight,
+     transfer_amount: Option<Amount>,
+@@ -4423,10 +4433,10 @@ mod cpfp_fee_tests {
+             clamp_cpfp_fee(Amount::from_sat(5_000), Some(Amount::from_sat(10_000))),
+             Amount::from_sat(2_000)
+         );
+-        // Minimum absolute fee wins over a tiny relative cap.
++        // Tiny amounts: the surcharge stays under 20% (no minimum-fee floor here).
+         assert_eq!(
+             clamp_cpfp_fee(Amount::from_sat(5_000), Some(Amount::from_sat(1_000))),
+-            MIN_ABSOLUTE_TX_FEE
++            Amount::from_sat(200)
+         );
+         // Hard cap.
+         assert_eq!(
+@@ -4434,6 +4444,7 @@ mod cpfp_fee_tests {
+             MAX_ABSOLUTE_TX_FEE
+         );
+         assert_eq!(clamp_cpfp_fee(Amount::from_sat(5_000), None), Amount::from_sat(5_000));
++        assert_eq!(clamp_cpfp_fee(Amount::from_sat(10_000_000), None), MAX_ABSOLUTE_TX_FEE);
+     }
+ 
+     #[test]
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index cc13535..941a85a 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -95,6 +95,18 @@ pub struct TxReceipt {
+     pub height: u64,
+ }
+ 
++/// Cairnport: https VEY nodes are not supported yet (no authenticated TLS in wallet-rpc
++/// without system CAs + host name checks). Refuse rather than pretend.
++fn ensure_plain_http_daemon(daemon: &Daemon) -> Result<()> {
++    if daemon.ssl {
++        anyhow::bail!(
++            "https VEY nodes are not supported yet. Use a node on this computer \
++             (http://127.0.0.1:<port>) or reach your own node through an SSH tunnel."
++        );
++    }
++    Ok(())
++}
++
+ /// A node to connect to.
+ #[derive(Debug, Clone, Default)]
+ pub struct Daemon {
+@@ -534,6 +546,7 @@ impl WalletHandle {
+         let (dir, name) = split_path(&path)?;
+         std::fs::create_dir_all(&dir).context("Failed to create wallet directory")?;
+         reap_orphaned_wallet_rpc(&dir, &name).await;
++        ensure_plain_http_daemon(&daemon)?;
+         let regtest_verified = regtest_mainnet_verified(&daemon, network).await?;
+         check_wallet_rpc_binary(network, regtest_verified)?;
+         let runtime_dir = private_runtime_dir(&dir)?;
+@@ -588,10 +601,11 @@ impl WalletHandle {
+         // Never trust the daemon (it may be a local proxy to public nodes); wallet2 would otherwise
+         // trust any loopback daemon by default.
+         cmd.arg("--untrusted-daemon");
+-        // An https:// node must stay on TLS: wallet2's default "autodetect" falls back to plain
+-        // HTTP if the handshake fails, which an on-path attacker can force.
+-        cmd.arg("--daemon-ssl")
+-            .arg(if daemon.ssl { "enabled" } else { "disabled" });
++        // Plain HTTP only, stated explicitly (wallet2's default "autodetect" would try TLS and
++        // fall back). https nodes are refused above: wallet2 checks host names only against
++        // system CAs, which it cannot use together with our pinned CA file, so TLS here would
++        // look safe without being authenticated.
++        cmd.arg("--daemon-ssl").arg("disabled");
+         let child = spawn_child(cmd)
+             .with_context(|| format!("Failed to start {}", wallet_rpc_binary()))?;
+         let child_pid = child.id();
+@@ -944,6 +958,7 @@ impl WalletHandle {
+     }
+ 
+     pub async fn set_daemon(&self, daemon: &Daemon) -> Result<()> {
++        ensure_plain_http_daemon(daemon)?;
+         // Cairnport (review T1-2): the new node must pass the network-mode rule, and the running wallet-rpc's
+         // route (direct or via Tor's SOCKS port, fixed when it started) must fit the new node; otherwise refuse.
+         let new_route = cairnport_net::node_route(&daemon.hostname)
+@@ -955,7 +970,7 @@ impl WalletHandle {
+         }
+         self.rpc(
+             "set_daemon",
+-            json!({"address": daemon.host_port(), "trusted": false}),
++            json!({"address": daemon.host_port(), "trusted": false, "ssl_support": "disabled"}),
+         )
+         .await?;
+         *self.inner.daemon.lock().await = daemon.clone();
+diff --git a/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx b/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
+index ef993da..941d52c 100644
+--- a/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
++++ b/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
+@@ -19,16 +19,32 @@ import { Blockchain } from "store/types";
+ /** Same marker the start-up code throws when no VEY node is set (renderer/rpc.ts). */
+ export const NO_VEY_NODE_MARKER = "Add your VEY node in Settings";
+ 
+-const NODE_URL = /^https?:\/\/[^\s/]+:\d{1,5}\/?$/;
++// Plain http://host:port only. https nodes are not supported yet (the wallet engine cannot
++// authenticate them), and user:pass@ is refused so the shown host is the host we connect to.
++const NODE_URL = /^http:\/\/[^\s/@]+:\d{1,5}\/?$/;
++
++function hostOf(url: string): string | null {
++  try {
++    const u = new URL(url.trim());
++    if (u.username || u.password) return null;
++    return u.hostname.toLowerCase();
++  } catch {
++    return null;
++  }
++}
+ 
+ /** A plain-HTTP node is only safe when nobody can sit between the app and it. */
+ export function needsRemoteNodeWarning(url: string): boolean {
+-  const m = /^(https?):\/\/(\[[^\]]+\]|[^\s/:]+)/.exec(url.trim().toLowerCase());
+-  if (!m) return false;
+-  const [, scheme, host] = m;
+-  if (scheme === "https") return false;
+-  if (host.endsWith(".onion")) return false;
+-  return !(host === "localhost" || host === "[::1]" || /^127\./.test(host));
++  const host = hostOf(url);
++  if (host === null) return true;
++  if (host === "localhost" || host === "[::1]") return false;
++  // An IPv4 loopback address, exactly (not a name like 127.0.0.1.example.com).
++  return !/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
++}
++
++/** Same rule as the first-run form, for the Settings field. */
++export function isVeyNodeUrl(url: string): boolean {
++  return NODE_URL.test(url.trim()) && hostOf(url) !== null;
+ }
+ 
+ // Cairnport: first-run step. Portwallet has no public node list for VEY; the user names
+@@ -38,7 +54,7 @@ export default function VeyNodeSetup() {
+   const [url, setUrl] = useState("");
+   const [saving, setSaving] = useState(false);
+   const [accepted, setAccepted] = useState(false);
+-  const valid = NODE_URL.test(url.trim());
++  const valid = isVeyNodeUrl(url);
+   const remote = valid && needsRemoteNodeWarning(url);
+ 
+   async function save() {
+@@ -70,7 +86,7 @@ export default function VeyNodeSetup() {
+         onChange={(e) => setUrl(e.target.value)}
+         error={url !== "" && !valid}
+         helperText={
+-          url !== "" && !valid ? "Use http(s)://host:port" : " "
++          url !== "" && !valid ? "Use http://host:port" : " "
+         }
+         fullWidth
+       />
+@@ -79,7 +95,8 @@ export default function VeyNodeSetup() {
+           This node is on another computer and the connection is not
+           encrypted. Anyone on the network path could feed your wallet false
+           data, including a fake seller lock during a swap, and you could lose
+-          your Bitcoin. Use a node on this computer or an https:// node.
++          your Bitcoin. Use a node on this computer, or reach your node through an SSH
++          tunnel so the address here is 127.0.0.1.
+           <FormControlLabel
+             control={
+               <Checkbox
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index 41ea34e..6812111 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -1,4 +1,4 @@
+-import { needsRemoteNodeWarning } from "renderer/components/modal/context-error/VeyNodeSetup";
++import { isVeyNodeUrl, needsRemoteNodeWarning } from "renderer/components/modal/context-error/VeyNodeSetup";
+ import {
+   Table,
+   TableBody,
+@@ -334,8 +334,7 @@ function MoneroNodeUrlSetting() {
+     }
+   };
+ 
+-  const isValid = (url: string) =>
+-    url === "" || isValidUrl(url, ["http", "https"]);
++  const isValid = (url: string) => url === "" || isVeyNodeUrl(url);
+   const nodeStatus = moneroNodeUrl
+     ? nodeStatuses[Blockchain.Monero][moneroNodeUrl]
+     : null;
+@@ -406,7 +405,8 @@ function MoneroNodeUrlSetting() {
+           <Typography variant="caption" color="warning.main">
+             This node is on another computer and the connection is not
+             encrypted. Anyone on the network path could fake swap data and you
+-            could lose funds. Use a node on this computer or an https:// node.
++            could lose funds. Use a node on this computer, or an SSH tunnel to
++            your node.
+           </Typography>
+         )}
+       </TableCell>
+diff --git a/src-gui/src/renderer/rpc.ts b/src-gui/src/renderer/rpc.ts
+index dfb560f..3dd43a2 100644
+--- a/src-gui/src/renderer/rpc.ts
++++ b/src-gui/src/renderer/rpc.ts
+@@ -246,12 +246,9 @@ export async function updateAllNodeStatuses() {
+ 
+   // We pass all electrum servers to the backend without checking them (ElectrumBalancer handles failover),
+   // but check these anyway since the status appears in the GUI.
+-  // Only check Monero nodes if we're using custom nodes (not RPC pool).
++  // Cairnport: always the user's own VEY node (the public pool is never used).
+   await Promise.all(
+-    (settings.useMoneroRpcPool
+-      ? [Blockchain.Bitcoin]
+-      : [Blockchain.Bitcoin, Blockchain.Monero]
+-    )
++    [Blockchain.Bitcoin, Blockchain.Monero]
+       .map((blockchain) =>
+         settings.nodesV2[network][blockchain].map((node) =>
+           updateNodeStatus(node, blockchain, network),
+diff --git a/src-gui/src/store/features/settingsSlice.ts b/src-gui/src/store/features/settingsSlice.ts
+index 40e3b61..398cddb 100644
+--- a/src-gui/src/store/features/settingsSlice.ts
++++ b/src-gui/src/store/features/settingsSlice.ts
+@@ -137,7 +137,7 @@ const initialState: SettingsState = {
+   fiatCurrency: FiatCurrency.Usd,
+   enableTor: true,
+   allowOnionDials: true, // Cairnport: sellers are reached as onion services over Tor
+-  enableMoneroTor: true, // Cairnport: VEY wallet traffic goes through Tor by default
++  enableMoneroTor: true, // Cairnport: not used yet; the VEY node connection is direct until the Tor work lands
+   useMoneroRpcPool: false, // Cairnport: never; VEY uses the user's own node
+   userHasSeenIntroduction: false,
+   userHasSeenAntiSpamInfo: false,
+diff --git a/src-gui/yarn.lock b/src-gui/yarn.lock
+index 22185a8..436038a 100644
+--- a/src-gui/yarn.lock
++++ b/src-gui/yarn.lock
+@@ -1420,7 +1420,7 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
+-"@tauri-apps/api@npm:^2.6.0, @tauri-apps/api@npm:^2.8.0":
++"@tauri-apps/api@npm:^2.8.0":
+   version: 2.9.1
+   resolution: "@tauri-apps/api@npm:2.9.1"
+   checksum: 10c0/18c76ec58b579860bfde5cd5b5ea6c3b13019d356c17d436bf395cafdf15dd1f277364cacd24cc94e5d4aa3816f39698f231773d2a18625e98702295ab0c2c8f
+@@ -1602,15 +1602,6 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
+-"@tauri-apps/plugin-updater@npm:^2.9.0":
+-  version: 2.9.0
+-  resolution: "@tauri-apps/plugin-updater@npm:2.9.0"
+-  dependencies:
+-    "@tauri-apps/api": "npm:^2.6.0"
+-  checksum: 10c0/72ce83d1c241308a13b9929f0900e4d33453875877009166e3998e3e75a1003ac48c3641086b4d3230f0f18c64f475ad6c3556d1603fc641ca50dc9c18d61866
+-  languageName: node
+-  linkType: hard
+-
+ "@testing-library/react@npm:^16.0.1":
+   version: 16.3.1
+   resolution: "@testing-library/react@npm:16.3.1"
+@@ -6153,7 +6144,6 @@ __metadata:
+     "@tauri-apps/plugin-opener": "npm:^2.5.0"
+     "@tauri-apps/plugin-process": "npm:^2.3.0"
+     "@tauri-apps/plugin-store": "npm:^2.4.0"
+-    "@tauri-apps/plugin-updater": "npm:^2.9.0"
+     "@testing-library/react": "npm:^16.0.1"
+     "@testing-library/user-event": "npm:^14.5.2"
+     "@types/humanize-duration": "npm:^3.27.4"
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index ee35e77..40d2351 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1835,9 +1835,9 @@ impl CheckMoneroNodeArgs {
+         let network_str = self.network.clone();
+ 
+         let network = match self.network.to_lowercase().as_str() {
+-            // When the GUI says testnet, it means monero stagenet
++            // Cairnport: the GUI's testnet is VEY testnet (VEY has no stagenet).
+             "mainnet" => Network::Mainnet,
+-            "testnet" => Network::Stagenet,
++            "testnet" => Network::Testnet,
+             otherwise => anyhow::bail!(UnknownMoneroNetwork(otherwise.to_string())),
+         };
+ 
+-- 
+2.43.0
+
