@@ -306,6 +306,16 @@ Seller: `cairnport-swap-seller` at 0.0001 BTC/VEY.
 ## Open
 
 - Explorer and help links open the normal browser, outside Tor (off by default).
+- DNS prefetch of link hosts: the `--dns-prefetch-disable` window argument reaches only
+  WebView2 (Windows). On Linux (WebKitGTK) and macOS (WKWebView) only the
+  `x-dns-prefetch-control` meta tag in `index.html` turns it off; no app link carries an
+  `href` that the webview could resolve by itself.
+- A swap payout's parent and child are published one at a time: Electrum's package broadcast
+  (`blockchain.transaction.broadcast_package`, protocol 1.6) needs a list parameter that the
+  electrum-client crate cannot send. A redeem or refund is therefore published only while its
+  own fee rate meets the mempool minimum (and its fee plus the child cap reaches the package
+  estimate); a parent purged later by a rising mempool minimum comes back only once the
+  minimum falls.
 - https nodes with certificate pinning (fingerprint field).
 - Windows and macOS builds are not yet run on real machines (cross-checked and built
   here for Windows; the workflow builds all four). First run on each system is a manual check.

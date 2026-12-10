@@ -1,0 +1,273 @@
+From d9e11bb989b6a1de95359cc59c9dea111c82d70d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:07:49 +0000
+Subject: [PATCH 191/192] Cairnport: an FCMP++ proposal kept live after a
+ refused co-signature is renewed after 30 minutes, and a daemon outage keeps
+ the co-signature (review R5-5)
+
+D-2 keeps the proposer's proposal live when its wallet refuses a
+co-signature before using the nonce, and takes the nonce as lost only
+when both co-signers' sets miss it. With one active co-signer this
+could stall the payout until the 600-block renewal:
+- the nonce can really be gone (the wallet ages nonces by its own
+  height, which can lag behind the connection's target height, or its
+  process restarted outside the open/close hooks), and the co-signer
+  whose set was refused never sends again;
+- when the daemon could not confirm the inputs, the co-signature was
+  retried a few times seconds apart, then NACKed and dropped from the
+  mailbox;
+- a proposal whose chain height could not be read (height 0) never
+  counted as near expiry, so it was never renewed.
+
+Now:
+- the first refusal that keeps a proposal live starts a clock; if
+  nothing completes it within 30 minutes it is renewed. The renewal
+  blames no one and does not count against the renewal limit (it can
+  happen at most once per proposal and 30 minutes, so a co-signer
+  cannot use it to use up the limit);
+- a co-signature the daemon check could not run for stays in the
+  mailbox and is tried again with a growing delay (5 s doubling, at
+  most 10 minutes) while the proposal is live; the 30-minute bound
+  renews the proposal if the daemon never comes back;
+- a proposal is also near expiry after 20 hours by the wall clock
+  (600 blocks of 2 minutes), which covers a height of 0.
+
+Tests: CairnportFcmpTest (kept-live bound, wall-clock expiry with and
+without heights, retry delay).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/core/trade/Trade.java    | 47 ++++++++++++++-----
+ .../core/trade/cairnport/CairnportFcmp.java   | 30 ++++++++++++
+ .../core/trade/protocol/TradeProtocol.java    | 23 +++++++++
+ .../trade/cairnport/CairnportFcmpTest.java    | 28 +++++++++++
+ 4 files changed, 117 insertions(+), 11 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 738807cea..db36034f6 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -2150,6 +2150,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+      */
+     private transient volatile String fcmpLiveProposalHash;
+     private transient volatile long fcmpLiveProposalHeight;
++    private transient volatile long fcmpLiveProposalMadeAtMs; // review R5-5: wall-clock age bound
++    private transient volatile long fcmpKeptLiveSinceMs; // review R5-5: first refusal that kept the proposal live
+ 
+     /** The wallet drops a proposer nonce after 720 blocks; a proposal is renewed well before that. */
+     public static final long FCMP_PROPOSAL_MAX_AGE_BLOCKS = 600;
+@@ -2167,6 +2169,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             log.warn("Cairnport: could not read the chain height for the FCMP++ proposal of {} {}: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
+         }
+         fcmpLiveProposalHeight = height;
++        fcmpLiveProposalMadeAtMs = System.currentTimeMillis();
++        fcmpKeptLiveSinceMs = 0;
+         fcmpLiveProposalHash = CairnportFcmp.proposalHash(proposalHex);
+     }
+ 
+@@ -2180,13 +2184,18 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     private MoneroMultisigSignResult completeFcmpSignature(String partialPayoutTxHex) {
+         String hash = fcmpLiveProposalHash;
+         long height = fcmpLiveProposalHeight;
++        long madeAtMs = fcmpLiveProposalMadeAtMs;
++        long keptLiveSinceMs = fcmpKeptLiveSinceMs;
+         clearFcmpProposal();
+         try {
+             return signMultisigWithGuard(partialPayoutTxHex);
+         } catch (RuntimeException e) {
+             if (CairnportFcmp.isRefusedBeforeNonceUse(e) && hash != null && fcmpLiveProposalHash == null) {
+-                fcmpLiveProposalHash = hash;
+                 fcmpLiveProposalHeight = height;
++                fcmpLiveProposalMadeAtMs = madeAtMs;
++                // review R5-5: kept live only for a bounded time; the first such refusal starts the clock
++                fcmpKeptLiveSinceMs = keptLiveSinceMs > 0 ? keptLiveSinceMs : System.currentTimeMillis();
++                fcmpLiveProposalHash = hash;
+             }
+             throw e;
+         }
+@@ -2195,6 +2204,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     public void clearFcmpProposal() {
+         fcmpLiveProposalHash = null;
+         fcmpLiveProposalHeight = 0;
++        fcmpLiveProposalMadeAtMs = 0;
++        fcmpKeptLiveSinceMs = 0;
+     }
+ 
+     /** True while this process can still complete the given proposal (made here, not yet used, not near expiry). */
+@@ -2212,14 +2223,23 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     public boolean isFcmpProposalNearExpiry() {
+-        if (fcmpLiveProposalHash == null || fcmpLiveProposalHeight <= 0) return false;
+-        try {
+-            Long h = xmrConnectionService.getTargetHeight();
+-            long height = h == null ? 0 : h;
+-            return height > 0 && height - fcmpLiveProposalHeight >= FCMP_PROPOSAL_MAX_AGE_BLOCKS;
+-        } catch (Exception e) {
+-            return false;
++        if (fcmpLiveProposalHash == null) return false;
++        long height = 0;
++        if (fcmpLiveProposalHeight > 0) {
++            try {
++                Long h = xmrConnectionService.getTargetHeight();
++                height = h == null ? 0 : h;
++            } catch (Exception e) {
++                height = 0;
++            }
+         }
++        // review R5-5: a proposal whose height could not be read is bounded by wall-clock time instead of never
++        return CairnportFcmp.isProposalNearExpiry(fcmpLiveProposalHeight, height, FCMP_PROPOSAL_MAX_AGE_BLOCKS, fcmpLiveProposalMadeAtMs, System.currentTimeMillis());
++    }
++
++    /** Review R5-5: a proposal kept live after a refused co-signature that nothing completed for {@link CairnportFcmp#KEPT_LIVE_MAX_MS}. */
++    public boolean isFcmpProposalKeptLiveTooLong() {
++        return fcmpLiveProposalHash != null && CairnportFcmp.isKeptLiveTooLong(fcmpKeptLiveSinceMs, System.currentTimeMillis());
+     }
+ 
+     /**
+@@ -4192,13 +4212,18 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+     // cairnport phase 5 (review M3): renew a proposal before the wallet's 720-block nonce expiry
+     private void maybeRenewExpiringFcmpProposal() {
+-        if (fcmpLiveProposalHash == null || !isFcmpProposalNearExpiry() || isShutDownStarted) return;
+-        log.warn("Cairnport: FCMP++ proposal for {} {} is {} blocks old; renewing it before the nonce expires", getClass().getSimpleName(), getShortId(), FCMP_PROPOSAL_MAX_AGE_BLOCKS);
++        if (fcmpLiveProposalHash == null || isShutDownStarted) return;
++        boolean expiring = isFcmpProposalNearExpiry();
++        boolean stalled = !expiring && isFcmpProposalKeptLiveTooLong(); // review R5-5
++        if (!expiring && !stalled) return;
++        if (expiring) log.warn("Cairnport: FCMP++ proposal for {} {} is {} blocks (or {} hours) old; renewing it before the nonce expires", getClass().getSimpleName(), getShortId(), FCMP_PROPOSAL_MAX_AGE_BLOCKS, CairnportFcmp.PROPOSAL_MAX_AGE_MS / 3_600_000L);
++        else log.warn("Cairnport: FCMP++ proposal for {} {} was kept live after a refused co-signature and is still not completed after {} minutes; renewing it without blame", getClass().getSimpleName(), getShortId(), CairnportFcmp.KEPT_LIVE_MAX_MS / 60_000L);
+         clearFcmpProposal();
+         ThreadUtils.execute(() -> {
+             synchronized (getLock()) {
+                 if (isShutDownStarted || isPayoutPublished() || getProtocol() == null) return;
+-                getProtocol().onFcmpProposalExpiring();
++                if (expiring) getProtocol().onFcmpProposalExpiring();
++                else getProtocol().onFcmpProposalStalled();
+             }
+         }, getId());
+     }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+index a6e7f01a3..d11aac117 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+@@ -133,6 +133,36 @@ public final class CairnportFcmp {
+         return message(t).contains("already has commitments from enough signers");
+     }
+ 
++    /**
++     * Review R5-5: a proposal kept live after a refusal (see {@link #isRefusedBeforeNonceUse}) that no co-signature has
++     * completed within this time is renewed without blame. The nonce may really be gone (the wallet ages nonces by its own
++     * height, or its process restarted), and the co-signer of a refused set does not send again by itself.
++     */
++    public static final long KEPT_LIVE_MAX_MS = 30 * 60_000L;
++
++    /** Review R5-5: the wall-clock bound on a proposal's age, used also when no chain height could be read (600 blocks of 2 minutes). */
++    public static final long PROPOSAL_MAX_AGE_MS = 600 * 120_000L;
++
++    /** Review R5-5: true once a proposal kept live after a refusal at {@code keptLiveSinceMs} has waited too long. */
++    public static boolean isKeptLiveTooLong(long keptLiveSinceMs, long nowMs) {
++        return keptLiveSinceMs > 0 && nowMs - keptLiveSinceMs >= KEPT_LIVE_MAX_MS;
++    }
++
++    /**
++     * Review R5-5: whether a proposal made at chain height {@code madeHeight} and wall time {@code madeAtMs} is near the
++     * wallet's nonce expiry. Either bound suffices; a height of 0 (it could not be read) leaves the wall-clock bound.
++     */
++    public static boolean isProposalNearExpiry(long madeHeight, long currentHeight, long maxAgeBlocks, long madeAtMs, long nowMs) {
++        boolean byHeight = madeHeight > 0 && currentHeight > 0 && currentHeight - madeHeight >= maxAgeBlocks;
++        boolean byTime = madeAtMs > 0 && nowMs - madeAtMs >= PROPOSAL_MAX_AGE_MS;
++        return byHeight || byTime;
++    }
++
++    /** Review R5-5: the delay before the next try of a co-signature the daemon check could not run for (grows, at most 10 minutes). */
++    public static long daemonRetryDelayMs(long baseMs, int attempt) {
++        return Math.min(baseMs << Math.min(Math.max(attempt - 1, 0), 10), 10 * 60_000L);
++    }
++
+     /** Distinct senders per proposal hash; only the latest proposal is kept (deeper pass D-2). */
+     public static final class DistinctSenders<T> {
+         private String proposalHash;
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index 836ebc48a..c2560d2e4 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -226,6 +226,14 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+                     boolean temporary = !HavenoUtils.isIllegal(t) && !CairnportFcmp.isProposerNonceLost(t) && !CairnportFcmp.isMisbehaviour(t)
+                             && trade.isFcmpProposalLive() && !trade.isPayoutPublished();
+                     int attempt = fcmpPartialAttempts.merge(message.getUid(), 1, Integer::sum);
++                    // review R5-5: while the daemon cannot be asked, the co-signature stays in the mailbox and is retried with a
++                    // growing delay for as long as the proposal is live (the kept-live bound renews it if this never clears)
++                    if (CairnportFcmp.isDaemonCheckUnavailable(t) && trade.isFcmpProposalLive() && !trade.isPayoutPublished()) {
++                        long delayMs = CairnportFcmp.daemonRetryDelayMs(REPROCESS_DELAY_MS, attempt);
++                        log.warn("Cairnport: the daemon could not confirm the inputs for {} {}; retrying the FCMP++ co-signature in {} ms (attempt {})", trade.getClass().getSimpleName(), trade.getId(), delayMs, attempt);
++                        UserThread.runAfter(() -> handle(message, peer), delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
++                        return;
++                    }
+                     if (temporary && attempt < MAX_ATTEMPTS) {
+                         log.warn("Cairnport: retrying the FCMP++ co-signature for {} {} in {} ms (attempt {}/{})", trade.getClass().getSimpleName(), trade.getId(), REPROCESS_DELAY_MS, attempt, MAX_ATTEMPTS);
+                         UserThread.runAfter(() -> handle(message, peer), REPROCESS_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+@@ -271,6 +279,21 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+         onFcmpProposalLost(trade.isArbitrator(), "the proposal is near the wallet's nonce expiry");
+     }
+ 
++    /**
++     * Review R5-5: a proposal kept live after a refused co-signature was not completed in time (the nonce may really be
++     * gone, and the co-signer whose set was refused does not resend by itself). Renewed without blame and without counting
++     * against the renewal limit: this happens at most once per proposal and {@link CairnportFcmp#KEPT_LIVE_MAX_MS}, so a
++     * co-signer cannot use it to exhaust the limit. Trade lock held.
++     */
++    public void onFcmpProposalStalled() {
++        fcmpLossBlamed = true;
++        try {
++            onFcmpProposalLost(trade.isArbitrator(), "a refused co-signature kept the proposal live and nothing completed it in time");
++        } finally {
++            fcmpLossBlamed = false;
++        }
++    }
++
+     /** Cairnport phase 5: this node's FCMP++ proposal can no longer be completed (nonce lost or superseded). */
+     protected void onFcmpProposalLost(boolean dispute, String why) {
+         log.warn("Cairnport: FCMP++ payout proposal for {} {} cannot be completed ({}); no new proposal from this role", trade.getClass().getSimpleName(), trade.getId(), why);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+index 6038004f2..9abd01d6a 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -137,6 +137,34 @@ public class CairnportFcmpTest {
+         assertEquals(1, missing.record("p2", "arbitrator")); // a new proposal starts again
+     }
+ 
++    // review R5-5: a proposal kept live after a refusal is renewed after a bounded time
++    @Test
++    public void keptLiveProposalIsBoundedInTime() {
++        long t0 = 1_000_000_000L;
++        assertFalse(CairnportFcmp.isKeptLiveTooLong(0, t0 + 10 * CairnportFcmp.KEPT_LIVE_MAX_MS)); // never refused
++        assertFalse(CairnportFcmp.isKeptLiveTooLong(t0, t0 + CairnportFcmp.KEPT_LIVE_MAX_MS - 1));
++        assertTrue(CairnportFcmp.isKeptLiveTooLong(t0, t0 + CairnportFcmp.KEPT_LIVE_MAX_MS));
++    }
++
++    // review R5-5: a proposal made at height 0 (unreadable) still expires by wall-clock time
++    @Test
++    public void proposalExpiryHasAWallClockBound() {
++        long t0 = 1_000_000_000L;
++        assertTrue(CairnportFcmp.isProposalNearExpiry(100, 700, 600, t0, t0)); // by height
++        assertFalse(CairnportFcmp.isProposalNearExpiry(100, 699, 600, t0, t0));
++        assertFalse(CairnportFcmp.isProposalNearExpiry(0, 0, 600, t0, t0 + CairnportFcmp.PROPOSAL_MAX_AGE_MS - 1));
++        assertTrue(CairnportFcmp.isProposalNearExpiry(0, 0, 600, t0, t0 + CairnportFcmp.PROPOSAL_MAX_AGE_MS)); // height 0: wall clock
++        assertTrue(CairnportFcmp.isProposalNearExpiry(100, 0, 600, t0, t0 + CairnportFcmp.PROPOSAL_MAX_AGE_MS)); // height unreadable now
++    }
++
++    @Test
++    public void daemonRetryDelayGrowsAndIsCapped() {
++        assertEquals(5000, CairnportFcmp.daemonRetryDelayMs(5000, 1));
++        assertEquals(10000, CairnportFcmp.daemonRetryDelayMs(5000, 2));
++        assertEquals(40000, CairnportFcmp.daemonRetryDelayMs(5000, 4));
++        assertEquals(600_000, CairnportFcmp.daemonRetryDelayMs(5000, 50));
++    }
++
+     @Test
+     public void selfCausedExceptionDoesNotLoop() {
+         assertFalse(CairnportFcmp.isMisbehaviour(new RuntimeException((String) null)));
+-- 
+2.43.0
+

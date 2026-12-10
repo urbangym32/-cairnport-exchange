@@ -1,0 +1,731 @@
+From b62131b4f62f32cb4669eddd429fcfb5409ee4bb Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:13:11 +0000
+Subject: [PATCH 76/79] Cairnport: a payout is published only if it and its
+ child can reach the needed fee, the child fee is bounded, the stale-tip
+ discount uses arrival time, and the seller leaves the redeem only at cancel
+ depth (review R5-2, R5-3, R5-7, R5-8, R5-11)
+
+R5-2. When the seller's redeem output was its own, the redeem was
+published at any fee, on the plan to push it later with a child capped
+at min(10 % of the output, 0.01 BTC). If the package already needed
+more than the redeem fee plus that cap (likeliest on small swaps), the
+child could not get there, and the buyer still learned the key share.
+A redeem below the mempool minimum fee could not be brought back at
+all: re-publishing parent and child one at a time fails (the parent on
+the minimum fee, the child on its missing input). Now both routes
+publish the redeem only while
+- its own fee rate meets the current mempool minimum (the higher of the
+  Electrum relay fee, the server's mempool minimum where it reports one
+  through mempool.get_info, and mempool.space's minimum), and
+- its fee plus the most a child may add (nothing for an external
+  redeem address) reaches what parent and child together pay at the
+  target rate.
+Otherwise the seller keeps waiting (and in the end refunds, keeping its
+coins). Package broadcast (blockchain.transaction.broadcast_package)
+is not possible with the electrum-client crate, whose request
+parameters have no list type; the gate above is the reason it is not
+needed for publishing. The buyer's refund is pushed with the same
+rules; it needs no gate, since not publishing it only lets the punish
+through.
+
+R5-8. The child's target rate took the higher of two fee sources with
+no bound. Now the higher one is used but at most twice the lower one,
+and the child fee cap is the wallet's own absolute cap (100,000 sat)
+with 120 or more blocks left, growing towards 0.01 BTC as the deadline
+nears (and never above 10 % of the output).
+
+R5-3. The stale-tip discount used the newest header's own time, which
+may be up to two hours in the future, hiding about twelve blocks. The
+client now records (by this computer's clock) when the tip of the
+checked chain moves to a new block; the tip age is the larger of the
+two.
+
+R5-7. After one confirmation of the cancel transaction the seller left
+the redeem path; if a reorganization then confirmed the redeem, the
+refund/punish states waited for ever. The redeem path is now left only
+when the cancel is three blocks deep (the punish depth); until then the
+redeem stays published and a confirmed redeem ends the swap.
+
+R5-11. The child pays back to the payout output's own address instead
+of a newly derived one, so restarts do not use up the address gap.
+
+Tests: payout (publish gate with and without a child, mempool minimum,
+bounded target rate, child fee cap by deadline, tip age from header and
+arrival).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/lib.rs        |  42 ++++++
+ bitcoin-wallet/src/primitives.rs |   5 +
+ bitcoin-wallet/src/wallet.rs     |  84 +++++++++++
+ swap/src/protocol/alice/swap.rs  |  41 ++---
+ swap/src/protocol/payout.rs      | 252 +++++++++++++++++++++++++------
+ 5 files changed, 361 insertions(+), 63 deletions(-)
+
+diff --git a/bitcoin-wallet/src/lib.rs b/bitcoin-wallet/src/lib.rs
+index 1ef8fb4..2c9ff0d 100644
+--- a/bitcoin-wallet/src/lib.rs
++++ b/bitcoin-wallet/src/lib.rs
+@@ -65,6 +65,35 @@ pub trait VerifyPsbtPrevouts: Send + Sync {
+     ) -> std::result::Result<(), PsbtPrevoutVerificationError>;
+ }
+ 
++/// Cairnport (review R5-2, R5-8): fee rates for a swap payout that must confirm in time.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct PayoutFeeRates {
++    /// The rate to confirm within the target. When two sources answer, the higher one is used
++    /// but never more than twice the lower one, so one wrong or hostile source cannot make a
++    /// child burn the output. Never below `mempool_min`.
++    pub target: bitcoin::FeeRate,
++    /// The lowest rate the mempools currently keep (the higher of the Electrum server's relay
++    /// fee, its mempool minimum where it reports one, and mempool.space's minimum).
++    pub mempool_min: bitcoin::FeeRate,
++}
++
++/// Cairnport (review R5-8): the target rate from two estimates: the higher one, but at most
++/// twice the lower one.
++pub fn bounded_target_rate(
++    a: Option<bitcoin::FeeRate>,
++    b: Option<bitcoin::FeeRate>,
++) -> Option<bitcoin::FeeRate> {
++    match (a, b) {
++        (Some(a), Some(b)) => {
++            let lower = a.min(b);
++            let doubled = bitcoin::FeeRate::from_sat_per_kwu(lower.to_sat_per_kwu().saturating_mul(2));
++            Some(a.max(b).min(doubled))
++        }
++        (Some(rate), None) | (None, Some(rate)) => Some(rate),
++        (None, None) => None,
++    }
++}
++
+ #[async_trait::async_trait]
+ pub trait BitcoinWallet: Send + Sync {
+     async fn balance(&self) -> Result<Amount>;
+@@ -144,6 +173,19 @@ pub trait BitcoinWallet: Send + Sync {
+         None
+     }
+ 
++    /// Cairnport (review R5-3): when, by this computer's clock (unix seconds), the tip of the
++    /// checked chain last moved to a new block, if it has moved since this program started.
++    /// A header's own time can lie up to two hours in the future; this cannot.
++    async fn tip_advanced_at(&self) -> Option<u32> {
++        None
++    }
++
++    /// Cairnport (review R5-2, R5-8): fee rates for a presigned swap payout and its child
++    /// (child pays for parent), see [`PayoutFeeRates`].
++    async fn payout_fee_rates(&self, _target_block: u32) -> Result<PayoutFeeRates> {
++        anyhow::bail!("This wallet cannot estimate payout fee rates")
++    }
++
+     /// Prove control of the keys behind every input of an unsigned PSBT owned
+     /// by this wallet.
+     fn prove_utxo_ownership(
+diff --git a/bitcoin-wallet/src/primitives.rs b/bitcoin-wallet/src/primitives.rs
+index 2104d0f..b915c06 100644
+--- a/bitcoin-wallet/src/primitives.rs
++++ b/bitcoin-wallet/src/primitives.rs
+@@ -10,6 +10,11 @@ pub trait EstimateFeeRate {
+     ) -> impl std::future::Future<Output = Result<FeeRate>> + Send;
+     /// Get the minimum relay fee.
+     fn min_relay_fee(&self) -> impl std::future::Future<Output = Result<FeeRate>> + Send;
++    /// Cairnport (review R5-2): the lowest fee rate the mempool currently keeps, where the
++    /// source reports it (it can be above the minimum relay fee when the mempool is full).
++    fn mempool_min_fee(&self) -> impl std::future::Future<Output = Result<FeeRate>> + Send {
++        async { anyhow::bail!("This fee source does not report a mempool minimum") }
++    }
+ }
+ 
+ /// A subscription to the status of a given transaction
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index ca20b98..40a76bb 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -296,6 +296,9 @@ pub struct Client {
+     server_history: Arc<SyncMutex<HashMap<ScriptBuf, BTreeMap<usize, (Instant, Vec<GetHistoryRes>)>>>>,
+     /// Valid Merkle proofs each server sent, less the invalid ones (review N-4).
+     server_score: Arc<SyncMutex<HashMap<usize, i64>>>,
++    /// Cairnport (review R5-3): the tip of [`Self::header_chain`] and when (by `local_clock`)
++    /// it became the tip; `None` for the tip we started with, whose arrival we did not see.
++    tip_advanced: Arc<SyncMutex<Option<(bitcoin::BlockHash, Option<u32>)>>>,
+     /// This computer's clock (tests set another one).
+     local_clock: fn() -> u32,
+     /// Set once the user was warned that this computer's clock is behind (review N-5).
+@@ -1338,6 +1341,11 @@ impl Wallet {
+         self.electrum_client.tip_time().await
+     }
+ 
++    /// Cairnport (review R5-3): when, by this computer's clock, the tip last moved to a new block.
++    pub fn tip_advanced_at(&self) -> Option<u32> {
++        self.electrum_client.tip_advanced_at()
++    }
++
+     pub async fn subscribe_to(&self, tx: Box<dyn Watchable>) -> Subscription {
+         let txid = tx.id();
+         let script = tx.script();
+@@ -2583,6 +2591,30 @@ where
+ 
+         estimate_fee(weight, None, fee_rate, min_relay_fee)
+     }
++
++    /// Cairnport (review R5-2, R5-8): fee rates for a swap payout and its child. The target rate
++    /// takes the higher of the Electrum and mempool.space estimates, but at most twice the lower
++    /// one; the mempool minimum is the highest minimum any source reports.
++    pub async fn payout_fee_rates(&self, target_block: u32) -> Result<crate::PayoutFeeRates> {
++        let electrum_future = self.cached_electrum_fee_estimator.estimate_feerate(target_block);
++        let mempool_future = async {
++            match self.cached_mempool_fee_estimator.as_ref() {
++                Some(mempool_client) => mempool_client.estimate_feerate(target_block).await.ok(),
++                None => None,
++            }
++        };
++        let (electrum_rate, mempool_rate) = tokio::join!(electrum_future, mempool_future);
++        let target = crate::bounded_target_rate(electrum_rate.ok(), mempool_rate)
++            .context("No fee source gave an estimate")?;
++        let mut mempool_min = self.combined_min_relay_fee().await?;
++        if let Ok(reported) = self.electrum_client.mempool_min_fee().await {
++            mempool_min = mempool_min.max(reported);
++        }
++        Ok(crate::PayoutFeeRates {
++            target: target.max(mempool_min),
++            mempool_min,
++        })
++    }
+ }
+ 
+ impl Client {
+@@ -2634,6 +2666,7 @@ impl Client {
+             server_score: Arc::new(SyncMutex::new(HashMap::new())),
+             local_clock: unix_time_now,
+             clock_warned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++            tip_advanced: Arc::new(SyncMutex::new(None)),
+         })
+     }
+ 
+@@ -2757,6 +2790,44 @@ impl Client {
+         self.header_chain.lock().await.as_ref().map(|chain| chain.tip().time)
+     }
+ 
++    /// Cairnport (review R5-3): records `tip` as the tip of the chain we follow; the time is
++    /// kept when it is a new tip after one we already had.
++    fn note_tip(&self, tip: bitcoin::BlockHash) {
++        let mut advanced = self.tip_advanced.lock().expect("tip_advanced mutex poisoned");
++        match *advanced {
++            Some((known, _)) if known == tip => {}
++            Some(_) => *advanced = Some((tip, Some((self.local_clock)()))),
++            None => *advanced = Some((tip, None)),
++        }
++    }
++
++    /// Cairnport (review R5-3): when, by this computer's clock, the tip last moved to a new block.
++    pub fn tip_advanced_at(&self) -> Option<u32> {
++        let advanced = *self.tip_advanced.lock().expect("tip_advanced mutex poisoned");
++        advanced.and_then(|(_, at)| at)
++    }
++
++    /// Cairnport (review R5-2): the mempool minimum fee rate the server reports
++    /// (`mempool.get_info`, Electrum protocol 1.6). Servers without it fail.
++    pub async fn mempool_min_fee(&self) -> Result<FeeRate> {
++        let info = self
++            .inner
++            .call("mempool_get_info", |client| client.inner.raw_call("mempool.get_info", vec![]))
++            .await?;
++        let btc_per_kvb = info
++            .get("mempoolminfee")
++            .and_then(|value| value.as_f64())
++            .filter(|value| value.is_finite() && *value >= 0.0)
++            .context("The server reported no mempool minimum fee")?;
++        #[allow(
++            clippy::cast_possible_truncation,
++            clippy::cast_sign_loss,
++            clippy::cast_precision_loss
++        )]
++        let sats_per_kvb = (btc_per_kvb * Amount::ONE_BTC.to_sat() as f64).ceil() as u64;
++        Ok(FeeRate::from_sat_per_kwu(sats_per_kvb.div_ceil(4)))
++    }
++
+     pub async fn update_state(&self, force: bool) -> Result<()> {
+         let now = Instant::now();
+ 
+@@ -3010,6 +3081,7 @@ impl Client {
+                 .collect();
+             *guard = Some(chain.clone());
+         }
++        self.note_tip(chain.tip().block_hash());
+         self.save_header_chain(&chain);
+ 
+         let mut current = self
+@@ -4221,6 +4293,14 @@ impl BitcoinWallet for Wallet {
+         Wallet::tip_time(self).await
+     }
+ 
++    async fn tip_advanced_at(&self) -> Option<u32> {
++        Wallet::tip_advanced_at(self)
++    }
++
++    async fn payout_fee_rates(&self, target_block: u32) -> Result<crate::PayoutFeeRates> {
++        Wallet::payout_fee_rates(self, target_block).await
++    }
++
+     fn prove_utxo_ownership(
+         &self,
+         psbt: &Psbt,
+@@ -4367,6 +4447,10 @@ impl EstimateFeeRate for Client {
+     async fn min_relay_fee(&self) -> Result<FeeRate> {
+         Client::min_relay_fee(self).await
+     }
++
++    async fn mempool_min_fee(&self) -> Result<FeeRate> {
++        Client::mempool_min_fee(self).await
++    }
+ }
+ 
+ /// Extension trait for our custom concurrent sync implementation.
+diff --git a/swap/src/protocol/alice/swap.rs b/swap/src/protocol/alice/swap.rs
+index dd28bd7..462da49 100644
+--- a/swap/src/protocol/alice/swap.rs
++++ b/swap/src/protocol/alice/swap.rs
+@@ -767,8 +767,6 @@ where
+                 }
+             };
+ 
+-            let redeem_pushable = payout::can_push(&*bitcoin_wallet, &tx_redeem, 0).await;
+-
+             // Retry indefinitely to publish the redeem transaction, until the cancel timelock expires
+             // Publishing the redeem transaction might fail on the first try due to any number of reasons
+             let backoff = backoff::ExponentialBackoffBuilder::new()
+@@ -812,22 +810,15 @@ where
+                 // chooses when to send the encrypted signature (for example during a fee spike). Once
+                 // the redeem is public the buyer knows our key share, so it must confirm before the
+                 // cancel transaction can be mined. If its output is ours, a child can push it later.
+-                // If not (an external redeem address), publish it only while its own fee is enough
+-                // to confirm well within the window; otherwise wait for the refund (we keep our
+-                // Monero) rather than reveal the key share with a redeem that may not make it.
+-                if !redeem_pushable {
+-                    let needed = bitcoin_wallet
+-                        .estimate_fee_for_target(tx_redeem.weight(), payout::target_blocks(blocks_left))
+-                        .await
+-                        .map_err(backoff::Error::transient)?;
+-                    if state3.tx_redeem_fee < needed {
+-                        return Err(backoff::Error::transient(anyhow!(
+-                            "The redeem pays {} but confirming in time needs {}; waiting for the fee level to fall",
+-                            state3.tx_redeem_fee,
+-                            needed
+-                        )));
+-                    }
+-                }
++                // Review R5-2: on both routes, publish it only while (a) its own fee rate meets the
++                // mempool minimum (a purged redeem cannot be brought back by a child without package
++                // relay) and (b) its fee plus the most a child may add (nothing for an external
++                // redeem address) reaches the estimate for confirming within the window. Otherwise
++                // wait (and in the end refund; we keep our Monero) rather than reveal the key share
++                // with a redeem that may not make it.
++                payout::ensure_publishable(&*bitcoin_wallet, &tx_redeem, 0, state3.tx_redeem_fee, blocks_left)
++                    .await
++                    .map_err(|error| backoff::Error::transient(error.context("Not publishing the redeem yet; waiting for the fee level to fall")))?;
+ 
+                 bitcoin_wallet
+                     .ensure_broadcasted(tx_redeem.clone(), "redeem")
+@@ -928,14 +919,20 @@ where
+                 {}
+             };
+ 
++            // Review R5-7: the redeem path is left only once the cancel transaction is three blocks
++            // deep (as for the punish, deeper pass D-3), not the wallet's one-block finality. After
++            // one confirmation a reorganization could still confirm the redeem instead, and the
++            // refund/punish states would then wait for a refund or punish that can never come.
++            // Until then the redeem stays published and pushed (it fails to publish while the
++            // cancel holds), and a redeem that does confirm ends the swap as redeemed.
+             select! {
+                 result = redeem_status.wait_until_final() => {
+                     result.context("Failed to wait for the Bitcoin redeem transaction")?;
+                     AliceState::BtcRedeemed
+                 }
+-                result = cancel_status.wait_until_confirmed_with(1u32) => {
++                result = cancel_status.wait_until_confirmed_with(CANCEL_FINAL_CONFIRMATIONS) => {
+                     result.context("Failed to watch the Bitcoin cancel transaction")?;
+-                    tracing::error!(%swap_id, "The cancel transaction was mined instead of our redeem; going on to the refund or punish");
++                    tracing::error!(%swap_id, "The cancel transaction was mined instead of our redeem and is final; going on to the refund or punish");
+                     let monero_wallet_restore_blockheight = match monero_wallet_restore_blockheight {
+                         Some(height) => height,
+                         None => {
+@@ -1627,6 +1624,10 @@ async fn cancel_timelock_not_expired(
+ }
+ 
+ 
++/// Review R5-7: how deep the cancel transaction must be before the seller gives up on its
++/// published redeem (the same depth as a punish, deeper pass D-3).
++const CANCEL_FINAL_CONFIRMATIONS: u32 = swap_machine::bob::MIN_PUNISH_PROOF_CONFIRMATIONS;
++
+ /// How often TxCancel is published again while it is not in a proven block.
+ const TX_CANCEL_REPUBLISH_INTERVAL: Duration = Duration::from_secs(60);
+ 
+diff --git a/swap/src/protocol/payout.rs b/swap/src/protocol/payout.rs
+index f1ce594..ded62f2 100644
+--- a/swap/src/protocol/payout.rs
++++ b/swap/src/protocol/payout.rs
+@@ -11,12 +11,19 @@
+ //!
+ //! It also discounts the blocks a stale header chain may hide: a set of Electrum servers that
+ //! stop sending new headers makes the deadline look further away than it is.
++//!
++//! Review R5-2: the parent and the child are published one at a time. Electrum's package
++//! broadcast (`blockchain.transaction.broadcast_package`, protocol 1.6) takes a list of
++//! transactions, which the electrum-client crate cannot send (its request parameters have no
++//! list type), so a parent that fell below the mempool minimum fee cannot be brought back with
++//! its child. That is why a payout is published only while its own fee rate meets the mempool
++//! minimum, and only if its fee plus the most a child may add reaches the package estimate.
+ use std::convert::Infallible;
+ use std::time::Duration;
+ 
+-use anyhow::{Context, Result};
+-use bitcoin::{Address, Amount, Transaction, Weight};
+-use bitcoin_wallet::{BitcoinWallet, ScriptStatus};
++use anyhow::{Context, Result, bail};
++use bitcoin::{Address, Amount, FeeRate, Transaction};
++use bitcoin_wallet::{BitcoinWallet, PayoutFeeRates, ScriptStatus};
+ use uuid::Uuid;
+ 
+ /// How often the payout is published again and its fee checked.
+@@ -25,9 +32,13 @@ pub const PUSH_INTERVAL: Duration = Duration::from_secs(60);
+ /// A child never pays more than this share of the payout output, in per cent.
+ pub const MAX_CHILD_FEE_PERCENT: u64 = 10;
+ 
+-/// A child never pays more than this.
++/// A child never pays more than this (with the deadline close, see [`child_fee_cap`]).
+ pub const MAX_CHILD_FEE: Amount = Amount::from_sat(1_000_000);
+ 
++/// A child with a day or more left pays at most this, the wallet's own absolute fee cap
++/// (review R5-8); the cap grows towards [`MAX_CHILD_FEE`] as the deadline comes closer.
++pub const BASE_CHILD_FEE: Amount = Amount::from_sat(100_000);
++
+ /// Fee per virtual byte a replacement child must add over the child it replaces (the default
+ /// incremental relay fee).
+ const INCREMENTAL_RELAY_SAT_PER_VB: u64 = 1;
+@@ -38,24 +49,68 @@ pub fn target_blocks(blocks_left: u32) -> u32 {
+     (blocks_left / 4).clamp(1, 6)
+ }
+ 
++/// The most a child may pay for a payout output of `output_value` with `blocks_left` blocks
++/// left: [`MAX_CHILD_FEE_PERCENT`] of the output, and an absolute cap that is
++/// [`BASE_CHILD_FEE`] with 120 or more blocks left and grows as the deadline nears, up to
++/// [`MAX_CHILD_FEE`] (review R5-8).
++pub fn child_fee_cap(output_value: Amount, blocks_left: u32) -> Amount {
++    let relative = Amount::from_sat(output_value.to_sat() / 100 * MAX_CHILD_FEE_PERCENT);
++    let absolute = BASE_CHILD_FEE
++        .to_sat()
++        .saturating_mul(120)
++        / u64::from(blocks_left.max(1));
++    let absolute = Amount::from_sat(absolute.clamp(BASE_CHILD_FEE.to_sat(), MAX_CHILD_FEE.to_sat()));
++    relative.min(absolute)
++}
++
++/// What a transaction of `vsize` virtual bytes pays at `rate` (no cap).
++pub fn fee_at(rate: FeeRate, vsize: u64) -> Amount {
++    Amount::from_sat(rate.to_sat_per_kwu().saturating_mul(vsize.saturating_mul(4)).div_ceil(1000))
++}
++
++/// Review R5-2: whether a payout of `parent_vsize` paying `parent_fee` may be published now.
++///
++/// - Its own fee rate must meet the mempool minimum: a parent below it is not relayed (or is
++///   purged), and a child cannot bring it back without package relay.
++/// - Its fee plus `cap` (the most a child may add; zero if the output cannot be pushed from
++///   here) must reach what parent and child (`child_vsize`, zero without a child) together
++///   pay at the target rate.
++pub fn check_publishable(
++    parent_fee: Amount,
++    parent_vsize: u64,
++    child_vsize: u64,
++    cap: Amount,
++    rates: PayoutFeeRates,
++) -> Result<()> {
++    let floor = fee_at(rates.mempool_min, parent_vsize);
++    if parent_fee < floor {
++        bail!("The payout pays {parent_fee}, below the mempool minimum ({floor} for its size)");
++    }
++    let package = fee_at(rates.target, parent_vsize.saturating_add(child_vsize));
++    let reachable = parent_fee.checked_add(cap).unwrap_or(Amount::MAX_MONEY);
++    if reachable < package {
++        bail!("The payout pays {parent_fee} and a child may add {cap}, but confirming in time needs {package}");
++    }
++    Ok(())
++}
++
+ /// The fee a child must pay so that payout and child together pay `package_fee` (what a
+ /// transaction of their combined size pays at the target rate).
+ ///
+ /// `None` if no child is needed or worth sending: the payout pays enough on its own, or a child
+ /// paying at least as much (plus the relay increment for replacing it) was sent already. The
+-/// fee never exceeds [`MAX_CHILD_FEE_PERCENT`] of the output, nor [`MAX_CHILD_FEE`].
++/// fee never exceeds `cap` (see [`child_fee_cap`]).
+ pub fn child_fee(
+     package_fee: Amount,
+     parent_fee: Amount,
+     previous_child_fee: Option<Amount>,
+     child_vsize: u64,
+-    output_value: Amount,
++    cap: Amount,
+ ) -> Option<Amount> {
+     let needed = package_fee.checked_sub(parent_fee)?;
+     if needed == Amount::ZERO {
+         return None;
+     }
+-    let cap = Amount::from_sat(output_value.to_sat() / 100 * MAX_CHILD_FEE_PERCENT).min(MAX_CHILD_FEE);
+     let fee = needed.min(cap);
+     if let Some(previous) = previous_child_fee {
+         let replacement_minimum =
+@@ -78,17 +133,79 @@ pub fn discounted_blocks_left(blocks_left: u32, tip_age: Duration, block_interva
+     blocks_left.saturating_sub(u32::try_from(hidden).unwrap_or(u32::MAX))
+ }
+ 
+-/// How old the newest header of the wallet's checked chain is, by this computer's clock.
+-/// Zero when the wallet has no header chain (tests) or the header is from the future.
++/// How old the newest header of the wallet's checked chain is, by this computer's clock: the
++/// larger of the age by the header's own time and the time since the tip last moved here
++/// (review R5-3: a header may be dated up to two hours ahead, which would hide that long).
++/// Zero when the wallet has no header chain (tests).
+ pub async fn tip_age(bitcoin_wallet: &dyn BitcoinWallet) -> Duration {
+-    let Some(tip_time) = bitcoin_wallet.tip_time().await else {
+-        return Duration::ZERO;
+-    };
+     let now = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map(|d| d.as_secs())
+         .unwrap_or(0);
+-    Duration::from_secs(now.saturating_sub(u64::from(tip_time)))
++    tip_age_at(
++        now,
++        bitcoin_wallet.tip_time().await,
++        bitcoin_wallet.tip_advanced_at().await,
++    )
++}
++
++/// [`tip_age`] at `now` (unix seconds), given the header time and when the tip last moved.
++pub fn tip_age_at(now: u64, header_time: Option<u32>, advanced_at: Option<u32>) -> Duration {
++    let by_header = header_time.map_or(0, |time| now.saturating_sub(u64::from(time)));
++    let by_arrival = advanced_at.map_or(0, |time| now.saturating_sub(u64::from(time)));
++    Duration::from_secs(by_header.max(by_arrival))
++}
++
++/// Review R5-11: where a child sends the payout: back to the payout output's own address, which
++/// is this wallet's when the output can be pushed at all. No new address is derived, so
++/// restarts do not use up the wallet's address gap.
++pub fn child_destination(bitcoin_wallet: &dyn BitcoinWallet, payout: &Transaction, vout: u32) -> Result<Address> {
++    let output = payout.output.get(vout as usize).context("The payout has no such output")?;
++    Address::from_script(&output.script_pubkey, bitcoin_wallet.network())
++        .context("The payout output has no address")
++}
++
++/// The virtual size of a child of `payout` that pays to `destination`, or an error if the output
++/// is not this wallet's.
++async fn probe_child_vsize(
++    bitcoin_wallet: &dyn BitcoinWallet,
++    payout: &Transaction,
++    vout: u32,
++    destination: &Address,
++) -> Result<u64> {
++    // Size the child with a placeholder fee; the real one only changes the output value.
++    let probe = bitcoin_wallet
++        .build_cpfp_child(payout, vout, destination, Amount::from_sat(1_000))
++        .await?;
++    Ok(probe.vsize() as u64 + 1)
++}
++
++/// Review R5-2: [`check_publishable`] for `payout` paying `fee`, with `blocks_left` blocks to its
++/// deadline: with a child when the output is this wallet's, on its own otherwise.
++pub async fn ensure_publishable(
++    bitcoin_wallet: &dyn BitcoinWallet,
++    payout: &Transaction,
++    vout: u32,
++    fee: Amount,
++    blocks_left: u32,
++) -> Result<()> {
++    let output_value = payout
++        .output
++        .get(vout as usize)
++        .context("The payout has no such output")?
++        .value;
++    let child_vsize = match child_destination(bitcoin_wallet, payout, vout) {
++        Ok(destination) => probe_child_vsize(bitcoin_wallet, payout, vout, &destination).await.ok(),
++        Err(_) => None,
++    };
++    let (child_vsize, cap) = match child_vsize {
++        Some(vsize) => (vsize, child_fee_cap(output_value, blocks_left)),
++        None => (0, Amount::ZERO),
++    };
++    let rates = bitcoin_wallet
++        .payout_fee_rates(target_blocks(blocks_left))
++        .await?;
++    check_publishable(fee, payout.vsize() as u64, child_vsize, cap, rates)
+ }
+ 
+ /// The fee `tx` pays, given the value of the outputs it spends.
+@@ -128,22 +245,18 @@ async fn push_once(
+         .get(payout.vout as usize)
+         .context("The payout has no such output")?
+         .value;
+-    // Size the child with a placeholder fee; the real one only changes the output value.
+-    let probe = bitcoin_wallet
+-        .build_cpfp_child(&payout.tx, payout.vout, destination, Amount::from_sat(1_000))
+-        .await?;
+-    let child_vsize = probe.vsize() as u64 + 1;
+-    let package_weight = Weight::from_vb(payout.tx.vsize() as u64 + child_vsize)
+-        .context("Package weight overflow")?;
+-    let package_fee = bitcoin_wallet
+-        .estimate_fee_for_target(package_weight, target_blocks(blocks_left))
++    let child_vsize = probe_child_vsize(bitcoin_wallet, &payout.tx, payout.vout, destination).await?;
++    // Review R5-8: the target rate is bounded by the lower fee source (see `PayoutFeeRates`).
++    let rates = bitcoin_wallet
++        .payout_fee_rates(target_blocks(blocks_left))
+         .await?;
++    let package_fee = fee_at(rates.target, payout.tx.vsize() as u64 + child_vsize);
+     let Some(fee) = child_fee(
+         package_fee,
+         payout.fee,
+         previous_child_fee,
+         child_vsize,
+-        output_value,
++        child_fee_cap(output_value, blocks_left),
+     ) else {
+         return Ok(None);
+     };
+@@ -205,10 +318,11 @@ where
+         };
+         let destination = match &destination {
+             Some(address) => address.clone(),
+-            None => match bitcoin_wallet.new_address().await {
++            None => match child_destination(bitcoin_wallet, &payout.tx, payout.vout) {
+                 Ok(address) => destination.insert(address).clone(),
+                 Err(error) => {
+-                    tracing::warn!(%swap_id, error = %format!("{error:#}"), "Failed to get an address for a child transaction");
++                    tracing::info!(%swap_id, kind = payout.kind, error = %format!("{error:#}"), "The payout output has no address; it is kept published but cannot be pushed from here");
++                    ours = false;
+                     continue;
+                 }
+             },
+@@ -246,13 +360,10 @@ where
+ 
+ /// Whether a child can push `tx` (output `vout` belongs to this wallet).
+ pub async fn can_push(bitcoin_wallet: &dyn BitcoinWallet, tx: &Transaction, vout: u32) -> bool {
+-    let Ok(destination) = bitcoin_wallet.new_address().await else {
++    let Ok(destination) = child_destination(bitcoin_wallet, tx, vout) else {
+         return false;
+     };
+-    bitcoin_wallet
+-        .build_cpfp_child(tx, vout, &destination, Amount::from_sat(1_000))
+-        .await
+-        .is_ok()
++    probe_child_vsize(bitcoin_wallet, tx, vout, &destination).await.is_ok()
+ }
+ 
+ #[cfg(test)]
+@@ -273,36 +384,91 @@ mod tests {
+     #[test]
+     fn child_pays_what_the_package_lacks() {
+         // The payout pays enough alone: no child.
+-        assert_eq!(child_fee(SAT(5_000), SAT(5_000), None, 110, SAT(1_000_000)), None);
+-        assert_eq!(child_fee(SAT(4_000), SAT(5_000), None, 110, SAT(1_000_000)), None);
++        assert_eq!(child_fee(SAT(5_000), SAT(5_000), None, 110, SAT(100_000)), None);
++        assert_eq!(child_fee(SAT(4_000), SAT(5_000), None, 110, SAT(100_000)), None);
+         // It lacks 20,000 sat: the child pays them.
+-        assert_eq!(child_fee(SAT(25_000), SAT(5_000), None, 110, SAT(1_000_000)), Some(SAT(20_000)));
++        assert_eq!(child_fee(SAT(25_000), SAT(5_000), None, 110, SAT(100_000)), Some(SAT(20_000)));
+     }
+ 
+     #[test]
+     fn child_fee_is_capped() {
++        assert_eq!(child_fee(SAT(500_000), SAT(1_000), None, 110, SAT(100_000)), Some(SAT(100_000)));
+         // 10 % of the output.
+-        assert_eq!(child_fee(SAT(500_000), SAT(1_000), None, 110, SAT(1_000_000)), Some(SAT(100_000)));
+-        // Never above the absolute cap.
+-        assert_eq!(
+-            child_fee(SAT(50_000_000), SAT(1_000), None, 110, SAT(100_000_000)),
+-            Some(MAX_CHILD_FEE)
+-        );
++        assert_eq!(child_fee_cap(SAT(1_000_000), 12), SAT(100_000));
++        // The absolute cap: the wallet's own cap with a day left, up to MAX_CHILD_FEE near the end.
++        assert_eq!(child_fee_cap(SAT(100_000_000), 144), BASE_CHILD_FEE);
++        assert_eq!(child_fee_cap(SAT(100_000_000), 120), BASE_CHILD_FEE);
++        assert_eq!(child_fee_cap(SAT(100_000_000), 24), SAT(500_000));
++        assert_eq!(child_fee_cap(SAT(100_000_000), 12), MAX_CHILD_FEE);
++        assert_eq!(child_fee_cap(SAT(100_000_000), 0), MAX_CHILD_FEE);
++    }
++
++    fn rates(target: u64, min: u64) -> PayoutFeeRates {
++        PayoutFeeRates {
++            target: FeeRate::from_sat_per_vb(target).unwrap(),
++            mempool_min: FeeRate::from_sat_per_vb(min).unwrap(),
++        }
++    }
++
++    #[test]
++    fn fee_at_rate() {
++        assert_eq!(fee_at(FeeRate::from_sat_per_vb(10).unwrap(), 200), SAT(2_000));
++        assert_eq!(fee_at(FeeRate::from_sat_per_kwu(251), 1), SAT(2)); // rounded up
++    }
++
++    #[test]
++    fn publish_only_if_parent_and_child_can_reach_the_estimate() {
++        // Parent 200 vB paying 2,000 sat (10 sat/vB), child 110 vB, target 50 sat/vB: the
++        // package needs 15,500 sat; a 20,000 sat cap reaches it, a 10,000 sat cap does not.
++        assert!(check_publishable(SAT(2_000), 200, 110, SAT(20_000), rates(50, 1)).is_ok());
++        assert!(check_publishable(SAT(2_000), 200, 110, SAT(10_000), rates(50, 1)).is_err());
++        // Not pushable (no child, no cap): the parent alone must meet the target.
++        assert!(check_publishable(SAT(2_000), 200, 0, Amount::ZERO, rates(10, 1)).is_ok());
++        assert!(check_publishable(SAT(2_000), 200, 0, Amount::ZERO, rates(11, 1)).is_err());
++    }
++
++    #[test]
++    fn publish_only_above_the_mempool_minimum() {
++        // A large cap does not help a parent the mempools would not keep.
++        assert!(check_publishable(SAT(2_000), 200, 110, SAT(1_000_000), rates(50, 11)).is_err());
++        assert!(check_publishable(SAT(2_000), 200, 110, SAT(1_000_000), rates(50, 10)).is_ok());
++    }
++
++    #[test]
++    fn target_rate_is_bounded_by_the_lower_source() {
++        let r = |v| Some(FeeRate::from_sat_per_vb(v).unwrap());
++        assert_eq!(bitcoin_wallet::bounded_target_rate(r(10), r(15)), r(15));
++        assert_eq!(bitcoin_wallet::bounded_target_rate(r(10), r(500)), r(20));
++        assert_eq!(bitcoin_wallet::bounded_target_rate(r(500), r(10)), r(20));
++        assert_eq!(bitcoin_wallet::bounded_target_rate(None, r(7)), r(7));
++        assert_eq!(bitcoin_wallet::bounded_target_rate(None, None), None);
++    }
++
++    #[test]
++    fn tip_age_takes_the_larger_of_header_and_arrival_age() {
++        let now = 1_000_000;
++        // A tip dated two hours ahead, which arrived 90 minutes ago: 90 minutes old.
++        assert_eq!(tip_age_at(now, Some(1_007_200), Some(1_000_000 - 5_400)), Duration::from_secs(5_400));
++        // Header time older than the arrival: the header age.
++        assert_eq!(tip_age_at(now, Some(1_000_000 - 3_000), Some(1_000_000 - 600)), Duration::from_secs(3_000));
++        // Arrival unknown (the tip we started with): the header age alone.
++        assert_eq!(tip_age_at(now, Some(1_000_000 - 600), None), Duration::from_secs(600));
++        assert_eq!(tip_age_at(now, None, None), Duration::ZERO);
+     }
+ 
+     #[test]
+     fn a_replacement_child_must_pay_more() {
+         // The child sent before already pays 20,000: the same need sends nothing.
+-        assert_eq!(child_fee(SAT(25_000), SAT(5_000), Some(SAT(20_000)), 110, SAT(1_000_000)), None);
++        assert_eq!(child_fee(SAT(25_000), SAT(5_000), Some(SAT(20_000)), 110, SAT(100_000)), None);
+         // Not even 100 sat more: below the 110 sat relay increment.
+-        assert_eq!(child_fee(SAT(25_100), SAT(5_000), Some(SAT(20_000)), 110, SAT(1_000_000)), None);
++        assert_eq!(child_fee(SAT(25_100), SAT(5_000), Some(SAT(20_000)), 110, SAT(100_000)), None);
+         // The fee level rose: a replacement that pays enough more.
+         assert_eq!(
+-            child_fee(SAT(45_000), SAT(5_000), Some(SAT(20_000)), 110, SAT(1_000_000)),
++            child_fee(SAT(45_000), SAT(5_000), Some(SAT(20_000)), 110, SAT(100_000)),
+             Some(SAT(40_000))
+         );
+         // At the cap already: nothing more to send.
+-        assert_eq!(child_fee(SAT(500_000), SAT(1_000), Some(SAT(100_000)), 110, SAT(1_000_000)), None);
++        assert_eq!(child_fee(SAT(500_000), SAT(1_000), Some(SAT(100_000)), 110, SAT(100_000)), None);
+     }
+ 
+     #[test]
+-- 
+2.43.0
+

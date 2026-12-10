@@ -1,0 +1,245 @@
+From d8ea796c5e89e008fe8e6ee232780f2b73c6e123 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:08:21 +0000
+Subject: [PATCH 184/192] Cairnport: a co-signature the wallet refuses before
+ using the nonce keeps the FCMP++ proposal live (deeper pass D-2)
+
+The proposer (seller for a normal payout, arbitrator for a dispute payout)
+marked its proposal as used before asking the wallet to complete it, and
+put it back only when the wallet could not parse the co-signed set. Any
+other refusal ended the proposal and started a renewal, even though the
+wallet refuses these sets before it journals or erases the proposer's
+nonce. A co-signer could therefore send its copy of the proposal back
+unchanged ("Waiting for commitments from other signers"), or a set built
+around another transaction (no nonce found for it): neither was blamed,
+each one counted as a renewal, and the renewals are capped (10 for the
+seller, 5 for the arbitrator). In a dispute the losing trader receives the
+proposal at the same time as the winner and can answer first every time:
+after six such messages the arbitrator stops renewing and refuses even
+the winner's genuine co-signature, so the escrow stays locked until the
+arbitrator acts by hand. In a normal payout the buyer could block the
+arbitrator's co-signature the same way and force a dispute.
+
+Now:
+- signer data that no honest co-signer of this proposal can produce (the
+  proposal echoed back, a foreign proposal, inconsistent signer lists, a
+  share attributed to the proposer, a complete set) is misbehaviour: the
+  sender is marked and ignored from then on, as for a tampered share;
+- every refusal the wallet raises before it uses the nonce (those, a set
+  the wallet holds no nonce for, an unreachable daemon, inputs already in
+  the pool) leaves the proposal live, so the other co-signer's answer
+  still completes it and no renewal is spent;
+- a set without a nonce on this node is taken as a lost nonce only when
+  both co-signers' sets miss it; otherwise the usual renewal before the
+  wallet's nonce expiry covers a nonce lost some other way.
+The wallet still refuses a second use of any nonce, so a wrong guess costs
+at most a later renewal, never a second signature.
+
+Tests: CairnportFcmpTest (wallet refusal classification with the wallet's
+own messages, before/after nonce use, the two-sender rule).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/core/trade/Trade.java    |  9 ++-
+ .../core/trade/cairnport/CairnportFcmp.java   | 58 ++++++++++++++++++-
+ .../core/trade/protocol/TradeProtocol.java    | 10 ++++
+ .../trade/cairnport/CairnportFcmpTest.java    | 52 +++++++++++++++++
+ 4 files changed, 125 insertions(+), 4 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 0edeb874e..738807cea 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -2171,8 +2171,11 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     /**
+-     * Message 3 with the proposer's nonce marked used first. A co-signature the wallet cannot even parse is refused
+-     * before the nonce is touched (checked on the isolated testnet, nonce-check C), so the proposal stays live then.
++     * Message 3 with the proposer's nonce marked used first. A co-signature the wallet refuses before it touches the nonce
++     * (it cannot parse it, checked on the isolated testnet, nonce-check C; deeper pass D-2: its signer data cannot come
++     * from an honest co-signer of this proposal, it is not a co-signature of this proposal at all, or the daemon could not
++     * be asked) leaves the proposal live, so one bad co-signature cannot kill the proposal that the other co-signer is
++     * answering, nor burn the bounded renewals.
+      */
+     private MoneroMultisigSignResult completeFcmpSignature(String partialPayoutTxHex) {
+         String hash = fcmpLiveProposalHash;
+@@ -2181,7 +2184,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         try {
+             return signMultisigWithGuard(partialPayoutTxHex);
+         } catch (RuntimeException e) {
+-            if (e.getMessage() != null && e.getMessage().contains("Failed to parse multisig tx data") && hash != null) {
++            if (CairnportFcmp.isRefusedBeforeNonceUse(e) && hash != null && fcmpLiveProposalHash == null) {
+                 fcmpLiveProposalHash = hash;
+                 fcmpLiveProposalHeight = height;
+             }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+index 53ab53ff7..fec3feada 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+@@ -65,7 +65,47 @@ public final class CairnportFcmp {
+         String m = message(t);
+         return m.contains("misbehaving signer") || m.contains("signable transaction hash does not match")
+                 || m.contains("does not match the local view") || m.contains("do not balance")
+-                || m.contains("Failed to parse multisig tx data");
++                || m.contains("Failed to parse multisig tx data") || isMalformedCoSignature(t);
++    }
++
++    /**
++     * Deeper pass D-2: the proposer's wallet refused a "co-signature" whose signer data no honest co-signer can produce
++     * for the proposer's own proposal: the proposal sent back without the co-signer's commitment, a set with enough
++     * commitments but none of the proposer's, inconsistent signer lists, or a share already attributed to the proposer.
++     * The wallet checks all of this before it looks up or uses the proposer's nonce.
++     */
++    public static boolean isMalformedCoSignature(Throwable t) {
++        String m = message(t);
++        return m.contains("Waiting for commitments from other signers") || m.contains("this signer is not part of the signing set")
++                || m.contains("tx set: inconsistent signer data") || m.contains("tx set: bad commitment size")
++                || m.contains("tx set: bad signer set") || m.contains("tx set: bad share signer")
++                || m.contains("tx set: shares before round 1 is complete") || m.contains("Transaction already signed by this signer")
++                || m.contains("Transaction is already fully signed") || m.contains("tx set threshold does not match this wallet");
++    }
++
++    /**
++     * Deeper pass D-2: the wallet found no nonce of this signer for the transaction in the set. Asked only while this process
++     * still holds the nonce of its outstanding proposal, this means the set is not a co-signature of that proposal.
++     */
++    public static boolean isNonceNotFoundForSet(Throwable t) {
++        return message(t).contains("nonce this signer committed to for this transaction is not available");
++    }
++
++    /** The daemon could not confirm that the inputs are unspent; the wallet checks this before it uses a stored nonce. */
++    public static boolean isDaemonCheckUnavailable(Throwable t) {
++        return message(t).contains("cannot confirm with the daemon that the inputs are unspent");
++    }
++
++    /**
++     * Deeper pass D-2: the proposer's wallet refused a co-signed set before it used the proposer's nonce, so the outstanding
++     * proposal can still be completed with a genuine co-signature. Each of these errors is raised in the wallet before the
++     * nonce is journaled and erased (veylorah-fcmp wallet2_fcmp_multisig.cpp, sign pass 1, the nonce lookup and the daemon
++     * check). If this is ever wrong, the wallet still refuses a second use of a nonce, so the cost is a delayed renewal.
++     */
++    public static boolean isRefusedBeforeNonceUse(Throwable t) {
++        String m = message(t);
++        return m.contains("Failed to parse multisig tx data") || isMalformedCoSignature(t) || isNonceNotFoundForSet(t)
++                || isDaemonCheckUnavailable(t) || isAlreadySpending(t);
+     }
+ 
+     /** This signer already co-signed this proposal (the wallet refuses a second signature). */
+@@ -78,6 +118,22 @@ public final class CairnportFcmp {
+         return message(t).contains("already has commitments from enough signers");
+     }
+ 
++    /** Distinct senders per proposal hash; only the latest proposal is kept (deeper pass D-2). */
++    public static final class DistinctSenders<T> {
++        private String proposalHash;
++        private final java.util.Set<T> senders = new java.util.HashSet<>();
++
++        /** Records a sender for a proposal and returns how many distinct senders that proposal has. */
++        public synchronized int record(String proposalHash, T sender) {
++            if (proposalHash == null || !proposalHash.equals(this.proposalHash)) {
++                this.proposalHash = proposalHash;
++                senders.clear();
++            }
++            senders.add(sender);
++            return senders.size();
++        }
++    }
++
+     private static String message(Throwable t) {
+         StringBuilder sb = new StringBuilder();
+         for (Throwable c = t; c != null; c = c.getCause()) {
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index d3ce43c75..0c1d8007f 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -211,6 +211,15 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+                         blamed |= markFcmpMisbehaving(sender);
+                     }
+ 
++                    // deeper pass D-2: a set the wallet holds no nonce for, sent while this process still holds the nonce of
++                    // its proposal, is not a co-signature of that proposal; the proposal stays live for the other co-signer.
++                    // Only when both co-signers' sets miss the nonce is it taken as lost, and the proposal renewed.
++                    if (CairnportFcmp.isNonceNotFoundForSet(t) && trade.isFcmpProposalLive()
++                            && fcmpNonceMissing.record(message.getProposalHash(), sender) >= 2) {
++                        log.warn("Cairnport: both co-signers' sets miss this node's FCMP++ nonce for {} {}; taking the proposal as lost", trade.getClass().getSimpleName(), trade.getId());
++                        trade.clearFcmpProposal();
++                    }
++
+                     // review M3: a temporary failure before the wallet was asked to complete (daemon, connection) keeps the
+                     // proposal live and the co-signature in the mailbox, and is retried a few times
+                     boolean temporary = !HavenoUtils.isIllegal(t) && !CairnportFcmp.isProposerNonceLost(t) && !CairnportFcmp.isMisbehaviour(t)
+@@ -240,6 +249,7 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+     }
+ 
+     private final java.util.Map<String, Integer> fcmpPartialAttempts = new java.util.concurrent.ConcurrentHashMap<>();
++    private final CairnportFcmp.DistinctSenders<TradePeer> fcmpNonceMissing = new CairnportFcmp.DistinctSenders<>();
+ 
+     /**
+      * Security pass (SEC-A2 M-1): marks a co-signer whose co-signature the wallet refused as tampered. Persisted on the
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+index c652d5f91..16d36b675 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -66,6 +66,58 @@ public class CairnportFcmpTest {
+         assertTrue(CairnportFcmp.isEnoughCommitments(new RuntimeException("already has commitments from enough signers")));
+     }
+ 
++    // deeper pass D-2: exact refusals of veylorah-fcmp's sign_fcmp_multisig_tx raised before the proposer's nonce is used
++    private static final String[] MALFORMED = {
++        "Waiting for commitments from other signers: pass this tx set to another signer first", // the proposal echoed back
++        "Transaction already has commitments from enough signers; this signer is not part of the signing set", // a foreign proposal
++        "FCMP++ multisig tx set: inconsistent signer data",
++        "FCMP++ multisig tx set: bad commitment size",
++        "FCMP++ multisig tx set: bad signer set",
++        "FCMP++ multisig tx set: bad share signer",
++        "FCMP++ multisig tx set: shares before round 1 is complete",
++        "Transaction already signed by this signer",
++        "Transaction is already fully signed",
++        "FCMP++ multisig tx set threshold does not match this wallet",
++    };
++
++    @Test
++    public void malformedCoSignaturesAreBlamedAndKeepTheProposal() {
++        for (String m : MALFORMED) {
++            Exception e = new RuntimeException("Failed to sign multisig tx", new RuntimeException(m));
++            assertTrue(CairnportFcmp.isMalformedCoSignature(e), m);
++            assertTrue(CairnportFcmp.isMisbehaviour(e), m); // the sender is ignored from now on
++            assertTrue(CairnportFcmp.isRefusedBeforeNonceUse(e), m); // the proposal stays live for the other co-signer
++            assertFalse(CairnportFcmp.isProposerNonceLost(e), m); // no renewal
++        }
++    }
++
++    @Test
++    public void refusalsBeforeAndAfterNonceUseAreToldApart() {
++        // before the nonce is used: the set is not for this proposal, the daemon is unreachable, or the payout is on its way
++        Exception foreign = new RuntimeException("The nonce this signer committed to for this transaction is not available (already used, or the wallet was restored): refusing to sign; create a new transfer");
++        assertTrue(CairnportFcmp.isNonceNotFoundForSet(foreign));
++        assertTrue(CairnportFcmp.isRefusedBeforeNonceUse(foreign));
++        assertTrue(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("FCMP++ multisig: cannot confirm with the daemon that the inputs are unspent; refusing to use a stored nonce")));
++        assertTrue(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("Failed to parse multisig tx data")));
++        assertTrue(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("FCMP++ multisig: an input of this transaction is already pending in the transaction pool")));
++        // after (or regardless of) the nonce: the proposal is spent and must be renewed
++        assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("FCMP++ multisig: this nonce was already used according to the nonce journal")));
++        assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("FCMP++ multisig aggregation failed: invalid signature share (misbehaving signer: ab)")));
++        assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("FCMP++ multisig: aggregated key image differs from the expected key image")));
++        assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("Completing the FCMP++ payout did not produce a complete transaction")));
++        assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("The nonce this signer committed to was loaded from wallet storage and cannot be used safely")));
++        assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("daemon busy")));
++    }
++
++    @Test
++    public void nonceTakenAsLostOnlyWhenBothCoSignersMissIt() {
++        CairnportFcmp.DistinctSenders<String> missing = new CairnportFcmp.DistinctSenders<>();
++        assertEquals(1, missing.record("p1", "buyer"));
++        assertEquals(1, missing.record("p1", "buyer")); // one co-signer repeating itself is still one
++        assertEquals(2, missing.record("p1", "arbitrator"));
++        assertEquals(1, missing.record("p2", "arbitrator")); // a new proposal starts again
++    }
++
+     @Test
+     public void selfCausedExceptionDoesNotLoop() {
+         assertFalse(CairnportFcmp.isMisbehaviour(new RuntimeException((String) null)));
+-- 
+2.43.0
+

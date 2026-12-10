@@ -1,0 +1,489 @@
+From ef52284a7036dd94a6a1d89b81cdfede1ce302c2 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:19:32 +0000
+Subject: [PATCH 71/79] Cairnport: the seed, the Bitcoin keys and a new
+ password need the wallet password (deeper pass DT-7)
+
+Portwallet asked for the wallet password only when the wallet was
+opened. After that, anyone at the unlocked app (a shared or briefly
+unattended computer, a remote-support session) could open Wallet >
+Seedphrase or Reveal Private Key and copy the keys to all funds in two
+clicks, or set a new wallet password without knowing the old one.
+
+- monero-sys: WalletHandle::password_matches compares a candidate with
+  the open wallet's password without stopping at the first difference.
+- swap: CheckWalletPasswordArgs (Ok when the wallet has no password or
+  the password matches; a wrong one costs a second).
+  SetMoneroWalletPasswordArgs takes current_password and checks it.
+- Portwallet: get_monero_seed and get_wallet_descriptor take the
+  password and check it before returning anything. The GUI asks for it
+  in a small dialog; the change-password dialog asks for the current
+  one.
+
+The command-line programs are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ monero-sys/src/lib.rs                         | 24 +++++++
+ .../password-entry/WalletPasswordDialog.tsx   | 63 +++++++++++++++++++
+ .../pages/monero/SetPasswordModal.tsx         | 23 ++++++-
+ .../monero/components/WalletActionButtons.tsx | 39 ++++++------
+ .../components/WalletDescriptorButton.tsx     | 13 +++-
+ src-gui/src/renderer/rpc.ts                   | 31 ++++++---
+ src-tauri/src/commands.rs                     | 27 +++++++-
+ swap/src/cli/api/request.rs                   | 31 +++++++++
+ 8 files changed, 217 insertions(+), 34 deletions(-)
+ create mode 100644 src-gui/src/renderer/components/modal/password-entry/WalletPasswordDialog.tsx
+
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index c228494..79bde38 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -1722,6 +1722,13 @@ impl WalletHandle {
+         !self.inner.password.lock().await.is_empty()
+     }
+ 
++    /// Cairnport: whether `candidate` is this wallet's password (the comparison does not stop
++    /// at the first differing byte). Revealing the seed or the Bitcoin keys and changing the
++    /// password ask for it again.
++    pub async fn password_matches(&self, candidate: &str) -> bool {
++        passwords_equal(&self.inner.password.lock().await, candidate)
++    }
++
+     pub async fn set_password(&self, password: String) -> Result<()> {
+         let old = self.inner.password.lock().await.clone();
+         self.rpc(
+@@ -2139,6 +2146,23 @@ pub fn harden_data_dir(data_dir: Option<&Path>) {
+ 
+ /// Cairnport: the macOS/Windows process and socket checks, exercised on Linux.
+ /// `CAIRNPORT_TEST_WALLET_RPC` (a veylorah-wallet-rpc binary) enables the tests that start one.
++/// Cairnport: password comparison that does not stop at the first differing byte.
++fn passwords_equal(a: &str, b: &str) -> bool {
++    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
++}
++
++#[cfg(test)]
++mod password_tests {
++    #[test]
++    fn passwords_equal_only_for_the_same_password() {
++        assert!(super::passwords_equal("correct horse battery", "correct horse battery"));
++        assert!(!super::passwords_equal("correct horse battery", "correct horse batterY"));
++        assert!(!super::passwords_equal("correct horse battery", "correct horse"));
++        assert!(!super::passwords_equal("", "x"));
++        assert!(super::passwords_equal("", ""));
++    }
++}
++
+ #[cfg(test)]
+ mod portable_tests {
+     use super::*;
+diff --git a/src-gui/src/renderer/components/modal/password-entry/WalletPasswordDialog.tsx b/src-gui/src/renderer/components/modal/password-entry/WalletPasswordDialog.tsx
+new file mode 100644
+index 0000000..2555630
+--- /dev/null
++++ b/src-gui/src/renderer/components/modal/password-entry/WalletPasswordDialog.tsx
+@@ -0,0 +1,63 @@
++import {
++  Button,
++  Dialog,
++  DialogActions,
++  DialogContent,
++  DialogContentText,
++  DialogTitle,
++  TextField,
++} from "@mui/material";
++import { useState } from "react";
++import PromiseInvokeButton from "renderer/components/PromiseInvokeButton";
++
++/**
++ * Cairnport: asks for the wallet password again before the seed or the Bitcoin keys are shown.
++ * The backend checks it; someone at an unlocked Portwallet cannot copy the keys to the funds.
++ */
++export default function WalletPasswordDialog({
++  open,
++  title,
++  onClose,
++  onConfirm,
++}: {
++  open: boolean;
++  title: string;
++  onClose: () => void;
++  onConfirm: (password: string) => Promise<void>;
++}) {
++  const [password, setPassword] = useState("");
++  const close = () => {
++    setPassword("");
++    onClose();
++  };
++  return (
++    <Dialog open={open} onClose={close} maxWidth="xs" fullWidth>
++      <DialogTitle>{title}</DialogTitle>
++      <DialogContent>
++        <DialogContentText>Enter your wallet password.</DialogContentText>
++        <TextField
++          autoFocus
++          fullWidth
++          type="password"
++          label="Wallet password"
++          margin="normal"
++          value={password}
++          onChange={(e) => setPassword(e.target.value)}
++          inputProps={{ "data-testid": "wallet-password-input" }}
++        />
++      </DialogContent>
++      <DialogActions>
++        <Button onClick={close}>Cancel</Button>
++        <PromiseInvokeButton
++          variant="contained"
++          onInvoke={() => onConfirm(password)}
++          onSuccess={close}
++          displayErrorSnackbar={true}
++          contextRequirement={false}
++        >
++          Show
++        </PromiseInvokeButton>
++      </DialogActions>
++    </Dialog>
++  );
++}
+diff --git a/src-gui/src/renderer/components/pages/monero/SetPasswordModal.tsx b/src-gui/src/renderer/components/pages/monero/SetPasswordModal.tsx
+index 7f60aa6..c1665bb 100644
+--- a/src-gui/src/renderer/components/pages/monero/SetPasswordModal.tsx
++++ b/src-gui/src/renderer/components/pages/monero/SetPasswordModal.tsx
+@@ -1,4 +1,10 @@
+-import { Button, Dialog, DialogActions, DialogContent } from "@mui/material";
++import {
++  Button,
++  Dialog,
++  DialogActions,
++  DialogContent,
++  TextField,
++} from "@mui/material";
+ 
+ import { DialogTitle } from "@mui/material";
+ import { useState } from "react";
+@@ -15,12 +21,23 @@ export default function ChangePasswordModal({
+   onClose: () => void;
+ }) {
+   const [password, setPassword] = useState<string>("");
++  // Cairnport: the current password, when the wallet has one (checked by the backend).
++  const [currentPassword, setCurrentPassword] = useState<string>("");
+   const [isPasswordValid, setIsPasswordValid] = useState<boolean>(false);
+ 
+   return (
+     <Dialog open={open} onClose={onClose}>
+       <DialogTitle>Change Password</DialogTitle>
+       <DialogContent sx={{ borderTop: "1em" }}>
++        <TextField
++          fullWidth
++          type="password"
++          label="Current password"
++          helperText="Leave empty if the wallet has no password yet"
++          margin="normal"
++          value={currentPassword}
++          onChange={(e) => setCurrentPassword(e.target.value)}
++        />
+         <NewPasswordInput
+           password={password}
+           setPassword={setPassword}
+@@ -32,7 +49,9 @@ export default function ChangePasswordModal({
+         <Button onClick={onClose}>Cancel</Button>
+         <PromiseInvokeButton
+           disabled={!isPasswordValid}
+-          onInvoke={async () => await setMoneroWalletPassword(password)}
++          onInvoke={async () =>
++            await setMoneroWalletPassword(password, currentPassword)
++          }
+           onSuccess={onClose}
+           displayErrorSnackbar={true}
+           contextRequirement={isContextWithMoneroWallet}
+diff --git a/src-gui/src/renderer/components/pages/monero/components/WalletActionButtons.tsx b/src-gui/src/renderer/components/pages/monero/components/WalletActionButtons.tsx
+index 76dcf0a..5c0234d 100644
+--- a/src-gui/src/renderer/components/pages/monero/components/WalletActionButtons.tsx
++++ b/src-gui/src/renderer/components/pages/monero/components/WalletActionButtons.tsx
+@@ -28,7 +28,7 @@ import {
+   GetMoneroSeedResponse,
+   GetRestoreHeightResponse,
+ } from "models/tauriModel";
+-import AsyncActionButton from "renderer/components/AsyncActionButton";
++import WalletPasswordDialog from "renderer/components/modal/password-entry/WalletPasswordDialog";
+ 
+ interface WalletActionButtonsProps {
+   balance: {
+@@ -45,6 +45,7 @@ export default function WalletActionButtons({
+   const [restoreHeightDialogOpen, setRestoreHeightDialogOpen] = useState(false);
+   const [subaddressesDialogOpen, setSubaddressesDialogOpen] = useState(false);
+   const [setPasswordDialogOpen, setSetPasswordDialogOpen] = useState(false);
++  const [seedPasswordOpen, setSeedPasswordOpen] = useState(false);
+   const [seedPhrase, setSeedPhrase] = useState<
+     [GetMoneroSeedResponse, GetRestoreHeightResponse] | null
+   >(null);
+@@ -69,6 +70,14 @@ export default function WalletActionButtons({
+         open={setPasswordDialogOpen}
+         onClose={() => setSetPasswordDialogOpen(false)}
+       />
++      <WalletPasswordDialog
++        open={seedPasswordOpen}
++        title="Show seed phrase"
++        onClose={() => setSeedPasswordOpen(false)}
++        onConfirm={async (password) => {
++          setSeedPhrase(await getMoneroSeedAndRestoreHeight(password));
++        }}
++      />
+       <SeedPhraseModal onClose={() => setSeedPhrase(null)} seed={seedPhrase} />
+       <SendTransactionModal
+         balance={balance}
+@@ -130,23 +139,17 @@ export default function WalletActionButtons({
+               </ListItemIcon>
+               <Typography>Restore Height</Typography>
+             </MenuItem>
+-            <AsyncActionButton content={(state, startAction) =>
+-              <MenuItem
+-                onClick={() => {
+-                  if (state.isLoading) { return; }
+-
+-                  startAction(async () => {
+-                    const [seedPhrase, restoreHeight] = await getMoneroSeedAndRestoreHeight();
+-                    setSeedPhrase([seedPhrase, restoreHeight]);
+-                    handleMenuClose();
+-                  })
+-                }}>
+-                <ListItemIcon>
+-                  <KeyIcon />
+-                </ListItemIcon>
+-                <Typography>Seedphrase</Typography>
+-              </MenuItem>
+-            } />
++            <MenuItem
++              onClick={() => {
++                setSeedPasswordOpen(true);
++                handleMenuClose();
++              }}
++            >
++              <ListItemIcon>
++                <KeyIcon />
++              </ListItemIcon>
++              <Typography>Seedphrase</Typography>
++            </MenuItem>
+             <MenuItem
+               onClick={() => {
+                 setSetPasswordDialogOpen(true);
+diff --git a/src-gui/src/renderer/components/pages/wallet/components/WalletDescriptorButton.tsx b/src-gui/src/renderer/components/pages/wallet/components/WalletDescriptorButton.tsx
+index d12697f..0c71d64 100644
+--- a/src-gui/src/renderer/components/pages/wallet/components/WalletDescriptorButton.tsx
++++ b/src-gui/src/renderer/components/pages/wallet/components/WalletDescriptorButton.tsx
+@@ -15,6 +15,7 @@ import ActionableMonospaceTextBox from "renderer/components/other/ActionableMono
+ import { getWalletDescriptor } from "renderer/rpc";
+ import { ExportBitcoinWalletResponse } from "models/tauriModel";
+ import PromiseInvokeButton from "renderer/components/PromiseInvokeButton";
++import WalletPasswordDialog from "renderer/components/modal/password-entry/WalletPasswordDialog";
+ import {
+   isContextWithBitcoinWallet,
+   hasDescriptorProperty,
+@@ -26,6 +27,7 @@ const WALLET_DESCRIPTOR_DOCS_URL = docsLink("bitcoin_wallet_descriptor");
+ export default function WalletDescriptorButton() {
+   const [walletDescriptor, setWalletDescriptor] =
+     useState<ExportBitcoinWalletResponse | null>(null);
++  const [passwordOpen, setPasswordOpen] = useState(false);
+ 
+   const handleCloseDialog = () => {
+     setWalletDescriptor(null);
+@@ -36,13 +38,20 @@ export default function WalletDescriptorButton() {
+       <PromiseInvokeButton
+         isChipButton={true}
+         startIcon={<KeyIcon />}
+-        onInvoke={getWalletDescriptor}
+-        onSuccess={setWalletDescriptor}
++        onInvoke={async () => setPasswordOpen(true)}
+         displayErrorSnackbar={true}
+         contextRequirement={isContextWithBitcoinWallet}
+       >
+         Reveal Private Key
+       </PromiseInvokeButton>
++      <WalletPasswordDialog
++        open={passwordOpen}
++        title="Reveal Bitcoin private key"
++        onClose={() => setPasswordOpen(false)}
++        onConfirm={async (password) => {
++          setWalletDescriptor(await getWalletDescriptor(password));
++        }}
++      />
+       {walletDescriptor !== null && (
+         <WalletDescriptorModal
+           open={walletDescriptor !== null}
+diff --git a/src-gui/src/renderer/rpc.ts b/src-gui/src/renderer/rpc.ts
+index aee5b61..1694cb4 100644
+--- a/src-gui/src/renderer/rpc.ts
++++ b/src-gui/src/renderer/rpc.ts
+@@ -59,6 +59,7 @@ import {
+   ExportEmergencyRefundResponse,
+   SetMoneroWalletPasswordResponse,
+   SetMoneroWalletPasswordArgs,
++  CheckWalletPasswordArgs,
+ } from "models/tauriModel";
+ import {
+   rpcSetSwapInfo,
+@@ -406,9 +407,11 @@ export async function redactLogs(
+   return parseLogsFromString(response.text);
+ }
+ 
+-export async function getWalletDescriptor() {
+-  return await invokeNoArgs<ExportBitcoinWalletResponse>(
++// Cairnport: the backend shows the descriptor (private keys) only with the wallet password.
++export async function getWalletDescriptor(password: string) {
++  return await invoke<CheckWalletPasswordArgs, ExportBitcoinWalletResponse>(
+     "get_wallet_descriptor",
++    { password },
+   );
+ }
+ 
+@@ -497,11 +500,15 @@ export async function setMoneroRestoreHeight(
+ 
+ export async function setMoneroWalletPassword(
+   password: string,
++  currentPassword: string,
+ ): Promise<SetMoneroWalletPasswordResponse> {
+   return await invoke<
+     SetMoneroWalletPasswordArgs,
+     SetMoneroWalletPasswordResponse
+-  >("set_monero_wallet_password", { password });
++  >("set_monero_wallet_password", {
++    password,
++    current_password: currentPassword,
++  });
+ }
+ 
+ export async function getMoneroHistory(): Promise<GetMoneroHistoryResponse> {
+@@ -572,14 +579,20 @@ export async function getMoneroSyncProgress(): Promise<GetMoneroSyncProgressResp
+   );
+ }
+ 
+-export async function getMoneroSeed(): Promise<GetMoneroSeedResponse> {
+-  return await invokeNoArgs<GetMoneroSeedResponse>("get_monero_seed");
++// Cairnport: the backend shows the seed only with the wallet password.
++export async function getMoneroSeed(
++  password: string,
++): Promise<GetMoneroSeedResponse> {
++  return await invoke<CheckWalletPasswordArgs, GetMoneroSeedResponse>(
++    "get_monero_seed",
++    { password },
++  );
+ }
+ 
+-export async function getMoneroSeedAndRestoreHeight(): Promise<
+-  [GetMoneroSeedResponse, GetRestoreHeightResponse]
+-> {
+-  return Promise.all([getMoneroSeed(), getRestoreHeight()]);
++export async function getMoneroSeedAndRestoreHeight(
++  password: string,
++): Promise<[GetMoneroSeedResponse, GetRestoreHeightResponse]> {
++  return Promise.all([getMoneroSeed(password), getRestoreHeight()]);
+ }
+ 
+ // Wallet management functions that handle Redux dispatching
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 11f74e5..d57609b 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -7,7 +7,7 @@ use swap::cli::{
+         request::{
+             BalanceArgs, BuyXmrArgs, CancelAndRefundArgs, ChangeMoneroNodeArgs,
+             CheckElectrumNodeArgs, CheckElectrumNodeResponse, CheckMoneroNodeArgs,
+-            CheckMoneroNodeResponse, CheckSeedArgs, CheckSeedResponse, CreateMoneroSubaddressArgs,
++            CheckMoneroNodeResponse, CheckSeedArgs, CheckSeedResponse, CheckWalletPasswordArgs, CreateMoneroSubaddressArgs,
+             DeleteAllLogsArgs, ExportBitcoinWalletArgs, ExportEmergencyRefundArgs, GetWalletPasswordStatusArgs, GetBitcoinAddressArgs, GetCurrentSwapArgs,
+             GetDataDirArgs, GetHistoryArgs, GetLogsArgs, GetMoneroAddressesArgs,
+             GetMoneroBalanceArgs, GetMoneroHistoryArgs, GetMoneroMainAddressArgs,
+@@ -521,7 +521,6 @@ pub async fn change_monero_node(
+ 
+ // These commands require no arguments
+ tauri_command!(get_bitcoin_address, GetBitcoinAddressArgs, no_args);
+-tauri_command!(get_wallet_descriptor, ExportBitcoinWalletArgs, no_args);
+ tauri_command!(suspend_current_swap, SuspendCurrentSwapArgs, no_args);
+ tauri_command!(get_swap_info, GetSwapInfoArgs);
+ tauri_command!(get_swap_infos_all, GetSwapInfosAllArgs, no_args);
+@@ -541,9 +540,31 @@ tauri_command!(get_monero_sync_progress, GetMoneroSyncProgressArgs, no_args);
+ tauri_command!(get_monero_subaddresses, GetMoneroSubaddressesArgs);
+ tauri_command!(create_monero_subaddress, CreateMoneroSubaddressArgs);
+ tauri_command!(set_monero_subaddress_label, SetMoneroSubaddressLabelArgs);
+-tauri_command!(get_monero_seed, GetMoneroSeedArgs, no_args);
+ tauri_command!(refresh_p2p, RefreshP2PArgs, no_args);
+ 
++/// Cairnport: the seed is shown only after the wallet password was entered again: someone at
++/// an unlocked Portwallet must not be able to copy the key to the funds.
++#[tauri::command]
++pub async fn get_monero_seed(
++    state: tauri::State<'_, State>,
++    args: CheckWalletPasswordArgs,
++) -> Result<<GetMoneroSeedArgs as swap::cli::api::request::Request>::Response, String> {
++    use swap::cli::api::request::Request;
++    args.request(state.context()).await.to_string_result()?;
++    GetMoneroSeedArgs.request(state.context()).await.to_string_result()
++}
++
++/// Cairnport: the Bitcoin descriptor holds the private keys; same password check as the seed.
++#[tauri::command]
++pub async fn get_wallet_descriptor(
++    state: tauri::State<'_, State>,
++    args: CheckWalletPasswordArgs,
++) -> Result<<ExportBitcoinWalletArgs as swap::cli::api::request::Request>::Response, String> {
++    use swap::cli::api::request::Request;
++    args.request(state.context()).await.to_string_result()?;
++    ExportBitcoinWalletArgs.request(state.context()).await.to_string_result()
++}
++
+ /// Cairnport: start-up errors that begin with this text open the Tor setup dialog.
+ pub const TOR_SETUP_MARKER: &str = "Tor setup needed";
+ 
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 781c064..bcef6a0 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -822,6 +822,36 @@ impl Request for SetRestoreHeightArgs {
+ #[derive(Serialize, Deserialize, Debug)]
+ pub struct SetMoneroWalletPasswordArgs {
+     pub password: String,
++    /// Cairnport: the wallet's current password, needed when it has one.
++    #[serde(default)]
++    pub current_password: String,
++}
++
++/// Cairnport: the wallet password, asked again before the seed or the Bitcoin keys are shown.
++/// Someone at an unlocked Portwallet must not be able to copy the keys that hold the funds.
++#[typeshare]
++#[derive(Serialize, Deserialize, Debug)]
++pub struct CheckWalletPasswordArgs {
++    pub password: String,
++}
++
++impl Request for CheckWalletPasswordArgs {
++    type Response = ();
++
++    async fn request(self, ctx: Arc<Context>) -> Result<Self::Response> {
++        let wallet = ctx.try_get_monero_manager().await?.main_wallet().await;
++        check_wallet_password(&wallet, &self.password).await
++    }
++}
++
++/// Cairnport: Ok if the wallet has no password or `password` is its password. A wrong
++/// password costs a second, which slows down guessing through the app.
++async fn check_wallet_password(wallet: &monero_sys::WalletHandle, password: &str) -> Result<()> {
++    if wallet.has_password().await && !wallet.password_matches(password).await {
++        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
++        bail!("Wrong wallet password");
++    }
++    Ok(())
+ }
+ 
+ #[typeshare]
+@@ -838,6 +868,7 @@ impl Request for SetMoneroWalletPasswordArgs {
+         super::wallet_setup::check_new_wallet_password(&self.password)?;
+         let wallet_manager = ctx.try_get_monero_manager().await?;
+         let wallet = wallet_manager.main_wallet().await;
++        check_wallet_password(&wallet, &self.current_password).await?;
+ 
+         wallet.set_password(self.password).await?;
+         wallet.store_in_current_file().await?;
+-- 
+2.43.0
+

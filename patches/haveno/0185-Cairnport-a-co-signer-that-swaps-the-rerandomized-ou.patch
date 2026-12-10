@@ -1,0 +1,86 @@
+From fd71f5ecb7aa64d98535928e794068aa7bdeaa16 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:20:56 +0000
+Subject: [PATCH 185/192] Cairnport: a co-signer that swaps the rerandomized
+ output is blamed for the FCMP++ renewal (deeper pass D-3)
+
+The blinding factors of the rerandomized output are not covered by the
+signable transaction hash, so a co-signer can return the proposer's set
+with a different, still well-formed rerandomized output. The proposer's
+wallet uses its nonce and then refuses to aggregate ("nonce does not
+belong to this signing session"). The proposal had to be renewed and the
+renewal counted against the limit with no one blamed, so a losing trader
+could repeat this until the payout stalled.
+
+These aggregation errors (session mismatch, undecodable commitment,
+invalid signing set) cannot be caused by an honest co-signer, so they now
+count as misbehaviour: the sender is ignored and the renewal is not
+counted. Local failures such as an opening mismatch stay unblamed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/trade/cairnport/CairnportFcmp.java   | 17 ++++++++++++++++-
+ .../trade/cairnport/CairnportFcmpTest.java    | 19 +++++++++++++++++++
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+index fec3feada..a6e7f01a3 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+@@ -65,7 +65,22 @@ public final class CairnportFcmp {
+         String m = message(t);
+         return m.contains("misbehaving signer") || m.contains("signable transaction hash does not match")
+                 || m.contains("does not match the local view") || m.contains("do not balance")
+-                || m.contains("Failed to parse multisig tx data") || isMalformedCoSignature(t);
++                || m.contains("Failed to parse multisig tx data") || isMalformedCoSignature(t) || isTamperedAfterNonceUse(t);
++    }
++
++    /**
++     * Deeper pass D-3: the proposer's wallet used its nonce and then could not aggregate, because the co-signed set no longer
++     * matches the session the nonce was bound to (a co-signer swapped the rerandomized output, whose blinding factors are not
++     * covered by the signable transaction hash), or because the co-signer's commitment or signer set does not decode. The
++     * nonce is gone, so the proposal must be renewed, but the renewal is the co-signer's doing: the sender is blamed and the
++     * renewal is not counted against the limit. An honest co-signer cannot cause these errors: a set for any other proposal
++     * finds no nonce here at all, and the wallet refuses before nonce use (see {@link #isRefusedBeforeNonceUse}).
++     */
++    public static boolean isTamperedAfterNonceUse(Throwable t) {
++        String m = message(t);
++        return m.contains("aggregation failed: nonce does not belong to this signing session")
++                || m.contains("aggregation failed: invalid encoding")
++                || m.contains("aggregation failed: invalid signing set");
+     }
+ 
+     /**
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+index 16d36b675..6038004f2 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -109,6 +109,25 @@ public class CairnportFcmpTest {
+         assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(new RuntimeException("daemon busy")));
+     }
+ 
++    @Test
++    public void setTamperedAfterNonceUseIsBlamedAndRenewedUncounted() {
++        String[] tampered = {
++                "FCMP++ multisig aggregation failed: nonce does not belong to this signing session (refusing to reuse it)",
++                "FCMP++ multisig aggregation failed: invalid encoding",
++                "FCMP++ multisig aggregation failed: invalid signing set",
++        };
++        for (String m : tampered) {
++            Exception e = new RuntimeException("Failed to sign multisig tx", new RuntimeException(m));
++            assertTrue(CairnportFcmp.isTamperedAfterNonceUse(e), m);
++            assertTrue(CairnportFcmp.isMisbehaviour(e), m); // the sender is blamed, so the renewal is not counted
++            assertFalse(CairnportFcmp.isRefusedBeforeNonceUse(e), m); // the nonce is gone: the proposal is renewed
++        }
++        // local failures stay unblamed
++        Exception local = new RuntimeException("FCMP++ multisig aggregation failed: output opening does not match the multisig key (wrong key image / offset)");
++        assertFalse(CairnportFcmp.isTamperedAfterNonceUse(local));
++        assertFalse(CairnportFcmp.isMisbehaviour(local));
++    }
++
+     @Test
+     public void nonceTakenAsLostOnlyWhenBothCoSignersMissIt() {
+         CairnportFcmp.DistinctSenders<String> missing = new CairnportFcmp.DistinctSenders<>();
+-- 
+2.43.0
+

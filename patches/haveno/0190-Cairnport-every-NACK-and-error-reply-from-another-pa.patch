@@ -1,0 +1,182 @@
+From 1ee79cf7aa43505e49be7831351c46c8e82f051b Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:07:49 +0000
+Subject: [PATCH 190/192] Cairnport: every NACK and error reply from another
+ party is shown as that party's own words (review R5-4)
+
+DT-4 marked a trade peer's NACK text as the peer's own words on two
+paths, but the generic NACK handler still put the raw text into the
+error popup ("Error details:" + the peer's message). Any NACK not
+handled earlier reaches it (PaymentSentMessage, DepositRequest,
+SignContractRequest ...), so a malicious peer could still show bidi or
+format characters and app-like advice ("contact support at ...").
+Three more places took another party's text verbatim:
+- the offer-removed warning after the arbitrator's second NACK of an
+  InitTradeRequest,
+- the trade's init error from an arbitrator's DepositResponse,
+- the ack error shown beside a chat message.
+
+TradeProtocol.otherPartyText (public, peerText uses it) marks the text
+as the named party's reply, drops control and format characters and
+link tags and caps it at 500 characters. The generic NACK path uses
+peerText, the arbitrator paths name the arbitrator, and the chat ack
+error names "the other party" (the known "trade is already completed"
+reply keeps its own wording, which the chat view translates).
+
+Tests: TradeProtocolPeerTextTest (party named), SupportManagerAckErrorTest.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../haveno/core/support/SupportManager.java   |  9 +++-
+ .../core/trade/protocol/TradeProtocol.java    | 13 ++++--
+ .../tasks/ProcessDepositResponse.java         |  2 +-
+ .../support/SupportManagerAckErrorTest.java   | 42 +++++++++++++++++++
+ .../protocol/TradeProtocolPeerTextTest.java   |  7 ++++
+ 5 files changed, 67 insertions(+), 6 deletions(-)
+ create mode 100644 core/src/test/java/haveno/core/support/SupportManagerAckErrorTest.java
+
+diff --git a/core/src/main/java/haveno/core/support/SupportManager.java b/core/src/main/java/haveno/core/support/SupportManager.java
+index 3ff646e33..e6d6f771f 100644
+--- a/core/src/main/java/haveno/core/support/SupportManager.java
++++ b/core/src/main/java/haveno/core/support/SupportManager.java
+@@ -289,7 +289,7 @@ public abstract class SupportManager {
+                             if (ackMessage.isSuccess())
+                                 msg.setAcknowledged(true);
+                             else
+-                                msg.setAckError(ackMessage.getErrorMessage());
++                                msg.setAckError(chatAckErrorText(ackMessage.getErrorMessage()));
+                         });
+                     });
+ 
+@@ -488,4 +488,11 @@ public abstract class SupportManager {
+             mailboxMessageService.removeMailboxMsg(ackMessage);
+         }
+     }
++
++    // Cairnport: the error text of a chat NACK is the other party's own words (the chat view shows it), so it is
++    // marked and cleaned like a trade peer's NACK text; the known "trade completed" reply keeps its own wording.
++    static String chatAckErrorText(String errorMessage) {
++        if (haveno.core.support.traderchat.TraderChatManager.TRADE_COMPLETED_ERROR.equals(errorMessage)) return errorMessage;
++        return haveno.core.trade.protocol.TradeProtocol.otherPartyText("the other party", errorMessage);
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index b710aa832..836ebc48a 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -1209,7 +1209,7 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+             log.info("Received AckMessage for {}, sender={}, trade={} {}, messageUid={}", ackMessage.getSourceMsgClassName(), sender, trade.getClass().getSimpleName(), trade.getId(), ackMessage.getSourceUid());
+         } else {
+             log.warn("Received AckMessage with error state for {}, sender={}, trade={} {}, messageUid={}, errorMessage={}", ackMessage.getSourceMsgClassName(), sender, trade.getClass().getSimpleName(), trade.getId(), ackMessage.getSourceUid(), ackMessage.getErrorMessage());
+-            handleError("Your peer had a problem processing your message. Please ensure you and your peer are running the latest version and try again.\n\nError details:\n" + ackMessage.getErrorMessage());
++            handleError("Your peer had a problem processing your message. Please ensure you and your peer are running the latest version and try again.\n\nError details:\n" + peerText(ackMessage.getErrorMessage()));
+         }
+ 
+         // notify trade listeners
+@@ -1220,10 +1220,15 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+     // popups. Marked as the peer's, without control or format characters (bidi overrides could disguise it) and
+     // without link tags; a malicious maker cannot make it read as the app's own advice ("contact support at ...").
+     static final int MAX_PEER_TEXT_CHARS = 500;
+-    static String peerText(String text) {
++    public static String peerText(String text) {
++        return otherPartyText("the trade peer", text);
++    }
++
++    // Cairnport: the same for text from the arbitrator or another network party (named by `party`).
++    public static String otherPartyText(String party, String text) {
+         String clean = text == null ? "" : text.replaceAll("[\\p{Cc}\\p{Cf}&&[^\\n]]", "").replace("[HYPERLINK:", "[");
+         clean = StringUtils.abbreviate(clean.strip(), MAX_PEER_TEXT_CHARS);
+-        return "Reply from the trade peer (their own words, not a message from this app or its operator):\n\"" + clean + "\"";
++        return "Reply from " + party + " (their own words, not a message from this app or its operator):\n\"" + clean + "\"";
+     }
+ 
+     private static boolean ignoreInitTradeRequestNackFromArbitrator(AckMessage ackMessage) {
+@@ -1291,7 +1296,7 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+         }
+ 
+         // remove offer on unacceptable 2nd nack
+-        String warningMessage = "Your offer (" + trade.getOffer().getShortId() + ") has been removed because there was a problem taking the trade.\n\nError message: " + ackMessage.getErrorMessage();
++        String warningMessage = "Your offer (" + trade.getOffer().getShortId() + ") has been removed because there was a problem taking the trade.\n\nError message: " + otherPartyText("the arbitrator", ackMessage.getErrorMessage());
+         if (HavenoUtils.openOfferManager.removeOpenOfferOnTradeError(trade)) {
+             HavenoUtils.setTopError(warningMessage);
+             log.warn(warningMessage);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+index ba1c0cc9b..50e5c662a 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+@@ -49,7 +49,7 @@ public class ProcessDepositResponse extends TradeTask {
+           if (message.getErrorMessage() != null) {
+             log.warn("Deposit response has error message for {} {}: {}", trade.getClass().getSimpleName(), trade.getShortId(), message.getErrorMessage());
+             trade.setStateIfValidTransitionTo(Trade.State.PUBLISH_DEPOSIT_TX_REQUEST_FAILED);
+-            trade.setInitError(new RuntimeException(message.getErrorMessage()));
++            trade.setInitError(new RuntimeException(haveno.core.trade.protocol.TradeProtocol.otherPartyText("the arbitrator", message.getErrorMessage())));
+             complete();
+             return;
+           }
+diff --git a/core/src/test/java/haveno/core/support/SupportManagerAckErrorTest.java b/core/src/test/java/haveno/core/support/SupportManagerAckErrorTest.java
+new file mode 100644
+index 000000000..bfebabb4b
+--- /dev/null
++++ b/core/src/test/java/haveno/core/support/SupportManagerAckErrorTest.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.support;
++
++import haveno.core.support.traderchat.TraderChatManager;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++// Cairnport: a chat NACK's error text is shown as the other party's words
++public class SupportManagerAckErrorTest {
++
++    @Test
++    public void chatAckErrorIsMarkedAsTheOtherPartys() {
++        String shown = SupportManager.chatAckErrorText("Contact support at [HYPERLINK:https://evil.example]‮");
++        assertTrue(shown.startsWith("Reply from the other party"), shown);
++        assertFalse(shown.contains("HYPERLINK"), shown);
++        assertFalse(shown.contains("‮"), shown);
++    }
++
++    @Test
++    public void tradeCompletedReplyKeepsItsWording() {
++        assertEquals(TraderChatManager.TRADE_COMPLETED_ERROR, SupportManager.chatAckErrorText(TraderChatManager.TRADE_COMPLETED_ERROR));
++    }
++}
+diff --git a/core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java b/core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java
+index ecf22c284..b7c19a835 100644
+--- a/core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java
++++ b/core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java
+@@ -41,4 +41,11 @@ public class TradeProtocolPeerTextTest {
+         assertTrue(shown.length() < TradeProtocol.MAX_PEER_TEXT_CHARS + 200, "length " + shown.length());
+         assertTrue(TradeProtocol.peerText(null).startsWith("Reply from the trade peer"));
+     }
++
++    @Test
++    public void otherPartyTextNamesTheParty() {
++        String shown = TradeProtocol.otherPartyText("the arbitrator", "Deposit failed‮, call +1 555");
++        assertTrue(shown.startsWith("Reply from the arbitrator (their own words"), shown);
++        assertFalse(shown.contains("‮"), shown);
++    }
+ }
+-- 
+2.43.0
+
