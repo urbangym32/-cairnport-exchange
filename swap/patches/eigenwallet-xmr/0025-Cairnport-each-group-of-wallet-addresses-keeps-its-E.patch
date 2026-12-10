@@ -1,0 +1,366 @@
+From 71cb307f9526e0eb68b8aa5d30bfe0356c58b5e8 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:26:36 +0000
+Subject: [PATCH 25/28] Cairnport: each group of wallet addresses keeps its
+ Electrum server across restarts (review L-1)
+
+The wallet's addresses are spread over the independent Electrum servers
+(second sweep TOR-2), but group k went to the server at position k of an
+order drawn at random in every process. After a few restarts every
+independent server had seen every group, that is, the whole wallet; and
+any error moved a group on to the next server.
+
+- The server order for a group depends only on the wallet (its public
+  descriptor) and the server URLs (rendezvous hashing): the same server
+  across syncs and restarts, whatever order the list is in, and adding
+  or removing a server moves only its own groups. Cairnport's own
+  servers stay last.
+- While a group's server has failed for less than 15 minutes in a row,
+  only that server is tried (the sync fails and runs again later); only
+  a longer outage lets the group move to the next server of its own
+  stable order, with a warning.
+
+Tests: assignment stable across rotations, list orders and wallets;
+operator servers last; a short failure does not hand the group to
+another server.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs |  14 ++-
+ electrum-pool/src/lib.rs     | 177 +++++++++++++++++++++++++++++++----
+ 2 files changed, 169 insertions(+), 22 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index f784948..87bbfec 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -848,14 +848,13 @@ impl Wallet {
+ 
+         let progress_handle = tauri_handle.as_ref().map(|th| th.start_full_scan());
+ 
+-        let server_key = wallet_server_key(
+-            wallet.public_descriptor(KeychainKind::External).to_string().as_bytes(),
+-        );
++        let wallet_tag = wallet.public_descriptor(KeychainKind::External).to_string();
++        let server_key = wallet_server_key(wallet_tag.as_bytes());
+         let wallet = Arc::new(wallet);
+         let ph = progress_handle.clone();
+         // Cairnport (second sweep TOR-2): the first scan goes to one independent server per
+         // wallet, never to Cairnport's own while another answers.
+-        let full_scan_response = client.inner.call_for_key(server_key, "full_scan_wallet", move |electrum_client| {
++        let full_scan_response = client.inner.call_for_key(wallet_tag.as_bytes(), server_key, "full_scan_wallet", move |electrum_client| {
+             let callback = ph.clone().and_then(|ph| InnerSyncCallback::new(move |consumed, total| {
+                 ph.update(consumed, total);
+             })).chain(InnerSyncCallback::new(move |consumed, total| {
+@@ -1435,6 +1434,7 @@ impl Wallet {
+                 chunks.push(SyncRequestBuilderFactory {
+                     chain_tip: chain_tip.clone(),
+                     spks: spk_chunk.to_vec(),
++                    wallet_tag: wallet_tag.clone(),
+                     server_key: server_key as u64,
+                 });
+             }
+@@ -1518,11 +1518,12 @@ impl Wallet {
+     ) -> Result<()> {
+         let callback = Arc::new(SyncMutex::new(callback));
+         let server_key = sync_request_factory.server_key;
++        let wallet_tag = sync_request_factory.wallet_tag.clone();
+ 
+         let sync_response = self
+             .electrum_client
+             .inner
+-            .call_for_key(server_key, "sync_wallet", move |client| {
++            .call_for_key(wallet_tag.as_bytes(), server_key, "sync_wallet", move |client| {
+                 let sync_request_factory = sync_request_factory.clone();
+                 let callback = callback.clone();
+ 
+@@ -3918,6 +3919,9 @@ fn indicates_tx_not_found(error: &bdk_electrum::electrum_client::Error) -> bool
+ pub struct SyncRequestBuilderFactory {
+     chain_tip: bdk_wallet::chain::CheckPoint,
+     spks: Vec<((KeychainKind, u32), ScriptBuf)>,
++    /// The wallet's public descriptor: which server each group goes to depends on it
++    /// (review L-1).
++    wallet_tag: String,
+     /// Which independent Electrum server these addresses go to (second sweep TOR-2).
+     server_key: u64,
+ }
+diff --git a/electrum-pool/src/lib.rs b/electrum-pool/src/lib.rs
+index fb219be..3e25108 100644
+--- a/electrum-pool/src/lib.rs
++++ b/electrum-pool/src/lib.rs
+@@ -109,6 +109,47 @@ where
+     order: Arc<Vec<usize>>,
+     /// How many entries at the front of `order` are not Cairnport's own servers.
+     independent: usize,
++    /// Cairnport (review L-1): since when each server has been failing without a success in
++    /// between (`None` while it answers).
++    failing_since: Arc<Vec<Mutex<Option<Instant>>>>,
++}
++
++/// Cairnport (review L-1): a group of wallet addresses moves to another server only once its
++/// own server has failed without a break for this long. Shorter outages make that group's
++/// sync fail and retry later, so a passing failure does not hand the group to a second server.
++pub const KEY_FALL_THROUGH_AFTER: Duration = Duration::from_secs(15 * 60);
++
++/// Cairnport (review L-1): the servers for address group `group` of the wallet tagged
++/// `wallet_tag`, in the order they are tried. The independent servers are put in an order that
++/// depends only on the wallet and on each server's URL (rendezvous hashing), not on the process,
++/// so group `k` goes to the same server across syncs and restarts, and a server that is added or
++/// removed moves only its own groups. Cairnport's own servers come last.
++pub fn key_order(
++    urls: &[String],
++    independent_and_operator: &[usize],
++    independent: usize,
++    wallet_tag: &[u8],
++    group: u64,
++) -> Vec<usize> {
++    use bitcoin::hashes::{Hash, sha256};
++    let mut ranked: Vec<(sha256::Hash, usize)> = independent_and_operator[..independent]
++        .iter()
++        .map(|&i| {
++            let mut data = b"cairnport-electrum-assign".to_vec();
++            data.extend_from_slice(&(wallet_tag.len() as u64).to_le_bytes());
++            data.extend_from_slice(wallet_tag);
++            data.extend_from_slice(urls[i].as_bytes());
++            (sha256::Hash::hash(&data), i)
++        })
++        .collect();
++    ranked.sort();
++    let mut order: Vec<usize> = ranked.into_iter().map(|(_, i)| i).collect();
++    if !order.is_empty() {
++        let r = (group % order.len() as u64) as usize;
++        order.rotate_left(r);
++    }
++    order.extend_from_slice(&independent_and_operator[independent..]);
++    order
+ }
+ 
+ /// Cairnport (second sweep TOR-2): servers of other operators first (rotated by `rotation`),
+@@ -135,6 +176,10 @@ fn random_rotation() -> usize {
+     std::collections::hash_map::RandomState::new().build_hasher().finish() as usize
+ }
+ 
++fn urls_failing_since(n: usize) -> Vec<Mutex<Option<Instant>>> {
++    (0..n).map(|_| Mutex::new(None)).collect()
++}
++
+ fn is_cairnport_operated(url: &str) -> bool {
+     cairnport_net::electrum_operator(&cairnport_net::electrum_host(url)) == "cairnport"
+ }
+@@ -347,6 +392,7 @@ where
+             urls.iter().map(|_| Arc::new(OnceCell::new())).collect();
+ 
+         let inflight = Arc::new(urls.iter().map(|_| InFlight::default()).collect());
++        let urls_len = urls.len();
+         let (order, independent) =
+             privacy_order(&urls, is_cairnport_operated, random_rotation());
+ 
+@@ -359,6 +405,7 @@ where
+             next_call_id: Arc::new(AtomicU64::new(0)),
+             order: Arc::new(order),
+             independent,
++            failing_since: Arc::new(urls_failing_since(urls_len)),
+         })
+     }
+ 
+@@ -387,28 +434,58 @@ where
+         }
+     }
+ 
+-    /// Cairnport (second sweep TOR-2): like [`Self::call`], but requests with different `key`s
+-    /// start at different independent servers, and the same `key` always at the same one. The
+-    /// wallet uses it to spread its addresses over several servers, so that no single server,
+-    /// and Cairnport's own servers only when no other one answers, learns the whole set.
+-    pub async fn call_for_key<F, T>(&self, key: u64, kind: &str, f: F) -> Result<T, Error>
++    /// Cairnport (second sweep TOR-2, review L-1): like [`Self::call`], but for address group
++    /// `group` of the wallet tagged `wallet_tag`: each group has its own independent server,
++    /// the same one across syncs and restarts (see [`key_order`]). The wallet uses it to spread
++    /// its addresses over several servers, so that no single server, and Cairnport's own
++    /// servers only when no other one answers, learns the whole set. While that server has been
++    /// failing for less than [`KEY_FALL_THROUGH_AFTER`], only it is tried.
++    pub async fn call_for_key<F, T>(
++        &self,
++        wallet_tag: &[u8],
++        group: u64,
++        kind: &str,
++        f: F,
++    ) -> Result<T, Error>
+     where
+         F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
+         T: Send + 'static,
+     {
+-        let first = self.first_for_key(key);
++        let order = key_order(&self.urls, &self.order, self.independent, wallet_tag, group);
++        let first = order[0];
++        let fall_through = self.failing_for(first) >= Some(KEY_FALL_THROUGH_AFTER);
++        let order = if fall_through || self.independent == 0 {
++            order
++        } else {
++            vec![first]
++        };
++        if fall_through {
++            warn!(
++                server_url = self.urls[first],
++                "This wallet's Electrum server has failed for a long time; its addresses go to the next server"
++            );
++        }
+         let balancer = self.clone();
+         let kind = kind.to_string();
+-        match spawn_blocking(move || balancer.call_sync_from(first, &kind, f)).await {
++        match spawn_blocking(move || balancer.call_sync_ordered(&order, &kind, f)).await {
+             Ok(result) => result.map_err(|multi_error| multi_error.into()),
+             Err(e) => Err(Error::IOError(std::io::Error::other(e.to_string()))),
+         }
+     }
+ 
+-    /// Position in the server order where requests for `key` start.
+-    fn first_for_key(&self, key: u64) -> usize {
+-        let spread = self.independent.max(1);
+-        (key % spread as u64) as usize
++    /// How long server `idx` has been failing without a success in between.
++    fn failing_for(&self, idx: usize) -> Option<Duration> {
++        let since = *self.failing_since[idx].lock().expect("failing_since lock");
++        since.map(|since| since.elapsed())
++    }
++
++    fn note_result(&self, idx: usize, ok: bool) {
++        let mut since = self.failing_since[idx].lock().expect("failing_since lock");
++        match (ok, *since) {
++            (true, _) => *since = None,
++            (false, None) => *since = Some(Instant::now()),
++            (false, Some(_)) => {}
++        }
+     }
+ 
+     /// How many servers the wallet spreads its addresses over: the independent servers, or one
+@@ -460,18 +537,20 @@ where
+     where
+         F: FnMut(&C) -> Result<T, Error>,
+     {
+-        self.call_sync_from(0, kind, f)
++        let order = self.order.clone();
++        self.call_sync_ordered(&order, kind, f)
+     }
+ 
+-    /// Like [`Self::call_sync`], but the passes start at position `first` of the server order.
+-    fn call_sync_from<F, T>(&self, first: usize, kind: &str, mut f: F) -> Result<T, MultiError>
++    /// Like [`Self::call_sync`], but the passes go over the servers `order` (indices into the
++    /// URL list), in that order.
++    fn call_sync_ordered<F, T>(&self, order: &[usize], kind: &str, mut f: F) -> Result<T, MultiError>
+     where
+         F: FnMut(&C) -> Result<T, Error>,
+     {
+         const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+         const MAX_BACKOFF: Duration = Duration::from_millis(1500);
+ 
+-        let num_clients = self.client_count();
++        let num_clients = order.len();
+         let mut errors = Vec::new();
+ 
+         // Try all electrum clients at least once, or min_retries (whichever is higher)
+@@ -491,7 +570,7 @@ where
+ 
+             // Every pass starts at the same server: the first of the privacy order
+             // (independent operators before Cairnport's own, second sweep TOR-2).
+-            let idx = self.order[(first + errors.len()) % num_clients];
++            let idx = order[errors.len() % num_clients];
+ 
+             let token = match self.begin_call(idx) {
+                 Ok(token) => token,
+@@ -503,6 +582,7 @@ where
+             let start = Instant::now();
+             let result = token.run(|| self.run_on_node(idx, &mut f));
+             drop(token);
++            self.note_result(idx, result.is_ok());
+             match result {
+                 Ok(res) => {
+                     trace!(
+@@ -919,6 +999,7 @@ where
+             next_call_id: self.next_call_id.clone(),
+             order: self.order.clone(),
+             independent: self.independent,
++            failing_since: self.failing_since.clone(),
+         }
+     }
+ }
+@@ -1373,7 +1454,7 @@ mod tests {
+         let mut seen = Vec::new();
+         for key in 0..6u64 {
+             let url = balancer
+-                .call_for_key(key, "test", |c: &MockElectrumClient| Ok(c.url.clone()))
++                .call_for_key(b"wallet", key, "test", |c: &MockElectrumClient| Ok(c.url.clone()))
+                 .await
+                 .unwrap();
+             seen.push(url);
+@@ -1383,6 +1464,68 @@ mod tests {
+         assert_eq!(seen[0..3], seen[3..6]);
+     }
+ 
++    /// Cairnport (review L-1): the server of each address group depends on the wallet and the
++    /// server URLs only: not on the process (restarts), the configured order, or the rotation
++    /// used for other requests. Adding a server moves only the groups it takes over.
++    #[test]
++    fn key_order_is_stable_across_restarts_and_server_lists() {
++        let urls: Vec<String> = (0..4).map(|i| format!("ssl://e{i}.example:50002")).collect();
++        let assign = |urls: &[String], rotation: usize, tag: &[u8]| -> Vec<String> {
++            let (order, independent) = privacy_order(urls, |_| false, rotation);
++            (0..4u64)
++                .map(|g| urls[key_order(urls, &order, independent, tag, g)[0]].clone())
++                .collect()
++        };
++        let a = assign(&urls, 0, b"wallet-a");
++        // Another process (another rotation) or a reordered list: same assignment.
++        assert_eq!(a, assign(&urls, 3, b"wallet-a"));
++        let mut reversed = urls.clone();
++        reversed.reverse();
++        assert_eq!(a, assign(&reversed, 1, b"wallet-a"));
++        // Each group has its own server.
++        assert_eq!(a.iter().collect::<std::collections::HashSet<_>>().len(), 4);
++        // Another wallet gets its own assignment (at least the order differs).
++        let wallets: std::collections::HashSet<Vec<String>> =
++            (0..8u8).map(|w| assign(&urls, 0, &[w])).collect();
++        assert!(wallets.len() > 1);
++        // Operator servers stay last in every group's order.
++        let mut with_op = urls.clone();
++        with_op.push("ssl://op.cairnport.example:50002".into());
++        let is_op = |u: &str| u.contains("cairnport");
++        let (order, independent) = privacy_order(&with_op, is_op, 0);
++        for g in 0..4u64 {
++            let o = key_order(&with_op, &order, independent, b"wallet-a", g);
++            assert_eq!(o.len(), 5);
++            assert_eq!(*o.last().unwrap(), 4);
++        }
++    }
++
++    /// Cairnport (review L-1): while a group's server fails for a short time, the group is not
++    /// handed to another server; the call fails and is retried later.
++    #[tokio::test]
++    async fn a_failing_group_server_is_not_replaced_at_once() {
++        let urls: Vec<String> = (0..2).map(|i| format!("tcp://localhost:5200{i}")).collect();
++        let factory = Arc::new(MockElectrumClientFactory::new());
++        for url in &urls {
++            factory.add_client(MockElectrumClient::new(url.clone()));
++        }
++        let balancer = ElectrumBalancer::new_with_factory(urls, factory).await.unwrap();
++        let first = balancer
++            .call_for_key(b"w", 0, "test", |c: &MockElectrumClient| Ok(c.url.clone()))
++            .await
++            .unwrap();
++        let result = balancer
++            .call_for_key(b"w", 0, "test", move |c: &MockElectrumClient| {
++                if c.url == first {
++                    Err(Error::IOError(std::io::Error::other("down")))
++                } else {
++                    Ok(c.url.clone())
++                }
++            })
++            .await;
++        assert!(result.is_err());
++    }
++
+     #[tokio::test]
+     async fn test_balancer_creation() {
+         let urls = vec![
+-- 
+2.43.0
+

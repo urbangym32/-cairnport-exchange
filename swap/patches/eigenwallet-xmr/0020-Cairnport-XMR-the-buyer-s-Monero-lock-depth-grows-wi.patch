@@ -1,0 +1,860 @@
+From 9df2b4173cd56edba2bb31bea44c0f3d6a1f8ff9 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:39:17 +0000
+Subject: [PATCH 20/24] Cairnport XMR: the buyer's Monero lock depth grows with
+ the swap amount; swaps that do not fit before cancel are refused (second
+ sweep N-2, N-9)
+
+A dishonest seller who rewrites the Monero chain from before its lock with
+rented RandomX hash keeps both the BTC and the XMR. The buyer waited a
+fixed 10 confirmations whatever the amount, which is about 20 minutes of
+rented hash for any swap size (second sweep N-2).
+
+The buyer now computes the depth it waits for before sending the
+encrypted signature from the swap amount (swap-env finality.rs):
+
+- An attacker that out-hashes the network earns the rewards of the blocks
+  it mines, so its real cost per rewritten block is about
+  outpace (1.2x) x rental premium (20 %) x block reward. The attack must
+  cost at least twice the swap amount.
+- The block reward is a lower bound that needs no trust: the Monero emission
+  curve as if every earlier block took its full reward never below the tail emission
+  (0.6 XMR: Monero is in tail emission, so at today's heights the
+  requirement is about 14 blocks per XMR and the largest swap that fits
+  the 72-block cancel timelock is about 7 XMR; larger amounts are split
+  into several swaps).
+- The floor is 25 confirmations on mainnet and testnet, above the 18-block
+  Monero reorganisation of September 2025.
+- The requirement depends only on the stored amount and restore height, so
+  a resumed swap waits for the same number.
+
+The wait must fit before the Bitcoin cancel timelock: counted with BTC
+blocks at 75 % of their nominal time, minus the seller's 12-block redeem
+window and the seller's 30-minute lock allowance, with Monero blocks twice as
+slow as their target. The mainnet cancel timelock is raised from 30 to 72
+blocks (12 hours) so that the floor and a useful range above it fit; the
+old 30 blocks could not even hold 25 confirmations with that margin.
+
+Before any Bitcoin is locked the buyer measures the last 30 Monero block
+times (a stalled chain counts as slow as the time since its last block)
+and refuses the swap when Monero blocks come more than twice as slow as the
+target ("hash and leave", second sweep N-9) or when the required depth
+does not fit before cancel at the observed speed. Offers are capped in
+the deposit screen at the largest swap that fits, and the approval
+screen states how many confirmations the seller's lock needs and roughly
+how long that takes. All of this is enforced on the buyer side, whatever
+the seller advertises.
+
+Tests: swap-env finality and env tests (reward floor below the exact
+emission curve, scaling, inverse of the cap, budget, slow-chain refusal),
+quote cap test in swap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ monero-wallet/src/wallets.rs                  |  31 +++
+ src-gui/src/dev/mockSwapEvents.ts             |   4 +
+ .../in_progress/SwapSetupInflightPage.tsx     |   8 +
+ swap-env/src/env.rs                           | 134 +++++++++-
+ swap-env/src/finality.rs                      | 229 ++++++++++++++++++
+ swap-env/src/lib.rs                           |   1 +
+ swap/src/cli/api/request.rs                   |  91 ++++++-
+ swap/src/cli/api/tauri_bindings.rs            |   7 +
+ swap/src/protocol/bob/swap.rs                 |  81 ++++++-
+ 9 files changed, 577 insertions(+), 9 deletions(-)
+ create mode 100644 swap-env/src/finality.rs
+
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 5345003..6f863b8 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -90,6 +90,32 @@ impl VeyDaemonRpc {
+             .ok_or_else(|| anyhow!("Monero daemon returned no height"))
+     }
+ 
++    /// Cairnport: timestamps of the last `count` blocks, oldest first (second sweep N-9).
++    pub async fn recent_block_timestamps(&self, count: u64) -> Result<Vec<u64>> {
++        let height = self.height().await?;
++        anyhow::ensure!(height >= 2, "Monero chain too short to measure block times");
++        let end = height - 1;
++        let start = end.saturating_sub(count.saturating_sub(1));
++        let r = self
++            .post(
++                "json_rpc",
++                json!({"jsonrpc": "2.0", "id": "0", "method": "get_block_headers_range",
++                       "params": {"start_height": start, "end_height": end}}),
++            )
++            .await?;
++        let headers = r["result"]["headers"]
++            .as_array()
++            .ok_or_else(|| anyhow!("Monero daemon returned no block headers: {r}"))?;
++        headers
++            .iter()
++            .map(|h| {
++                h["timestamp"]
++                    .as_u64()
++                    .ok_or_else(|| anyhow!("Monero daemon returned a header without timestamp"))
++            })
++            .collect()
++    }
++
+     /// Publish a signed transaction. Refusals by the daemon are errors.
+     pub async fn publish_transaction(&self, tx: &SignedTx) -> Result<()> {
+         let r = self
+@@ -511,6 +537,11 @@ impl Wallets {
+         }
+     }
+ 
++    /// Cairnport: timestamps of the last `count` XMR blocks, oldest first (second sweep N-9).
++    pub async fn recent_block_timestamps(&self, count: u64) -> Result<Vec<u64>> {
++        self.rpc_client().await?.recent_block_timestamps(count).await
++    }
++
+     pub async fn direct_rpc_block_height(&self) -> Result<u64> {
+         self.rpc_client().await?.height().await
+     }
+diff --git a/src-gui/src/dev/mockSwapEvents.ts b/src-gui/src/dev/mockSwapEvents.ts
+index 3ce5003..bc6301c 100644
+--- a/src-gui/src/dev/mockSwapEvents.ts
++++ b/src-gui/src/dev/mockSwapEvents.ts
+@@ -558,6 +558,8 @@ const MOCK_LOCK_BITCOIN_DETAILS_PARTIAL: LockBitcoinDetails = {
+   swap_id: MOCK_SWAP_ID,
+   btc_amnesty_amount: MOCK_BTC_AMNESTY_AMOUNT,
+   has_full_refund_signature: false,
++  xmr_lock_confirmations_required: 25,
++  xmr_lock_wait_minutes: 50,
+ };
+ 
+ // Full refund version (no amnesty)
+@@ -571,6 +573,8 @@ const MOCK_LOCK_BITCOIN_DETAILS_FULL: LockBitcoinDetails = {
+   swap_id: MOCK_SWAP_ID,
+   btc_amnesty_amount: 0,
+   has_full_refund_signature: true,
++  xmr_lock_confirmations_required: 25,
++  xmr_lock_wait_minutes: 50,
+ };
+ 
+ // Full refund version with a rate 10% above the quote
+diff --git a/src-gui/src/renderer/components/pages/swap/swap/in_progress/SwapSetupInflightPage.tsx b/src-gui/src/renderer/components/pages/swap/swap/in_progress/SwapSetupInflightPage.tsx
+index bb8a2e5..db60662 100644
+--- a/src-gui/src/renderer/components/pages/swap/swap/in_progress/SwapSetupInflightPage.tsx
++++ b/src-gui/src/renderer/components/pages/swap/swap/in_progress/SwapSetupInflightPage.tsx
+@@ -95,6 +95,8 @@ export default function SwapSetupInflightPage({
+     xmr_receive_amount,
+     btc_amnesty_amount,
+     quoted_price,
++    xmr_lock_confirmations_required,
++    xmr_lock_wait_minutes,
+   } = request.request.content;
+ 
+   // Calculate markup compared to market rate
+@@ -286,6 +288,12 @@ export default function SwapSetupInflightPage({
+             </Typography>
+           </Box>
+         )}
++        <Typography
++          variant="body2"
++          sx={{ mt: 1.5, color: (theme) => theme.palette.text.secondary }}
++        >
++          {`The seller's Monero lock needs ${xmr_lock_confirmations_required} confirmations (about ${xmr_lock_wait_minutes} minutes at normal block times) before the seller can take your Bitcoin. Larger swaps need more confirmations.`}
++        </Typography>
+       </Paper>
+ 
+       <Box
+diff --git a/swap-env/src/env.rs b/swap-env/src/env.rs
+index 2896c50..2588d65 100644
+--- a/swap-env/src/env.rs
++++ b/swap-env/src/env.rs
+@@ -1,4 +1,5 @@
+ use crate::config::Config as AsbConfig;
++use crate::finality;
+ use serde::Serialize;
+ use std::cmp::max;
+ use std::time::Duration;
+@@ -24,7 +25,9 @@ pub struct Config {
+     // If Alice does manage to lock her Monero within this timeout, she will initiate an early refund of the Bitcoin.
+     pub monero_lock_retry_timeout: Duration,
+     pub monero_lock_construction_cooldown: Duration,
+-    // After this many confirmations we assume that the Monero transaction is safe from double spending
++    /// Cairnport: the fewest confirmations of the seller's lock before the buyer sends the
++    /// encrypted signature. The real requirement grows with the swap amount
++    /// (see [`Config::monero_lock_confirmations`], second sweep N-2).
+     pub monero_double_spend_safe_confirmations: u64,
+     // Whether the configured Monero daemon is trusted. You should generally only consider
+     // self-hosted Monero nodes on your own hardware as trusted. If an attacker controls your
+@@ -37,6 +40,83 @@ pub struct Config {
+ }
+ 
+ impl Config {
++    /// Cairnport: confirmations the seller's XMR lock needs before the buyer sends the encrypted
++    /// signature, for a swap of `amount` atomic units recorded at XMR height `height`
++    /// (second sweep N-2). Deterministic, so a resumed swap waits for the same number.
++    pub fn monero_lock_confirmations(&self, amount: u64, height: u64) -> u64 {
++        finality::required_confirmations(
++            amount,
++            finality::monero_block_reward_floor(height),
++            self.monero_double_spend_safe_confirmations,
++        )
++    }
++
++    /// Cairnport: the most XMR confirmations that fit before `cancel_timelock` with margin,
++    /// with blocks at `observed_interval` (when measured) or the target, whichever is slower.
++    pub fn monero_max_lock_confirmations(
++        &self,
++        cancel_timelock: u32,
++        observed_interval: Option<Duration>,
++    ) -> u64 {
++        let budget = finality::lock_wait_budget(
++            cancel_timelock,
++            self.bitcoin_avg_block_time,
++            self.bitcoin_blocks_till_confirmed_upper_bound_assumption,
++            self.monero_lock_retry_timeout,
++        );
++        let interval = observed_interval
++            .map_or(self.monero_avg_block_time, |o| o.max(self.monero_avg_block_time));
++        finality::max_confirmations_within(budget, interval)
++    }
++
++    /// Cairnport: the largest swap (atomic units) the buyer accepts at XMR height `height`.
++    pub fn monero_max_lock_amount(
++        &self,
++        height: u64,
++        cancel_timelock: u32,
++        observed_interval: Option<Duration>,
++    ) -> u64 {
++        let max = self.monero_max_lock_confirmations(cancel_timelock, observed_interval);
++        if max < self.monero_double_spend_safe_confirmations {
++            return 0;
++        }
++        finality::max_amount_for(max, finality::monero_block_reward_floor(height))
++    }
++
++    /// Cairnport: refuses a swap whose XMR wait does not fit before the cancel timelock, or any
++    /// swap while XMR blocks come far slower than their target (second sweep N-2, N-9).
++    /// Returns the confirmations the swap needs.
++    pub fn check_monero_lock_finality(
++        &self,
++        amount: u64,
++        height: u64,
++        cancel_timelock: u32,
++        observed_interval: Option<Duration>,
++    ) -> Result<u64, finality::FinalityError> {
++        if let Some(observed) = observed_interval
++            && observed > self.monero_avg_block_time * finality::MAX_OBSERVED_SLOWDOWN
++        {
++            return Err(finality::FinalityError::ChainTooSlow {
++                observed_secs: observed.as_secs(),
++                target_secs: self.monero_avg_block_time.as_secs(),
++                limit: finality::MAX_OBSERVED_SLOWDOWN,
++            });
++        }
++        let required = self.monero_lock_confirmations(amount, height);
++        let max = self.monero_max_lock_confirmations(cancel_timelock, observed_interval);
++        if required > max {
++            let interval = observed_interval
++                .map_or(self.monero_avg_block_time, |o| o.max(self.monero_avg_block_time));
++            return Err(finality::FinalityError::TooLarge {
++                required,
++                max,
++                minutes: (interval * u32::try_from(required).unwrap_or(u32::MAX)).as_secs() / 60,
++                max_amount: self.monero_max_lock_amount(height, cancel_timelock, observed_interval),
++            });
++        }
++        Ok(required)
++    }
++
+     pub fn bitcoin_sync_interval(&self) -> Duration {
+         sync_interval(self.bitcoin_avg_block_time)
+     }
+@@ -70,7 +150,9 @@ impl GetConfig for Mainnet {
+             // will be confirmed within at most 12 blocks
+             bitcoin_blocks_till_confirmed_upper_bound_assumption: 12,
+             bitcoin_avg_block_time: 10.std_minutes(),
+-            bitcoin_cancel_timelock: 30,
++            // Cairnport: 72 blocks (12 h) so that the value-scaled XMR wait fits before cancel
++            // with margin for slow XMR and fast BTC blocks (second sweep N-2, N-9).
++            bitcoin_cancel_timelock: 72,
+             bitcoin_punish_timelock: 144,
+             bitcoin_remaining_refund_timelock: 2,
+             bitcoin_network: bitcoin::Network::Bitcoin,
+@@ -80,7 +162,8 @@ impl GetConfig for Mainnet {
+             monero_lock_retry_timeout: 30.std_minutes(),
+             monero_lock_construction_cooldown: 5.std_minutes(),
+             monero_finality_confirmations: 10,
+-            monero_double_spend_safe_confirmations: 10,
++            // Above the 18-block Monero reorganisation of Sep 2025 (second sweep N-2).
++            monero_double_spend_safe_confirmations: 25,
+             monero_trusted_daemon: false,
+             monero_lock_rebuild_confirmations: 15,
+             monero_network: monero_address::Network::Mainnet,
+@@ -115,7 +198,7 @@ impl GetConfig for Testnet {
+             monero_lock_retry_timeout: 30.std_minutes(),
+             monero_lock_construction_cooldown: 5.std_minutes(),
+             monero_finality_confirmations: 10,
+-            monero_double_spend_safe_confirmations: 10,
++            monero_double_spend_safe_confirmations: 25,
+             monero_trusted_daemon: false,
+             monero_lock_rebuild_confirmations: 15,
+             monero_network: monero_address::Network::Stagenet, // Cairnport XMR: Monero stagenet
+@@ -196,7 +279,7 @@ mod tests {
+     #[test]
+     fn cancel_extension_preserves_the_redeem_publication_window() {
+         for (config, old_cancel) in [
+-            (Mainnet::get_config(), 24),
++            (Mainnet::get_config(), 66),
+             (Testnet::get_config(), 36),
+             (Regtest::get_config(), 100),
+         ] {
+@@ -213,6 +296,47 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn value_scaled_lock_confirmations_fit_before_cancel() {
++        const XMR: u64 = 1_000_000_000_000;
++        for config in [Mainnet::get_config(), Testnet::get_config()] {
++            // Floor above the 18-block Monero reorganisation.
++            assert!(config.monero_double_spend_safe_confirmations >= 25);
++            assert_eq!(config.monero_lock_confirmations(XMR, 0), 25);
++            // The floor itself always fits before the cancel timelock.
++            assert!(
++                config.monero_max_lock_confirmations(config.bitcoin_cancel_timelock, None)
++                    >= config.monero_double_spend_safe_confirmations
++            );
++        }
++        let config = Mainnet::get_config();
++        // A large swap needs more than the floor and more than fits: refused.
++        // 2 x 1000 XMR / (0.24 x 35.18 XMR at height 0) = 236.9 -> 237 blocks.
++        assert_eq!(config.monero_lock_confirmations(1_000 * XMR, 0), 237);
++        assert!(matches!(
++            config.check_monero_lock_finality(1_000 * XMR, 0, config.bitcoin_cancel_timelock, None),
++            Err(finality::FinalityError::TooLarge { max: 97, .. })
++        ));
++        // The largest allowed amount passes, one XMR more does not.
++        let max = config.monero_max_lock_amount(0, config.bitcoin_cancel_timelock, None);
++        assert!(config.check_monero_lock_finality(max, 0, config.bitcoin_cancel_timelock, None).is_ok());
++        assert!(config.check_monero_lock_finality(max + XMR, 0, config.bitcoin_cancel_timelock, None).is_err());
++        // At today's Monero heights (tail emission, 0.6 XMR) the requirement is about 13.9
++        // blocks per XMR: 1 XMR gets the floor, 5 XMR need 70 blocks, 10 XMR do not fit.
++        let today = 3_500_000;
++        assert_eq!(config.monero_lock_confirmations(XMR, today), 25);
++        assert_eq!(config.monero_lock_confirmations(5 * XMR, today), 70);
++        assert!(config.check_monero_lock_finality(5 * XMR, today, config.bitcoin_cancel_timelock, None).is_ok());
++        assert!(config.check_monero_lock_finality(10 * XMR, today, config.bitcoin_cancel_timelock, None).is_err());
++        // Slow blocks shrink what fits; a far slower chain refuses every swap.
++        let slow = Some(Duration::from_secs(200));
++        assert!(config.monero_max_lock_amount(0, 72, slow) < max);
++        assert!(matches!(
++            config.check_monero_lock_finality(XMR, 0, 72, Some(Duration::from_secs(300))),
++            Err(finality::FinalityError::ChainTooSlow { .. })
++        ));
++    }
++
+     #[test]
+     fn check_interval_is_one_second_if_avg_blocktime_is_one_second() {
+         let interval = sync_interval(Duration::from_secs(1));
+diff --git a/swap-env/src/finality.rs b/swap-env/src/finality.rs
+new file mode 100644
+index 0000000..75afd4a
+--- /dev/null
++++ b/swap-env/src/finality.rs
+@@ -0,0 +1,229 @@
++//! Cairnport: how deep the seller's XMR lock must be before the buyer sends the encrypted
++//! signature (second sweep N-2), and whether the swap's timelocks leave room for that wait
++//! (second sweep N-9).
++//!
++//! Once the buyer sends the encrypted signature the seller can take the BTC, which is final.
++//! A dishonest seller who also rewrites the Monero chain from before its lock (rented RandomX hash)
++//! keeps the XMR as well. A fixed confirmation count protects small and large swaps alike, so
++//! the count here grows with the swap amount:
++//!
++//! * A majority attacker earns the rewards of the blocks it mines, so its real cost is what it
++//!   pays above mining income: it must hold `OUTPACE` times the honest hash rate and pays a
++//!   `RENT_PREMIUM` over what that hash earns. Per rewritten block that is about
++//!   `OUTPACE x RENT_PREMIUM x reward` (0.24 rewards with the values below).
++//! * The attack must cost at least `SAFETY_MULTIPLE` times what it gains (the swap amount).
++//! * The block reward is a lower bound that needs no trust in anyone: the emission curve with
++//!   every earlier block taking its full reward. A lower reward means more confirmations.
++//! * There is a hard floor above the deepest reorganisation seen on Monero (18 blocks, Sep 2025).
++//!
++//! The wait must also fit before the BTC cancel timelock with margin, even when blocks are slow
++//! ("hash and leave") and BTC blocks are fast. Swaps that need more are refused before any BTC
++//! is locked, and so are swaps while the Monero chain is far slower than its target.
++use std::time::Duration;
++
++/// The attack must cost at least this multiple of the swap amount.
++pub const SAFETY_MULTIPLE: u64 = 2;
++/// Hash the attacker must hold, relative to the honest network, per mille (1.2x).
++pub const OUTPACE_PER_MILLE: u64 = 1_200;
++/// What rented hash costs above the mining income it would earn, per mille (20 %).
++pub const RENT_PREMIUM_PER_MILLE: u64 = 200;
++/// The XMR wait must still fit when blocks come this many times slower than the target.
++pub const SLOWDOWN_MARGIN: u32 = 2;
++/// New swaps are refused while recent XMR blocks come slower than this multiple of the target.
++pub const MAX_OBSERVED_SLOWDOWN: u32 = 2;
++/// BTC blocks may come faster than 10 minutes; the cancel timelock is counted at this share of
++/// its nominal duration (per cent).
++pub const BTC_FAST_BLOCKS_PERCENT: u32 = 75;
++/// Number of recent XMR blocks over which the block interval is measured.
++pub const OBSERVED_BLOCKS: u64 = 30;
++
++/// Monero emission: `(2^64 - 1 - generated) >> 19` per 2-minute block, never
++/// below the tail emission of 0.6 XMR.
++const EMISSION_SHIFT: i32 = 19;
++const TAIL_EMISSION: u64 = 600_000_000_000;
++
++/// A lower bound for the XMR base block reward at `height`, in atomic units.
++///
++/// Every block can at most take the full base reward, so the coins generated before `height`
++/// are at most those of the curve in which every block took it. Monero's first blocks used the
++/// smaller 1-minute reward, which only lowers the coins generated, and so only raises the true
++/// reward above this bound. Monero has been in tail emission since 2022, so for a current
++/// height this is the tail emission of 0.6 XMR.
++pub fn monero_block_reward_floor(height: u64) -> u64 {
++    let supply = u64::MAX as f64;
++    let keep = (-(2f64).powi(-EMISSION_SHIFT)).ln_1p();
++    let remaining = supply * (keep * height as f64).exp();
++    // One part in a million below the curve, so float rounding can only make us stricter.
++    let reward = remaining / (2f64).powi(EMISSION_SHIFT) * (1.0 - 1e-6);
++    let reward = if reward.is_finite() && reward > 0.0 {
++        reward as u64
++    } else {
++        0
++    };
++    reward.max(TAIL_EMISSION)
++}
++
++/// Confirmations the XMR lock needs for a swap of `amount` (atomic units) at block reward
++/// `reward`, never fewer than `floor`.
++pub fn required_confirmations(amount: u64, reward: u64, floor: u64) -> u64 {
++    let reward = u128::from(reward.max(1));
++    let numerator = u128::from(amount) * u128::from(SAFETY_MULTIPLE) * 1_000_000;
++    let per_block = reward * u128::from(OUTPACE_PER_MILLE) * u128::from(RENT_PREMIUM_PER_MILLE);
++    let n = numerator.div_ceil(per_block);
++    u64::try_from(n).unwrap_or(u64::MAX).max(floor)
++}
++
++/// The largest amount (atomic units) whose requirement stays within `max_confirmations`.
++pub fn max_amount_for(max_confirmations: u64, reward: u64) -> u64 {
++    let per_block = u128::from(reward) * u128::from(OUTPACE_PER_MILLE) * u128::from(RENT_PREMIUM_PER_MILLE);
++    let amount = u128::from(max_confirmations) * per_block
++        / (u128::from(SAFETY_MULTIPLE) * 1_000_000);
++    u64::try_from(amount).unwrap_or(u64::MAX)
++}
++
++/// Time the buyer can spend waiting for XMR confirmations: the cancel timelock, counted with
++/// fast BTC blocks, minus the seller's redeem window and the time the seller may take to lock.
++pub fn lock_wait_budget(
++    cancel_timelock_blocks: u32,
++    bitcoin_avg_block_time: Duration,
++    redeem_window_blocks: u32,
++    seller_lock_allowance: Duration,
++) -> Duration {
++    let cancel = bitcoin_avg_block_time * cancel_timelock_blocks * BTC_FAST_BLOCKS_PERCENT / 100;
++    cancel
++        .saturating_sub(bitcoin_avg_block_time * redeem_window_blocks)
++        .saturating_sub(seller_lock_allowance)
++}
++
++/// Most confirmations that fit into `budget` when blocks come `SLOWDOWN_MARGIN` times slower
++/// than `block_interval` (the larger of the target and what was observed).
++pub fn max_confirmations_within(budget: Duration, block_interval: Duration) -> u64 {
++    let per_block = block_interval * SLOWDOWN_MARGIN;
++    if per_block.is_zero() {
++        return 0;
++    }
++    (budget.as_millis() / per_block.as_millis()) as u64
++}
++
++/// The average interval of the blocks whose timestamps are given (oldest first), stretched
++/// by the time since the newest one when the chain has stalled.
++pub fn observed_block_interval(timestamps: &[u64], now: u64) -> Option<Duration> {
++    let (first, last) = (*timestamps.first()?, *timestamps.last()?);
++    if timestamps.len() < 2 || last <= first {
++        return None;
++    }
++    let blocks = timestamps.len() as u64 - 1;
++    let mean = (last - first) / blocks;
++    // A chain that stopped finding blocks is at least as slow as the time since its last block.
++    let stalled = now.saturating_sub(last);
++    Some(Duration::from_secs(mean.max(stalled)))
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
++pub enum FinalityError {
++    #[error(
++        "this swap needs {required} XMR confirmations (about {minutes} minutes), more than the {max} that fit safely before the Bitcoin cancel timelock; swap at most {max_amount} atomic units"
++    )]
++    TooLarge {
++        required: u64,
++        max: u64,
++        minutes: u64,
++        max_amount: u64,
++    },
++    #[error(
++        "XMR blocks currently come every {observed_secs} s, more than {limit} times the {target_secs} s target; new swaps wait until the chain is back to normal speed"
++    )]
++    ChainTooSlow {
++        observed_secs: u64,
++        target_secs: u64,
++        limit: u32,
++    },
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const XMR: u64 = 1_000_000_000_000;
++
++    #[test]
++    fn reward_floor_follows_the_emission_curve() {
++        // Height 0: (2^64 - 1) >> 19 = 35.18 XMR, a hair below.
++        let r0 = monero_block_reward_floor(0);
++        assert!(r0 <= (u64::MAX >> 19) && r0 > (u64::MAX >> 19) - (u64::MAX >> 19) / 100_000);
++        // The reward only falls with height.
++        assert!(monero_block_reward_floor(100_000) < r0);
++        assert!(monero_block_reward_floor(1_000_000) < monero_block_reward_floor(100_000));
++        // Far in the future: tail emission.
++        assert_eq!(monero_block_reward_floor(50_000_000), TAIL_EMISSION);
++    }
++
++    #[test]
++    fn reward_floor_is_below_the_exact_full_reward_curve() {
++        // Exact integer curve, every block taking the full base reward.
++        let mut generated: u64 = 0;
++        for h in 0..20_000u64 {
++            let base = ((u64::MAX - generated) >> 19).max(TAIL_EMISSION);
++            assert!(monero_block_reward_floor(h) <= base, "height {h}");
++            generated += base;
++        }
++    }
++
++    #[test]
++    fn small_swaps_get_the_floor() {
++        assert_eq!(required_confirmations(XMR, 35 * XMR, 25), 25);
++        assert_eq!(required_confirmations(0, 35 * XMR, 25), 25);
++    }
++
++    #[test]
++    fn confirmations_grow_with_the_amount() {
++        let reward = 35 * XMR;
++        // 2 x 1000 XMR / (0.24 x 35 XMR) = 238.1 -> 239 blocks.
++        assert_eq!(required_confirmations(1_000 * XMR, reward, 25), 239);
++        assert!(
++            required_confirmations(2_000 * XMR, reward, 25)
++                > required_confirmations(1_000 * XMR, reward, 25)
++        );
++        // A lower reward needs more blocks for the same amount.
++        assert!(
++            required_confirmations(100 * XMR, 6 * XMR / 10, 25)
++                > required_confirmations(100 * XMR, reward, 25)
++        );
++    }
++
++    #[test]
++    fn max_amount_is_the_inverse_of_the_requirement() {
++        let reward = 35 * XMR;
++        for max in [25u64, 60, 97, 400] {
++            let amount = max_amount_for(max, reward);
++            assert!(required_confirmations(amount, reward, 0) <= max);
++            assert!(required_confirmations(amount + XMR / 100, reward, 0) > max);
++        }
++    }
++
++    #[test]
++    fn budget_and_capacity() {
++        let budget = lock_wait_budget(
++            72,
++            Duration::from_secs(600),
++            12,
++            Duration::from_secs(30 * 60),
++        );
++        // 72 x 10 min x 0.75 = 540 min, minus 120 min redeem window, minus 30 min = 390 min.
++        assert_eq!(budget, Duration::from_secs(390 * 60));
++        // 390 min / (2 x 2 min) = 97 blocks.
++        assert_eq!(max_confirmations_within(budget, Duration::from_secs(120)), 97);
++        // The old 30-block cancel timelock could not even hold the floor of 25.
++        let old = lock_wait_budget(30, Duration::from_secs(600), 12, Duration::from_secs(1800));
++        assert!(max_confirmations_within(old, Duration::from_secs(120)) < 25);
++    }
++
++    #[test]
++    fn observed_interval_counts_a_stalled_chain() {
++        let ts: Vec<u64> = (0..30).map(|i| 1_000 + i * 120).collect();
++        let last = *ts.last().unwrap();
++        assert_eq!(observed_block_interval(&ts, last + 10), Some(Duration::from_secs(120)));
++        assert_eq!(observed_block_interval(&ts, last + 3_600), Some(Duration::from_secs(3_600)));
++        assert_eq!(observed_block_interval(&ts[..1], last), None);
++    }
++}
+diff --git a/swap-env/src/lib.rs b/swap-env/src/lib.rs
+index 57b85d6..1e24c5e 100644
+--- a/swap-env/src/lib.rs
++++ b/swap-env/src/lib.rs
+@@ -1,5 +1,6 @@
+ pub mod config;
+ pub mod defaults;
+ pub mod env;
++pub mod finality;
+ pub mod prompt;
+ pub mod rpc_auth;
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 5bc6d14..09ad9c6 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1128,7 +1128,16 @@ pub async fn buy_xmr(
+ 
+     // Get the existing event loop handle from context
+     let mut event_loop_handle = context.try_get_event_loop_handle().await?;
+-    let quotes_rx = event_loop_handle.cached_quotes();
++    // Cairnport: offers are capped at the largest swap whose XMR lock depth fits before the
++    // cancel timelock (second sweep N-2). The swap itself checks again before locking.
++    let max_xmr_pico = {
++        let height = monero_wallet
++            .direct_rpc_block_height()
++            .await
++            .context("Failed to read the XMR height for the swap size limit")?;
++        env_config.monero_max_lock_amount(height, env_config.bitcoin_cancel_timelock, None)
++    };
++    let quotes_rx = finality_capped_quotes(event_loop_handle.cached_quotes(), max_xmr_pico);
+ 
+     // Wait for the user to approve a seller and to deposit coins
+     // Calling determine_btc_to_swap
+@@ -1671,6 +1680,55 @@ where
+     Ok((handle, rx))
+ }
+ 
++/// Cairnport: caps a quote's maximum at the BTC that buys at most `max_xmr_pico` at the quoted
++/// price, less 1 % for price movement until setup. `None` when even the minimum is above it
++/// (second sweep N-2).
++pub fn cap_quote_to_lock_finality(quote: &BidQuote, max_xmr_pico: u64) -> Option<BidQuote> {
++    let cap = u128::from(max_xmr_pico) * u128::from(quote.price.to_sat()) * 99
++        / (100 * 1_000_000_000_000u128);
++    let cap = bitcoin::Amount::from_sat(u64::try_from(cap).unwrap_or(u64::MAX));
++    if quote.max_quantity <= cap {
++        return Some(quote.clone());
++    }
++    if quote.min_quantity > cap {
++        return None;
++    }
++    Some(BidQuote {
++        max_quantity: cap,
++        ..quote.clone()
++    })
++}
++
++fn finality_capped_quotes(
++    mut source: ::tokio::sync::watch::Receiver<Vec<QuoteWithAddress>>,
++    max_xmr_pico: u64,
++) -> ::tokio::sync::watch::Receiver<Vec<QuoteWithAddress>> {
++    let cap = move |quotes: &[QuoteWithAddress]| {
++        quotes
++            .iter()
++            .filter_map(|q| {
++                let quote = cap_quote_to_lock_finality(&q.quote, max_xmr_pico)?;
++                Some(QuoteWithAddress { quote, ..q.clone() })
++            })
++            .collect::<Vec<_>>()
++    };
++    let (tx, rx) = ::tokio::sync::watch::channel(cap(&source.borrow_and_update()));
++    tokio::spawn(async move {
++        loop {
++            tokio::select! {
++                changed = source.changed() => {
++                    if changed.is_err() {
++                        return;
++                    }
++                    tx.send_replace(cap(&source.borrow_and_update()));
++                }
++                _ = tx.closed() => return,
++            }
++        }
++    });
++    rx
++}
++
+ #[allow(clippy::too_many_arguments)]
+ pub async fn determine_btc_to_swap<FB, TB, FMG, TMG, FS, TS>(
+     mut quotes_rx: ::tokio::sync::watch::Receiver<Vec<QuoteWithAddress>>,
+@@ -2110,3 +2168,34 @@ impl Request for RefreshP2PArgs {
+         Ok(RefreshP2PResponse {})
+     }
+ }
++
++#[cfg(test)]
++mod cairnport_finality_cap_tests {
++    use super::*;
++
++    fn quote(price_sat: u64, min_sat: u64, max_sat: u64) -> BidQuote {
++        BidQuote {
++            price: bitcoin::Amount::from_sat(price_sat),
++            min_quantity: bitcoin::Amount::from_sat(min_sat),
++            max_quantity: bitcoin::Amount::from_sat(max_sat),
++            ..BidQuote::ZERO
++        }
++    }
++
++    #[test]
++    fn quotes_are_capped_at_the_supported_swap_size() {
++        // 0.001 BTC per XMR, at most 100 XMR: cap = 0.1 BTC less 1 %.
++        let max_xmr = 100 * 1_000_000_000_000u64;
++        let q = quote(100_000, 10_000, 50_000_000);
++        let capped = cap_quote_to_lock_finality(&q, max_xmr).unwrap();
++        assert_eq!(capped.max_quantity, bitcoin::Amount::from_sat(9_900_000));
++        assert_eq!(capped.min_quantity, q.min_quantity);
++        // A quote already below the cap is unchanged.
++        let small = quote(100_000, 10_000, 1_000_000);
++        assert_eq!(cap_quote_to_lock_finality(&small, max_xmr), Some(small));
++        // A quote whose minimum is above the cap is dropped.
++        assert_eq!(cap_quote_to_lock_finality(&quote(100_000, 20_000_000, 50_000_000), max_xmr), None);
++        // No supported size at all drops every quote.
++        assert_eq!(cap_quote_to_lock_finality(&q, 0), None);
++    }
++}
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index 607d4cc..ebb8f24 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -125,6 +125,13 @@ pub struct LockBitcoinDetails {
+     /// `None` for swaps that were started before the price was recorded.
+     #[typeshare(serialized_as = "Option<number>")]
+     pub quoted_price: Option<bitcoin::Amount>,
++    /// Cairnport: confirmations the seller's lock needs before we let the seller take the
++    /// Bitcoin. Grows with the swap amount (second sweep N-2).
++    #[typeshare(serialized_as = "number")]
++    pub xmr_lock_confirmations_required: u64,
++    /// Cairnport: expected minutes for those confirmations at the chain's target block time.
++    #[typeshare(serialized_as = "number")]
++    pub xmr_lock_wait_minutes: u64,
+ }
+ 
+ #[typeshare]
+diff --git a/swap/src/protocol/bob/swap.rs b/swap/src/protocol/bob/swap.rs
+index 52e010d..d6ac7ba 100644
+--- a/swap/src/protocol/bob/swap.rs
++++ b/swap/src/protocol/bob/swap.rs
+@@ -329,6 +329,8 @@ async fn advance_state(
+                     .then(|| state3.tx_lock.tx_apollo_fee())
+                     .transpose()?,
+                 quoted_price,
++                xmr_lock_confirmations_required: 0,
++                xmr_lock_wait_minutes: 0,
+             };
+ 
+             // Prepare the Apollo transaction before the approval and before we commit to Alice.
+@@ -409,6 +411,36 @@ async fn advance_state(
+                 }
+             };
+ 
++            // Cairnport: refuse a swap whose XMR wait does not fit before the cancel timelock,
++            // or while the Monero chain is far slower than normal (second sweep N-2, N-9).
++            let xmr_lock_confirmations_required = match check_lock_finality(
++                &monero_wallet,
++                &env_config,
++                xmr_receive_amount,
++                monero_wallet_restore_blockheight,
++                state3.cancel_timelock,
++            )
++            .await
++            {
++                Ok(required) => required,
++                Err(error) => {
++                    if let Err(abort_error) = event_loop_handle.abort_swap_setup().await {
++                        tracing::warn!(
++                            ?abort_error,
++                            "Failed to tell Alice that we cannot continue the swap"
++                        );
++                    }
++                    return Err(error);
++                }
++            };
++            let details = LockBitcoinDetails {
++                xmr_lock_confirmations_required,
++                xmr_lock_wait_minutes: (env_config.monero_avg_block_time.as_secs()
++                    * xmr_lock_confirmations_required)
++                    / 60,
++                ..details
++            };
++
+             // We request approval before publishing the Bitcoin lock transaction,
+             // as the exchange rate determined at this step might be different
+             // from the one we previously displayed to the user.
+@@ -756,14 +788,24 @@ async fn advance_state(
+         } => {
+             tracing::info!(txid = %lock_transfer_proof.tx_hash(), "Waiting for Monero lock transaction to be fully confirmed");
+ 
++            // Cairnport: the depth grows with the swap amount (second sweep N-2). It depends only
++            // on the stored amount and restore height, so a resumed swap waits for the same depth.
++            let xmr_lock_confirmations_required = env_config.monero_lock_confirmations(
++                state.xmr_amount().as_pico(),
++                monero_wallet_restore_blockheight.height,
++            );
++            tracing::info!(
++                xmr_lock_confirmations_required,
++                "Seller's lock needs this many confirmations before we send the encrypted signature"
++            );
++
+             // Emit initial event showing transaction
+             event_emitter.emit_swap_progress_event(
+                 swap_id,
+                 TauriSwapProgressEvent::XmrLockTxInMempool {
+                     xmr_lock_txid: lock_transfer_proof.tx_hash(),
+                     xmr_lock_tx_confirmations: None,
+-                    xmr_lock_tx_target_confirmations: env_config
+-                        .monero_double_spend_safe_confirmations,
++                    xmr_lock_tx_target_confirmations: xmr_lock_confirmations_required,
+                 },
+             );
+ 
+@@ -780,7 +822,7 @@ async fn advance_state(
+             let wait_for_confirmation = state.infallible_wait_for_xmr_lock_confirmation(
+                 &*monero_wallet,
+                 lock_transfer_proof.tx_hash(),
+-                env_config.monero_double_spend_safe_confirmations,
++                xmr_lock_confirmations_required,
+                 Some(
+                     move |(
+                         xmr_lock_txid,
+@@ -2040,6 +2082,39 @@ const HERMES_REPUBLISH_INTERVAL: Duration = Duration::from_secs(120);
+ /// [`advance_hermes`] and redoing the funding-output wait and block scan.
+ const HERMES_CONSTRUCT_INNER_RETRY: Duration = Duration::from_secs(45);
+ 
++/// Cairnport: the confirmations the seller's lock needs, or an error when the swap is too
++/// large for the cancel timelock or the Monero chain is far slower than its target
++/// (second sweep N-2, N-9).
++async fn check_lock_finality(
++    monero_wallet: &monero::Wallets,
++    env_config: &env::Config,
++    xmr: monero::Amount,
++    restore_height: BlockHeight,
++    cancel_timelock: swap_core::bitcoin::CancelTimelock,
++) -> Result<u64> {
++    let timestamps = monero_wallet
++        .recent_block_timestamps(swap_env::finality::OBSERVED_BLOCKS)
++        .await
++        .context("Failed to read recent XMR block times")?;
++    let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
++    let observed = swap_env::finality::observed_block_interval(&timestamps, now)
++        .context("Monero daemon returned block times that do not move forward")?;
++    let required = env_config
++        .check_monero_lock_finality(
++            xmr.as_pico(),
++            restore_height.height,
++            cancel_timelock.into(),
++            Some(observed),
++        )
++        .context("Refusing the swap before locking Bitcoin")?;
++    tracing::info!(
++        required,
++        observed_block_interval_secs = observed.as_secs(),
++        "Seller's lock depth fits before the cancel timelock"
++    );
++    Ok(required)
++}
++
+ async fn construct_hermes_tx(
+     monero_wallet: &monero::Wallets,
+     state: &State4,
+-- 
+2.43.0
+

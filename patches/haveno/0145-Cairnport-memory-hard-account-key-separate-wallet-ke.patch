@@ -1,0 +1,2896 @@
+From 1c6ad37069e0fdf9184f9b58b5b0f84dfe45beaa Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 05:23:29 +0000
+Subject: [PATCH 145/183] Cairnport: memory-hard account key, separate wallet
+ key, data-key rotation on password change (second sweep EP-2, EP-3, EP-4,
+ EP-11)
+
+The account's symmetric data key was wrapped in a JDK PKCS#12 file
+(PBKDF2-SHA256, 10 000 iterations, with a cheap MAC check per guess), the
+account password was also every wallet's password (or the constant
+"password" without one), and a password change only re-wrapped the same
+data key, so an old sym.p12 copy with the old password still opened all
+current and future data.
+
+- sym.p12 now holds a versioned wrapper: Argon2id (64 MiB, 3 passes,
+  parameters stored in the header and bounded on read) and AES-256-GCM over
+  the data keys, header as associated data. PKCS#12 wrappers are still read,
+  upgraded on the next unlock, and their copies removed; a wrapper with
+  weaker stored parameters is re-wrapped the same way.
+- Wallet passwords are derived from the random data key with a
+  domain-separated HMAC, so they are never the account password and never
+  a constant. New accounts create the data key before the main wallet.
+  Accounts from before keep their wallets under the account password until
+  upgradeAccountSecurity() moves them, through the same crash-safe steps as
+  a password change.
+- A password change creates a new data key. A copy of the new wrapper is
+  saved before any wallet changes, wallets move to the new key's password,
+  and the committed wrapper holds the new key first plus the previous keys.
+  The next unlock re-encrypts every store, append-log frame, backup and
+  private-key file still under a previous key, then drops the previous keys.
+  Superseded wrappers (old password, weak format, or holding a rotated-out
+  key) are overwritten before deletion.
+- Offline recovery derives candidate wallet passwords from every wrapper
+  copy the entered passwords open (including retained copies), and accepts
+  the vey_testnet data directory.
+- New passwords need at least 12 characters and pass a strength check
+  (PasswordPolicy); account password comparisons use digests compared in
+  constant time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../common/crypto/AccountDataRekey.java       |  93 ++++
+ .../common/crypto/AccountKeyWrapper.java      | 240 ++++++++++
+ .../java/haveno/common/crypto/KeyRing.java    |  55 ++-
+ .../java/haveno/common/crypto/KeyStorage.java | 432 ++++++++++++-----
+ .../haveno/common/crypto/PasswordPolicy.java  |  81 ++++
+ .../haveno/common/crypto/EncryptionTest.java  | 125 +++++
+ .../core/api/AccountServiceListener.java      |   1 +
+ .../haveno/core/api/CoreAccountService.java   |  94 +++-
+ .../haveno/core/util/RecoverPassword.java     |  28 +-
+ .../core/xmr/wallet/WalletPasswordChange.java |   6 +
+ .../core/xmr/wallet/XmrWalletService.java     |   2 +-
+ .../haveno/core/crypto/EncryptionTest.java    | 447 +++++++++++-------
+ docs/password-recovery.md                     |   8 +-
+ 13 files changed, 1281 insertions(+), 331 deletions(-)
+ create mode 100644 common/src/main/java/haveno/common/crypto/AccountDataRekey.java
+ create mode 100644 common/src/main/java/haveno/common/crypto/AccountKeyWrapper.java
+ create mode 100644 common/src/main/java/haveno/common/crypto/PasswordPolicy.java
+
+diff --git a/common/src/main/java/haveno/common/crypto/AccountDataRekey.java b/common/src/main/java/haveno/common/crypto/AccountDataRekey.java
+new file mode 100644
+index 000000000..89b4cbcf3
+--- /dev/null
++++ b/common/src/main/java/haveno/common/crypto/AccountDataRekey.java
+@@ -0,0 +1,93 @@
++/*
++ * This file is part of Haveno.
++ * See LICENSE for licensing information.
++ */
++package haveno.common.crypto;
++
++import haveno.common.file.FileUtil;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++import javax.crypto.SecretKey;
++
++/**
++ * Re-encrypts one account file from a previous data key to the current one. Understands the two formats that use
++ * the account data key: a whole-file {@code encryptPayloadWithHmac} payload (persisted stores and private-key
++ * files) and the framed {@code [4-byte length][ciphertext]} append log. Files under no account key, such as
++ * unencrypted network stores, are left untouched.
++ */
++final class AccountDataRekey {
++
++    private AccountDataRekey() {}
++
++    /** @return whether the file was rewritten */
++    static boolean rekeyFile(Path file, SecretKey current, List<SecretKey> previous) throws IOException, CryptoException {
++        byte[] bytes = Files.readAllBytes(file);
++        if (bytes.length == 0) return false;
++
++        // whole-file payload
++        if (bytes.length % 16 == 0) {
++            if (decrypts(bytes, current) != null) return false;
++            for (SecretKey key : previous) {
++                byte[] plain = decrypts(bytes, key);
++                if (plain != null) {
++                    write(file, Encryption.encryptPayloadWithHmac(plain, current));
++                    return true;
++                }
++            }
++        }
++
++        // framed append log; frames under no key and a torn tail are kept byte for byte
++        ByteBuffer in = ByteBuffer.wrap(bytes);
++        ByteArrayOutputStream out = new ByteArrayOutputStream(bytes.length);
++        boolean first = true;
++        boolean changed = false;
++        while (in.remaining() >= 4) {
++            int start = in.position();
++            int length = in.getInt();
++            if (length <= 0 || length > in.remaining()) {
++                in.position(start);
++                break;
++            }
++            byte[] ciphertext = new byte[length];
++            in.get(ciphertext);
++            byte[] frame = ciphertext;
++            if (decrypts(ciphertext, current) == null) {
++                byte[] plain = null;
++                for (SecretKey key : previous) {
++                    plain = decrypts(ciphertext, key);
++                    if (plain != null) break;
++                }
++                if (plain != null) {
++                    frame = Encryption.encryptPayloadWithHmac(plain, current);
++                    changed = true;
++                } else if (first) {
++                    return false; // not an append log under an account key
++                }
++            }
++            first = false;
++            out.write(ByteBuffer.allocate(4).putInt(frame.length).array());
++            out.write(frame);
++        }
++        if (!changed) return false;
++        out.write(bytes, in.position(), in.remaining());
++        write(file, out.toByteArray());
++        return true;
++    }
++
++    private static byte[] decrypts(byte[] ciphertext, SecretKey key) {
++        try {
++            return Encryption.decryptPayloadWithHmac(ciphertext, key);
++        } catch (CryptoException | RuntimeException e) {
++            return null;
++        }
++    }
++
++    private static void write(Path file, byte[] bytes) throws IOException {
++        FileUtil.writeAtomically(file, bytes);
++        FileUtil.setOwnerOnlyPermissions(file);
++    }
++}
+diff --git a/common/src/main/java/haveno/common/crypto/AccountKeyWrapper.java b/common/src/main/java/haveno/common/crypto/AccountKeyWrapper.java
+new file mode 100644
+index 000000000..c0f062139
+--- /dev/null
++++ b/common/src/main/java/haveno/common/crypto/AccountKeyWrapper.java
+@@ -0,0 +1,240 @@
++/*
++ * This file is part of Haveno.
++ * See LICENSE for licensing information.
++ */
++package haveno.common.crypto;
++
++import java.io.ByteArrayOutputStream;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.MessageDigest;
++import java.security.SecureRandom;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import javax.crypto.AEADBadTagException;
++import javax.crypto.Cipher;
++import javax.crypto.Mac;
++import javax.crypto.SecretKey;
++import javax.crypto.spec.GCMParameterSpec;
++import javax.crypto.spec.SecretKeySpec;
++import org.bouncycastle.crypto.generators.Argon2BytesGenerator;
++import org.bouncycastle.crypto.params.Argon2Parameters;
++
++/**
++ * Versioned, memory-hard wrapper for the account's symmetric data keys (stored as sym.p12).
++ *
++ * Layout: "CPAK" | version (1) | flags (1) | kdf (1, 1 = Argon2id) | memory KiB (4) | iterations (1) |
++ * parallelism (1) | salt (32) | nonce (12) | AES-256-GCM(count (1) | count x 32-byte keys), with the header as
++ * associated data. The first key is the current data key; later keys are previous data keys that are kept only
++ * until every store has been re-encrypted after a password change.
++ *
++ * Replaces the JDK PKCS#12 wrapper (PBKDF2-SHA256 with 10 000 iterations), which is still read for migration.
++ */
++public final class AccountKeyWrapper {
++
++    public static final int VERSION = 2;
++    /** Wallet passwords are derived from the current data key instead of reusing the account password. */
++    public static final int FLAG_DERIVED_WALLET_PASSWORDS = 1;
++
++    private static final byte[] MAGIC = {'C', 'P', 'A', 'K'};
++    private static final int KDF_ARGON2ID = 1;
++    private static final int SALT_LENGTH = 32;
++    private static final int NONCE_LENGTH = 12;
++    private static final int HEADER_LENGTH = MAGIC.length + 3 + 4 + 2 + SALT_LENGTH + NONCE_LENGTH;
++    private static final int KEY_LENGTH = 32;
++    private static final int MAX_KEYS = 16;
++
++    // RFC 9106 second recommended option: Argon2id, 64 MiB, 3 passes
++    public static final int DEFAULT_MEMORY_KIB = 64 * 1024;
++    public static final int DEFAULT_ITERATIONS = 3;
++    public static final int DEFAULT_PARALLELISM = 1;
++    // bounds for stored parameters, so a file cannot make unlocking hang or exhaust memory
++    private static final int MIN_MEMORY_KIB = 1024, MAX_MEMORY_KIB = 1024 * 1024, MAX_ITERATIONS = 16, MAX_PARALLELISM = 8;
++
++    private static volatile int memoryKib = DEFAULT_MEMORY_KIB;
++    private static volatile int iterations = DEFAULT_ITERATIONS;
++
++    private static final SecureRandom RANDOM = new SecureRandom();
++
++    // derived wrapping keys by (header parameters, salt, password digest); copies of one wrapper share a salt, so
++    // checking many backups against a few passwords costs one derivation per pair. Cleared after each operation.
++    private static final Map<String, byte[]> KEK_CACHE = new LinkedHashMap<>(16, 0.75f, true) {
++        @Override
++        protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
++            if (size() <= 16) return false;
++            Arrays.fill(eldest.getValue(), (byte) 0);
++            return true;
++        }
++    };
++
++    public record Unwrapped(List<SecretKey> keys, int flags, boolean legacyFormat, boolean weakParameters) {
++        public SecretKey currentKey() {
++            return keys.get(0);
++        }
++
++        public boolean derivedWalletPasswords() {
++            return (flags & FLAG_DERIVED_WALLET_PASSWORDS) != 0;
++        }
++    }
++
++    private AccountKeyWrapper() {}
++
++    /** Lowers the KDF cost for unit tests only. Production code never calls this. */
++    public static void setCostForTesting(int memoryKibValue, int iterationsValue) {
++        memoryKib = memoryKibValue;
++        iterations = iterationsValue;
++    }
++
++    public static boolean isWrapped(byte[] bytes) {
++        return bytes != null && bytes.length >= MAGIC.length && Arrays.equals(Arrays.copyOf(bytes, MAGIC.length), MAGIC);
++    }
++
++    public static byte[] wrap(List<SecretKey> keys, int flags, String password) {
++        if (keys.isEmpty() || keys.size() > MAX_KEYS) throw new IllegalArgumentException("Invalid number of account keys");
++        checkPassword(password);
++        byte[] salt = new byte[SALT_LENGTH];
++        byte[] nonce = new byte[NONCE_LENGTH];
++        RANDOM.nextBytes(salt);
++        RANDOM.nextBytes(nonce);
++        ByteBuffer header = ByteBuffer.allocate(HEADER_LENGTH);
++        header.put(MAGIC).put((byte) VERSION).put((byte) flags).put((byte) KDF_ARGON2ID)
++                .putInt(memoryKib).put((byte) iterations).put((byte) DEFAULT_PARALLELISM).put(salt).put(nonce);
++        byte[] headerBytes = header.array();
++        ByteArrayOutputStream plain = new ByteArrayOutputStream();
++        plain.write(keys.size());
++        for (SecretKey key : keys) {
++            byte[] encoded = key.getEncoded();
++            if (encoded == null || encoded.length != KEY_LENGTH) throw new IllegalArgumentException("Account keys must be 256-bit");
++            plain.writeBytes(encoded);
++            Arrays.fill(encoded, (byte) 0);
++        }
++        byte[] plainBytes = plain.toByteArray();
++        byte[] kek = deriveKek(headerBytes, password);
++        try {
++            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
++            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(kek, "AES"), new GCMParameterSpec(128, nonce));
++            cipher.updateAAD(headerBytes);
++            byte[] ciphertext = cipher.doFinal(plainBytes);
++            return ByteBuffer.allocate(headerBytes.length + ciphertext.length).put(headerBytes).put(ciphertext).array();
++        } catch (GeneralSecurityException e) {
++            throw new IllegalStateException("Could not wrap account key", e);
++        } finally {
++            Arrays.fill(plainBytes, (byte) 0);
++        }
++    }
++
++    public static Unwrapped unwrap(byte[] bytes, String password) throws IncorrectPasswordException {
++        if (!isWrapped(bytes) || bytes.length < HEADER_LENGTH + 1 + KEY_LENGTH + 16) throw new IllegalArgumentException("Not an account key wrapper");
++        ByteBuffer header = ByteBuffer.wrap(bytes, 0, HEADER_LENGTH);
++        header.position(MAGIC.length);
++        int version = header.get() & 0xff;
++        int flags = header.get() & 0xff;
++        int kdf = header.get() & 0xff;
++        int memory = header.getInt();
++        int passes = header.get() & 0xff;
++        int parallelism = header.get() & 0xff;
++        if (version != VERSION || kdf != KDF_ARGON2ID) throw new IllegalArgumentException("Unsupported account key format");
++        if (memory < MIN_MEMORY_KIB || memory > MAX_MEMORY_KIB || passes < 1 || passes > MAX_ITERATIONS
++                || parallelism < 1 || parallelism > MAX_PARALLELISM) {
++            throw new IllegalArgumentException("Unsupported account key parameters");
++        }
++        byte[] headerBytes = Arrays.copyOf(bytes, HEADER_LENGTH);
++        byte[] nonce = Arrays.copyOfRange(headerBytes, HEADER_LENGTH - NONCE_LENGTH, HEADER_LENGTH);
++        byte[] kek = deriveKek(headerBytes, password);
++        byte[] plain = null;
++        try {
++            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
++            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(kek, "AES"), new GCMParameterSpec(128, nonce));
++            cipher.updateAAD(headerBytes);
++            plain = cipher.doFinal(bytes, HEADER_LENGTH, bytes.length - HEADER_LENGTH);
++            int count = plain[0] & 0xff;
++            if (count < 1 || count > MAX_KEYS || plain.length != 1 + count * KEY_LENGTH) throw new IllegalArgumentException("Invalid account key wrapper");
++            List<SecretKey> keys = new ArrayList<>();
++            for (int i = 0; i < count; i++) {
++                keys.add(new SecretKeySpec(plain, 1 + i * KEY_LENGTH, KEY_LENGTH, Encryption.SYM_KEY_ALGO));
++            }
++            boolean weak = memory < memoryKib || passes < iterations;
++            return new Unwrapped(List.copyOf(keys), flags, false, weak);
++        } catch (AEADBadTagException e) {
++            throw new IncorrectPasswordException("Incorrect password");
++        } catch (GeneralSecurityException e) {
++            throw new IllegalStateException("Could not unwrap account key", e);
++        } finally {
++            if (plain != null) Arrays.fill(plain, (byte) 0);
++        }
++    }
++
++    /** Ends a batch of unwrap calls; forgets cached wrapping keys. */
++    public static void clearCache() {
++        synchronized (KEK_CACHE) {
++            for (byte[] value : KEK_CACHE.values()) Arrays.fill(value, (byte) 0);
++            KEK_CACHE.clear();
++        }
++    }
++
++    /** Wallet password for a data key: domain-separated, never the account password and never a constant. */
++    public static String deriveWalletPassword(SecretKey dataKey) {
++        try {
++            Mac mac = Mac.getInstance("HmacSHA256");
++            mac.init(new SecretKeySpec(dataKey.getEncoded(), "HmacSHA256"));
++            byte[] out = mac.doFinal("Cairnport wallet password v1".getBytes(StandardCharsets.US_ASCII));
++            StringBuilder hex = new StringBuilder("cw1");
++            for (byte b : out) hex.append(String.format("%02x", b));
++            Arrays.fill(out, (byte) 0);
++            return hex.toString();
++        } catch (GeneralSecurityException e) {
++            throw new IllegalStateException("Could not derive wallet password", e);
++        }
++    }
++
++    private static void checkPassword(String password) {
++        if (password != null && password.codePoints().anyMatch(cp -> cp > 127)) throw new IllegalArgumentException("Password must be ASCII.");
++    }
++
++    private static byte[] deriveKek(byte[] header, String password) {
++        byte[] passwordBytes = password == null ? new byte[0] : password.getBytes(StandardCharsets.UTF_8);
++        String cacheKey;
++        try {
++            MessageDigest digest = MessageDigest.getInstance("SHA-256");
++            digest.update(header, 0, HEADER_LENGTH - NONCE_LENGTH); // parameters and salt
++            digest.update(passwordBytes);
++            cacheKey = Arrays.toString(digest.digest());
++        } catch (GeneralSecurityException e) {
++            throw new IllegalStateException(e);
++        }
++        synchronized (KEK_CACHE) {
++            byte[] cached = KEK_CACHE.get(cacheKey);
++            if (cached != null) {
++                Arrays.fill(passwordBytes, (byte) 0);
++                return cached.clone();
++            }
++        }
++        ByteBuffer params = ByteBuffer.wrap(header);
++        params.position(MAGIC.length + 3);
++        int memory = params.getInt();
++        int passes = params.get() & 0xff;
++        int parallelism = params.get() & 0xff;
++        byte[] salt = Arrays.copyOfRange(header, MAGIC.length + 9, MAGIC.length + 9 + SALT_LENGTH);
++        Argon2Parameters parameters = new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
++                .withVersion(Argon2Parameters.ARGON2_VERSION_13)
++                .withMemoryAsKB(memory)
++                .withIterations(passes)
++                .withParallelism(parallelism)
++                .withSalt(salt)
++                .withAdditional("Cairnport account key".getBytes(StandardCharsets.US_ASCII))
++                .build();
++        Argon2BytesGenerator generator = new Argon2BytesGenerator();
++        generator.init(parameters);
++        byte[] kek = new byte[32];
++        generator.generateBytes(passwordBytes, kek);
++        Arrays.fill(passwordBytes, (byte) 0);
++        synchronized (KEK_CACHE) {
++            KEK_CACHE.put(cacheKey, kek.clone());
++        }
++        return kek;
++    }
++}
+diff --git a/common/src/main/java/haveno/common/crypto/KeyRing.java b/common/src/main/java/haveno/common/crypto/KeyRing.java
+index a1a5c1049..a847c1980 100644
+--- a/common/src/main/java/haveno/common/crypto/KeyRing.java
++++ b/common/src/main/java/haveno/common/crypto/KeyRing.java
+@@ -38,6 +38,10 @@ public final class KeyRing {
+     private KeyPair signatureKeyPair;
+     private KeyPair encryptionKeyPair;
+     private PubKeyRing pubKeyRing;
++    // the data key whose derived password the wallets use; after a password change it is the new key, which
++    // becomes the data key once the rotation finishes at the next unlock
++    private SecretKey walletKey;
++    private boolean derivedWalletPasswords;
+ 
+     /**
+      * Creates a locked KeyRing. Account login unlocks the keys after dependency injection.
+@@ -82,6 +86,8 @@ public final class KeyRing {
+         encryptionKeyPair = null;
+         symmetricKey = null;
+         pubKeyRing = null;
++        walletKey = null;
++        derivedWalletPasswords = false;
+     }
+ 
+     /**
+@@ -95,12 +101,21 @@ public final class KeyRing {
+         if (isUnlocked()) return true;
+         if (keyStorage.hasAccountFiles()) keyStorage.checkKeyFiles();
+         if (keyStorage.allKeyFilesExist()) {
+-            symmetricKey = keyStorage.loadSecretKey(KeyStorage.KeyEntry.SYM_ENCRYPTION, password);
+-            signatureKeyPair = keyStorage.loadKeyPair(KeyStorage.KeyEntry.MSG_SIGNATURE, symmetricKey);
+-            encryptionKeyPair = keyStorage.loadKeyPair(KeyStorage.KeyEntry.MSG_ENCRYPTION, symmetricKey);
+-            if (signatureKeyPair != null && encryptionKeyPair != null) {
+-                pubKeyRing = new PubKeyRing(signatureKeyPair.getPublic(), encryptionKeyPair.getPublic());
+-                keyStorage.cleanupAfterUnlock(this, password);
++            try {
++                AccountKeyWrapper.Unwrapped keys = keyStorage.completeKeyRotation(keyStorage.loadAccountKeys(password), password);
++                SecretKey key = keys.currentKey();
++                signatureKeyPair = keyStorage.loadKeyPair(KeyStorage.KeyEntry.MSG_SIGNATURE, keys.keys());
++                encryptionKeyPair = keyStorage.loadKeyPair(KeyStorage.KeyEntry.MSG_ENCRYPTION, keys.keys());
++                keyStorage.upgradeAccountKeyWrapper(keys, password);
++                symmetricKey = key;
++                walletKey = key;
++                derivedWalletPasswords = keys.derivedWalletPasswords();
++                if (signatureKeyPair != null && encryptionKeyPair != null) {
++                    pubKeyRing = new PubKeyRing(signatureKeyPair.getPublic(), encryptionKeyPair.getPublic());
++                    keyStorage.cleanupAfterUnlock(this, password);
++                }
++            } finally {
++                AccountKeyWrapper.clearCache(); // the derived wrapping key serves this unlock's cleanup only
+             }
+         } else if (generateKeys) {
+             generateKeys(password);
+@@ -114,15 +129,41 @@ public final class KeyRing {
+      * @param password The password to unlock the keys or to generate new keys, nullable.
+      */
+     public void generateKeys(String password) {
++        generateKeys(password, Encryption.generateSecretKey(256));
++    }
++
++    /** Generates keys around a data key created beforehand, so the main wallet can be created first. */
++    public void generateKeys(String password, SecretKey dataKey) {
+         if (isUnlocked()) throw new IllegalStateException("Current keyring must be closed to generate new keys");
+         if (keyStorage.hasAccountFiles()) throw new IllegalStateException("Cannot create keys over existing account files");
+-        symmetricKey = Encryption.generateSecretKey(256);
++        symmetricKey = dataKey;
++        walletKey = dataKey;
++        derivedWalletPasswords = true;
+         signatureKeyPair = Sig.generateKeyPair();
+         encryptionKeyPair = Encryption.generateKeyPair();
+         pubKeyRing = new PubKeyRing(signatureKeyPair.getPublic(), encryptionKeyPair.getPublic());
+         keyStorage.saveKeyRing(this, null, password);
+     }
+ 
++    /**
++     * The password for the account's wallets: derived from the account data key, or null when the account still
++     * uses the legacy scheme (the account password itself) and has not been migrated yet.
++     */
++    @Nullable
++    public String getDerivedWalletPassword() {
++        return derivedWalletPasswords && walletKey != null ? AccountKeyWrapper.deriveWalletPassword(walletKey) : null;
++    }
++
++    public boolean hasDerivedWalletPasswords() {
++        return derivedWalletPasswords;
++    }
++
++    // after a password change commits a wrapper with a new data key, wallets use the new key's password
++    public void onDataKeyRotationStarted(SecretKey newKey) {
++        walletKey = newKey;
++        derivedWalletPasswords = true;
++    }
++
+     // Don't print keys for security reasons
+     @Override
+     public String toString() {
+diff --git a/common/src/main/java/haveno/common/crypto/KeyStorage.java b/common/src/main/java/haveno/common/crypto/KeyStorage.java
+index 18f691bbb..e68fd0369 100644
+--- a/common/src/main/java/haveno/common/crypto/KeyStorage.java
++++ b/common/src/main/java/haveno/common/crypto/KeyStorage.java
+@@ -24,7 +24,6 @@ import haveno.common.config.Config;
+ import haveno.common.file.FileUtil;
+ import haveno.common.util.Utilities;
+ import static haveno.common.util.Preconditions.checkDir;
+-import java.io.ByteArrayOutputStream;
+ import java.io.File;
+ import java.io.FileInputStream;
+ import java.io.FileOutputStream;
+@@ -40,6 +39,7 @@ import java.security.KeyStore;
+ import java.security.NoSuchAlgorithmException;
+ import java.security.PrivateKey;
+ import java.security.PublicKey;
++import java.security.SecureRandom;
+ import java.security.UnrecoverableKeyException;
+ import java.security.interfaces.DSAParams;
+ import java.security.interfaces.DSAPrivateKey;
+@@ -155,6 +155,31 @@ public class KeyStorage {
+         }
+     }
+ 
++    // a private-key file can still be under a previous data key until a rotation finishes
++    private byte[] loadKeyBytes(KeyEntry keyEntry, List<SecretKey> secretKeys) {
++        RuntimeException failure = null;
++        for (SecretKey secretKey : secretKeys) {
++            try {
++                return loadKeyBytes(keyEntry, secretKey);
++            } catch (RuntimeException e) {
++                failure = e;
++            }
++        }
++        throw failure;
++    }
++
++    public KeyPair loadKeyPair(KeyEntry keyEntry, List<SecretKey> secretKeys) {
++        RuntimeException failure = null;
++        for (SecretKey secretKey : secretKeys) {
++            try {
++                return loadKeyPair(keyEntry, secretKey);
++            } catch (RuntimeException e) {
++                failure = e;
++            }
++        }
++        throw failure;
++    }
++
+     /**
+      * Loads the public private KeyPair from a key file.
+      *
+@@ -201,14 +226,46 @@ public class KeyStorage {
+         return loadSecretKey(new File(storageDir, keyEntry.getFileName()).toPath(), password);
+     }
+ 
+-    // verify without creating or pruning backups
++    /** Loads every key of the account-key wrapper: the current data key first, then keys awaiting rotation. */
++    public AccountKeyWrapper.Unwrapped loadAccountKeys(String password) throws IncorrectPasswordException {
++        return unwrapFile(new File(storageDir, KeyEntry.SYM_ENCRYPTION.getFileName()).toPath(), password);
++    }
++
++    // verify without creating or pruning backups; after a password change the in-use key awaits rotation
+     public void verifyPassword(SecretKey expected, String password) throws IncorrectPasswordException {
+-        if (!expected.equals(loadSecretKey(KeyEntry.SYM_ENCRYPTION, password))) {
+-            throw new IllegalStateException("Account master key does not match the key on disk");
++        try {
++            if (!loadAccountKeys(password).keys().contains(expected)) {
++                throw new IllegalStateException("Account master key does not match the key on disk");
++            }
++        } finally {
++            AccountKeyWrapper.clearCache();
+         }
+     }
+ 
+     private SecretKey loadSecretKey(Path path, String password) throws IncorrectPasswordException {
++        return unwrapFile(path, password).currentKey();
++    }
++
++    private AccountKeyWrapper.Unwrapped unwrapFile(Path path, String password) throws IncorrectPasswordException {
++        byte[] bytes;
++        try {
++            bytes = Files.readAllBytes(path);
++        } catch (IOException e) {
++            log.error("Could not load key " + path.getFileName(), e);
++            throw new RuntimeException("Could not load key " + path.getFileName(), e);
++        }
++        if (AccountKeyWrapper.isWrapped(bytes)) {
++            try {
++                return AccountKeyWrapper.unwrap(bytes, password);
++            } catch (IllegalArgumentException | IllegalStateException e) {
++                throw new RuntimeException("Could not load key " + path.getFileName(), e);
++            }
++        }
++        return new AccountKeyWrapper.Unwrapped(List.of(loadLegacySecretKey(path, password)), 0, true, true);
++    }
++
++    // PKCS#12 wrappers written before the memory-hard format; read only to migrate them
++    private SecretKey loadLegacySecretKey(Path path, String password) throws IncorrectPasswordException {
+         char[] passwordChars = password == null ? new char[0] : password.toCharArray();
+         try {
+             KeyStore keyStore = KeyStore.getInstance("PKCS12");
+@@ -250,8 +307,14 @@ public class KeyStorage {
+ 
+         SecretKey symmetric = keyRing.getSymmetricKey();
+ 
+-        // password protect the symmetric key
+-        saveKey(symmetric, KeyEntry.SYM_ENCRYPTION.getAlias(), KeyEntry.SYM_ENCRYPTION.getFileName(), oldPassword, password);
++        // password protect the symmetric key; new accounts derive wallet passwords from it
++        try {
++            Path path = storageDir.toPath().resolve(KeyEntry.SYM_ENCRYPTION.getFileName());
++            FileUtil.writeAtomically(path, AccountKeyWrapper.wrap(List.of(symmetric), AccountKeyWrapper.FLAG_DERIVED_WALLET_PASSWORDS, password));
++            FileUtil.setOwnerOnlyPermissions(path);
++        } catch (IOException e) {
++            throw new RuntimeException("Could not save key " + KeyEntry.SYM_ENCRYPTION.getAlias(), e);
++        }
+ 
+         // use symmetric encryption to encrypt the key pairs
+         saveKey(keyRing.getSignatureKeyPair().getPrivate(), KeyEntry.MSG_SIGNATURE.getFileName(), symmetric);
+@@ -260,31 +323,52 @@ public class KeyStorage {
+ 
+     // validate both passwords and serialize the replacement before any wallet is changed
+     public byte[] preparePasswordChange(String oldPassword, String newPassword) {
++        return preparePasswordChange(oldPassword, newPassword, null);
++    }
++
++    /**
++     * Validates the old password and serializes the replacement wrapper before any wallet is changed. With a new
++     * data key, the replacement holds the new key first and keeps the previous keys only until every store has been
++     * re-encrypted on the next unlock; a durable copy of the replacement is saved first, because wallet passwords
++     * derive from the new key.
++     */
++    public byte[] preparePasswordChange(String oldPassword, String newPassword, SecretKey newKey) {
++        return preparePasswordChange(oldPassword, newPassword, newKey, null);
++    }
++
++    // the key this session still writes with stays in the replacement until the next unlock re-encrypts its files
++    public byte[] preparePasswordChange(String oldPassword, String newPassword, SecretKey newKey, SecretKey inUse) {
+         if (newPassword != null && newPassword.codePoints().anyMatch(cp -> cp > 127)) {
+             throw new IllegalArgumentException("Password must be ASCII.");
+         }
+-        char[] oldChars = oldPassword == null ? new char[0] : oldPassword.toCharArray();
+-        char[] newChars = newPassword == null ? new char[0] : newPassword.toCharArray();
+         try {
+-            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+-            try (FileInputStream in = new FileInputStream(new File(storageDir, KeyEntry.SYM_ENCRYPTION.getFileName()))) {
+-                keyStore.load(in, oldChars);
++            AccountKeyWrapper.Unwrapped current = loadAccountKeys(oldPassword);
++            List<SecretKey> keys = new ArrayList<>();
++            int flags = current.flags();
++            if (newKey != null) {
++                keys.add(newKey);
++                flags |= AccountKeyWrapper.FLAG_DERIVED_WALLET_PASSWORDS;
+             }
+-            String alias = KeyEntry.SYM_ENCRYPTION.getAlias();
+-            Key key = keyStore.getKey(alias, oldChars);
+-            keyStore.setKeyEntry(alias, key, newChars, null);
+-            ByteArrayOutputStream out = new ByteArrayOutputStream();
+-            keyStore.store(out, newChars);
++            for (SecretKey key : current.keys()) if (!keys.contains(key)) keys.add(key);
++            if (inUse != null && !keys.contains(inUse)) keys.add(inUse);
++            byte[] replacement = AccountKeyWrapper.wrap(keys, flags, newPassword);
+             backupAccountKey(); // preserve a durable copy before any wallet password is changed
+-            return out.toByteArray();
++            if (newKey != null) savePendingAccountKey(replacement);
++            return replacement;
+         } catch (Exception e) {
+             throw new IllegalStateException("Could not prepare account password change", e);
+         } finally {
+-            Arrays.fill(oldChars, '\0');
+-            Arrays.fill(newChars, '\0');
++            AccountKeyWrapper.clearCache();
+         }
+     }
+ 
++    private void savePendingAccountKey(byte[] replacement) throws IOException {
++        Path backups = Files.createDirectories(storageDir.toPath().resolve("backup/backups_sym_p12"));
++        Path saved = backups.resolve(System.currentTimeMillis() + "_" + UUID.randomUUID() + "_sym.p12");
++        FileUtil.writeAtomically(saved, replacement);
++        FileUtil.syncDirectory(backups.getParent());
++    }
++
+     // only the symmetric key's wrapping password changes; the private key files remain valid
+     public void commitPasswordChange(byte[] keyStore) {
+         try {
+@@ -294,7 +378,7 @@ public class KeyStorage {
+         }
+     }
+ 
+-    // keep a current backup before removing readable copies protected by superseded passwords
++    // keep a current backup before removing readable copies protected by superseded passwords or holding superseded keys
+     public void finishPasswordChange(KeyRing keyRing, String password, List<String> candidates) {
+         String fileName = KeyEntry.SYM_ENCRYPTION.getFileName();
+         List<String> backupPasswords = new ArrayList<>(candidates);
+@@ -302,27 +386,33 @@ public class KeyStorage {
+         backupPasswords.removeIf(candidate -> Objects.equals(candidate, password));
+         try {
+             Path current = storageDir.toPath().resolve(fileName);
+-            SecretKey expected = keyRing.getSymmetricKey();
+-            if (!matchesKey(current, password, expected)) throw new IOException("Current account key could not be verified");
++            SecretKey inUse = keyRing.getSymmetricKey();
++            AccountKeyWrapper.Unwrapped currentKeys = tryUnwrap(current, password);
++            if (currentKeys == null || !currentKeys.keys().contains(inUse)) throw new IOException("Current account key could not be verified");
+             FileUtil.syncFileAndDirectory(current);
+             Path saved = backupAccountKey();
+-            if (!matchesKey(saved, password, expected)) throw new IOException("Account-key backup could not be verified");
++            AccountKeyWrapper.Unwrapped savedKeys = tryUnwrap(saved, password);
++            if (savedKeys == null || !savedKeys.keys().equals(currentKeys.keys())) throw new IOException("Account-key backup could not be verified");
+ 
+-            // remove superseded wrappers of this key and protect other copies without discarding their bytes
++            // remove superseded wrappers of this account's keys and protect other copies without discarding their bytes
+             List<Path> currentBackups = new ArrayList<>();
+             for (File backup : FileUtil.getBackupFiles(storageDir, fileName)) {
+                 if (!Files.isRegularFile(backup.toPath(), LinkOption.NOFOLLOW_LINKS) || backup.toPath().equals(saved)) continue;
+-                if (matchesKey(backup.toPath(), password, expected)) {
++                AccountKeyWrapper.Unwrapped copy = tryUnwrap(backup.toPath(), password);
++                if (copy != null && !copy.legacyFormat() && copy.keys().equals(currentKeys.keys())) {
+                     currentBackups.add(backup.toPath());
+                     continue;
+                 }
+-                for (String candidate : backupPasswords) {
+-                    if (matchesKey(backup.toPath(), candidate, expected)) {
+-                        Files.delete(backup.toPath());
+-                        break;
++                if (copy == null) {
++                    for (String candidate : backupPasswords) {
++                        copy = tryUnwrap(backup.toPath(), candidate);
++                        if (copy != null) break;
+                     }
+                 }
+-                if (backup.exists()) retainAccountKey(backup.toPath(), expected);
++                // a weaker or older wrapper of a current or rotated-out key would let an old password, or a
++                // cracked weak wrapper, decrypt current data
++                if (copy != null && sharesKey(copy, currentKeys)) wipeAndDelete(backup.toPath());
++                if (backup.exists()) retainAccountKey(backup.toPath(), inUse);
+             }
+             // prune only verified copies after a successful unlock or change and a flushed replacement backup
+             currentBackups.sort(Comparator.comparing(path -> path.getFileName().toString()));
+@@ -331,17 +421,102 @@ public class KeyStorage {
+             tempPasswords.add(password);
+             for (Path temp : getTemporaryAccountKeys()) {
+                 for (String candidate : tempPasswords) {
+-                    if (matchesKey(temp, candidate, expected)) {
+-                        Files.delete(temp);
++                    AccountKeyWrapper.Unwrapped copy = tryUnwrap(temp, candidate);
++                    if (copy != null && sharesKey(copy, currentKeys)) {
++                        wipeAndDelete(temp);
+                         break;
+                     }
+                 }
+-                if (Files.exists(temp)) retainAccountKey(temp, expected);
++                if (Files.exists(temp)) retainAccountKey(temp, inUse);
+             }
+             FileUtil.syncDirectory(saved.getParent());
+             FileUtil.syncDirectory(storageDir.toPath());
+         } catch (IOException e) {
+             throw new IllegalStateException("Could not update account-key backups after the password change", e);
++        } finally {
++            AccountKeyWrapper.clearCache();
++        }
++    }
++
++    private static boolean sharesKey(AccountKeyWrapper.Unwrapped copy, AccountKeyWrapper.Unwrapped current) {
++        for (SecretKey key : copy.keys()) if (current.keys().contains(key)) return true;
++        return false;
++    }
++
++    private AccountKeyWrapper.Unwrapped tryUnwrap(Path path, String password) {
++        try {
++            return unwrapFile(path, password);
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    // overwrite before unlinking, so a superseded wrapper is not trivially recoverable from free space
++    // (best effort: copy-on-write and flash storage may keep old blocks, which full-disk encryption covers)
++    private static void wipeAndDelete(Path path) throws IOException {
++        long length = Files.size(path);
++        try (FileOutputStream out = new FileOutputStream(path.toFile(), false)) {
++            byte[] noise = new byte[(int) Math.min(length, 64 * 1024)];
++            for (long written = 0; written < length; written += noise.length) {
++                new SecureRandom().nextBytes(noise);
++                out.write(noise, 0, (int) Math.min(noise.length, length - written));
++            }
++            out.getFD().sync();
++        }
++        Files.delete(path);
++    }
++
++    /**
++     * Upgrades a PKCS#12 wrapper, or one with weaker KDF parameters than the current defaults, to the memory-hard
++     * format without changing any key. The superseded copies are removed by the following cleanup.
++     */
++    public void upgradeAccountKeyWrapper(AccountKeyWrapper.Unwrapped keys, String password) {
++        if (!keys.legacyFormat() && !keys.weakParameters()) return;
++        try {
++            backupAccountKey();
++            commitPasswordChange(AccountKeyWrapper.wrap(keys.keys(), keys.flags(), password));
++            FileUtil.syncFileAndDirectory(storageDir.toPath().resolve(KeyEntry.SYM_ENCRYPTION.getFileName()));
++        } catch (IOException e) {
++            throw new IllegalStateException("Could not upgrade the account key", e);
++        }
++    }
++
++    /**
++     * Finishes a data-key rotation started by a password change: re-encrypts every account file still encrypted
++     * under a previous key (stores, append logs, their backups and the private-key files) to the current key, then
++     * drops the previous keys from the wrapper. Runs before any store is read, and can be repeated after a crash.
++     *
++     * @return the wrapper's keys after the rotation
++     */
++    public AccountKeyWrapper.Unwrapped completeKeyRotation(AccountKeyWrapper.Unwrapped keys, String password) {
++        if (keys.keys().size() < 2) return keys;
++        SecretKey current = keys.currentKey();
++        List<SecretKey> previous = keys.keys().subList(1, keys.keys().size());
++        try {
++            List<Path> roots = new ArrayList<>();
++            roots.add(storageDir.toPath());
++            Path dataDir = storageDir.toPath().toAbsolutePath().getParent().resolve("db");
++            if (Files.isDirectory(dataDir)) roots.add(dataDir);
++            for (Path root : roots) {
++                List<Path> files;
++                try (var walk = Files.walk(root)) {
++                    files = walk.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).toList();
++                }
++                for (Path file : files) {
++                    String name = file.getFileName().toString();
++                    if (name.endsWith("sym.p12") || file.toString().contains("backups_sym_p12")) continue; // wrappers, not data
++                    AccountDataRekey.rekeyFile(file, current, previous);
++                }
++            }
++            byte[] rotated = AccountKeyWrapper.wrap(List.of(current), keys.flags(), password);
++            backupAccountKey();
++            commitPasswordChange(rotated);
++            FileUtil.syncFileAndDirectory(storageDir.toPath().resolve(KeyEntry.SYM_ENCRYPTION.getFileName()));
++            log.info("Finished rotating the account data key");
++            return new AccountKeyWrapper.Unwrapped(List.of(current), keys.flags(), false, false);
++        } catch (IOException | CryptoException e) {
++            log.warn("Could not finish rotating the account data key; it is retried at the next unlock: {}", e.getMessage());
++            return keys;
+         }
+     }
+ 
+@@ -391,7 +566,8 @@ public class KeyStorage {
+ 
+     // export exact original bytes to a new directory without changing the account or retained copies
+     public void exportRetainedAccountKeys(String password, Path outputDir) throws IOException, IncorrectPasswordException {
+-        SecretKey key = loadSecretKey(KeyEntry.SYM_ENCRYPTION, password);
++        List<SecretKey> keys = loadAccountKeys(password).keys();
++        AccountKeyWrapper.clearCache();
+         Path directory = storageDir.toPath().resolve("backup/retained_sym_p12");
+         if (!Files.isDirectory(directory)) throw new IOException("No retained account-key copies are available");
+         Files.createDirectory(outputDir);
+@@ -399,12 +575,17 @@ public class KeyStorage {
+             for (Path copy : copies.filter(path -> path.getFileName().toString().endsWith(".enc"))
+                     .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).toList()) {
+                 String name = copy.getFileName().toString();
+-                try {
+-                    byte[] bytes = Encryption.decryptPayloadWithHmac(Files.readAllBytes(copy), key);
+-                    FileUtil.writeAtomically(outputDir.resolve(name.substring(0, name.length() - ".enc".length())), bytes);
+-                } catch (CryptoException e) {
+-                    throw new IOException("Could not decrypt retained account-key copy " + name, e);
++                byte[] bytes = null;
++                for (SecretKey key : keys) {
++                    try {
++                        bytes = Encryption.decryptPayloadWithHmac(Files.readAllBytes(copy), key);
++                        break;
++                    } catch (CryptoException e) {
++                        // copies retained before a data-key rotation finished are under a previous key
++                    }
+                 }
++                if (bytes == null) throw new IOException("Could not decrypt retained account-key copy " + name);
++                FileUtil.writeAtomically(outputDir.resolve(name.substring(0, name.length() - ".enc".length())), bytes);
+             }
+         }
+     }
+@@ -428,63 +609,102 @@ public class KeyStorage {
+             throw new IOException("Account private-key files are incomplete. Restore a complete backup");
+         }
+         Path current = storageDir.toPath().resolve("sym.p12");
+-        if (readAccountKey(current, password) != null) return;
+-        // a readable authoritative wrapper still determines the current account password
+-        for (String candidate : candidates) {
+-            if (readAccountKey(current, candidate) != null) {
+-                throw new IncorrectPasswordException("Use the password that opens the current account key");
+-            }
+-        }
+-        List<Path> copies = new ArrayList<>();
+-        for (File backup : FileUtil.getBackupFiles(storageDir, "sym.p12")) copies.add(backup.toPath());
+-        copies.addAll(getTemporaryAccountKeys());
+-        for (Path copy : copies) {
+-            if (!Files.isRegularFile(copy, LinkOption.NOFOLLOW_LINKS)) continue;
++        try {
++            if (readAccountKey(current, password) != null) return;
++            // a readable authoritative wrapper still determines the current account password
+             for (String candidate : candidates) {
+-                SecretKey key = readAccountKey(copy, candidate);
+-                if (key == null) continue;
+-                byte[] replacement = wrapSecretKey(key, password);
+-                if (Files.exists(current)) backupAccountKey(); // retain the unreadable original
+-                commitPasswordChange(replacement);
+-                return;
++                if (readAccountKey(current, candidate) != null) {
++                    throw new IncorrectPasswordException("Use the password that opens the current account key");
++                }
+             }
+-        }
+-        throw new IOException("No readable account-key copy matches this account. Keep all files and restore a complete readable backup");
+-    }
+-
+-    private SecretKey readAccountKey(Path path, String password) {
+-        try {
+-            SecretKey key = loadSecretKey(path, password);
+-            loadKeyBytes(KeyEntry.MSG_SIGNATURE, key);
+-            loadKeyBytes(KeyEntry.MSG_ENCRYPTION, key);
+-            return key;
+-        } catch (Exception e) {
+-            return null;
++            List<Path> copies = new ArrayList<>();
++            for (File backup : FileUtil.getBackupFiles(storageDir, "sym.p12")) copies.add(backup.toPath());
++            copies.addAll(getTemporaryAccountKeys());
++            for (Path copy : copies) {
++                if (!Files.isRegularFile(copy, LinkOption.NOFOLLOW_LINKS)) continue;
++                for (String candidate : candidates) {
++                    AccountKeyWrapper.Unwrapped keys = readAccountKey(copy, candidate);
++                    if (keys == null) continue;
++                    byte[] replacement = AccountKeyWrapper.wrap(keys.keys(), keys.flags(), password);
++                    if (Files.exists(current)) backupAccountKey(); // retain the unreadable original
++                    commitPasswordChange(replacement);
++                    return;
++                }
++            }
++            throw new IOException("No readable account-key copy matches this account. Keep all files and restore a complete readable backup");
++        } finally {
++            AccountKeyWrapper.clearCache();
+         }
+     }
+ 
+-    private byte[] wrapSecretKey(SecretKey key, String password) {
+-        if (password != null && password.codePoints().anyMatch(cp -> cp > 127)) throw new IllegalArgumentException("Password must be ASCII.");
+-        char[] chars = password == null ? new char[0] : password.toCharArray();
++    /**
++     * Every data key found in the account-key wrapper, its backups, temporary copies and retained copies under any
++     * of the given passwords. Recovery derives candidate wallet passwords from them, since an interrupted change can
++     * leave wallets under a key whose wrapper was never committed.
++     */
++    public List<SecretKey> findAccountKeys(List<String> passwords) throws IOException {
++        List<SecretKey> found = new ArrayList<>();
++        List<Path> copies = new ArrayList<>();
++        copies.add(storageDir.toPath().resolve("sym.p12"));
++        for (File backup : FileUtil.getBackupFiles(storageDir, "sym.p12")) copies.add(backup.toPath());
++        copies.addAll(getTemporaryAccountKeys());
+         try {
+-            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+-            keyStore.load(null, null);
+-            keyStore.setKeyEntry(KeyEntry.SYM_ENCRYPTION.getAlias(), key, chars, null);
+-            ByteArrayOutputStream out = new ByteArrayOutputStream();
+-            keyStore.store(out, chars);
+-            return out.toByteArray();
+-        } catch (Exception e) {
+-            throw new IllegalStateException("Could not restore account key", e);
++            for (Path copy : copies) {
++                if (!Files.isRegularFile(copy, LinkOption.NOFOLLOW_LINKS)) continue;
++                for (String candidate : passwords) {
++                    AccountKeyWrapper.Unwrapped keys = tryUnwrap(copy, candidate);
++                    if (keys != null) for (SecretKey key : keys.keys()) if (!found.contains(key)) found.add(key);
++                }
++            }
++            Path retained = storageDir.toPath().resolve("backup/retained_sym_p12");
++            if (Files.isDirectory(retained)) {
++                List<Path> encrypted;
++                try (var files = Files.list(retained)) {
++                    encrypted = files.filter(path -> path.getFileName().toString().endsWith(".enc")).toList();
++                }
++                // retained copies are encrypted under a key found above; repeat until no new key appears
++                boolean added = true;
++                while (added) {
++                    added = false;
++                    for (Path copy : encrypted) {
++                        for (SecretKey key : List.copyOf(found)) {
++                            byte[] bytes;
++                            try {
++                                bytes = Encryption.decryptPayloadWithHmac(Files.readAllBytes(copy), key);
++                            } catch (CryptoException e) {
++                                continue;
++                            }
++                            for (String candidate : passwords) {
++                                try {
++                                    AccountKeyWrapper.Unwrapped keys = AccountKeyWrapper.isWrapped(bytes) ? AccountKeyWrapper.unwrap(bytes, candidate) : null;
++                                    if (keys == null) continue;
++                                    for (SecretKey k : keys.keys()) if (!found.contains(k)) {
++                                        found.add(k);
++                                        added = true;
++                                    }
++                                } catch (Exception e) {
++                                    // not this password
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            return found;
+         } finally {
+-            Arrays.fill(chars, '\0');
++            AccountKeyWrapper.clearCache();
+         }
+     }
+ 
+-    private boolean matchesKey(Path path, String password, SecretKey expected) {
++    // a wrapper is this account's when one of its keys authenticates each private-key file
++    private AccountKeyWrapper.Unwrapped readAccountKey(Path path, String password) {
+         try {
+-            return expected.equals(loadSecretKey(path, password));
++            AccountKeyWrapper.Unwrapped keys = unwrapFile(path, password);
++            loadKeyBytes(KeyEntry.MSG_SIGNATURE, keys.keys());
++            loadKeyBytes(KeyEntry.MSG_ENCRYPTION, keys.keys());
++            return keys;
+         } catch (Exception e) {
+-            return false;
++            return null;
+         }
+     }
+ 
+@@ -507,48 +727,4 @@ public class KeyStorage {
+             throw new RuntimeException("Could not save key " + fileName, e);
+         }
+     }
+-
+-    /**
+-     * Saves a SecretKey to a PKCS12 file.
+-     *
+-     * @param key         The symmetric key
+-     * @param alias       Alias of the key entry in the key store
+-     * @param fileName    Filename of the key store
+-     * @param oldPassword Optional password to decrypt existing key store
+-     * @param password    Optional password to encrypt the key store
+-     */
+-    private void saveKey(SecretKey key, String alias, String fileName, String oldPassword, String password) {
+-        // password must be ascii
+-        if (password != null && !password.matches("\\p{ASCII}*")) {
+-            throw new IllegalArgumentException("Password must be ASCII.");
+-        }
+-
+-        var oldPasswordChars = oldPassword == null ? new char[0] : oldPassword.toCharArray();
+-        var passwordChars = password == null ? new char[0] : password.toCharArray();
+-        try {
+-            var path = storageDir + "/" + fileName;
+-            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+-
+-            // load from existing file or initialize new
+-            if (Files.exists(Path.of(path))) {
+-                try (FileInputStream fileInputStream = new FileInputStream(path)) {
+-                    keyStore.load(fileInputStream, oldPasswordChars);
+-                }
+-            }
+-            else {
+-                keyStore.load(null, null);
+-            }
+-
+-            // store in the keystore
+-            keyStore.setKeyEntry(alias, key, passwordChars, null);
+-
+-            try (FileOutputStream fileOutputStream = new FileOutputStream(path)) {
+-                FileUtil.setOwnerOnlyPermissions(Path.of(path));
+-                // save the keystore
+-                keyStore.store(fileOutputStream, passwordChars);
+-            }
+-        } catch (Exception e) {
+-            throw new RuntimeException("Could not save key " + alias, e);
+-        }
+-    }
+ }
+diff --git a/common/src/main/java/haveno/common/crypto/PasswordPolicy.java b/common/src/main/java/haveno/common/crypto/PasswordPolicy.java
+new file mode 100644
+index 000000000..a66396bf1
+--- /dev/null
++++ b/common/src/main/java/haveno/common/crypto/PasswordPolicy.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of Haveno.
++ * See LICENSE for licensing information.
++ */
++package haveno.common.crypto;
++
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.Locale;
++import java.util.Set;
++
++/**
++ * Rules for a new account password. The password protects the wallets and every encrypted store, so it must
++ * withstand an offline guessing attack on a stolen data folder.
++ */
++public final class PasswordPolicy {
++
++    public static final int MIN_LENGTH = 12;
++    // rough guessing entropy needed, counted from length and character classes
++    private static final double MIN_ENTROPY_BITS = 60;
++
++    private static final Set<String> COMMON = Set.of("password", "passw0rd", "qwerty", "letmein", "welcome", "monero",
++            "bitcoin", "veylorah", "cairnport", "haveno", "iloveyou", "admin", "dragon", "master", "secret", "sunshine",
++            "princess", "football", "baseball", "trustno1", "abc123", "123456", "1234567890", "qwertyuiop", "asdfghjkl",
++            "zxcvbnm", "changeme", "default", "satoshi", "wallet", "crypto");
++
++    private PasswordPolicy() {}
++
++    /** @return null when the password is acceptable, otherwise the reason it is not */
++    public static String check(String password) {
++        if (password == null || password.isEmpty()) return "A password is required.";
++        if (password.codePoints().anyMatch(cp -> cp > 127 || cp < 32)) return "Use printable ASCII characters only.";
++        if (password.length() < MIN_LENGTH) return "Use at least " + MIN_LENGTH + " characters.";
++        if (password.chars().distinct().count() < 6) return "Use more different characters.";
++        String lower = password.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
++        // a common word, repeated or padded with a few characters, is still guessed early
++        String rest = lower;
++        for (String word : COMMON) rest = rest.replace(word, "");
++        if (rest.length() < lower.length() && rest.length() < 8) return "Avoid common words and patterns.";
++        if (isSequence(password)) return "Avoid keyboard or number sequences.";
++        if (estimateEntropyBits(password) < MIN_ENTROPY_BITS) return "Use a longer password, or mix letters, digits and symbols.";
++        return null;
++    }
++
++    public static boolean isAcceptable(String password) {
++        return check(password) == null;
++    }
++
++    static double estimateEntropyBits(String password) {
++        int pool = 0;
++        if (password.chars().anyMatch(Character::isLowerCase)) pool += 26;
++        if (password.chars().anyMatch(Character::isUpperCase)) pool += 26;
++        if (password.chars().anyMatch(Character::isDigit)) pool += 10;
++        if (password.chars().anyMatch(c -> !Character.isLetterOrDigit(c))) pool += 33;
++        return password.length() * (Math.log(Math.max(pool, 1)) / Math.log(2));
++    }
++
++    // every step between neighbouring characters is the same, such as abcdef... or 13579...
++    private static boolean isSequence(String password) {
++        int step = password.charAt(1) - password.charAt(0);
++        if (Math.abs(step) > 2) return false;
++        for (int i = 2; i < password.length(); i++) {
++            if (password.charAt(i) - password.charAt(i - 1) != step) return false;
++        }
++        return true;
++    }
++
++    /** Constant-time comparison of two possibly null passwords, through their digests. */
++    public static boolean matches(String expected, String actual) {
++        if (expected == null || actual == null) return expected == null && actual == null;
++        try {
++            MessageDigest digest = MessageDigest.getInstance("SHA-256");
++            byte[] a = digest.digest(expected.getBytes(StandardCharsets.UTF_8));
++            byte[] b = digest.digest(actual.getBytes(StandardCharsets.UTF_8));
++            return MessageDigest.isEqual(a, b);
++        } catch (NoSuchAlgorithmException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++}
+diff --git a/common/src/test/java/haveno/common/crypto/EncryptionTest.java b/common/src/test/java/haveno/common/crypto/EncryptionTest.java
+index c8ab86f14..c8c45fecc 100644
+--- a/common/src/test/java/haveno/common/crypto/EncryptionTest.java
++++ b/common/src/test/java/haveno/common/crypto/EncryptionTest.java
+@@ -27,6 +27,7 @@ import java.nio.file.attribute.PosixFilePermissions;
+ import java.security.KeyFactory;
+ import java.security.KeyPair;
+ import java.security.KeyPairGenerator;
++import java.security.KeyStore;
+ import java.security.PublicKey;
+ import java.security.interfaces.DSAPublicKey;
+ import java.security.spec.DSAPublicKeySpec;
+@@ -43,6 +44,8 @@ import org.junit.jupiter.api.io.TempDir;
+ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.junit.jupiter.api.Assumptions.assumeTrue;
+@@ -429,4 +432,126 @@ public class EncryptionTest {
+     private static PublicKey parsed(PublicKey publicKey) throws Exception {
+         return Sig.getPublicKeyFromBytes(new X509EncodedKeySpec(publicKey.getEncoded()).getEncoded());
+     }
++
++    // second sweep EP-3: the account key is wrapped with Argon2id and AES-GCM; PKCS#12 wrappers are upgraded on unlock
++    // and their copies removed, so no copy under the weak KDF remains
++    @Test
++    public void testLegacyWrapperIsUpgradedToMemoryHardFormat() throws Exception {
++        KeyStorage storage = new KeyStorage(keyDir.toFile());
++        KeyRing ring = new KeyRing(storage, "legacy-Pass-1234", true);
++        SecretKey key = ring.getSymmetricKey();
++        byte[] wrapper = Files.readAllBytes(keyDir.resolve("sym.p12"));
++        assertTrue(AccountKeyWrapper.isWrapped(wrapper));
++        assertTrue(ring.hasDerivedWalletPasswords());
++        assertEquals(AccountKeyWrapper.deriveWalletPassword(key), ring.getDerivedWalletPassword());
++        assertNotEquals("legacy-Pass-1234", ring.getDerivedWalletPassword());
++        assertThrows(IncorrectPasswordException.class, () -> storage.loadAccountKeys("wrong-Pass-1234"));
++
++        // an account from before the upgrade: a PKCS#12 wrapper whose wallets use the account password
++        KeyStore legacy = KeyStore.getInstance("PKCS12");
++        legacy.load(null, null);
++        legacy.setKeyEntry("sym", key, "legacy-Pass-1234".toCharArray(), null);
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        legacy.store(out, "legacy-Pass-1234".toCharArray());
++        Files.write(keyDir.resolve("sym.p12"), out.toByteArray());
++        Path backups = Files.createDirectories(keyDir.resolve("backup/backups_sym_p12"));
++        Files.write(backups.resolve("1_legacy_sym.p12"), out.toByteArray());
++        ring.lockKeys();
++
++        assertTrue(ring.unlockKeys("legacy-Pass-1234", false));
++        assertEquals(key, ring.getSymmetricKey());
++        assertFalse(ring.hasDerivedWalletPasswords()); // wallets still use the account password until migrated
++        assertNull(ring.getDerivedWalletPassword());
++        assertTrue(AccountKeyWrapper.isWrapped(Files.readAllBytes(keyDir.resolve("sym.p12"))));
++        assertTrue(storage.loadAccountKeys("legacy-Pass-1234").keys().contains(key));
++        assertFalse(Files.exists(backups.resolve("1_legacy_sym.p12")));
++        try (var copies = Files.list(backups)) {
++            assertTrue(copies.allMatch(copy -> {
++                try {
++                    return AccountKeyWrapper.isWrapped(Files.readAllBytes(copy));
++                } catch (IOException e) {
++                    throw new IllegalStateException(e);
++                }
++            }));
++        }
++    }
++
++    // second sweep EP-4: a password change replaces the data key; the next unlock re-encrypts every store, append log
++    // and private-key file, so an old key file with the old password no longer opens current data
++    @Test
++    public void testPasswordChangeRotatesTheDataKey() throws Exception {
++        Path keys = Files.createDirectory(keyDir.resolve("keys"));
++        Path db = Files.createDirectory(keyDir.resolve("db"));
++        KeyStorage storage = new KeyStorage(keys.toFile());
++        KeyRing ring = new KeyRing(storage, "first-Pass-1234", true);
++        SecretKey oldKey = ring.getSymmetricKey();
++        byte[] oldWrapper = Files.readAllBytes(keys.resolve("sym.p12"));
++        byte[] store = "trade store".getBytes();
++        Files.write(db.resolve("Store"), Encryption.encryptPayloadWithHmac(store, oldKey));
++        Path backupDir = Files.createDirectories(db.resolve("backup/backups_Store"));
++        Files.write(backupDir.resolve("1_Store"), Encryption.encryptPayloadWithHmac(store, oldKey));
++        byte[] frame = Encryption.encryptPayloadWithHmac("closed trade".getBytes(), oldKey);
++        ByteArrayOutputStream log = new ByteArrayOutputStream();
++        log.write(java.nio.ByteBuffer.allocate(4).putInt(frame.length).array());
++        log.write(frame);
++        log.write(new byte[] {0, 0}); // torn tail is kept as is
++        Files.write(db.resolve("ClosedTrades"), log.toByteArray());
++        Files.write(db.resolve("Plain"), new byte[] {8, 1, 2, 3});
++
++        SecretKey newKey = Encryption.generateSecretKey(256);
++        storage.commitPasswordChange(storage.preparePasswordChange("first-Pass-1234", "second-Pass-5678", newKey));
++        ring.onDataKeyRotationStarted(newKey);
++        assertEquals(AccountKeyWrapper.deriveWalletPassword(newKey), ring.getDerivedWalletPassword());
++        assertEquals(List.of(newKey, oldKey), storage.loadAccountKeys("second-Pass-5678").keys());
++        storage.finishPasswordChange(ring, "second-Pass-5678", Arrays.asList("first-Pass-1234", "second-Pass-5678"));
++        assertThrows(IncorrectPasswordException.class, () -> storage.loadAccountKeys("first-Pass-1234"));
++        assertTrue(storage.findAccountKeys(List.of("first-Pass-1234")).isEmpty()); // no copy under the old password remains
++        ring.lockKeys();
++
++        assertTrue(ring.unlockKeys("second-Pass-5678", false));
++        assertEquals(newKey, ring.getSymmetricKey());
++        assertEquals(List.of(newKey), storage.loadAccountKeys("second-Pass-5678").keys());
++        assertArrayEquals(store, Encryption.decryptPayloadWithHmac(Files.readAllBytes(db.resolve("Store")), newKey));
++        assertArrayEquals(store, Encryption.decryptPayloadWithHmac(Files.readAllBytes(backupDir.resolve("1_Store")), newKey));
++        assertThrows(CryptoException.class, () -> Encryption.decryptPayloadWithHmac(Files.readAllBytes(db.resolve("Store")), oldKey));
++        byte[] rotatedLog = Files.readAllBytes(db.resolve("ClosedTrades"));
++        int length = java.nio.ByteBuffer.wrap(rotatedLog).getInt();
++        assertArrayEquals("closed trade".getBytes(), Encryption.decryptPayloadWithHmac(Arrays.copyOfRange(rotatedLog, 4, 4 + length), newKey));
++        assertArrayEquals(new byte[] {0, 0}, Arrays.copyOfRange(rotatedLog, 4 + length, rotatedLog.length));
++        assertArrayEquals(new byte[] {8, 1, 2, 3}, Files.readAllBytes(db.resolve("Plain")));
++        assertEquals(ring.getSignatureKeyPair().getPrivate(), storage.loadKeyPair(KeyStorage.KeyEntry.MSG_SIGNATURE, newKey).getPrivate());
++
++        // an old copy of the key file and the old password yield only the old key, which opens nothing current
++        Path stolen = keyDir.resolve("stolen");
++        Files.createDirectories(stolen);
++        Files.write(stolen.resolve("sym.p12"), oldWrapper);
++        SecretKey recovered = new KeyStorage(stolen.toFile()).loadAccountKeys("first-Pass-1234").currentKey();
++        assertEquals(oldKey, recovered);
++        assertThrows(CryptoException.class, () -> Encryption.decryptPayloadWithHmac(Files.readAllBytes(keys.resolve("sig.key")), recovered));
++        try (var walk = Files.walk(db)) {
++            for (Path file : walk.filter(Files::isRegularFile).toList()) {
++                byte[] bytes = Files.readAllBytes(file);
++                assertThrows(CryptoException.class, () -> Encryption.decryptPayloadWithHmac(bytes, recovered));
++            }
++        }
++    }
++
++    // second sweep EP-2, EP-3, EP-11
++    @Test
++    public void testPasswordPolicy() {
++        assertTrue(PasswordPolicy.check(null) != null);
++        assertTrue(PasswordPolicy.check("short-1A") != null);
++        assertTrue(PasswordPolicy.check("passwordpassword") != null);
++        assertTrue(PasswordPolicy.check("Password1234!") != null); // a common word with a little padding
++        assertTrue(PasswordPolicy.check("abcdefghijklmnop") != null);
++        assertTrue(PasswordPolicy.check("aaaaaabbbbbbcccc") != null);
++        assertNull(PasswordPolicy.check("correct horse battery staple"));
++        assertNull(PasswordPolicy.check("Tq8-zLm4vRw!"));
++        assertTrue(PasswordPolicy.check("p\u00e4ssword-Long-123") != null);
++        assertTrue(PasswordPolicy.matches(null, null));
++        assertFalse(PasswordPolicy.matches(null, ""));
++        assertFalse(PasswordPolicy.matches("a", null));
++        assertTrue(PasswordPolicy.matches("same-Pass-1234", "same-Pass-1234"));
++        assertFalse(PasswordPolicy.matches("same-Pass-1234", "same-Pass-1235"));
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/api/AccountServiceListener.java b/core/src/main/java/haveno/core/api/AccountServiceListener.java
+index 25c7cfa66..c40c99f88 100644
+--- a/core/src/main/java/haveno/core/api/AccountServiceListener.java
++++ b/core/src/main/java/haveno/core/api/AccountServiceListener.java
+@@ -12,6 +12,7 @@ public class AccountServiceListener {
+     public void onAccountRestored(Runnable onShutDown) {}
+     public void onWalletRestored(Runnable onShutDown) {}
+     public void onAccountDeleted(Runnable onShutDown) {}
++    // receives the previous and new wallet passwords, which derive from the account data keys
+     public void onPasswordChanged(String oldPassword, String newPassword) {}
+     public void onPasswordChangeFailed() {}
+ }
+diff --git a/core/src/main/java/haveno/core/api/CoreAccountService.java b/core/src/main/java/haveno/core/api/CoreAccountService.java
+index 487c28071..f19838bc7 100644
+--- a/core/src/main/java/haveno/core/api/CoreAccountService.java
++++ b/core/src/main/java/haveno/core/api/CoreAccountService.java
+@@ -22,13 +22,17 @@ import com.google.inject.Inject;
+ import com.google.inject.Singleton;
+ import haveno.common.app.Log;
+ import haveno.common.config.Config;
++import haveno.common.crypto.AccountKeyWrapper;
++import haveno.common.crypto.Encryption;
+ import haveno.common.crypto.IncorrectPasswordException;
+ import haveno.common.crypto.KeyRing;
+ import haveno.common.crypto.KeyStorage;
++import haveno.common.crypto.PasswordPolicy;
+ import haveno.common.file.FileUtil;
+ import haveno.common.persistence.PersistenceManager;
+ import haveno.common.util.Utilities;
+ import haveno.common.util.ZipUtils;
++import haveno.core.xmr.wallet.WalletPasswordChange;
+ import haveno.core.xmr.wallet.XmrWalletService;
+ import haveno.network.p2p.network.TorMode;
+ import java.io.File;
+@@ -53,6 +57,7 @@ import java.util.concurrent.locks.ReentrantLock;
+ import java.util.function.Consumer;
+ import java.util.function.BiConsumer;
+ import javax.annotation.Nullable;
++import javax.crypto.SecretKey;
+ import lombok.Getter;
+ import lombok.extern.slf4j.Slf4j;
+ import org.apache.commons.lang3.StringUtils;
+@@ -86,6 +91,7 @@ public class CoreAccountService {
+     private CompletableFuture<Void> accountOperationCompletion = CompletableFuture.completedFuture(null);
+     private List<AccountServiceListener> listeners = new ArrayList<AccountServiceListener>();
+     private List<String> passwordChangeRetainedBackups = List.of();
++    private volatile SecretKey pendingDataKey; // created before the main wallet while an account is being created
+ 
+     private final ReentrantLock accountLock = new ReentrantLock(); // account operations must not interleave, e.g. an open or restore during a delete
+     private volatile boolean restartPending; // set by delete and restore, after which this instance serves no further account operations
+@@ -142,14 +148,32 @@ public class CoreAccountService {
+         createAccount(password, null);
+     }
+ 
++    /**
++     * Creates the account of an unattended infrastructure node (seed or statistics node). Such a node holds no
++     * wallet funds and must start without a person present, so its network keys are not password protected.
++     */
++    public void createUnattendedAccount() {
++        createAccount(null, null, true);
++    }
++
+     /** Create the account, first creating its main wallet when given, so a failed wallet creation leaves no account. */
+     public void createAccount(String password, @Nullable Runnable createWallet) {
++        createAccount(password, createWallet, false);
++    }
++
++    private void createAccount(String password, @Nullable Runnable createWallet, boolean unattended) {
+         lockAccount();
+         try {
+             if (accountExists()) throw new IllegalStateException("Cannot create account if account already exists");
+             if ("".equals(password)) password = null;
+-            if (password == null && config.passwordRequired) throw new IllegalArgumentException("A password is required to create an account");
+-            this.password = password; // wallets are encrypted with the account password
++            if (password == null && config.passwordRequired && !unattended) throw new IllegalArgumentException("A password is required to create an account");
++            if (password != null) {
++                String problem = PasswordPolicy.check(password);
++                if (problem != null) throw new IllegalArgumentException(problem);
++            }
++            this.password = password;
++            SecretKey dataKey = Encryption.generateSecretKey(256);
++            pendingDataKey = dataKey; // wallets use a password derived from the new data key, not the account password
+             try {
+                 synchronized (listeners) {
+                     for (AccountServiceListener listener : new ArrayList<>(listeners)) listener.onAccountCreating();
+@@ -158,8 +182,10 @@ public class CoreAccountService {
+             } catch (Throwable e) {
+                 this.password = null;
+                 throw e;
++            } finally {
++                pendingDataKey = null;
+             }
+-            keyRing.generateKeys(password);
++            keyRing.generateKeys(password, dataKey);
+             synchronized (listeners) {
+                 for (AccountServiceListener listener : new ArrayList<>(listeners)) listener.onAccountCreated();
+             }
+@@ -190,34 +216,78 @@ public class CoreAccountService {
+     }
+ 
+     public List<String> changePassword(String oldPassword, String newPassword) {
++        return changePassword(oldPassword, newPassword, false);
++    }
++
++    /**
++     * Moves an account that still uses its password (or the legacy constant) as wallet password to wallet passwords
++     * derived from a new data key, and rotates the data key. Runs the same crash-safe steps as a password change.
++     */
++    public List<String> upgradeAccountSecurity() {
++        if (!needsSecurityUpgrade()) return List.of();
++        if (password == null) throw new IllegalStateException("Set an account password first");
++        return changePassword(password, password, true);
++    }
++
++    /** Whether the open account's wallets still use the account password instead of a derived password. */
++    public boolean needsSecurityUpgrade() {
++        return isAccountOpen() && !keyRing.hasDerivedWalletPasswords();
++    }
++
++    /** The password of the account's wallets. Legacy accounts keep the account password until they are upgraded. */
++    public String getWalletPassword() {
++        String derived = keyRing.getDerivedWalletPassword();
++        if (derived != null) return derived;
++        SecretKey pending = pendingDataKey;
++        if (pending != null) return AccountKeyWrapper.deriveWalletPassword(pending);
++        return WalletPasswordChange.legacyWalletPassword(password);
++    }
++
++    private List<String> changePassword(String oldPassword, String newPassword, boolean upgrade) {
+         lockAccount();
+         CompletableFuture<Void> completion = null;
+         try {
+             if (!isAccountOpen()) throw new IllegalStateException("Cannot change password on unopened account");
+             checkPasswordRecovery();
+-            List<BiConsumer<String, String>> handlers;
++            List<Map.Entry<PasswordChangeTarget, BiConsumer<String, String>>> handlers;
+             synchronized (this) {
+                 if (isShutDownStarted || !persistedDataRead || passwordChangeHandlers.size() != PasswordChangeTarget.values().length) {
+                     throw new IllegalStateException("Wait until account services finish initializing and are not shutting down");
+                 }
+-                handlers = new ArrayList<>(passwordChangeHandlers.values());
++                handlers = new ArrayList<>(passwordChangeHandlers.entrySet());
+                 completion = new CompletableFuture<>();
+                 accountOperationCompletion = completion;
+             }
+             if ("".equals(oldPassword)) oldPassword = null; // normalize to null
+             if ("".equals(newPassword)) newPassword = null;
+-            if (!StringUtils.equals(this.password, oldPassword)) throw new IllegalStateException("Incorrect password");
+-            if (newPassword != null && newPassword.length() < 8) throw new IllegalStateException("Password must be at least 8 characters");
+-            if (StringUtils.equals(oldPassword, newPassword)) return List.of();
++            if (!PasswordPolicy.matches(this.password, oldPassword)) throw new IllegalStateException("Incorrect password");
++            if (!upgrade || !StringUtils.equals(oldPassword, newPassword)) {
++                if (newPassword == null && config.passwordRequired) throw new IllegalStateException("A password is required");
++                if (newPassword != null) {
++                    String problem = PasswordPolicy.check(newPassword);
++                    if (problem != null) throw new IllegalStateException(problem);
++                }
++                if (StringUtils.equals(oldPassword, newPassword)) return List.of();
++            }
+             passwordChangeRetainedBackups = List.of();
+             log.info("Changing account password");
+             long startTime = System.currentTimeMillis();
+ 
++            // a password change also replaces the data key, so an old copy of the key file with the old password
++            // opens neither current stores nor current wallets; stores are re-encrypted at the next unlock
++            SecretKey newKey = Encryption.generateSecretKey(256);
++            String oldWalletPassword = getWalletPassword();
++            String newWalletPassword = AccountKeyWrapper.deriveWalletPassword(newKey);
++
+             // validate and serialize the replacement before changing any passwords
+-            byte[] keyStore = keyStorage.preparePasswordChange(oldPassword, newPassword);
++            byte[] keyStore = keyStorage.preparePasswordChange(oldPassword, newPassword, newKey, keyRing.getSymmetricKey());
+             try {
+-                for (BiConsumer<String, String> handler : handlers) handler.accept(oldPassword, newPassword);
++                for (Map.Entry<PasswordChangeTarget, BiConsumer<String, String>> handler : handlers) {
++                    if (handler.getKey() == PasswordChangeTarget.WALLETS) handler.getValue().accept(oldWalletPassword, newWalletPassword);
++                    else handler.getValue().accept(oldPassword, newPassword);
++                }
+                 keyStorage.commitPasswordChange(keyStore);
++                keyRing.onDataKeyRotationStarted(newKey);
+                 this.password = newPassword;
+             } catch (Throwable e) {
+                 requirePasswordRecovery();
+@@ -239,7 +309,7 @@ public class CoreAccountService {
+                 synchronized (listeners) {
+                     for (AccountServiceListener listener : new ArrayList<>(listeners)) {
+                         try {
+-                            listener.onPasswordChanged(oldPassword, newPassword);
++                            listener.onPasswordChanged(oldWalletPassword, newWalletPassword);
+                         } catch (Exception e) {
+                             if (cleanupFailure == null) cleanupFailure = e;
+                             else if (cleanupFailure != e) cleanupFailure.addSuppressed(e);
+@@ -294,7 +364,7 @@ public class CoreAccountService {
+     }
+ 
+     public void verifyPassword(String password) throws IncorrectPasswordException {
+-        if (!StringUtils.equals(this.password, password)) {
++        if (!PasswordPolicy.matches(this.password, password)) { // constant time
+             throw new IncorrectPasswordException("Incorrect password");
+         }
+     }
+diff --git a/core/src/main/java/haveno/core/util/RecoverPassword.java b/core/src/main/java/haveno/core/util/RecoverPassword.java
+index 6315a532e..c69ceadf5 100644
+--- a/core/src/main/java/haveno/core/util/RecoverPassword.java
++++ b/core/src/main/java/haveno/core/util/RecoverPassword.java
+@@ -5,6 +5,7 @@
+ package haveno.core.util;
+ 
+ import ch.qos.logback.classic.LoggerContext;
++import haveno.common.crypto.AccountKeyWrapper;
+ import haveno.common.crypto.Encryption;
+ import haveno.common.crypto.KeyRing;
+ import haveno.common.crypto.KeyStorage;
+@@ -28,6 +29,7 @@ import java.util.List;
+ import java.util.Objects;
+ import java.util.Set;
+ import java.util.stream.Collectors;
++import javax.crypto.SecretKey;
+ import monero.daemon.model.MoneroNetworkType;
+ import org.slf4j.LoggerFactory;
+ 
+@@ -43,7 +45,7 @@ public final class RecoverPassword {
+         boolean exportKeys = args.length > 0 && "--export-retained-keys".equals(args[0]);
+         if ((exportKeys && args.length != 3) || (!exportKeys && (args.length < 1 || args.length > 2 || "--help".equals(args[0])))) {
+             System.out.println("Close the app and back up its data, then run: " + RECOVERY_COMMAND);
+-            System.out.println("The directory is xmr_mainnet, xmr_local or xmr_stagenet. The optional executable selects wallet RPC instead of the native library.");
++            System.out.println("The directory is xmr_mainnet, xmr_local, xmr_stagenet or vey_testnet. The optional executable selects wallet RPC instead of the native library.");
+             System.out.println("To export protected account-key copies: java -cp daemon/build/libs/daemon-all.jar haveno.core.util.RecoverPassword --export-retained-keys <network-data-directory> <new-output-directory>");
+             return;
+         }
+@@ -111,9 +113,10 @@ public final class RecoverPassword {
+         switch (networkDir.getFileName().toString()) {
+             case "xmr_mainnet":
+             case "xmr_local": network = MoneroNetworkType.MAINNET; break; // regtest uses mainnet address encoding
+-            case "xmr_testnet": network = MoneroNetworkType.TESTNET; break;
++            case "xmr_testnet":
++            case "vey_testnet": network = MoneroNetworkType.TESTNET; break; // Veylorah testnet prefixes in the bundled monero-java
+             case "xmr_stagenet": network = MoneroNetworkType.STAGENET; break;
+-            default: throw new IllegalArgumentException("Expected an xmr_mainnet, xmr_local or xmr_stagenet data directory");
++            default: throw new IllegalArgumentException("Expected an xmr_mainnet, xmr_local, xmr_stagenet or vey_testnet data directory");
+         }
+         Path walletDir = networkDir.resolve("wallet");
+         if (!Files.isDirectory(networkDir.resolve("keys")) || !Files.isDirectory(walletDir)) {
+@@ -131,7 +134,8 @@ public final class RecoverPassword {
+         candidates.add(""); // accounts created with an empty password before normalization used it literally
+         String mainAddress = null;
+         Set<String> protectedBackups = Set.of();
+-        try (WalletPasswordRecovery recovery = new WalletPasswordRecovery(walletDir, network, candidates, target, rpcExecutable)) {
++        WalletPasswordRecovery recovery = null;
++        try {
+             List<Path> wallets;
+             try (var files = Files.list(walletDir)) {
+                 wallets = files.filter(path -> path.getFileName().toString().endsWith(".keys"))
+@@ -153,8 +157,16 @@ public final class RecoverPassword {
+                 }
+             }
+ 
++            // wallets use passwords derived from the account data keys, and legacy wallets the account password;
++            // an interrupted change can leave a wallet under a key from an uncommitted wrapper copy
++            List<String> walletCandidates = new ArrayList<>();
++            for (SecretKey key : storage.findAccountKeys(candidates)) walletCandidates.add(AccountKeyWrapper.deriveWalletPassword(key));
++            for (String candidate : candidates) walletCandidates.add(WalletPasswordChange.legacyWalletPassword(candidate));
+             storage.recoverAccountKey(target, candidates);
+             if (!ring.unlockKeys(target, false)) throw new IllegalStateException("Could not unlock account keys");
++            String walletTarget = ring.hasDerivedWalletPasswords() ? ring.getDerivedWalletPassword() : WalletPasswordChange.legacyWalletPassword(target);
++            if (!walletCandidates.contains(walletTarget)) walletCandidates.add(0, walletTarget);
++            recovery = new WalletPasswordRecovery(walletDir, network, walletCandidates, walletTarget, rpcExecutable);
+ 
+             // validate and stage connection credentials before changing any wallet
+             Path connectionFile = networkDir.resolve("db/EncryptedConnectionList");
+@@ -194,8 +206,12 @@ public final class RecoverPassword {
+             if (mainAddress != null) protectedBackups = recovery.rekeyMainWalletBackups(walletDir.resolve("haveno_XMR.keys"));
+             storage.finishPasswordChange(ring, target, candidates);
+         } finally {
+-            ring.lockKeys();
+-            candidates.clear();
++            try {
++                if (recovery != null) recovery.close();
++            } finally {
++                ring.lockKeys();
++                candidates.clear();
++            }
+         }
+         FileUtil.deleteDirectory(walletDir.resolve(".password-recovery").toFile(), null, false);
+         return WalletPasswordChange.cleanupBackups(walletDir.toFile(), null, mainAddress, protectedBackups);
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/WalletPasswordChange.java b/core/src/main/java/haveno/core/xmr/wallet/WalletPasswordChange.java
+index 7bee97bcc..7eb45826b 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/WalletPasswordChange.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/WalletPasswordChange.java
+@@ -27,10 +27,16 @@ public final class WalletPasswordChange {
+ 
+     private WalletPasswordChange() {}
+ 
++    // accounts created before derived wallet passwords used the account password, or this constant without one;
++    // only legacy wallets and recovery candidates still use it, new and upgraded wallets never do
+     public static String normalizePassword(String password) {
+         return password == null ? "password" : password;
+     }
+ 
++    public static String legacyWalletPassword(String accountPassword) {
++        return normalizePassword(accountPassword);
++    }
++
+     // trades can retain absent wallets, and main-wallet backups can contain a different seed after a restore
+     public static List<String> cleanupBackups(File walletDir, File currentSnapshot, String mainAddress) throws IOException {
+         return cleanupBackups(walletDir, currentSnapshot, mainAddress, Set.of());
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 20c07bd9a..0bffc0792 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -404,7 +404,7 @@ public class XmrWalletService extends XmrWalletBase {
+     public String getWalletPassword(String walletName) {
+         accountService.checkPasswordRecovery();
+         PasswordChange change = passwordChange;
+-        if (change == null) return normalizeWalletPassword(accountService.getPassword());
++        if (change == null) return accountService.getWalletPassword();
+         return change.remaining().contains(walletName) ? change.oldPassword() : change.newPassword();
+     }
+ 
+diff --git a/core/src/test/java/haveno/core/crypto/EncryptionTest.java b/core/src/test/java/haveno/core/crypto/EncryptionTest.java
+index 5c9e803d8..3870b84b0 100644
+--- a/core/src/test/java/haveno/core/crypto/EncryptionTest.java
++++ b/core/src/test/java/haveno/core/crypto/EncryptionTest.java
+@@ -23,6 +23,7 @@ import com.google.inject.Injector;
+ import haveno.common.UserThread;
+ import haveno.common.config.BaseCurrencyNetwork;
+ import haveno.common.config.Config;
++import haveno.common.crypto.AccountKeyWrapper;
+ import haveno.common.crypto.CryptoException;
+ import haveno.common.crypto.IncorrectPasswordException;
+ import haveno.common.crypto.KeyRing;
+@@ -88,6 +89,7 @@ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.nio.file.attribute.PosixFilePermissions;
+ import java.nio.file.StandardCopyOption;
++import java.security.KeyStore;
+ import java.security.KeyStoreException;
+ import java.security.NoSuchAlgorithmException;
+ import java.security.cert.CertificateException;
+@@ -97,10 +99,12 @@ import java.time.ZoneOffset;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.HashMap;
++import java.util.HashSet;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.Optional;
+ import java.util.Set;
++import javax.crypto.SecretKey;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.CompletionException;
+@@ -128,6 +132,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
+ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertSame;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+@@ -138,6 +143,7 @@ import static org.mockito.ArgumentMatchers.any;
+ import static org.mockito.ArgumentMatchers.anyBoolean;
+ import static org.mockito.ArgumentMatchers.anyLong;
+ import static org.mockito.ArgumentMatchers.anyString;
++import static org.mockito.ArgumentMatchers.argThat;
+ import static org.mockito.ArgumentMatchers.eq;
+ import static org.mockito.AdditionalAnswers.delegatesTo;
+ import static org.mockito.Mockito.CALLS_REAL_METHODS;
+@@ -176,8 +182,37 @@ public class EncryptionTest {
+         previousWalletService = HavenoUtils.xmrWalletService;
+         previousTradeManager = HavenoUtils.tradeManager;
+         walletDir = Files.createDirectory(new File(dir, "wallet").toPath()).toFile();
++        AccountKeyWrapper.setCostForTesting(1024, 1); // the memory-hard default would make each unlock slow
+         keyStorage = new KeyStorage(dir);
+         keyRing = new KeyRing(keyStorage, null, true);
++        // most tests start from an account created before derived wallet passwords: a PKCS#12 wrapper and wallets
++        // under the account password, which the first password change moves to a derived password
++        writeLegacyWrapper(dir, keyRing.getSymmetricKey(), null);
++    }
++
++    private static void writeLegacyWrapper(File keyDir, SecretKey key, String password) {
++        char[] chars = password == null ? new char[0] : password.toCharArray();
++        try {
++            KeyStore store = KeyStore.getInstance("PKCS12");
++            store.load(null, null);
++            store.setKeyEntry("sym", key, chars, null);
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            store.store(out, chars);
++            Files.write(new File(keyDir, "sym.p12").toPath(), out.toByteArray());
++        } catch (Exception e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    private static final String STRONG_PASSWORD = "acct-Wn5qTz8kRb";
++
++    // wallet passwords derived from an account data key
++    private static boolean isDerivedWalletPassword(String password) {
++        return password != null && password.matches("cw1[0-9a-f]{64}");
++    }
++
++    private static String derivedWalletPassword() {
++        return argThat(EncryptionTest::isDerivedWalletPassword);
+     }
+ 
+     @AfterEach
+@@ -189,7 +224,7 @@ public class EncryptionTest {
+     }
+ 
+     private CoreAccountService account(String password) throws Exception {
+-        CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir), keyStorage, new KeyRing(keyStorage));
++        CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir, "--passwordRequired=false"), keyStorage, new KeyRing(keyStorage));
+         account.openAccount(password);
+         ready(account);
+         return account;
+@@ -383,14 +418,14 @@ public class EncryptionTest {
+         CoreApi api = seedRestoreApi(account, wallet, mock(OpenOfferManager.class));
+         for (String seed : Arrays.asList(null, "", " \n ")) {
+             assertEquals("Wallet seed is required", assertThrows(IllegalArgumentException.class,
+-                    () -> api.createAccountFromSeed("password", seed, null, null)).getMessage());
++                    () -> api.createAccountFromSeed(STRONG_PASSWORD, seed, null, null)).getMessage());
+         }
+         assertEquals("Invalid wallet seed", assertThrows(IllegalArgumentException.class,
+-                () -> api.createAccountFromSeed("password", "invalid seed", null, null)).getMessage());
++                () -> api.createAccountFromSeed(STRONG_PASSWORD, "invalid seed", null, null)).getMessage());
+         assertEquals("Wallet seed is required", assertThrows(IllegalArgumentException.class,
+-                () -> api.createAccountFromSeed("password", " ", 100L, null)).getMessage());
++                () -> api.createAccountFromSeed(STRONG_PASSWORD, " ", 100L, null)).getMessage());
+         assertEquals("Specify either a restore height or a restore date", assertThrows(IllegalArgumentException.class,
+-                () -> api.createAccountFromSeed("password", "seed", 100L, "2020-01-01")).getMessage());
++                () -> api.createAccountFromSeed(STRONG_PASSWORD, "seed", 100L, "2020-01-01")).getMessage());
+         verify(wallet, never()).createMainWalletFromSeed(any(), any(), any());
+         assertFalse(account.accountExists());
+ 
+@@ -398,19 +433,19 @@ public class EncryptionTest {
+         doReturn(true).when(wallet).isSeedValid("seed words");
+         doAnswer(invocation -> {
+             assertFalse(account.accountExists());
+-            assertEquals("password", account.getPassword());
++            assertEquals(STRONG_PASSWORD, account.getPassword());
+             return null;
+         }).when(wallet).createMainWalletFromSeed("seed words", null, LocalDate.of(2020, 2, 29));
+-        api.createAccountFromSeed("password", " seed\n words ", null, " 2020-02-29 ");
++        api.createAccountFromSeed(STRONG_PASSWORD, " seed\n words ", null, " 2020-02-29 ");
+         verify(wallet).createMainWalletFromSeed("seed words", null, LocalDate.of(2020, 2, 29));
+         assertTrue(account.isAccountOpen());
+ 
+         // an existing account is rejected before the seed is validated
+         clearInvocations(wallet);
+         assertEquals("Cannot create account if account already exists", assertThrows(IllegalStateException.class,
+-                () -> api.createAccountFromSeed("password", "other seed words", null, null)).getMessage());
++                () -> api.createAccountFromSeed(STRONG_PASSWORD, "other seed words", null, null)).getMessage());
+         verify(wallet, never()).isSeedValid(any());
+-        assertEquals("password", account.getPassword());
++        assertEquals(STRONG_PASSWORD, account.getPassword());
+     }
+ 
+     @Test
+@@ -422,10 +457,10 @@ public class EncryptionTest {
+         doThrow(new IllegalStateException("wallet creation failed")).when(wallet).createMainWalletFromSeed("seed", 0L, null);
+         CoreApi api = seedRestoreApi(account, wallet, mock(OpenOfferManager.class));
+         assertEquals("wallet creation failed", assertThrows(IllegalStateException.class,
+-                () -> api.createAccountFromSeed("password", "seed", 0L, null)).getMessage());
++                () -> api.createAccountFromSeed(STRONG_PASSWORD, "seed", 0L, null)).getMessage());
+         assertFalse(account.accountExists());
+         assertNull(account.getPassword());
+-        api.createAccount("password");
++        api.createAccount(STRONG_PASSWORD);
+         assertTrue(account.isAccountOpen());
+     }
+ 
+@@ -436,15 +471,15 @@ public class EncryptionTest {
+         AccountServiceListener listener = mock(AccountServiceListener.class);
+         doThrow(new IllegalStateException("listener failed")).when(listener).onAccountCreated();
+         account.addListener(listener);
+-        assertEquals("listener failed", assertThrows(IllegalStateException.class, () -> account.createAccount("password")).getMessage());
++        assertEquals("listener failed", assertThrows(IllegalStateException.class, () -> account.createAccount(STRONG_PASSWORD)).getMessage());
+         assertTrue(account.isAccountOpen());
+-        assertEquals("password", account.getPassword());
++        assertEquals(STRONG_PASSWORD, account.getPassword());
+     }
+ 
+     @Test
+     public void testCreateAccountRetainsWalletOrphanedByInterruptedImport() throws Exception {
+         KeyStorage storage = new KeyStorage(Files.createDirectory(new File(dir, "orphan-import").toPath()).toFile());
+-        CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir), storage, new KeyRing(storage));
++        CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir, "--passwordRequired=false"), storage, new KeyRing(storage));
+         XmrWalletService service = walletService(account);
+         Files.write(walletDir.toPath().resolve("haveno_XMR.keys"), new byte[] {1}); // created from a seed with another password
+         account.createAccount(null);
+@@ -464,7 +499,7 @@ public class EncryptionTest {
+         try (var files = mockStatic(FileUtil.class, CALLS_REAL_METHODS)) {
+             files.when(() -> FileUtil.syncDirectory(walletDir.toPath().resolve("backup")))
+                     .thenThrow(new IOException("injected backup flush failure"));
+-            assertTrue(assertThrows(IllegalStateException.class, () -> account.createAccount("password"))
++            assertTrue(assertThrows(IllegalStateException.class, () -> account.createAccount(STRONG_PASSWORD))
+                     .getMessage().startsWith("Could not flush wallet backup directory"));
+         }
+         assertFalse(account.accountExists());
+@@ -486,7 +521,7 @@ public class EncryptionTest {
+                 if (!Files.exists(keys)) throw new IOException("injected removal flush failure");
+                 return invocation.callRealMethod();
+             });
+-            assertThrows(IllegalStateException.class, () -> account.createAccount("password"));
++            assertThrows(IllegalStateException.class, () -> account.createAccount(STRONG_PASSWORD));
+         }
+         assertFalse(account.accountExists());
+         assertNull(account.getPassword());
+@@ -511,9 +546,9 @@ public class EncryptionTest {
+         source.close(false);
+         Path path = walletDir.toPath().resolve("haveno_XMR");
+         Files.write(path.resolveSibling("haveno_XMR.keys"), new byte[] {1}); // left by a creation interrupted before the keys were written
+-        seedRestoreApi(account, service, mock(OpenOfferManager.class)).createAccountFromSeed("password", seed, 12345L, null);
++        seedRestoreApi(account, service, mock(OpenOfferManager.class)).createAccountFromSeed(STRONG_PASSWORD, seed, 12345L, null);
+         assertTrue(account.isAccountOpen());
+-        MoneroWalletFull created = MoneroWalletFull.openWallet(path.toString(), "password", network);
++        MoneroWalletFull created = MoneroWalletFull.openWallet(path.toString(), account.getWalletPassword(), network);
+         try {
+             assertEquals(seed, created.getSeed());
+             assertEquals(address, created.getPrimaryAddress());
+@@ -547,11 +582,11 @@ public class EncryptionTest {
+ 
+         try (var paths = mockStatic(XmrWalletService.class, CALLS_REAL_METHODS)) {
+             paths.when(XmrWalletService::getMoneroWalletRpcPath).thenReturn(binary.toString());
+-            seedRestoreApi(account, service, mock(OpenOfferManager.class)).createAccountFromSeed("password", seed, null, date.toString());
++            seedRestoreApi(account, service, mock(OpenOfferManager.class)).createAccountFromSeed(STRONG_PASSWORD, seed, null, date.toString());
+ 
+             // no wallet initialization or user-data persistence before recreating the account and services
+             CoreAccountService reopened = new CoreAccountService(null, storage, new KeyRing(storage));
+-            reopened.openAccount("password");
++            reopened.openAccount(STRONG_PASSWORD);
+             String[] fallbackAttributes = {"", "invalid", "-1"};
+             for (int reopen = 0; reopen <= fallbackAttributes.length + 2; reopen++) {
+                 XmrConnectionService connections = mock(XmrConnectionService.class);
+@@ -604,7 +639,7 @@ public class EncryptionTest {
+             utils.when(MoneroUtils::isNativeLibraryLoaded).thenReturn(true);
+             wallets.when(() -> MoneroWalletFull.createWallet(any(MoneroWalletConfig.class))).thenReturn(wallet);
+             assertEquals("metadata failed", assertThrows(IllegalStateException.class,
+-                    () -> account.createAccount("password", () -> service.createMainWalletFromSeed("seed", 12345L, null))).getMessage());
++                    () -> account.createAccount(STRONG_PASSWORD, () -> service.createMainWalletFromSeed("seed", 12345L, null))).getMessage());
+             verify(wallet).close(false);
+             assertFalse(account.accountExists());
+             assertNull(account.getPassword());
+@@ -722,7 +757,7 @@ public class EncryptionTest {
+             verify(listener).onWalletRestored(null);
+             verify(listener, never()).onAccountRestored(any());
+             assertThrows(IllegalStateException.class, account::closeAccount);
+-            assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++            assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         } finally {
+             removal.get(TIMEOUT_SECONDS, TimeUnit.SECONDS).run();
+             restore.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+@@ -982,17 +1017,22 @@ public class EncryptionTest {
+         account.addListener(new AccountServiceListener() {
+             @Override
+             public void onPasswordChanged(String oldPassword, String newPassword) {
+-                assertEquals(newPassword, account.getPassword());
++                // listeners receive wallet passwords: derived from the new data key, never the account password
++                assertEquals(newPassword, account.getWalletPassword());
+                 seen.add(newPassword);
+             }
+         });
+-        account.changePassword(null, "first-password");
+-        assertEquals("first-password", account("first-password").getPassword());
+-        account.changePassword("first-password", "second-password");
+-        assertEquals("second-password", account("second-password").getPassword());
+-        account.changePassword("second-password", "");
++        assertEquals("password", account.getWalletPassword()); // legacy account before its first change
++        account.changePassword(null, "first-Zw2qLe9tFh");
++        assertEquals("first-Zw2qLe9tFh", account("first-Zw2qLe9tFh").getPassword());
++        account.changePassword("first-Zw2qLe9tFh", "second-Rp7yDc3uKm");
++        assertEquals("second-Rp7yDc3uKm", account("second-Rp7yDc3uKm").getPassword());
++        account.changePassword("second-Rp7yDc3uKm", ""); // allowed only because this test runs with --passwordRequired=false
+         assertNull(account(null).getPassword());
+-        assertEquals(Arrays.asList("first-password", "second-password", null), seen);
++        assertEquals(3, seen.size());
++        assertTrue(seen.stream().allMatch(EncryptionTest::isDerivedWalletPassword));
++        assertEquals(3, new HashSet<>(seen).size());
++        assertEquals(seen.get(2), account(null).getWalletPassword());
+     }
+ 
+     @Test
+@@ -1000,9 +1040,11 @@ public class EncryptionTest {
+         CoreAccountService account = account(null);
+         AccountServiceListener listener = mock(AccountServiceListener.class);
+         account.addListener(listener);
+-        assertThrows(IllegalStateException.class, () -> account.changePassword("wrong-password", "new-password"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword("wrong-Gf6rZk1pQ", "new-Tq8zLm4vRw"));
+         assertThrows(IllegalStateException.class, () -> account.changePassword(null, "short"));
+-        assertThrows(IllegalArgumentException.class, () -> account.changePassword(null, "password-\u00e9"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "passwordpassword")); // long but weak
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "aaaaaaaaaaaaaaaa"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "Long-p\u00e4ssw0rd-9xQ"));
+         verify(listener, never()).onPasswordChanged(any(), any());
+         assertNull(account(null).getPassword());
+     }
+@@ -1010,7 +1052,7 @@ public class EncryptionTest {
+     @Test
+     public void testReopeningAccountVerifiesPassword() throws Exception {
+         CoreAccountService account = account("");
+-        assertThrows(IncorrectPasswordException.class, () -> account.openAccount("wrong-password"));
++        assertThrows(IncorrectPasswordException.class, () -> account.openAccount("wrong-Gf6rZk1pQ"));
+         assertNull(account.getPassword());
+         account.closeAccount();
+         account.openAccount("");
+@@ -1025,43 +1067,44 @@ public class EncryptionTest {
+                 (oldPassword, newPassword) -> actual.set(newPassword));
+         account.addPasswordChangeHandler(CoreAccountService.PasswordChangeTarget.CONNECTIONS,
+                 (oldPassword, newPassword) -> { throw new IllegalStateException("injected failure"); });
+-        IllegalStateException error = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        IllegalStateException error = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertTrue(error.getMessage().contains("password recovery"));
+         assertTrue(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", actual.get());
++        assertTrue(isDerivedWalletPassword(actual.get()));
++        String walletPassword = actual.get();
+         assertNull(account.getPassword());
+         assertNull(account(null).getPassword());
+         assertThrows(IllegalStateException.class, account::checkPasswordRecovery);
+-        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "another-password"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "another-Ly6hVk3rZs"));
+         assertThrows(IllegalStateException.class, () -> account.withAccountBackup(() -> { throw new AssertionError("export ran"); }));
+-        assertEquals("new-password", actual.get());
++        assertEquals(walletPassword, actual.get());
+     }
+ 
+     @Test
+     public void testPasswordRequiredRejectsAccountCreationBeforeCreatingWalletOrKeys() throws Exception {
+-        KeyStorage storage = new KeyStorage(Files.createDirectory(new File(dir, "required-password").toPath()).toFile());
++        KeyStorage storage = new KeyStorage(Files.createDirectory(new File(dir, "required-Ua5zKc8nTe").toPath()).toFile());
+         CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir, "--passwordRequired=true"), storage, new KeyRing(storage));
+         Runnable createWallet = () -> { throw new AssertionError("wallet creation ran without a password"); };
+         assertThrows(IllegalArgumentException.class, () -> account.createAccount(null, createWallet));
+         assertThrows(IllegalArgumentException.class, () -> account.createAccount("", createWallet));
+         assertFalse(account.accountExists());
+         assertNull(account.getPassword());
+-        account.createAccount("test-password");
++        account.createAccount("test-Mq8dFj2xWc");
+         assertTrue(account.accountExists());
+-        account.verifyPassword("test-password");
++        account.verifyPassword("test-Mq8dFj2xWc");
+     }
+ 
+     @Test
+     public void testCreatingAccountWithEmptyPasswordUsesUnsetPassword() throws Exception {
+         KeyStorage storage = new KeyStorage(Files.createDirectory(new File(dir, "empty-password").toPath()).toFile());
+-        CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir), storage, new KeyRing(storage));
++        CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir, "--passwordRequired=false"), storage, new KeyRing(storage));
+         account.createAccount("");
+         ready(account);
+         assertNull(account.getPassword());
+-        account.changePassword("", "new-password");
++        account.changePassword("", "new-Tq8zLm4vRw");
+         CoreAccountService restarted = new CoreAccountService(null, storage, new KeyRing(storage));
+-        restarted.openAccount("new-password");
+-        assertEquals("new-password", restarted.getPassword());
++        restarted.openAccount("new-Tq8zLm4vRw");
++        assertEquals("new-Tq8zLm4vRw", restarted.getPassword());
+     }
+ 
+     @Test
+@@ -1088,8 +1131,8 @@ public class EncryptionTest {
+         AtomicReference<String> walletPassword = new AtomicReference<>();
+         account.addPasswordChangeHandler(CoreAccountService.PasswordChangeTarget.WALLETS,
+                 (oldPassword, newPassword) -> walletPassword.set(newPassword));
+-        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
+-        assertEquals("new-password", walletPassword.get());
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
++        assertTrue(isDerivedWalletPassword(walletPassword.get()));
+         assertTrue(account.isPasswordRecoveryRequired());
+         assertNull(account(null).getPassword());
+     }
+@@ -1103,13 +1146,13 @@ public class EncryptionTest {
+         ready(account);
+         AccountServiceListener listener = mock(AccountServiceListener.class);
+         account.addListener(listener);
+-        IllegalStateException error = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        IllegalStateException error = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertTrue(error.getMessage().contains("Password changed successfully"));
+         assertFalse(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", account.getPassword());
+-        assertEquals("new-password", account("new-password").getPassword());
++        assertEquals("new-Tq8zLm4vRw", account.getPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+         assertThrows(IncorrectPasswordException.class, () -> account(null));
+-        verify(listener).onPasswordChanged(null, "new-password");
++        verify(listener).onPasswordChanged(eq("password"), derivedWalletPassword());
+         verify(listener, never()).onPasswordChangeFailed();
+     }
+ 
+@@ -1121,7 +1164,7 @@ public class EncryptionTest {
+         Path oldWallet = Files.writeString(backups.resolve("old_haveno_XMR.keys"), "old wallet keys");
+         account.addPasswordChangeHandler(CoreAccountService.PasswordChangeTarget.CONNECTIONS,
+                 (oldPassword, newPassword) -> { throw new IllegalStateException("injected failure"); });
+-        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertTrue(Files.exists(oldWallet));
+ 
+         CoreAccountService restarted = account(null);
+@@ -1130,24 +1173,24 @@ public class EncryptionTest {
+         Files.copy(dir.toPath().resolve("sym.p12"), abandoned);
+         AccountServiceListener listener = mock(AccountServiceListener.class);
+         restarted.addListener(listener);
+-        List<String> retained = restarted.changePassword(null, "new-password");
++        List<String> retained = restarted.changePassword(null, "new-Tq8zLm4vRw");
+         assertTrue(retained.contains("backups_haveno_XMR_keys"));
+         assertFalse(restarted.isPasswordRecoveryRequired());
+         assertTrue(Files.exists(oldWallet));
+         assertFalse(Files.exists(abandoned));
+-        verify(listener).onPasswordChanged(null, "new-password");
+-        assertEquals("new-password", account("new-password").getPassword());
++        verify(listener).onPasswordChanged(eq("password"), derivedWalletPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+     }
+ 
+     @Test
+     public void testServicesMustBeReadyBeforePasswordWrites() throws Exception {
+         CoreAccountService account = account(null);
+         setField(CoreAccountService.class, account, "persistedDataRead", false);
+-        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertFalse(account.isPasswordRecoveryRequired());
+         account.onPersistedDataRead();
+         assertTrue(account.onShutDownStarted().isDone());
+-        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertFalse(account.isPasswordRecoveryRequired());
+     }
+ 
+@@ -1183,9 +1226,9 @@ public class EncryptionTest {
+             startup.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+         }
+ 
+-        account.changePassword(null, "new-password");
++        account.changePassword(null, "new-Tq8zLm4vRw");
+         assertEquals(List.of("wallets", "connections"), changed);
+-        assertEquals("new-password", account.getPassword());
++        assertEquals("new-Tq8zLm4vRw", account.getPassword());
+     }
+ 
+     @Test
+@@ -1201,7 +1244,7 @@ public class EncryptionTest {
+         doReturn("trade").when(trade).getWalletName();
+         doReturn(List.of(trade)).when(HavenoUtils.tradeManager).getAllTrades();
+         doAnswer(invocation -> {
+-            service.changeWalletPassword("trade", tradeWallet, "new-password", true);
++            service.changeWalletPassword("trade", tradeWallet, invocation.getArgument(0), true);
+             return null;
+         }).when(trade).changeWalletPassword(any());
+ 
+@@ -1243,7 +1286,7 @@ public class EncryptionTest {
+         AtomicReference<Throwable> failure = new AtomicReference<>();
+         Thread changing = new Thread(() -> {
+             try {
+-                account.changePassword(null, "new-password");
++                account.changePassword(null, "new-Tq8zLm4vRw");
+             } catch (Throwable error) {
+                 failure.set(error);
+             }
+@@ -1285,10 +1328,10 @@ public class EncryptionTest {
+         assertFalse(changing.isAlive());
+         assertNull(failure.get());
+         assertFalse(account.isPasswordRecoveryRequired());
+-        verify(mainWallet).changePassword("password", "new-password");
+-        verify(tradeWallet).changePassword("password", "new-password");
+-        assertEquals("new-password", account("new-password").getPassword());
+-        assertThrows(IllegalStateException.class, () -> account.changePassword("new-password", "another-password"));
++        verify(mainWallet).changePassword(eq("password"), derivedWalletPassword());
++        verify(tradeWallet).changePassword(eq("password"), derivedWalletPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
++        assertThrows(IllegalStateException.class, () -> account.changePassword("new-Tq8zLm4vRw", "another-Ly6hVk3rZs"));
+     }
+ 
+     @Test
+@@ -1330,7 +1373,7 @@ public class EncryptionTest {
+         AtomicReference<Throwable> failure = new AtomicReference<>();
+         Thread changing = new Thread(() -> {
+             try {
+-                account.changePassword(null, "new-password");
++                account.changePassword(null, "new-Tq8zLm4vRw");
+             } catch (Throwable error) {
+                 failure.set(error);
+             }
+@@ -1367,14 +1410,14 @@ public class EncryptionTest {
+         AtomicReference<String> participant = new AtomicReference<>();
+         account.addPasswordChangeHandler(CoreAccountService.PasswordChangeTarget.WALLETS,
+                 (oldPassword, newPassword) -> participant.set(newPassword));
+-        IllegalStateException error = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        IllegalStateException error = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertTrue(error.getMessage().contains("Keep both passwords"));
+         assertNull(account.getPassword());
+-        assertEquals("new-password", participant.get());
++        assertTrue(isDerivedWalletPassword(participant.get()));
+         assertTrue(account.isPasswordRecoveryRequired());
+         assertThrows(IncorrectPasswordException.class, () -> account(null));
+-        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "another-password"));
+-        assertEquals("new-password", account("new-password").getPassword());
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "another-Ly6hVk3rZs"));
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+     }
+ 
+     @SuppressWarnings("unchecked")
+@@ -1459,11 +1502,11 @@ public class EncryptionTest {
+         EncryptedConnectionList list = connectionList(account, null, mock(PersistenceManager.class));
+         list.addConnection(new MoneroRpcConnection("http://localhost:18081", "user", "daemon-secret"));
+         list.addConnection(new MoneroRpcConnection("http://localhost:18082"));
+-        list.changePassword(null, "new-password");
++        list.changePassword(null, "new-Tq8zLm4vRw");
+         protobuf.EncryptedConnectionList stored = ((protobuf.PersistableEnvelope) list.toProtoMessage()).getEncryptedConnectionList();
+         EncryptedConnectionList recovered = connectionList(account(null), stored, mock(PersistenceManager.class));
+         assertTrue(assertThrows(IllegalStateException.class, recovered::getConnections).getMessage().contains("recovery tool"));
+-        recovered.reconcilePasswords(Arrays.asList(null, "new-password"), null);
++        recovered.reconcilePasswords(Arrays.asList(null, "new-Tq8zLm4vRw"), null);
+         assertEquals("daemon-secret", recovered.getConnections().stream()
+                 .filter(connection -> connection.getUri().endsWith("18081")).findFirst().orElseThrow().getPassword());
+         assertNull(recovered.getConnections().stream()
+@@ -1482,7 +1525,7 @@ public class EncryptionTest {
+                 .setUrl("http://localhost:18082").setEncryptedPassword(ByteString.copyFrom(new byte[1]))).build();
+         EncryptedConnectionList loaded = connectionList(account, corrupt, mock(PersistenceManager.class));
+         byte[] before = loaded.toProtoMessage().toByteArray();
+-        assertThrows(IllegalStateException.class, () -> loaded.changePassword(null, "new-password"));
++        assertThrows(IllegalStateException.class, () -> loaded.changePassword(null, "new-Tq8zLm4vRw"));
+         assertArrayEquals(before, loaded.toProtoMessage().toByteArray());
+     }
+ 
+@@ -1492,10 +1535,10 @@ public class EncryptionTest {
+         CoreAccountService account = account(null);
+         EncryptedConnectionList list = connectionList(account, null, mock(PersistenceManager.class));
+         list.addConnection(new MoneroRpcConnection("http://localhost:18081", "user", "daemon-secret"));
+-        list.changePassword(null, "unknown-password");
++        list.changePassword(null, "unknown-Pe9cWm4tGa");
+         protobuf.EncryptedConnectionList stored = ((protobuf.PersistableEnvelope) list.toProtoMessage()).getEncryptedConnectionList();
+         EncryptedConnectionList recovered = EncryptedConnectionList.fromProto(stored);
+-        assertThrows(IllegalStateException.class, () -> recovered.reconcilePasswords(Arrays.asList(null, "wrong-password"), null));
++        assertThrows(IllegalStateException.class, () -> recovered.reconcilePasswords(Arrays.asList(null, "wrong-Gf6rZk1pQ"), null));
+         assertEquals(stored, ((protobuf.PersistableEnvelope) recovered.toProtoMessage()).getEncryptedConnectionList());
+     }
+ 
+@@ -1511,18 +1554,18 @@ public class EncryptionTest {
+         account.openAccount(null);
+         EncryptedConnectionList list = connectionList(account, null, mock(PersistenceManager.class));
+         list.addConnection(new MoneroRpcConnection("http://localhost:18081", "user", "daemon-secret"));
+-        list.changePassword(null, "attempted-password");
++        list.changePassword(null, "attempt-Ns4gTb7wQe");
+         Path connectionFile = network.resolve("db/EncryptedConnectionList");
+         byte[] encrypted = haveno.common.crypto.Encryption.encryptPayloadWithHmac(list.toProtoMessage().toByteArray(), ring.getSymmetricKey());
+         Files.write(connectionFile, encrypted);
+         byte[] wrapper = Files.readAllBytes(network.resolve("keys/sym.p12"));
+ 
+-        assertThrows(IncorrectPasswordException.class, () -> RecoverPassword.recover(network, "wrong-password", "wrong-password", List.of("attempted-password"), null));
+-        assertThrows(IllegalStateException.class, () -> RecoverPassword.recover(network, null, null, List.of("wrong-password"), null));
++        assertThrows(IncorrectPasswordException.class, () -> RecoverPassword.recover(network, "wrong-Gf6rZk1pQ", "wrong-Gf6rZk1pQ", List.of("attempt-Ns4gTb7wQe"), null));
++        assertThrows(IllegalStateException.class, () -> RecoverPassword.recover(network, null, null, List.of("wrong-Gf6rZk1pQ"), null));
+         assertArrayEquals(encrypted, Files.readAllBytes(connectionFile));
+         assertArrayEquals(wrapper, Files.readAllBytes(network.resolve("keys/sym.p12")));
+ 
+-        RecoverPassword.recover(network, null, null, List.of("attempted-password"), null);
++        RecoverPassword.recover(network, null, null, List.of("attempt-Ns4gTb7wQe"), null);
+         assertArrayEquals(wrapper, Files.readAllBytes(network.resolve("keys/sym.p12")));
+         protobuf.PersistableEnvelope repaired = PersistenceManager.readEncrypted(connectionFile.toFile(), ring.getSymmetricKey());
+         EncryptedConnectionList reopened = connectionList(account, repaired.getEncryptedConnectionList(), mock(PersistenceManager.class));
+@@ -1536,9 +1579,9 @@ public class EncryptionTest {
+             Path keys = Files.createDirectory(network.resolve("keys"));
+             Path wallets = Files.createDirectory(network.resolve("wallet"));
+             KeyStorage storage = new KeyStorage(keys.toFile());
+-            KeyRing ring = new KeyRing(storage, "known-password", true);
++            KeyRing ring = new KeyRing(storage, "known-Vb4nHs8eLc", true);
+             ring.lockKeys();
+-            assertTrue(ring.unlockKeys("known-password", false));
++            assertTrue(ring.unlockKeys("known-Vb4nHs8eLc", false));
+             ring.lockKeys();
+             if (missing) Files.delete(keys.resolve("sym.p12"));
+             else Files.write(keys.resolve("sym.p12"), new byte[] {1, 2, 3});
+@@ -1554,13 +1597,13 @@ public class EncryptionTest {
+                 if (Files.isRegularFile(path)) contents.put(path, Files.readAllBytes(path));
+             }
+ 
+-            for (String confirmation : Arrays.asList("known-password", null, "")) {
++            for (String confirmation : Arrays.asList("known-Vb4nHs8eLc", null, "")) {
+                 IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+-                        () -> RecoverPassword.recover(network, "known-passwrod", confirmation, List.of("known-password"), null));
++                        () -> RecoverPassword.recover(network, "known-passwrod", confirmation, List.of("known-Vb4nHs8eLc"), null));
+                 assertTrue(failure.getMessage().contains("do not match"));
+             }
+             assertThrows(IllegalArgumentException.class,
+-                    () -> RecoverPassword.recover(network, null, "known-password", List.of("known-password"), null));
++                    () -> RecoverPassword.recover(network, null, "known-Vb4nHs8eLc", List.of("known-Vb4nHs8eLc"), null));
+             try (var files = Files.walk(network)) {
+                 assertEquals(paths, files.sorted().toList());
+             }
+@@ -1578,14 +1621,14 @@ public class EncryptionTest {
+                 Path keys = Files.createDirectory(network.resolve("keys"));
+                 Path wallets = Files.createDirectory(network.resolve("wallet"));
+                 KeyStorage storage = new KeyStorage(keys.toFile());
+-                KeyRing ring = new KeyRing(storage, "old-password", true);
++                KeyRing ring = new KeyRing(storage, "old-Hy3kPq9sXe", true);
+                 ring.lockKeys();
+-                assertTrue(ring.unlockKeys("old-password", false));
++                assertTrue(ring.unlockKeys("old-Hy3kPq9sXe", false));
+                 byte[] signature = Files.readAllBytes(keys.resolve("sig.key"));
+                 byte[] encryption = Files.readAllBytes(keys.resolve("enc.key"));
+                 Path path = wallets.resolve("haveno_XMR");
+                 MoneroWalletFull wallet = MoneroWalletFull.createWallet(new MoneroWalletConfig()
+-                        .setPath(path.toString()).setPassword("old-password").setNetworkType(MoneroNetworkType.MAINNET));
++                        .setPath(path.toString()).setPassword("old-Hy3kPq9sXe").setNetworkType(MoneroNetworkType.MAINNET));
+                 String address;
+                 try {
+                     address = wallet.getPrimaryAddress();
+@@ -1596,7 +1639,7 @@ public class EncryptionTest {
+                 if (missing) Files.delete(keys.resolve("sym.p12"));
+                 else Files.write(keys.resolve("sym.p12"), new byte[] {1, 2, 3});
+ 
+-                RecoverPassword.recover(network, target, target == null ? "" : target, List.of("old-password"), null);
++                RecoverPassword.recover(network, target, target == null ? "" : target, List.of("old-Hy3kPq9sXe"), null);
+ 
+                 assertEquals(ring.getSymmetricKey(), storage.loadSecretKey(KeyStorage.KeyEntry.SYM_ENCRYPTION, target));
+                 assertArrayEquals(signature, Files.readAllBytes(keys.resolve("sig.key")));
+@@ -1711,9 +1754,9 @@ public class EncryptionTest {
+             trades.add(trade);
+             doReturn(name).when(trade).getWalletName();
+             doAnswer(invocation -> {
+-                service.changeWalletPassword(name, wallet, "new-password", true);
++                service.changeWalletPassword(name, wallet, invocation.getArgument(0), true);
+                 return null;
+-            }).when(trade).changeWalletPassword("new-password");
++            }).when(trade).changeWalletPassword(derivedWalletPassword());
+             creations.add(createWalletAsync(service, name, invocation -> {
+                 MoneroWalletConfig config = invocation.getArgument(0);
+                 assertEquals("password", config.getPassword());
+@@ -1725,7 +1768,7 @@ public class EncryptionTest {
+             }));
+         }
+         doReturn(trades).when(HavenoUtils.tradeManager).getAllTrades();
+-        FutureTask<List<String>> change = new FutureTask<>(() -> account.changePassword(null, "new-password"));
++        FutureTask<List<String>> change = new FutureTask<>(() -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         Thread changing = new Thread(change);
+         try {
+             assertTrue(creating.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+@@ -1743,9 +1786,9 @@ public class EncryptionTest {
+             changing.join(TIMEOUT_SECONDS * 1000);
+         }
+         change.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+-        for (MoneroWalletFull wallet : wallets) verify(wallet).changePassword("password", "new-password");
++        for (MoneroWalletFull wallet : wallets) verify(wallet).changePassword(eq("password"), derivedWalletPassword());
+         assertFalse(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", account("new-password").getPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+     }
+ 
+     @Test
+@@ -1761,7 +1804,7 @@ public class EncryptionTest {
+             changingWallets.countDown();
+             assertTrue(finishChange.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+             return null;
+-        }).when(trade).changeWalletPassword("new-password");
++        }).when(trade).changeWalletPassword(derivedWalletPassword());
+         CountDownLatch backingUp = new CountDownLatch(1);
+         CountDownLatch finishBackup = new CountDownLatch(1);
+         MoneroWalletFull wallet = mockWallet();
+@@ -1771,7 +1814,7 @@ public class EncryptionTest {
+             assertTrue(finishBackup.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+             return new byte[][] {new byte[] {1}, new byte[] {2}};
+         }).when(wallet).getData();
+-        FutureTask<List<String>> change = new FutureTask<>(() -> account.changePassword(null, "new-password"));
++        FutureTask<List<String>> change = new FutureTask<>(() -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         Thread changing = new Thread(change);
+         CompletableFuture<MoneroWallet> creation = null;
+         try {
+@@ -1779,7 +1822,7 @@ public class EncryptionTest {
+             assertTrue(changingWallets.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+             creation = createWalletAsync(service, "new-trade", invocation -> {
+                 MoneroWalletConfig config = invocation.getArgument(0);
+-                assertEquals("new-password", config.getPassword());
++                assertTrue(isDerivedWalletPassword(config.getPassword()));
+                 Files.write(Path.of(config.getPath() + ".keys"), new byte[] {1});
+                 Files.write(Path.of(config.getPath()), new byte[] {2});
+                 return wallet;
+@@ -1795,7 +1838,7 @@ public class EncryptionTest {
+         }
+         change.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+         assertFalse(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", service.getWalletPassword("new-trade"));
++        assertTrue(isDerivedWalletPassword(service.getWalletPassword("new-trade")));
+         try (var backups = Files.list(walletDir.toPath().resolve("backup"))) {
+             Path backup = backups.filter(path -> path.getFileName().toString().startsWith("password-change-")).findFirst().orElseThrow();
+             assertArrayEquals(new byte[] {1}, Files.readAllBytes(backup.resolve("new-trade.keys")));
+@@ -1811,9 +1854,9 @@ public class EncryptionTest {
+             throw new MoneroError("injected creation failure");
+         });
+         assertThrows(ExecutionException.class, () -> creation.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+-        CompletableFuture.supplyAsync(() -> account.changePassword(null, "new-password")).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
++        CompletableFuture.supplyAsync(() -> account.changePassword(null, "new-Tq8zLm4vRw")).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+         assertFalse(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", account("new-password").getPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+     }
+ 
+     @Test
+@@ -1825,8 +1868,8 @@ public class EncryptionTest {
+             if (!"password".equals(invocation.getArgument(0))) throw new MoneroError("Invalid original password.");
+             return null;
+         }).when(wallet).changePassword(anyString(), anyString());
+-        service.changeWalletPassword("retained", wallet, "new-password", true);
+-        verify(wallet).changePassword("password", "new-password");
++        service.changeWalletPassword("retained", wallet, "new-Tq8zLm4vRw", true);
++        verify(wallet).changePassword("password", "new-Tq8zLm4vRw");
+         verify(wallet, never()).close(anyBoolean());
+     }
+ 
+@@ -1843,15 +1886,15 @@ public class EncryptionTest {
+         Path unknown = Files.createDirectory(walletDir.toPath().resolve(".haveno_XMR.haveno-write-unknown.tmp"));
+         Files.write(unknown.resolve("retained"), abandonedCache);
+ 
+-        List<String> retained = account.changePassword(null, "new-password");
++        List<String> retained = account.changePassword(null, "new-Tq8zLm4vRw");
+ 
+         assertFalse(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", account("new-password").getPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+         assertArrayEquals(abandonedCache, Files.readAllBytes(cache));
+         assertArrayEquals(abandonedCache, Files.readAllBytes(unknown.resolve("retained")));
+         assertTrue(retained.contains("wallet/" + cache.getFileName()));
+         assertTrue(retained.contains("wallet/" + unknown.getFileName()));
+-        verify(wallet).changePassword("password", "new-password");
++        verify(wallet).changePassword(eq("password"), derivedWalletPassword());
+         verify(wallet, never()).close(anyBoolean());
+     }
+ 
+@@ -1889,7 +1932,7 @@ public class EncryptionTest {
+         byte[] keys = Files.readAllBytes(path.resolveSibling("orphan_trade.keys"));
+         Files.delete(path);
+ 
+-        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertTrue(failure.getMessage().contains("cache"));
+         assertFalse(Files.exists(path));
+         assertArrayEquals(cache, Files.readAllBytes(backup.toPath()));
+@@ -1911,18 +1954,18 @@ public class EncryptionTest {
+         setField(XmrWalletBase.class, service, "wallet", mainWallet);
+         Path path = walletDir.toPath().resolve("orphan_trade");
+         MoneroWalletFull.createWallet(new MoneroWalletConfig()
+-                .setPath(path.toString()).setPassword("older-password").setNetworkType(XmrWalletService.getMoneroNetworkType())).close(true);
++                .setPath(path.toString()).setPassword("older-Bh6wQx2mJf").setNetworkType(XmrWalletService.getMoneroNetworkType())).close(true);
+         byte[] keys = Files.readAllBytes(path.resolveSibling("orphan_trade.keys"));
+         byte[] cache = Files.readAllBytes(path);
+         Path rollingBackup = Files.createDirectories(walletDir.toPath().resolve("backup/backups_orphan_trade"));
+ 
+-        List<String> retained = account.changePassword(null, "new-password");
++        List<String> retained = account.changePassword(null, "new-Tq8zLm4vRw");
+ 
+         assertTrue(retained.contains("wallet/orphan_trade.keys"));
+         assertTrue(Files.isDirectory(rollingBackup));
+         assertFalse(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", account("new-password").getPassword());
+-        verify(mainWallet).changePassword("password", "new-password");
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
++        verify(mainWallet).changePassword(eq("password"), derivedWalletPassword());
+         assertArrayEquals(keys, Files.readAllBytes(path.resolveSibling("orphan_trade.keys")));
+         assertArrayEquals(cache, Files.readAllBytes(path));
+     }
+@@ -1952,7 +1995,7 @@ public class EncryptionTest {
+             doReturn(connection).when(tradeWallet).getDaemonConnection();
+             clearInvocations(mainWallet, tradeWallet);
+             String oldPassword = account.getPassword();
+-            String newPassword = oldPassword == null ? "new-password" : null;
++            String newPassword = oldPassword == null ? "new-Tq8zLm4vRw" : null;
+ 
+             account.changePassword(oldPassword, newPassword);
+ 
+@@ -2498,12 +2541,12 @@ public class EncryptionTest {
+             for (int i = 0; i < 2; i++) peers.add(MoneroWalletFull.createWallet(new MoneroWalletConfig().setPassword("peer").setNetworkType(MoneroNetworkType.MAINNET)));
+             List<String> preparedPeers = peers.stream().map(MoneroWalletFull::prepareMultisig).toList();
+ 
+-            service.changeWalletPassword("trade", rpc, "new-password", false);
++            service.changeWalletPassword("trade", rpc, "new-Tq8zLm4vRw", false);
+ 
+-            rpc.makeMultisig(preparedPeers, 2, "new-password");
++            rpc.makeMultisig(preparedPeers, 2, "new-Tq8zLm4vRw");
+             List<String> madePeers = new ArrayList<>();
+             for (int i = 0; i < 2; i++) madePeers.add(peers.get(i).makeMultisig(List.of(prepared, preparedPeers.get(1 - i)), 2, "peer"));
+-            rpc.exchangeMultisigKeys(madePeers, "new-password");
++            rpc.exchangeMultisigKeys(madePeers, "new-Tq8zLm4vRw");
+             assertTrue(rpc.getMultisigInfo().isMultisig());
+         } finally {
+             peers.forEach(peer -> peer.close(false));
+@@ -2516,12 +2559,12 @@ public class EncryptionTest {
+         XmrWalletService service = walletService(account(null));
+         MoneroWallet wallet = mockWallet();
+         doThrow(new MoneroError("Invalid original password.")).when(wallet).changePassword(anyString(), anyString());
+-        assertThrows(MoneroError.class, () -> service.changeWalletPassword("retained", wallet, "new-password", true));
++        assertThrows(MoneroError.class, () -> service.changeWalletPassword("retained", wallet, "new-Tq8zLm4vRw", true));
+         XmrWalletService failingService = walletService(account(null));
+         MoneroWallet failingSave = mockWallet();
+         MoneroError error = new MoneroError("disk full");
+         doThrow(error).when(failingSave).changePassword(anyString(), anyString());
+-        assertSame(error, assertThrows(MoneroError.class, () -> failingService.changeWalletPassword("retained", failingSave, "new-password", true)));
++        assertSame(error, assertThrows(MoneroError.class, () -> failingService.changeWalletPassword("retained", failingSave, "new-Tq8zLm4vRw", true)));
+     }
+ 
+     @Test
+@@ -2541,21 +2584,21 @@ public class EncryptionTest {
+         doReturn(List.of(firstTrade, secondTrade)).when(HavenoUtils.tradeManager).getAllTrades();
+         doAnswer(invocation -> {
+             assertEquals("password", service.getWalletPassword("first"));
+-            service.changeWalletPassword("first", first, "new-password", true);
++            service.changeWalletPassword("first", first, invocation.getArgument(0), true);
+             return null;
+         }).when(firstTrade).changeWalletPassword(any());
+         doAnswer(invocation -> {
+-            assertEquals("new-password", service.getWalletPassword("first"));
++            assertTrue(isDerivedWalletPassword(service.getWalletPassword("first")));
+             assertEquals("password", service.getWalletPassword("second"));
+             verify(second, never()).changePassword(any(), any());
+-            service.changeWalletPassword("second", second, "new-password", true);
++            service.changeWalletPassword("second", second, invocation.getArgument(0), true);
+             return null;
+         }).when(secondTrade).changeWalletPassword(any());
+-        account.changePassword(null, "new-password");
+-        assertEquals("new-password", service.getWalletPassword("first"));
+-        assertEquals("new-password", service.getWalletPassword("second"));
+-        verify(first).changePassword("password", "new-password");
+-        verify(second).changePassword("password", "new-password");
++        account.changePassword(null, "new-Tq8zLm4vRw");
++        assertTrue(isDerivedWalletPassword(service.getWalletPassword("first")));
++        assertTrue(isDerivedWalletPassword(service.getWalletPassword("second")));
++        verify(first).changePassword(eq("password"), derivedWalletPassword());
++        verify(second).changePassword(eq("password"), derivedWalletPassword());
+         verify(first, never()).close(anyBoolean());
+         verify(second, never()).close(anyBoolean());
+     }
+@@ -2577,18 +2620,18 @@ public class EncryptionTest {
+             CompletableFuture.runAsync(() -> service.deleteWalletAndRetainBackup("trade")).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+             doReturn(List.of()).when(HavenoUtils.tradeManager).getAllTrades();
+             return null;
+-        }).when(mainWallet).changePassword("password", "new-password");
++        }).when(mainWallet).changePassword(eq("password"), derivedWalletPassword());
+ 
+-        List<String> retained = account.changePassword(null, "new-password");
++        List<String> retained = account.changePassword(null, "new-Tq8zLm4vRw");
+ 
+         assertFalse(service.walletExists("trade"));
+         assertFalse(account.isPasswordRecoveryRequired());
+-        assertEquals("new-password", account("new-password").getPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+         assertTrue(retained.contains("backups_trade_keys"));
+         File backup = FileUtil.getLatestBackupFile(walletDir, "trade.keys");
+         assertTrue(backup != null);
+         assertArrayEquals(original, Files.readAllBytes(backup.toPath()));
+-        verify(mainWallet).changePassword("password", "new-password");
++        verify(mainWallet).changePassword(eq("password"), derivedWalletPassword());
+     }
+ 
+     @Test
+@@ -2603,9 +2646,9 @@ public class EncryptionTest {
+         doAnswer(invocation -> {
+             Files.delete(cache);
+             return null;
+-        }).when(mainWallet).changePassword("password", "new-password");
++        }).when(mainWallet).changePassword(eq("password"), derivedWalletPassword());
+ 
+-        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+ 
+         assertTrue(failure.getMessage().contains("Wallet cache is missing for orphan"));
+         assertTrue(account.isPasswordRecoveryRequired());
+@@ -2613,6 +2656,62 @@ public class EncryptionTest {
+         assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(keys));
+     }
+ 
++    // second sweep EP-2, EP-3, EP-4: an account from before derived wallet passwords keeps opening; its first start
++    // with this version moves the wallets from the account password to a password derived from a new data key
++    @Test
++    public void testLegacyAccountMovesWalletsOffTheAccountPassword() throws Exception {
++        writeLegacyWrapper(dir, keyRing.getSymmetricKey(), "legacy-Kp4wZr8tNe");
++        CoreAccountService account = account("legacy-Kp4wZr8tNe");
++        assertTrue(account.needsSecurityUpgrade());
++        assertEquals("legacy-Kp4wZr8tNe", account.getWalletPassword());
++        XmrWalletService service = walletService(account);
++        MoneroWallet wallet = mockWallet();
++        Files.createFile(walletDir.toPath().resolve("haveno_XMR.keys"));
++        setField(XmrWalletBase.class, service, "wallet", wallet);
++        account.upgradeAccountSecurity();
++        assertFalse(account.needsSecurityUpgrade());
++        assertFalse(account.isPasswordRecoveryRequired());
++        String walletPassword = account.getWalletPassword();
++        assertTrue(isDerivedWalletPassword(walletPassword));
++        assertEquals(walletPassword, service.getWalletPassword());
++        verify(wallet).changePassword("legacy-Kp4wZr8tNe", walletPassword);
++        assertEquals("legacy-Kp4wZr8tNe", account.getPassword()); // the account password itself is unchanged
++
++        // the next unlock finishes the data-key rotation; wallets keep the password of the new key
++        CoreAccountService restarted = account("legacy-Kp4wZr8tNe");
++        assertFalse(restarted.needsSecurityUpgrade());
++        assertEquals(walletPassword, restarted.getWalletPassword());
++        assertEquals(1, keyStorage.loadAccountKeys("legacy-Kp4wZr8tNe").keys().size());
++        assertFalse(keyStorage.loadAccountKeys("legacy-Kp4wZr8tNe").keys().contains(keyRing.getSymmetricKey()));
++        assertTrue(restarted.upgradeAccountSecurity().isEmpty()); // nothing left to do
++    }
++
++    // second sweep EP-2: new accounts need a strong password, and their wallets never use it or a constant
++    @Test
++    public void testNewAccountsNeedStrongPasswordsAndDeriveWalletPasswords() throws Exception {
++        KeyStorage storage = new KeyStorage(Files.createDirectory(new File(dir, "strong").toPath()).toFile());
++        CoreAccountService account = new CoreAccountService(new Config("--appDataDir=" + dir, "--passwordRequired=true"), storage, new KeyRing(storage));
++        AtomicReference<String> creationPassword = new AtomicReference<>();
++        assertThrows(IllegalArgumentException.class, () -> account.createAccount(null));
++        assertThrows(IllegalArgumentException.class, () -> account.createAccount("short-1A"));
++        assertThrows(IllegalArgumentException.class, () -> account.createAccount("password1234"));
++        assertFalse(account.accountExists());
++        account.createAccount(STRONG_PASSWORD, () -> creationPassword.set(account.getWalletPassword()));
++        assertTrue(isDerivedWalletPassword(creationPassword.get())); // the main wallet is created under the derived password
++        assertEquals(creationPassword.get(), account.getWalletPassword());
++        assertNotEquals(STRONG_PASSWORD, account.getWalletPassword());
++        assertFalse(account.needsSecurityUpgrade());
++        assertThrows(IncorrectPasswordException.class, () -> account.verifyPassword("acct-Wn5qTz8kRc"));
++        account.verifyPassword(STRONG_PASSWORD);
++
++        // unattended infrastructure nodes, which hold no funds, may still start without a password
++        KeyStorage nodeStorage = new KeyStorage(Files.createDirectory(new File(dir, "node").toPath()).toFile());
++        CoreAccountService node = new CoreAccountService(new Config("--appDataDir=" + dir, "--passwordRequired=true"), nodeStorage, new KeyRing(nodeStorage));
++        node.createUnattendedAccount();
++        assertTrue(node.isAccountOpen());
++        assertTrue(isDerivedWalletPassword(node.getWalletPassword()));
++    }
++
+     @Test
+     public void testPasswordChangeAllowsBackgroundRefresh() throws Exception {
+         CoreAccountService account = account(null);
+@@ -2622,10 +2721,10 @@ public class EncryptionTest {
+         setField(XmrWalletBase.class, service, "wallet", wallet);
+         setField(XmrWalletBase.class, service, "backgroundRefreshWallet", wallet);
+         setField(XmrWalletBase.class, service, "backgroundRefreshLatch", new CountDownLatch(1));
+-        account.changePassword(null, "new-password");
+-        assertEquals("new-password", account("new-password").getPassword());
++        account.changePassword(null, "new-Tq8zLm4vRw");
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+         assertFalse(account.isPasswordRecoveryRequired());
+-        verify(wallet).changePassword("password", "new-password");
++        verify(wallet).changePassword(eq("password"), derivedWalletPassword());
+         verify(wallet, never()).close(anyBoolean());
+     }
+ 
+@@ -2642,7 +2741,7 @@ public class EncryptionTest {
+         AtomicReference<Throwable> failure = new AtomicReference<>();
+         Thread changing = new Thread(() -> {
+             try {
+-                account.changePassword(null, "new-password");
++                account.changePassword(null, "new-Tq8zLm4vRw");
+             } catch (Throwable error) {
+                 failure.set(error);
+             }
+@@ -2665,8 +2764,8 @@ public class EncryptionTest {
+         }
+         assertFalse(changing.isAlive());
+         assertNull(failure.get());
+-        verify(restored).changePassword("password", "new-password");
+-        assertEquals("new-password", account("new-password").getPassword());
++        verify(restored).changePassword(eq("password"), derivedWalletPassword());
++        assertEquals("new-Tq8zLm4vRw", account("new-Tq8zLm4vRw").getPassword());
+     }
+ 
+     @Test
+@@ -2679,8 +2778,8 @@ public class EncryptionTest {
+         doReturn(true).when(trade).walletExists();
+         doReturn("trade").when(trade).getShortId();
+         doReturn("uid").when(trade).getShortUid();
+-        trade.changeWalletPassword("new-password");
+-        verify(service).changeWalletPassword(anyString(), eq(null), eq("new-password"), eq(true));
++        trade.changeWalletPassword("new-Tq8zLm4vRw");
++        verify(service).changeWalletPassword(anyString(), eq(null), eq("new-Tq8zLm4vRw"), eq(true));
+         verify(trade, never()).getWallet();
+         assertTrue(trade.isShutDownStarted());
+     }
+@@ -2791,7 +2890,7 @@ public class EncryptionTest {
+         setField(XmrWalletService.class, service, "pollLooper", poller);
+         Files.createFile(walletDir.toPath().resolve("haveno_XMR.keys"));
+         doThrow(new MoneroError("disk full")).when(wallet).changePassword(anyString(), anyString());
+-        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++        assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+         assertTrue(account.isPasswordRecoveryRequired());
+         verify(poller).stop();
+     }
+@@ -2810,8 +2909,8 @@ public class EncryptionTest {
+         }).when(service).changeWalletPassword(eq("haveno_XMR_restore"), eq(null), any(), eq(false));
+         Method change = XmrWalletService.class.getDeclaredMethod("changeWalletPasswords", String.class, String.class);
+         change.setAccessible(true);
+-        assertThrows(InvocationTargetException.class, () -> change.invoke(service, null, "new-password"));
+-        verify(wallet).changePassword("password", "new-password");
++        assertThrows(InvocationTargetException.class, () -> change.invoke(service, null, "new-Tq8zLm4vRw"));
++        verify(wallet).changePassword("password", "new-Tq8zLm4vRw");
+         verify(wallet, never()).close(anyBoolean());
+         assertTrue(account.isPasswordRecoveryRequired());
+         Method close = XmrWalletService.class.getDeclaredMethod("closeMainWallet", boolean.class);
+@@ -2827,11 +2926,11 @@ public class EncryptionTest {
+         KeyRing ring = keyRing;
+         Path old = keyDir.resolve(".haveno-write-old.tmp");
+         Files.copy(keyDir.resolve("sym.p12"), old);
+-        storage.commitPasswordChange(storage.preparePasswordChange(null, "new-password"));
++        storage.commitPasswordChange(storage.preparePasswordChange(null, "new-Tq8zLm4vRw"));
+         try (var fileUtil = mockStatic(FileUtil.class, CALLS_REAL_METHODS)) {
+             fileUtil.when(() -> FileUtil.syncFileAndDirectory(keyDir.resolve("sym.p12")))
+                     .thenThrow(new IOException("injected flush failure"));
+-            assertThrows(IllegalStateException.class, () -> storage.finishPasswordChange(ring, "new-password", Arrays.asList(null, "new-password")));
++            assertThrows(IllegalStateException.class, () -> storage.finishPasswordChange(ring, "new-Tq8zLm4vRw", Arrays.asList(null, "new-Tq8zLm4vRw")));
+         }
+         assertTrue(Files.exists(old));
+         assertFalse(FileUtil.getBackupFiles(keyDir.toFile(), "sym.p12").isEmpty());
+@@ -2875,7 +2974,7 @@ public class EncryptionTest {
+         account.addListener(listener);
+         account.addPasswordChangeHandler(CoreAccountService.PasswordChangeTarget.CONNECTIONS,
+                 (oldPassword, newPassword) -> { throw failure; });
+-        assertSame(failure, assertThrows(OutOfMemoryError.class, () -> account.changePassword(null, "new-password")));
++        assertSame(failure, assertThrows(OutOfMemoryError.class, () -> account.changePassword(null, "new-Tq8zLm4vRw")));
+         assertTrue(account.isPasswordRecoveryRequired());
+         assertThrows(IllegalStateException.class, account::checkPasswordRecovery);
+         assertThrows(IllegalStateException.class, () -> account.withAccountBackup(() -> {}));
+@@ -2897,7 +2996,7 @@ public class EncryptionTest {
+         doReturn(true).when(trade).walletExists();
+         doReturn("trade").when(trade).getShortId();
+         doReturn("uid").when(trade).getShortUid();
+-        assertThrows(IllegalStateException.class, () -> trade.changeWalletPassword("new-password"));
++        assertThrows(IllegalStateException.class, () -> trade.changeWalletPassword(derivedWalletPassword()));
+         Field walletField = XmrWalletBase.class.getDeclaredField("wallet");
+         walletField.setAccessible(true);
+         assertSame(wallet, walletField.get(trade));
+@@ -2912,35 +3011,35 @@ public class EncryptionTest {
+         Assumptions.assumeTrue(MoneroUtils.isNativeLibraryLoaded());
+         Path network = new File(dir, "xmr_mainnet").toPath();
+         Files.createDirectories(network.resolve("wallet"));
+-        new KeyRing(new KeyStorage(Files.createDirectory(network.resolve("keys")).toFile()), "old-password", true);
++        new KeyRing(new KeyStorage(Files.createDirectory(network.resolve("keys")).toFile()), "old-Hy3kPq9sXe", true);
+         Path path = network.resolve("wallet/haveno_XMR");
+         MoneroWalletFull wallet = MoneroWalletFull.createWallet(new MoneroWalletConfig()
+-                .setPath(path.toString()).setPassword("old-password").setNetworkType(MoneroNetworkType.MAINNET));
++                .setPath(path.toString()).setPassword("old-Hy3kPq9sXe").setNetworkType(MoneroNetworkType.MAINNET));
+         String address = wallet.getPrimaryAddress();
+         byte[] cache;
+         try {
+             wallet.setAttribute("recovery-marker", "preserve original cache");
+             wallet.save();
+             cache = wallet.getData()[1];
+-            wallet.changePassword("old-password", "new-password");
++            wallet.changePassword("old-Hy3kPq9sXe", "new-Tq8zLm4vRw");
+             wallet.save();
+         } finally {
+             wallet.close(false);
+         }
+         Files.write(path, cache);
+         byte[] keys = Files.readAllBytes(path.resolveSibling("haveno_XMR.keys"));
+-        assertThrows(IOException.class, () -> RecoverPassword.recover(network, "old-password", "old-password", List.of("unknown-password"), null));
++        assertThrows(IOException.class, () -> RecoverPassword.recover(network, "old-Hy3kPq9sXe", "old-Hy3kPq9sXe", List.of("unknown-Pe9cWm4tGa"), null));
+         assertArrayEquals(cache, Files.readAllBytes(path));
+         assertArrayEquals(keys, Files.readAllBytes(path.resolveSibling("haveno_XMR.keys")));
+-        RecoverPassword.recover(network, "old-password", "old-password", List.of("new-password"), null);
+-        MoneroWalletFull reopened = MoneroWalletFull.openWallet(path.toString(), "old-password", MoneroNetworkType.MAINNET);
++        RecoverPassword.recover(network, "old-Hy3kPq9sXe", "old-Hy3kPq9sXe", List.of("new-Tq8zLm4vRw"), null);
++        MoneroWalletFull reopened = MoneroWalletFull.openWallet(path.toString(), "old-Hy3kPq9sXe", MoneroNetworkType.MAINNET);
+         try {
+             assertEquals(address, reopened.getPrimaryAddress());
+             assertEquals("preserve original cache", reopened.getAttribute("recovery-marker"));
+         } finally {
+             reopened.close(false);
+         }
+-        RecoverPassword.recover(network, "old-password", "old-password", List.of("new-password"), null);
++        RecoverPassword.recover(network, "old-Hy3kPq9sXe", "old-Hy3kPq9sXe", List.of("new-Tq8zLm4vRw"), null);
+     }
+ 
+     @Test
+@@ -2949,10 +3048,10 @@ public class EncryptionTest {
+         Assumptions.assumeTrue(MoneroUtils.isNativeLibraryLoaded());
+         Path network = Files.createDirectory(dir.toPath().resolve("xmr_mainnet"));
+         Path wallets = Files.createDirectory(network.resolve("wallet"));
+-        new KeyRing(new KeyStorage(Files.createDirectory(network.resolve("keys")).toFile()), "current-password", true);
++        new KeyRing(new KeyStorage(Files.createDirectory(network.resolve("keys")).toFile()), "cur-Jm5tWx2bNa", true);
+         Path path = wallets.resolve("haveno_XMR");
+         MoneroWalletFull wallet = MoneroWalletFull.createWallet(new MoneroWalletConfig()
+-                .setPath(path.toString()).setPassword("current-password").setNetworkType(MoneroNetworkType.MAINNET));
++                .setPath(path.toString()).setPassword("cur-Jm5tWx2bNa").setNetworkType(MoneroNetworkType.MAINNET));
+         byte[][] original;
+         byte[] unprotected;
+         byte[] oldCache;
+@@ -2961,7 +3060,7 @@ public class EncryptionTest {
+             wallet.setAttribute("recovery-marker", "original cache");
+             original = wallet.getData();
+             address = wallet.getPrimaryAddress();
+-            wallet.changePassword("current-password", "password");
++            wallet.changePassword("cur-Jm5tWx2bNa", "password");
+             byte[][] old = wallet.getData();
+             unprotected = old[0];
+             oldCache = old[1];
+@@ -2975,12 +3074,12 @@ public class EncryptionTest {
+         List<Path> duplicateCaches = List.of(wallets.resolve("haveno_XMR.new"), wallets.resolve("haveno_XMR.unportable"),
+                 wallets.resolve(".haveno_XMR.haveno-write-abandoned.tmp"));
+         for (Path copy : duplicateCaches) Files.write(copy, oldCache);
+-        assertTrue(RecoverPassword.recover(network, "current-password", "current-password", List.of(), null).isEmpty());
++        assertTrue(RecoverPassword.recover(network, "cur-Jm5tWx2bNa", "cur-Jm5tWx2bNa", List.of(), null).isEmpty());
+         for (Path copy : duplicateCaches) assertFalse(Files.exists(copy));
+         assertFalse(Files.exists(wallets.resolve(".password-recovery")));
+         assertFalse(Files.exists(nativeTemp));
+         assertFalse(Files.exists(atomicTemp));
+-        wallet = MoneroWalletFull.openWallet(path.toString(), "current-password", MoneroNetworkType.MAINNET);
++        wallet = MoneroWalletFull.openWallet(path.toString(), "cur-Jm5tWx2bNa", MoneroNetworkType.MAINNET);
+         try {
+             assertEquals(address, wallet.getPrimaryAddress());
+             assertEquals("original cache", wallet.getAttribute("recovery-marker"));
+@@ -3001,7 +3100,7 @@ public class EncryptionTest {
+         Path cacheTemp = Files.write(wallets.resolve("haveno_XMR.new"), original[1]);
+         Path unportable = Files.write(wallets.resolve("haveno_XMR.unportable"), oldCache);
+         Path atomicCache = Files.write(wallets.resolve(".haveno_XMR.haveno-write-abandoned.tmp"), new byte[] {7, 8, 9});
+-        List<String> retained = RecoverPassword.recover(network, "current-password", "current-password", List.of(), null);
++        List<String> retained = RecoverPassword.recover(network, "cur-Jm5tWx2bNa", "cur-Jm5tWx2bNa", List.of(), null);
+         Path savedKeys = retainedWalletFile(network, retained, "haveno_XMR.keys.new");
+         Path savedAtomicKeys = retainedWalletFile(network, retained, ".haveno_XMR.keys.haveno-write-abandoned.tmp");
+         Path savedCache = retainedWalletFile(network, retained, "haveno_XMR.new");
+@@ -3015,16 +3114,16 @@ public class EncryptionTest {
+         assertArrayEquals(foreignKeys, Files.readAllBytes(savedKeys));
+         assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(savedAtomicKeys));
+         assertArrayEquals(original[1], Files.readAllBytes(savedCache));
+-        wallet = MoneroWalletFull.openWallet(path.toString(), "current-password", MoneroNetworkType.MAINNET);
++        wallet = MoneroWalletFull.openWallet(path.toString(), "cur-Jm5tWx2bNa", MoneroNetworkType.MAINNET);
+         try {
+-            wallet.changePassword("current-password", "next-password");
++            wallet.changePassword("cur-Jm5tWx2bNa", "next-Xc5jUa8mPd");
+             wallet.save();
+         } finally {
+             wallet.close(false);
+         }
+         assertArrayEquals(foreignKeys, Files.readAllBytes(savedKeys));
+         assertArrayEquals(original[1], Files.readAllBytes(savedCache));
+-        assertTrue(RecoverPassword.recover(network, "current-password", "current-password", List.of("next-password"), null).containsAll(retained));
++        assertTrue(RecoverPassword.recover(network, "cur-Jm5tWx2bNa", "cur-Jm5tWx2bNa", List.of("next-Xc5jUa8mPd"), null).containsAll(retained));
+     }
+ 
+     private static Path retainedWalletFile(Path network, List<String> retained, String name) {
+@@ -3425,7 +3524,7 @@ public class EncryptionTest {
+         });
+         Thread cleaning = new Thread(() -> {
+             try {
+-                cleanup.onPasswordChanged(null, "new-password");
++                cleanup.onPasswordChanged(eq("password"), derivedWalletPassword());
+             } catch (Throwable error) {
+                 failure.set(error);
+             }
+@@ -3496,7 +3595,7 @@ public class EncryptionTest {
+                 return second;
+             }).when(manager).startInstance(any());
+         })) {
+-            assertTrue(RecoverPassword.recover(network, null, null, List.of("other-password"), binary).isEmpty());
++            assertTrue(RecoverPassword.recover(network, null, null, List.of("other-Dk3sRn7vYb"), binary).isEmpty());
+             assertEquals(2, starts.get());
+             verify(managers.constructed().get(0)).stopInstance(second, null, true);
+         }
+@@ -3543,7 +3642,7 @@ public class EncryptionTest {
+             Path foreignKeys = Files.write(keys.resolveSibling("foreign_haveno_XMR.keys"), foreignData[0]);
+             Path foreignCache = Files.write(cache.resolveSibling("foreign_haveno_XMR"), foreignData[1]);
+ 
+-            List<String> retained = account.changePassword(null, "new-password");
++            List<String> retained = account.changePassword(null, "new-Tq8zLm4vRw");
+ 
+             assertFalse(wallet.isClosed());
+             assertEquals("current cache state", wallet.getAttribute("backup-marker"));
+@@ -3553,7 +3652,7 @@ public class EncryptionTest {
+             assertTrue(retained.contains("backups_haveno_XMR"));
+             byte[] protectedKeys = Files.readAllBytes(keys);
+             assertThrows(Exception.class, () -> MoneroWalletFull.openWalletData("password", network, protectedKeys, null, null));
+-            MoneroWalletFull copy = MoneroWalletFull.openWalletData("new-password", network,
++            MoneroWalletFull copy = MoneroWalletFull.openWalletData("new-Tq8zLm4vRw", network,
+                     protectedKeys, Files.readAllBytes(renamedCache), null);
+             try {
+                 assertEquals(wallet.getPrimaryAddress(), copy.getPrimaryAddress());
+@@ -3565,7 +3664,7 @@ public class EncryptionTest {
+ 
+             Files.delete(foreignKeys);
+             Files.delete(foreignCache);
+-            assertTrue(account.changePassword("new-password", "next-password").isEmpty());
++            assertTrue(account.changePassword("new-Tq8zLm4vRw", "next-Xc5jUa8mPd").isEmpty());
+         } finally {
+             if (!wallet.isClosed()) wallet.close(false);
+         }
+@@ -3579,7 +3678,7 @@ public class EncryptionTest {
+         Assumptions.assumeTrue(MoneroUtils.isNativeLibraryLoaded());
+         Path network = Files.createDirectory(dir.toPath().resolve("xmr_mainnet"));
+         Path wallets = Files.createDirectory(network.resolve("wallet"));
+-        new KeyRing(new KeyStorage(Files.createDirectory(network.resolve("keys")).toFile()), "new-password", true);
++        new KeyRing(new KeyStorage(Files.createDirectory(network.resolve("keys")).toFile()), "new-Tq8zLm4vRw", true);
+         Path path = wallets.resolve("haveno_XMR");
+         Path keys = Files.createDirectories(wallets.resolve("backup/backups_haveno_XMR_keys")).resolve("old_haveno_XMR.keys");
+         Path cache = Files.createDirectories(wallets.resolve("backup/backups_haveno_XMR")).resolve("other_haveno_XMR");
+@@ -3591,13 +3690,13 @@ public class EncryptionTest {
+             Files.write(keys, data[0]);
+             Files.write(cache, data[1]);
+             wallet.setAttribute("backup-marker", "current state");
+-            wallet.changePassword("password", "new-password");
++            wallet.changePassword("password", "new-Tq8zLm4vRw");
+             wallet.save();
+         } finally {
+             wallet.close(false);
+         }
+-        assertTrue(RecoverPassword.recover(network, "new-password", "new-password", List.of(), binary).isEmpty());
+-        MoneroWalletFull copy = MoneroWalletFull.openWalletData("new-password", MoneroNetworkType.MAINNET,
++        assertTrue(RecoverPassword.recover(network, "new-Tq8zLm4vRw", "new-Tq8zLm4vRw", List.of(), binary).isEmpty());
++        MoneroWalletFull copy = MoneroWalletFull.openWalletData("new-Tq8zLm4vRw", MoneroNetworkType.MAINNET,
+                 Files.readAllBytes(keys), Files.readAllBytes(cache), null);
+         try {
+             assertEquals("historical RPC backup state", copy.getAttribute("backup-marker"));
+@@ -3618,13 +3717,13 @@ public class EncryptionTest {
+         try {
+             oldKeys = wallet.getData()[0];
+             Files.write(keys, oldKeys);
+-            wallet.changePassword("password", "new-password");
++            wallet.changePassword("password", "new-Tq8zLm4vRw");
+             Files.write(current, wallet.getData()[0]);
+         } finally {
+             wallet.close(false);
+         }
+         try (WalletPasswordRecovery recovery = new WalletPasswordRecovery(walletDir.toPath(), MoneroNetworkType.MAINNET,
+-                Arrays.asList("new-password", null), "new-password", null);
++                Arrays.asList("new-Tq8zLm4vRw", null), "new-Tq8zLm4vRw", null);
+              var files = mockStatic(FileUtil.class, CALLS_REAL_METHODS)) {
+             files.when(() -> FileUtil.writeAtomically(eq(keys), any())).thenThrow(new IOException("injected backup write failure"));
+             assertThrows(IOException.class, () -> recovery.rekeyMainWalletBackups(current));
+@@ -3664,12 +3763,12 @@ public class EncryptionTest {
+                 Path superseded = Files.createDirectories(wallets.resolve("backup/superseded")).resolve("old-cache");
+                 Files.write(superseded, new byte[] {1});
+                 if (fail) {
+-                    assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-password"));
++                    assertThrows(IllegalStateException.class, () -> account.changePassword(null, "new-Tq8zLm4vRw"));
+                     assertTrue(account.isPasswordRecoveryRequired());
+                     assertTrue(wallet.isClosed());
+                     assertTrue(Files.exists(superseded));
+                 } else {
+-                    account.changePassword(null, "new-password");
++                    account.changePassword(null, "new-Tq8zLm4vRw");
+                     assertFalse(wallet.isClosed());
+                     assertTrue(Files.exists(superseded));
+                 }
+@@ -3682,7 +3781,7 @@ public class EncryptionTest {
+             }
+             assertEquals(WalletPasswordChange.getMainWalletId(address), Files.readString(snapshot.resolve(WalletPasswordChange.MAIN_WALLET_ID_FILE)));
+             assertFalse(Files.exists(snapshot.resolve(".main-wallet-address")));
+-            String target = fail ? null : "new-password";
++            String target = fail ? null : "new-Tq8zLm4vRw";
+             MoneroWalletFull copy = MoneroWalletFull.openWalletData(target == null ? "password" : target, MoneroNetworkType.MAINNET,
+                     Files.readAllBytes(snapshot.resolve("haveno_XMR.keys")), Files.readAllBytes(snapshot.resolve("haveno_XMR")), null);
+             try {
+@@ -3692,11 +3791,11 @@ public class EncryptionTest {
+                 copy.close(false);
+             }
+             Files.delete(wallets.resolve("haveno_XMR.keys"));
+-            assertThrows(IOException.class, () -> RecoverPassword.recover(network, target, target, List.of("new-password"), null));
++            assertThrows(IOException.class, () -> RecoverPassword.recover(network, target, target, List.of("new-Tq8zLm4vRw"), null));
+             assertTrue(Files.exists(snapshot.resolve("haveno_XMR.keys")));
+             Files.copy(snapshot.resolve("haveno_XMR.keys"), wallets.resolve("haveno_XMR.keys"));
+             Files.copy(snapshot.resolve("haveno_XMR"), path, StandardCopyOption.REPLACE_EXISTING);
+-            RecoverPassword.recover(network, target, target, List.of("new-password"), null);
++            RecoverPassword.recover(network, target, target, List.of("new-Tq8zLm4vRw"), null);
+             MoneroWalletFull recovered = MoneroWalletFull.openWallet(path.toString(), target == null ? "password" : target, MoneroNetworkType.MAINNET);
+             try {
+                 assertEquals(address, recovered.getPrimaryAddress());
+diff --git a/docs/password-recovery.md b/docs/password-recovery.md
+index 3a1dde949..b90b00c8c 100644
+--- a/docs/password-recovery.md
++++ b/docs/password-recovery.md
+@@ -1,6 +1,8 @@
+ # Recovering an interrupted password change
+ 
+-Haveno validates the new password and saves a durable account-key backup, updates all wallet and stored connection passwords, then atomically replaces the account key wrapper. Retained trade wallets are updated without restarting their trades. Native handles stay open; RPC wallets briefly close and reopen to flush and copy their locked files, preserving their daemon settings and listeners. Password changes require account initialization and use the existing wallet locks and native or RPC synchronization while updating wallets.
++Haveno validates the new password and saves a durable account-key backup, updates all wallet and stored connection passwords, then atomically replaces the account key wrapper.
++
++Wallets do not use the account password. Their password is derived from the account's random data key, which the account password protects through a memory-hard key derivation (Argon2id). A password change creates a new data key: wallets move to the password of the new key during the change, a copy of the new wrapper is saved before any wallet is touched, and the next unlock re-encrypts every store, append log and private-key file under the new key before dropping the previous key. Accounts created before this scheme keep their wallets under the account password until their first start with this version, which moves them the same way. Retained trade wallets are updated without restarting their trades. Native handles stay open; RPC wallets briefly close and reopen to flush and copy their locked files, preserving their daemon settings and listeners. Password changes require account initialization and use the existing wallet locks and native or RPC synchronization while updating wallets.
+ 
+ If an unexpected error interrupts the change, Haveno blocks further password changes and password-dependent wallet operations. It does not roll back or retry the change. Keep both passwords, close Haveno, and use the recovery tool. A crash can also leave files using different passwords. Normal startup preserves caches that fail to open, so recovery can still use them.
+ 
+@@ -34,9 +36,9 @@ Close Haveno and all its wallet processes, and back up the complete application
+ java -cp daemon/build/libs/daemon-all.jar haveno.core.util.RecoverPassword '/path/to/application-data/xmr_mainnet'
+ ```
+ 
+-Build the jar with `./gradlew :daemon:shadowJar` if needed. Use `xmr_local` for the local network or `xmr_stagenet` for stagenet. The tool also accepts `xmr_testnet`. The directory must contain `keys` and `wallet`.
++Build the jar with `./gradlew :daemon:shadowJar` if needed. Use `xmr_local` for the local network, `xmr_stagenet` for stagenet or `vey_testnet` for the Veylorah testnet. The tool also accepts `xmr_testnet`. The directory must contain `keys` and `wallet`.
+ 
+-Enter the current account password at the hidden prompt and repeat it at the confirmation prompt, leaving both empty if unset. A mismatch stops recovery before any files are changed. Then enter the other password from the interrupted change; finish with an empty entry. If earlier changes used additional passwords, enter those too. Unset passwords are tried automatically. Passwords are never command arguments or written to a recovery file.
++Enter the current account password at the hidden prompt and repeat it at the confirmation prompt, leaving both empty if unset. A mismatch stops recovery before any files are changed. Then enter the other password from the interrupted change; finish with an empty entry. If earlier changes used additional passwords, enter those too. Unset passwords are tried automatically. Passwords are never command arguments or written to a recovery file. The tool derives the candidate wallet passwords itself from every account-key copy (current, backups, abandoned writes and retained copies) that one of the entered passwords opens, so a change interrupted after the wallets moved to a new data key is repaired too.
+ 
+ If the current account password is rejected, try the other password at the first prompt. A readable account key wrapper is authoritative. Recovery keeps its password and master key unchanged, and repairs wallets and stored connection credentials to match. If the wrapper is missing or no supplied password can open it, recovery can restore the same master key from an automatic backup or abandoned write. The recovered key must authenticate both existing account private-key files before it is installed under the password you entered and confirmed. This becomes the password for the recovered account. Unreadable original wrappers are preserved in the account-key backup folder.
+ 
+-- 
+2.43.0
+

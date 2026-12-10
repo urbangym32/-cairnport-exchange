@@ -1,0 +1,480 @@
+From 0c56c3827a0abf6556604a44b73088a2d908858d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:22:00 +0000
+Subject: [PATCH 163/183] Cairnport: governance: co-signed checkpoints, bounded
+ arbitrator removal, device-key certificates, revocable approvals (review
+ R4-3, R4 P-1)
+
+Review R4 of the second sweep fixes found that the new governance records still
+let one key do too much:
+
+- VEY_CHECKPOINT records needed one SAFETY key, in software, and could hold every
+  deposit on the network (R4-3). They now always need a second admin with the
+  role, both on hardware keys, like arbitrator admission. The state keeps when each
+  checkpoint took effect, so nodes can ignore one that names a block that did not
+  exist yet (chain guard, next commit).
+- ARBITRATOR_REMOVE needed no co-signer, so one stolen ARBITRATORS key could remove
+  every arbitrator and empty the order book. One admin may now remove one
+  arbitrator alone and has at most one such removal in force at a time (counted by
+  what is in force, not by dates, which the signer chooses); removing one of the
+  last two arbitrators, or a second one, needs a co-signer.
+- "Hardware-only" was a signature-format check that any software key can pass.
+  Governance records and their co-signatures now also need a certificate that
+  carries DEVICE_KEY: the root keys' statement, made in their ceremony and shown
+  in the certificate summary they sign on their devices, that the admin key was
+  generated on a hardware device. Nothing a node sees can prove where a key was
+  made, so this is as strong as that ceremony; the limit is written in AdminRole.
+- Filter and alert approvals could not be withdrawn, so a copy of an approved
+  alert or filter could be republished. FILTER_REVOKE and ALERT_REVOKE withdraw
+  them, co-signed like the approvals.
+- The alert link check used a short list of top-level domains. It is now an
+  allow-list: ASCII letters, digits, spaces and plain punctuation, a dot only at a
+  sentence end or inside a version number, and no words that spell an address
+  (dot, www, onion, ...). An alert flagged as both an update and a pre-release
+  never counts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminRecordType.java |  29 ++++-
+ .../core/cairnport/admin/AdminRole.java       |   9 +-
+ .../cairnport/admin/CairnportAdminRecord.java |   4 +
+ .../cairnport/admin/CairnportAdminRules.java  |  40 ++++++-
+ .../cairnport/admin/CairnportAdminState.java  |  58 +++++++++-
+ .../cairnport/admin/CairnportGovernance.java  |   7 +-
+ .../cairnport/admin/CairnportAdminTest.java   | 106 +++++++++++++++++-
+ 7 files changed, 238 insertions(+), 15 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+index b3511e5f0..b69c7cd31 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+@@ -77,7 +77,11 @@ public enum AdminRecordType {
+      * must also be pinned in the build ({@link CairnportGovernance}).
+      */
+     ARBITRATOR_ADD(AdminRole.ARBITRATORS, Set.of("nodeAddress", "keyHash", "name", "reason"), Set.of("nodeAddress", "keyHash", "reason")),
+-    /** Second sweep P-1: remove an arbitrator (the safe direction: one admin may do it alone). Body: nodeAddress, keyHash, reason. */
++    /**
++     * Second sweep P-1: remove an arbitrator. Body: nodeAddress, keyHash, reason. Review R4 (P-1): one admin may remove
++     * one arbitrator alone (and has at most one such removal in force at a time); removing one of the last two, or a
++     * second one, needs a co-signer, so one stolen key cannot empty the order book.
++     */
+     ARBITRATOR_REMOVE(AdminRole.ARBITRATORS, Set.of("nodeAddress", "keyHash", "reason"), Set.of("nodeAddress", "keyHash", "reason")),
+     /**
+      * Second sweep P-1: approve one network filter. Body: filterHash (sha256 of the unsigned filter, hex), content (the
+@@ -93,14 +97,27 @@ public enum AdminRecordType {
+     ALERT_APPROVE(AdminRole.ANNOUNCEMENTS, Set.of("message", "kind", "version", "alertAt", "reason"), Set.of("message", "kind", "alertAt", "reason")),
+     /**
+      * Second sweep N-1: an operator checkpoint of the VEY chain. Body: height, hash (the block hash at that height),
+-     * note. Nodes hold a trade's deposits as not yet unlocked until a checkpoint at or above the deposits' heights
+-     * matches their own daemon's chain, and pause new trades while a checkpoint does not match it.
++     * note. Review R4-3: always needs a second admin with the role, both on hardware keys. While the operator keeps
++     * publishing them, nodes wait a bounded time for a checkpoint at or above a trade's deposits before they count as
++     * unlocked, and hold trading for a bounded time while a checkpoint does not match their chain
++     * ({@link haveno.core.trade.cairnport.CairnportChainGuard}).
++     */
++    VEY_CHECKPOINT(AdminRole.SAFETY, Set.of("height", "hash", "note"), Set.of("height", "hash")),
++    /** Review R4 (P-1): withdraw a filter approval. Body: filterHash, reason. Always co-signed, like the approval. */
++    FILTER_REVOKE(AdminRole.FILTERS, Set.of("filterHash", "reason"), Set.of("filterHash", "reason")),
++    /**
++     * Review R4 (P-1): withdraw alert approvals. Body: alertAt (the alert's creation time, ms), message (optional: only the
++     * approval with this exact text), reason. Always co-signed, like the approval.
+      */
+-    VEY_CHECKPOINT(AdminRole.SAFETY, Set.of("height", "hash", "note"), Set.of("height", "hash"));
++    ALERT_REVOKE(AdminRole.ANNOUNCEMENTS, Set.of("alertAt", "message", "reason"), Set.of("alertAt", "reason"));
+ 
+-    /** Second sweep P-1: types that replace the old single privilege key; each signature on them must come from a hardware key. */
++    /**
++     * Second sweep P-1: types that replace the old single privilege key (review R4-3: and operator checkpoints); each
++     * signature on them must be a device signature over the readable text (see {@link CairnportAdminRules#isDeviceKeyCert}).
++     */
+     public boolean isGovernance() {
+-        return this == ARBITRATOR_ADD || this == ARBITRATOR_REMOVE || this == FILTER_APPROVE || this == ALERT_APPROVE;
++        return this == ARBITRATOR_ADD || this == ARBITRATOR_REMOVE || this == FILTER_APPROVE || this == ALERT_APPROVE || this == VEY_CHECKPOINT
++                || this == FILTER_REVOKE || this == ALERT_REVOKE;
+     }
+ 
+     public final AdminRole requiredRole;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+index 4fd698a21..e7bd7986b 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+@@ -40,7 +40,14 @@ public enum AdminRole {
+     /** Second sweep P-1: approve a network filter (always with a second admin with this role). */
+     FILTERS,
+     /** Second sweep P-1: approve an in-app alert (always with a second admin with this role). */
+-    ANNOUNCEMENTS;
++    ANNOUNCEMENTS,
++    /**
++     * Review R4 (P-1): not a permission but the root keys' statement that this admin key was generated on a hardware
++     * device and never left it. Governance records (arbitrators, filters, alerts, checkpoints) and their co-signatures
++     * count only from keys whose certificate carries it, on top of the device signature format. Nothing a node sees can
++     * prove where a key was made, so this is as strong as the root keys' ceremony that issues the certificate.
++     */
++    DEVICE_KEY;
+ 
+     public static AdminRole parse(String name) {
+         for (AdminRole r : values()) if (r.name().equals(name)) return r;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 249de9533..37df934b3 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -220,6 +220,10 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         // them comes from a hardware key that shows the action (only the isolated testnet harness may use software keys)
+         if (t.isGovernance() && !AdminCrypto.isMessageSignature(signature) && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
+             return t + " must be signed on a hardware key";
++        // review R4 (P-1): the signature format alone cannot show where a key lives, so the root keys must also have
++        // stated it in the certificate (DEVICE_KEY)
++        if (t.isGovernance() && !CairnportAdminRules.isDeviceKeyCert(cert) && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
++            return t + " needs an admin certificate that the root keys issued for a hardware device key (DEVICE_KEY)";
+         if (AdminCrypto.isMessageSignature(signature)) {
+             // review R-8: a device signature must have been over a text the device shows, and over what it co-signs or approves
+             if (v2.length() > AdminCrypto.MAX_DEVICE_TEXT) return "the text for the device is too long to be shown";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index adab6edeb..aaa959890 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -368,6 +368,13 @@ public final class CairnportAdminRules {
+                 if (!body.get("filterHash").matches("[0-9a-f]{64}")) return "filterHash must be 64 lower-case hex characters";
+                 return body.get("content").length() > MAX_GOVERNANCE_TEXT ? "filter content longer than " + MAX_GOVERNANCE_TEXT + " characters (a device must show all of it)" : null;
+             }
++            case FILTER_REVOKE:
++                return body.get("filterHash").matches("[0-9a-f]{64}") ? null : "filterHash must be 64 lower-case hex characters";
++            case ALERT_REVOKE: {
++                String m = body.get("message");
++                if (m != null && m.length() > MAX_GOVERNANCE_TEXT) return "alert longer than " + MAX_GOVERNANCE_TEXT + " characters";
++                return body.get("alertAt").matches("[1-9][0-9]{0,15}") ? null : "alertAt must be a time in ms";
++            }
+             case ALERT_APPROVE: {
+                 String m = body.get("message");
+                 if (m.length() > MAX_GOVERNANCE_TEXT) return "alert longer than " + MAX_GOVERNANCE_TEXT + " characters (a device must show all of it)";
+@@ -393,11 +400,40 @@ public final class CairnportAdminRules {
+     private static final java.util.regex.Pattern LINK = java.util.regex.Pattern.compile(
+             "(?i)([a-z][a-z0-9+.-]*://|www\\.|\\.onion\\b|@|\\b[a-z0-9-]+\\.(com|org|net|io|app|exchange|xyz|co|me|info|dev|link|site|top|ru|cc|to|gg|sh)\\b)");
+ 
+-    /** True if the text holds something that reads as a link, a domain or a contact address (phishing in a signed alert). */
++    /** Review R4: spelled-out or bracketed dots and other ways to write an address without a plain dot. */
++    private static final java.util.regex.Pattern SPELLED_LINK = java.util.regex.Pattern.compile(
++            "(?i)(\\b(dot|d0t|punkt|point|http|https|www|onion|telegram|whatsapp|signal|discord|matrix|email|e-mail|mailto)\\b)");
++
++    /**
++     * True if the text holds something that reads as a link, a domain or a contact address (phishing in a signed alert).
++     * Review R4: an allow-list rather than a list of top-level domains: only ASCII letters, digits, spaces and plain
++     * punctuation; a dot only at the end of a sentence or between digits (a version); no words that spell an address.
++     */
+     public static boolean hasLink(String text) {
+-        return text != null && LINK.matcher(text).find();
++        if (text == null) return false;
++        if (LINK.matcher(text).find() || SPELLED_LINK.matcher(text).find()) return true;
++        for (int i = 0; i < text.length(); i++) {
++            char c = text.charAt(i);
++            boolean plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || " ,;:!?'\"()-%+\n".indexOf(c) >= 0;
++            if (c == '.') {
++                char prev = i == 0 ? ' ' : text.charAt(i - 1), next = i + 1 == text.length() ? ' ' : text.charAt(i + 1);
++                boolean version = Character.isDigit(prev) && Character.isDigit(next);
++                if (!version && !Character.isWhitespace(next)) return true;
++                continue;
++            }
++            if (!plain) return true;
++        }
++        return false;
+     }
+ 
++    /** Review R4 (P-1): true if the root keys issued this certificate for a key made on, and kept on, a hardware device. */
++    public static boolean isDeviceKeyCert(@javax.annotation.Nullable CairnportAdminCert cert) {
++        return cert != null && cert.getRoleSet().contains(AdminRole.DEVICE_KEY);
++    }
++
++    /** Review R4 (P-1): one admin alone may not remove an arbitrator when fewer than this many would be left. */
++    public static final int MIN_ARBITRATORS_AFTER_SINGLE_REMOVE = 2;
++
+     public static String validateUsdPrice(String s) {
+         if (s == null) return "missing usdPrice";
+         if (!s.matches("[0-9]{1,10}(\\.[0-9]{1," + MAX_USD_DECIMALS + "})?")) return "usdPrice must be a plain decimal with at most " + MAX_USD_DECIMALS + " decimals";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 6784ff174..47560fdd6 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -131,6 +131,14 @@ public final class CairnportAdminState {
+         boolean cosigned;
+     }
+ 
++    /** Review R4-3: an applied VEY checkpoint and when it took effect. */
++    @Value
++    public static class CheckpointRecord {
++        String hash;
++        long effectiveAt;
++        String recordHash;
++    }
++
+     /** A high-risk record waiting for co-signatures. */
+     @Value
+     public static class PendingRecord {
+@@ -179,6 +187,8 @@ public final class CairnportAdminState {
+     private final Map<String, TierPolicy> tierPolicies = new TreeMap<>();
+     /** Second sweep N-1: applied VEY checkpoints, block height to block hash. */
+     private final TreeMap<Long, String> checkpoints = new TreeMap<>();
++    /** Review R4-3: applied VEY checkpoints with the time they took effect (their co-signature). */
++    private final TreeMap<Long, CheckpointRecord> checkpointRecords = new TreeMap<>();
+     /** Pauses applied and not ended by a resume (expired ones too; see {@link #getPause}). */
+     private final List<Pause> pauses = new ArrayList<>();
+     /** Second sweep P-4: holds of new offers and takes while a price or mode change waits for its co-signature. */
+@@ -194,6 +204,8 @@ public final class CairnportAdminState {
+     /** Second sweep P-1: approved alerts (the approving records' bodies). */
+     private final List<Map<String, String>> approvedAlerts = new ArrayList<>();
+     private final transient Map<String, Long> lastPauseBySigner = new HashMap<>();
++    /** Review R4 (P-1): arbitrators removed by one admin alone, and still removed, to that admin's key. */
++    private final transient Map<String, String> singleRemovals = new HashMap<>();
+     private final transient Map<String, CairnportAdminRecord> pendingRecords = new HashMap<>();
+     private final transient Map<String, List<String>> pendingSigners = new HashMap<>();
+     private long computedAt;
+@@ -446,7 +458,7 @@ public final class CairnportAdminState {
+     private static boolean survivesFork(AdminRecordType t) {
+         switch (t) {
+             case COSIGN: case SET_FEE_POLICY: case SET_MARKET_POLICY: case SET_CONFIRMATION_TIERS: case PAUSE: case RESUME:
+-            case ARBITRATOR_ADD: case FILTER_APPROVE: case ALERT_APPROVE:
++            case ARBITRATOR_ADD: case FILTER_APPROVE: case ALERT_APPROVE: case VEY_CHECKPOINT: case FILTER_REVOKE: case ALERT_REVOKE:
+                 return true;
+             default:
+                 return false;
+@@ -535,7 +547,7 @@ public final class CairnportAdminState {
+             case SET_MARKET_POLICY: case SET_FEE_POLICY: case BAN_OFFER: case UNBAN_OFFER: case BAN_NODE: case UNBAN_NODE:
+             case BAN_PAYMENT_ADDRESS: case UNBAN_PAYMENT_ADDRESS: case ROOT_REVOKE: case ROOT_APPROVE_CERT:
+             case PAUSE: case RESUME: case SET_CONFIRMATION_TIERS: case VEY_CHECKPOINT:
+-            case ARBITRATOR_ADD: case ARBITRATOR_REMOVE: case FILTER_APPROVE: case ALERT_APPROVE:
++            case ARBITRATOR_ADD: case ARBITRATOR_REMOVE: case FILTER_APPROVE: case ALERT_APPROVE: case FILTER_REVOKE: case ALERT_REVOKE:
+                 return true;
+             default:
+                 return false;
+@@ -633,6 +645,23 @@ public final class CairnportAdminState {
+                 return "approving a network filter";
+             case ALERT_APPROVE:
+                 return "approving an in-app alert";
++            case VEY_CHECKPOINT:
++                // review R4-3: a checkpoint can hold deposits network-wide, so one admin's key never sets one alone
++                return "an operator checkpoint of the VEY chain";
++            case FILTER_REVOKE:
++                return "withdrawing a filter approval";
++            case ALERT_REVOKE:
++                return "withdrawing an alert approval";
++            case ARBITRATOR_REMOVE: {
++                // review R4 (P-1): one stolen key may take out at most one arbitrator, and never one of the last two;
++                // counted by what is in force, not by dates (which the signer chooses)
++                String id = arbitratorId(b.get("nodeAddress"), b.get("keyHash"));
++                if (!admittedArbitrators.containsKey(id)) return null; // refused when applied
++                if (admittedArbitrators.size() - 1 < CairnportAdminRules.MIN_ARBITRATORS_AFTER_SINGLE_REMOVE)
++                    return "removing one of the last " + CairnportAdminRules.MIN_ARBITRATORS_AFTER_SINGLE_REMOVE + " arbitrators";
++                if (singleRemovals.containsValue(r.getSignerHex())) return "this admin already removed another arbitrator alone";
++                return null;
++            }
+             case PAUSE:
+                 return Integer.parseInt(b.get("minutes")) > CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES
+                         ? "pause longer than " + (CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES / 60) + " hours" : null;
+@@ -664,6 +693,9 @@ public final class CairnportAdminState {
+         else if (t.getRecordType().isGovernance() && !AdminCrypto.isMessageSignature(c.getSignature())
+                 && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
+             refused = "a co-signature of " + t.getRecordType() + " must come from a hardware key (second sweep P-1)";
++        else if (t.getRecordType().isGovernance() && !CairnportAdminRules.isDeviceKeyCert(c.getCert())
++                && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
++            refused = "a co-signature of " + t.getRecordType() + " needs a certificate issued for a hardware device key (DEVICE_KEY, review R4)";
+         if (refused != null) { status.put(c, Status.REFUSED); detail.put(c, refused); return; }
+         List<String> signers = pendingSigners.get(target);
+         signers.add(c.getSignerHex());
+@@ -768,9 +800,21 @@ public final class CairnportAdminState {
+             }
+             case ARBITRATOR_ADD:
+                 admittedArbitrators.put(arbitratorId(b.get("nodeAddress"), b.get("keyHash")), r.getHashHex());
++                singleRemovals.remove(arbitratorId(b.get("nodeAddress"), b.get("keyHash")));
++                return null;
++            case ARBITRATOR_REMOVE: {
++                String id = arbitratorId(b.get("nodeAddress"), b.get("keyHash"));
++                if (admittedArbitrators.remove(id) == null) return "this arbitrator is not admitted";
++                if (signers.size() == 1) singleRemovals.put(id, signers.get(0));
+                 return null;
+-            case ARBITRATOR_REMOVE:
+-                return admittedArbitrators.remove(arbitratorId(b.get("nodeAddress"), b.get("keyHash"))) == null ? "this arbitrator is not admitted" : null;
++            }
++            case FILTER_REVOKE:
++                return approvedFilters.remove(b.get("filterHash").toLowerCase()) == null ? "this filter is not approved" : null;
++            case ALERT_REVOKE: {
++                String message = b.get("message");
++                boolean removed = approvedAlerts.removeIf(a -> b.get("alertAt").equals(a.get("alertAt")) && (message == null || message.equals(a.get("message"))));
++                return removed ? null : "no approved alert with this date";
++            }
+             case FILTER_APPROVE:
+                 approvedFilters.put(b.get("filterHash"), b.get("content"));
+                 return null;
+@@ -782,6 +826,7 @@ public final class CairnportAdminState {
+                 String known = checkpoints.get(height);
+                 if (known != null && !known.equals(b.get("hash"))) return "another checkpoint names a different block at height " + height;
+                 checkpoints.put(height, b.get("hash"));
++                checkpointRecords.putIfAbsent(height, new CheckpointRecord(b.get("hash"), at, r.getHashHex()));
+                 return null;
+             }
+             case PAUSE: {
+@@ -859,6 +904,11 @@ public final class CairnportAdminState {
+         return p == null ? null : p.getTiers();
+     }
+ 
++    /** Review R4-3: the applied VEY checkpoints with the time each took effect. */
++    public java.util.NavigableMap<Long, CheckpointRecord> getCheckpointRecords() {
++        return java.util.Collections.unmodifiableNavigableMap(new TreeMap<>(checkpointRecords));
++    }
++
+     /** Second sweep N-1: the applied VEY checkpoints, block height to block hash (empty when none was published). */
+     public java.util.NavigableMap<Long, String> getCheckpoints() {
+         return java.util.Collections.unmodifiableNavigableMap(new TreeMap<>(checkpoints));
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java
+index d77c17bfe..52e69583a 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java
+@@ -204,9 +204,14 @@ public final class CairnportGovernance {
+         return alert.isUpdateInfo() ? "UPDATE" : alert.isPreReleaseInfo() ? "PRERELEASE" : "INFO";
+     }
+ 
+-    /** True if a co-signed ALERT_APPROVE in {@code state} carries exactly this alert's text, kind, version and date. */
++    /**
++     * True if a co-signed ALERT_APPROVE in {@code state} carries exactly this alert's text, kind, version and date, and no
++     * later co-signed ALERT_REVOKE withdrew it. Review R4: an alert marked both as an update and as a pre-release has no
++     * single kind an approval could name, so it never counts.
++     */
+     public static boolean isAlertApproved(Alert alert, @Nullable CairnportAdminState state) {
+         if (state == null || alert.getMessage() == null || CairnportAdminRules.hasLink(alert.getMessage())) return false;
++        if (alert.isUpdateInfo() && alert.isPreReleaseInfo()) return false;
+         String version = alert.getVersion() == null ? "" : alert.getVersion();
+         for (Map<String, String> b : state.getAlertApprovals()) {
+             if (!alert.getMessage().equals(b.get("message"))) continue;
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 918217bf2..c93e89033 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -94,6 +94,9 @@ public class CairnportAdminTest {
+         Admin(AdminRole... roles) {
+             EnumSet<AdminRole> set = EnumSet.noneOf(AdminRole.class);
+             Collections.addAll(set, roles);
++            // review R4 (P-1): governance roles go to keys the root keys issued as hardware device keys
++            if (set.contains(AdminRole.ARBITRATORS) || set.contains(AdminRole.FILTERS) || set.contains(AdminRole.ANNOUNCEMENTS) || set.contains(AdminRole.SAFETY))
++                set.add(AdminRole.DEVICE_KEY);
+             cert = CairnportAdminCert.issue(root, key.getPubKey(), "admin " + roles[0], set, T0 - DAY, T0 + 30 * DAY);
+         }
+ 
+@@ -2342,10 +2345,14 @@ public class CairnportAdminTest {
+             assertTrue(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, s));
+             // pinned but without the co-signed record: not admitted
+             assertFalse(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, CairnportAdminState.compute(List.of(add), a3.time + 1000)));
+-            // one admin may remove it alone (the safe direction)
++            // review R4 (P-1): removing the last arbitrator needs a co-signer too
+             a1.time = a3.time;
+             CairnportAdminRecord remove = a1.signHw(AdminRecordType.ARBITRATOR_REMOVE, Map.of("nodeAddress", ARB_ADDR, "keyHash", ARB_KEY, "reason", "stopped answering"));
+             s = CairnportAdminState.compute(List.of(add, co, remove), a1.time + 1000);
++            assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, remove));
++            assertTrue(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, s));
++            CairnportAdminRecord removeCo = cosignHw(a3, remove);
++            s = CairnportAdminState.compute(List.of(add, co, remove, removeCo), a3.time + 1000);
+             assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, remove));
+             assertFalse(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, s));
+         } finally {
+@@ -2458,4 +2465,101 @@ public class CairnportAdminTest {
+         CairnportAdminRecord note = p4.sign(AdminRecordType.NOTE, Map.of("text", "hi"));
+         assertNotEquals(CairnportAdminAdmission.Verdict.WAIT, new CairnportAdminAdmission().judge(note, note.getCreatedAt() - 2 * 60 * 1000));
+     }
++
++    @Test
++    public void r4OneKeyRemovesAtMostOneArbitratorAndNeverTheLastTwo() {
++        Admin a1 = new Admin(AdminRole.ARBITRATORS);
++        Admin a2 = new Admin(AdminRole.ARBITRATORS);
++        List<CairnportAdminRecord> records = new java.util.ArrayList<>();
++        String[] keys = {"a1".repeat(32), "b2".repeat(32), "c3".repeat(32), "d4".repeat(32)};
++        for (String k : keys) {
++            CairnportAdminRecord add = a1.signHw(AdminRecordType.ARBITRATOR_ADD, Map.of("nodeAddress", "arb" + k.substring(0, 2) + ".onion:9999", "keyHash", k, "reason", "vetted"));
++            records.add(add);
++            records.add(cosignHw(a2, add));
++            a1.time = a2.time;
++        }
++        CairnportAdminState s = CairnportAdminState.compute(records, a2.time + 1000);
++        assertEquals(4, s.getAdmittedArbitrators().size());
++        // a stolen key removes one arbitrator alone ...
++        Admin thief = a1;
++        CairnportAdminRecord r1 = thief.signHw(AdminRecordType.ARBITRATOR_REMOVE, Map.of("nodeAddress", "arba1.onion:9999", "keyHash", keys[0], "reason", "x"));
++        records.add(r1);
++        s = CairnportAdminState.compute(records, thief.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, r1));
++        // ... but not a second one, however it dates it
++        CairnportAdminRecord r2 = thief.signHw(AdminRecordType.ARBITRATOR_REMOVE, Map.of("nodeAddress", "arbb2.onion:9999", "keyHash", keys[1], "reason", "x"));
++        records.add(r2);
++        s = CairnportAdminState.compute(records, thief.time + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, r2));
++        assertEquals(3, s.getAdmittedArbitrators().size());
++        // another admin's removal down to two is fine, but the last two need two admins
++        Admin a3 = new Admin(AdminRole.ARBITRATORS);
++        a3.time = thief.time;
++        CairnportAdminRecord r3 = a3.signHw(AdminRecordType.ARBITRATOR_REMOVE, Map.of("nodeAddress", "arbc3.onion:9999", "keyHash", keys[2], "reason", "x"));
++        records.add(r3);
++        s = CairnportAdminState.compute(records, a3.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, r3));
++        Admin a4 = new Admin(AdminRole.ARBITRATORS);
++        a4.time = a3.time;
++        CairnportAdminRecord r4 = a4.signHw(AdminRecordType.ARBITRATOR_REMOVE, Map.of("nodeAddress", "arbd4.onion:9999", "keyHash", keys[3], "reason", "x"));
++        records.add(r4);
++        s = CairnportAdminState.compute(records, a4.time + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, r4));
++        assertEquals(2, s.getAdmittedArbitrators().size());
++    }
++
++    @Test
++    public void r4GovernanceNeedsADeviceKeyCertificate() {
++        // a certificate without DEVICE_KEY: even a device-format signature does not count (a software key can make that format)
++        ECKey k = new ECKey();
++        CairnportAdminCert soft = CairnportAdminCert.issue(root, k.getPubKey(), "soft", EnumSet.of(AdminRole.ARBITRATORS), T0 - DAY, T0 + 30 * DAY);
++        Map<String, String> body = arbitrator("x");
++        String text = CairnportAdminRecord.hardwareMessageFor(k.getPubKey(), soft, 1, null, T0 + 1000, AdminRecordType.ARBITRATOR_ADD, body);
++        CairnportAdminRecord r = new CairnportAdminRecord(k.getPubKey(), soft, 1, null, T0 + 1000, AdminRecordType.ARBITRATOR_ADD.name(), body, AdminCrypto.signTextAsHardware(k, text));
++        assertTrue(r.validate().contains("DEVICE_KEY"), r.validate());
++    }
++
++    @Test
++    public void r4FilterAndAlertApprovalsCanBeWithdrawnByTwoAdmins() {
++        Admin f1 = new Admin(AdminRole.FILTERS);
++        Admin f2 = new Admin(AdminRole.FILTERS);
++        CairnportAdminRecord fa = f1.signHw(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", ARB_KEY, "content", "seedNodes=bad.onion:2002", "reason", "x"));
++        CairnportAdminRecord faCo = cosignHw(f2, fa);
++        f1.time = f2.time;
++        CairnportAdminRecord fr = f1.signHw(AdminRecordType.FILTER_REVOKE, Map.of("filterHash", ARB_KEY, "reason", "seed fixed"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(fa, faCo, fr), f1.time + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, fr));
++        assertNotNull(s.getFilterApproval(ARB_KEY));
++        s = CairnportAdminState.compute(List.of(fa, faCo, fr, cosignHw(f2, fr)), f2.time + 1000);
++        assertNull(s.getFilterApproval(ARB_KEY));
++
++        Admin n1 = new Admin(AdminRole.ANNOUNCEMENTS);
++        Admin n2 = new Admin(AdminRole.ANNOUNCEMENTS);
++        CairnportAdminRecord ok = n1.signHw(AdminRecordType.ALERT_APPROVE, Map.of("message", "Maintenance tonight.", "kind", "INFO", "alertAt", "1796000000000", "reason", "x"));
++        CairnportAdminRecord okCo = cosignHw(n2, ok);
++        n1.time = n2.time;
++        CairnportAdminRecord ar = n1.signHw(AdminRecordType.ALERT_REVOKE, Map.of("alertAt", "1796000000000", "reason", "over"));
++        s = CairnportAdminState.compute(List.of(ok, okCo, ar), n1.time + 1000);
++        assertEquals(1, s.getAlertApprovals().size());
++        haveno.core.alert.Alert alert = new haveno.core.alert.Alert("Maintenance tonight.", false, false, "");
++        alert.setCreationTimeStamp(1796000000000L);
++        assertTrue(CairnportGovernance.isAlertApproved(alert, s));
++        // an alert flagged as both an update and a pre-release never counts
++        haveno.core.alert.Alert both = new haveno.core.alert.Alert("Maintenance tonight.", true, true, "");
++        both.setCreationTimeStamp(1796000000000L);
++        assertFalse(CairnportGovernance.isAlertApproved(both, s));
++        s = CairnportAdminState.compute(List.of(ok, okCo, ar, cosignHw(n2, ar)), n2.time + 1000);
++        assertTrue(s.getAlertApprovals().isEmpty(), "a copy of the old alert no longer shows");
++        assertFalse(CairnportGovernance.isAlertApproved(alert, s));
++    }
++
++    @Test
++    public void r4AlertTextMayNotSpellAnAddress() {
++        for (String bad : List.of("see cairnport[.]org", "visit cairnport dot org", "go to cairnport.eu", "cairnport\uFF0Eorg now",
++                "support at cairnport.de", "cairnport .ai", "path a/b", "x_y", "cairnport.uk"))
++            assertTrue(CairnportAdminRules.hasLink(bad), bad);
++        for (String fine : List.of("Version 1.2.0 is out. Update from the official channels page in the app.", "Maintenance tonight (2 hours)!",
++                "Fees fall by 10% from Monday; nothing to do."))
++            assertFalse(CairnportAdminRules.hasLink(fine), fine);
++    }
+ }
+-- 
+2.43.0
+

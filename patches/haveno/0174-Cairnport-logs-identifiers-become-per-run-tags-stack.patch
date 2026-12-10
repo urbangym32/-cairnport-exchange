@@ -1,0 +1,290 @@
+From 0f135b3ed406796b5c118f1ef1adedc2cf069147 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:52:05 +0000
+Subject: [PATCH 174/183] Cairnport: logs: identifiers become per-run tags,
+ stack traces and console output redacted, legacy and testnet addresses
+ covered (review R4, EP-8)
+
+- A kept prefix (8 hex of a transaction id, 6 characters of an address,
+  4 of an onion) still finds the transaction, address or peer. Each such
+  identifier is now replaced by a 6-hex tag keyed with a random value made
+  at each start: the same value gets the same tag within one run, so a log
+  can still be followed, but the tag reveals nothing about it.
+- Bitcoin legacy and P2SH addresses (1, 3, and testnet m, n, 2), testnet
+  and regtest bech32 (tb1, bcrt1) and UUID-style ids are covered.
+- Stack traces were written raw (%ex, and the %ex logback adds by itself
+  when a pattern has none). Both log files now use %redactedEx, which runs
+  the trace through the same replacement.
+- The console output of the desktop app, the daemon and seed nodes (often
+  kept by the system log) is redacted the same way.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/main/java/haveno/common/app/Log.java  |  5 +-
+ .../java/haveno/common/app/LogRedaction.java  | 77 ++++++++++++++++---
+ .../haveno/common/util/UtilitiesTest.java     | 28 ++++++-
+ daemon/src/main/resources/logback.xml         |  5 +-
+ desktop/src/main/resources/logback.xml        |  5 +-
+ seednode/src/main/resources/logback.xml       |  5 +-
+ 6 files changed, 106 insertions(+), 19 deletions(-)
+
+diff --git a/common/src/main/java/haveno/common/app/Log.java b/common/src/main/java/haveno/common/app/Log.java
+index db99e140f..28fe0713c 100644
+--- a/common/src/main/java/haveno/common/app/Log.java
++++ b/common/src/main/java/haveno/common/app/Log.java
+@@ -42,6 +42,7 @@ public class Log {
+         PatternLayout layout = new PatternLayout();
+         layout.setContext(loggerContext);
+         layout.getInstanceConverterMap().put("redactedMsg", LogRedaction.Converter::new);
++        layout.getInstanceConverterMap().put("redactedEx", LogRedaction.ExConverter::new); // review R4 (EP-8)
+         layout.setPattern(pattern);
+         layout.start();
+         LayoutWrappingEncoder<ILoggingEvent> encoder = new LayoutWrappingEncoder<>();
+@@ -79,7 +80,7 @@ public class Log {
+         triggeringPolicy.setContext(loggerContext);
+         triggeringPolicy.start();
+ 
+-        LayoutWrappingEncoder<ILoggingEvent> encoder = redactingEncoder(loggerContext, "%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{15}: %redactedMsg%n");
++        LayoutWrappingEncoder<ILoggingEvent> encoder = redactingEncoder(loggerContext, "%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{15}: %redactedMsg%n%redactedEx");
+ 
+         appender.setEncoder(encoder);
+         appender.setRollingPolicy(rollingPolicy);
+@@ -87,7 +88,7 @@ public class Log {
+         appender.start();
+ 
+         // log errors in separate file
+-        LayoutWrappingEncoder<ILoggingEvent> errorEncoder = redactingEncoder(loggerContext, "%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger: %redactedMsg%n%ex");
++        LayoutWrappingEncoder<ILoggingEvent> errorEncoder = redactingEncoder(loggerContext, "%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger: %redactedMsg%n%redactedEx");
+ 
+         RollingFileAppender<ILoggingEvent> errorAppender = new RollingFileAppender<>();
+         errorAppender.setEncoder(errorEncoder);
+diff --git a/common/src/main/java/haveno/common/app/LogRedaction.java b/common/src/main/java/haveno/common/app/LogRedaction.java
+index a20321281..b1be850ff 100644
+--- a/common/src/main/java/haveno/common/app/LogRedaction.java
++++ b/common/src/main/java/haveno/common/app/LogRedaction.java
+@@ -5,12 +5,25 @@
+ package haveno.common.app;
+ 
+ import ch.qos.logback.classic.pattern.ClassicConverter;
++import ch.qos.logback.classic.pattern.ThrowableProxyConverter;
+ import ch.qos.logback.classic.spi.ILoggingEvent;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.security.SecureRandom;
++import java.util.HexFormat;
++import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
+ 
+ /**
+- * Shortens identifiers that link a trader to trades, peers and funds before a message reaches the log files, and
++ * Replaces identifiers that link a trader to trades, peers and funds before a message reaches the log files, and
+  * masks values that look like credentials. The log files are not encrypted, so they must not become a trade history.
++ *
++ * <p>Review R4 (EP-8): a kept prefix (8 hex characters of a transaction id, 6 of an address) still finds the
++ * transaction or address on chain. Each identifier is now replaced by a short tag keyed with a random value made at
++ * each start: the same identifier gets the same tag within one run, so a log can still be followed, but the tag says
++ * nothing about the identifier itself and differs from run to run. Bitcoin legacy, P2SH and testnet addresses, and
++ * UUID-style ids are covered too, and stack traces go through the same replacement ({@code %redactedEx}).
+  */
+ public final class LogRedaction {
+ 
+@@ -18,29 +31,63 @@ public final class LogRedaction {
+     private static final Pattern SECRET = Pattern.compile(
+             "(?i)\\b(password|passwd|passphrase|pwd|seed|mnemonic|private[ _-]?key|spend[ _-]?key|view[ _-]?key|secret)(\"?\\s*[:=]\\s*)(\"[^\"]*\"|'[^']*'|[^\\s,;}\\]]+)");
+     // onion v3 addresses identify peers across trades
+-    private static final Pattern ONION = Pattern.compile("\\b([a-z2-7]{4})[a-z2-7]{52}\\.onion\\b");
++    private static final Pattern ONION = Pattern.compile("\\b[a-z2-7]{56}\\.onion\\b");
+     // Monero-style base58 standard, subaddress and integrated addresses
+-    private static final Pattern BASE58_ADDRESS = Pattern.compile("\\b([1-9A-HJ-NP-Za-km-z]{6})[1-9A-HJ-NP-Za-km-z]{89,100}\\b");
+-    // bech32 bitcoin addresses
+-    private static final Pattern BECH32_ADDRESS = Pattern.compile("\\b(bc1[02-9ac-hj-np-z]{4})[02-9ac-hj-np-z]{7,70}\\b");
++    private static final Pattern BASE58_ADDRESS = Pattern.compile("\\b[1-9A-HJ-NP-Za-km-z]{95,106}\\b");
++    // bech32 Bitcoin addresses: mainnet, testnet and regtest
++    private static final Pattern BECH32_ADDRESS = Pattern.compile("(?i)\\b(?:bc1|tb1|bcrt1)[02-9ac-hj-np-z]{11,87}\\b");
++    // Bitcoin legacy and P2SH addresses (mainnet 1/3, testnet m/n/2), with digits and both letter cases, so words stay
++    private static final Pattern LEGACY_ADDRESS = Pattern.compile(
++            "\\b(?=[1-9A-HJ-NP-Za-km-z]*[0-9])(?=[1-9A-HJ-NP-Za-km-z]*[A-Z])(?=[1-9A-HJ-NP-Za-km-z]*[a-z])[13mn2][1-9A-HJ-NP-Za-km-z]{25,34}\\b");
+     // raw transactions, multisig hex and other long hex blobs
+     private static final Pattern LONG_HEX = Pattern.compile("\\b[0-9a-fA-F]{65,}\\b");
+-    // tx ids, key images and keys: keep a short prefix for support
+-    private static final Pattern HEX_64 = Pattern.compile("\\b([0-9a-fA-F]{8})[0-9a-fA-F]{56}\\b");
++    // tx ids, key images and keys
++    private static final Pattern HEX_64 = Pattern.compile("\\b[0-9a-fA-F]{64}\\b");
++    // UUID-style ids (offer and trade ids carry one)
++    private static final Pattern UUID = Pattern.compile("\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b");
++
++    private static final byte[] RUN_KEY = new byte[16];
++
++    static {
++        new SecureRandom().nextBytes(RUN_KEY);
++    }
+ 
+     private LogRedaction() {}
+ 
+     public static String redact(String message) {
+         if (message == null || message.isEmpty()) return message;
+         String result = SECRET.matcher(message).replaceAll("$1$2***");
+-        result = ONION.matcher(result).replaceAll("$1….onion");
++        result = tag(ONION, result, "onion");
+         result = LONG_HEX.matcher(result).replaceAll("<hex>");
+-        result = HEX_64.matcher(result).replaceAll("$1…");
+-        result = BASE58_ADDRESS.matcher(result).replaceAll("$1…");
+-        result = BECH32_ADDRESS.matcher(result).replaceAll("$1…");
++        result = tag(HEX_64, result, "id");
++        result = tag(UUID, result, "id");
++        result = tag(BASE58_ADDRESS, result, "addr");
++        result = tag(BECH32_ADDRESS, result, "addr");
++        result = tag(LEGACY_ADDRESS, result, "addr");
+         return result;
+     }
+ 
++    private static String tag(Pattern pattern, String text, String kind) {
++        Matcher m = pattern.matcher(text);
++        if (!m.find()) return text;
++        StringBuilder sb = new StringBuilder();
++        do {
++            m.appendReplacement(sb, Matcher.quoteReplacement(kind + "~" + tagOf(m.group().toLowerCase(java.util.Locale.ROOT))));
++        } while (m.find());
++        m.appendTail(sb);
++        return sb.toString();
++    }
++
++    private static String tagOf(String value) {
++        try {
++            MessageDigest d = MessageDigest.getInstance("SHA-256");
++            d.update(RUN_KEY);
++            return HexFormat.of().formatHex(d.digest(value.getBytes(StandardCharsets.UTF_8)), 0, 3);
++        } catch (NoSuchAlgorithmException e) {
++            return "x";
++        }
++    }
++
+     /** Logback converter for {@code %redactedMsg}. */
+     public static class Converter extends ClassicConverter {
+         @Override
+@@ -48,4 +95,12 @@ public final class LogRedaction {
+             return redact(event.getFormattedMessage());
+         }
+     }
++
++    /** Review R4 (EP-8): logback converter for {@code %redactedEx}: stack traces, with their messages redacted. */
++    public static class ExConverter extends ThrowableProxyConverter {
++        @Override
++        public String convert(ILoggingEvent event) {
++            return redact(super.convert(event));
++        }
++    }
+ }
+diff --git a/common/src/test/java/haveno/common/util/UtilitiesTest.java b/common/src/test/java/haveno/common/util/UtilitiesTest.java
+index 11337c4b1..cf1dcebcc 100644
+--- a/common/src/test/java/haveno/common/util/UtilitiesTest.java
++++ b/common/src/test/java/haveno/common/util/UtilitiesTest.java
+@@ -21,6 +21,7 @@ import haveno.common.app.LogRedaction;
+ import org.junit.jupiter.api.Test;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+@@ -101,15 +102,36 @@ public class UtilitiesTest {
+                 + " password=hunter2secret, \"seed\": \"abandon ability able\" btc bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+         String redacted = LogRedaction.redact(message);
+         assertFalse(redacted.contains(onion));
+-        assertTrue(redacted.contains("abcd….onion:9999"));
++        assertTrue(redacted.contains(":9999"));
++        assertFalse(redacted.contains("abcd"));
+         assertFalse(redacted.contains(address));
+-        assertTrue(redacted.contains("4BzBzB…"));
++        assertFalse(redacted.contains("4BzBzB")); // review R4 (EP-8): no prefix kept, it would find the address on chain
+         assertFalse(redacted.contains(txId));
+-        assertTrue(redacted.contains("01234567…"));
++        assertFalse(redacted.contains("01234567"));
+         assertFalse(redacted.contains(raw));
+         assertFalse(redacted.contains("hunter2secret"));
+         assertFalse(redacted.contains("abandon ability"));
+         assertFalse(redacted.contains("qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"));
++        // review R4 (EP-8): the same identifier gets the same tag within a run, so a log can still be followed
++        assertEquals(LogRedaction.redact("tx " + txId), LogRedaction.redact("again " + txId).replace("again", "tx"));
++        assertNotEquals(LogRedaction.redact("tx " + txId), LogRedaction.redact("tx " + "f".repeat(64)));
++        // legacy, P2SH, testnet and regtest Bitcoin addresses, and UUID-style ids
++        for (String a : new String[] {"1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
++                "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
++                "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
++                "0f8fad5b-d9cb-469f-a165-70867728950e"}) {
++            String r = LogRedaction.redact("pay " + a + " now");
++            assertFalse(r.contains(a), r);
++            assertTrue(r.startsWith("pay ") && r.endsWith(" now"), r);
++        }
++        // stack traces go through the same replacement
++        ch.qos.logback.classic.spi.LoggingEvent event = new ch.qos.logback.classic.spi.LoggingEvent("x",
++                new ch.qos.logback.classic.LoggerContext().getLogger("x"), ch.qos.logback.classic.Level.ERROR, "failed", new IllegalStateException("no route to " + onion), null);
++        LogRedaction.ExConverter ex = new LogRedaction.ExConverter();
++        ex.start();
++        String trace = ex.convert(event);
++        assertTrue(trace.contains("IllegalStateException"));
++        assertFalse(trace.contains(onion));
+         assertEquals("Opening trade 5f2c offer abc-123 at height 3195", LogRedaction.redact("Opening trade 5f2c offer abc-123 at height 3195"));
+         assertNull(LogRedaction.redact(null));
+     }
+diff --git a/daemon/src/main/resources/logback.xml b/daemon/src/main/resources/logback.xml
+index 32085e438..8c31be752 100644
+--- a/daemon/src/main/resources/logback.xml
++++ b/daemon/src/main/resources/logback.xml
+@@ -2,10 +2,13 @@
+ <configuration>
+ 
+     <conversionRule conversionWord="hl2" class="haveno.common.app.LogHighlighter" />
++    <!-- review R4 (EP-8): console output is often kept by the system log; redact it like the log files -->
++    <conversionRule conversionWord="redactedMsg" class="haveno.common.app.LogRedaction$Converter" />
++    <conversionRule conversionWord="redactedEx" class="haveno.common.app.LogRedaction$ExConverter" />
+ 
+     <appender name="CONSOLE_APPENDER" class="ch.qos.logback.core.ConsoleAppender">
+         <encoder>
+-            <pattern>%hl2(%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{40}: %msg %xEx%n)</pattern>
++            <pattern>%hl2(%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{40}: %redactedMsg %redactedEx%n)</pattern>
+         </encoder>
+     </appender>
+ 
+diff --git a/desktop/src/main/resources/logback.xml b/desktop/src/main/resources/logback.xml
+index c4af08c15..718ac24b5 100644
+--- a/desktop/src/main/resources/logback.xml
++++ b/desktop/src/main/resources/logback.xml
+@@ -2,10 +2,13 @@
+ <configuration>
+ 
+     <conversionRule conversionWord="hl2" class="haveno.common.app.LogHighlighter" />
++    <!-- review R4 (EP-8): console output is often kept by the system log; redact it like the log files -->
++    <conversionRule conversionWord="redactedMsg" class="haveno.common.app.LogRedaction$Converter" />
++    <conversionRule conversionWord="redactedEx" class="haveno.common.app.LogRedaction$ExConverter" />
+ 
+     <appender name="CONSOLE_APPENDER" class="ch.qos.logback.core.ConsoleAppender">
+         <encoder>
+-            <pattern>%hl2(%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{40}: %msg %xEx%n)</pattern>
++            <pattern>%hl2(%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{40}: %redactedMsg %redactedEx%n)</pattern>
+         </encoder>
+     </appender>
+ 
+diff --git a/seednode/src/main/resources/logback.xml b/seednode/src/main/resources/logback.xml
+index c6ea3d352..d79fe3b8e 100644
+--- a/seednode/src/main/resources/logback.xml
++++ b/seednode/src/main/resources/logback.xml
+@@ -2,10 +2,13 @@
+ <configuration>
+ 
+     <conversionRule conversionWord="hl2" class="haveno.common.app.LogHighlighter" />
++    <!-- review R4 (EP-8): console output is often kept by the system log; redact it like the log files -->
++    <conversionRule conversionWord="redactedMsg" class="haveno.common.app.LogRedaction$Converter" />
++    <conversionRule conversionWord="redactedEx" class="haveno.common.app.LogRedaction$ExConverter" />
+ 
+     <appender name="CONSOLE_APPENDER" class="ch.qos.logback.core.ConsoleAppender">
+         <encoder>
+-            <pattern>%hl2(%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{40}: %msg %xEx%n)</pattern>
++            <pattern>%hl2(%d{MMM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{40}: %redactedMsg %redactedEx%n)</pattern>
+         </encoder>
+     </appender>
+ 
+-- 
+2.43.0
+

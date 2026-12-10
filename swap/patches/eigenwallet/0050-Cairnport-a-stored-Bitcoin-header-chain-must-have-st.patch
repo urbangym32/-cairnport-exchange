@@ -1,0 +1,94 @@
+From b63cdadc161466fd5c688ee6dc9f42a7ffcb1cc3 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:39:48 +0000
+Subject: [PATCH 50/57] Cairnport: a stored Bitcoin header chain must have
+ started at the build's checkpoint (review L-2)
+
+The wallet keeps the last 2016 headers of the chain it follows on disk and
+resumes from them after a restart. check_stored compared the checkpoint
+only while the stored window still held the checkpoint height, and
+stored_chain only required the tip to be above it. A chain stored by a
+build without a checkpoint (a dev build) or with an older checkpoint was
+therefore accepted by a checkpointed release once its window had moved
+above the checkpoint, and was never tied to it.
+
+stored_chain now also requires, when the build has a checkpoint, that the
+stored chain either still contains the checkpoint block (compared by
+check_stored) or was started exactly at the checkpoint height (the file
+records where the chain started). Anything else is not used: the wallet
+starts again from the checkpoint and fetches the headers from there, as
+on a fresh install. After an update with a newer checkpoint this costs
+one fetch from the checkpoint.
+
+Test: stored_chain_must_have_started_at_the_checkpoint (started above the
+checkpoint: refused; started below with the window above: refused;
+started at it: used; window holding the checkpoint: compared).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs | 42 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index ef5c4dc..7c1c00c 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -2612,6 +2612,18 @@ impl Client {
+                 chain.tip_height() >= checkpoint.height,
+                 "The stored chain ends below this release's checkpoint; starting from the checkpoint"
+             );
++            // Review L-2: the stored window holds only the last headers, so once it has moved
++            // above the checkpoint, `check_stored` can no longer compare it. A chain started
++            // above the checkpoint (by a build without one) or below it (by an older release
++            // with an older checkpoint) was then never tied to this checkpoint. It is used only
++            // if it still contains the checkpoint block (checked above) or started exactly at it
++            // (so this release, or one with the same checkpoint, checked it when it started).
++            ensure!(
++                chain.hash_at(checkpoint.height).is_some() || since == checkpoint.height,
++                "The stored chain was not started from this release's checkpoint (it started at \
++                 height {since}, the checkpoint is at {}); starting from the checkpoint",
++                checkpoint.height
++            );
+         }
+         Ok((chain, since))
+     }
+@@ -6324,6 +6336,36 @@ mod lying_electrum_tests {
+         let _ = std::fs::remove_dir_all(store.parent().unwrap());
+     }
+ 
++    /// Review L-2: with a checkpoint, a stored chain whose window has moved above it is used
++    /// only if it was started at that checkpoint.
++    #[tokio::test]
++    async fn stored_chain_must_have_started_at_the_checkpoint() {
++        let honest = mine_chain(30, TEST_BITS, 1, &[]);
++        let mut params = test_params();
++        params.checkpoint = Some(crate::header_chain::Checkpoint {
++            height: 5,
++            hash: honest.headers[5].block_hash(),
++        });
++        let client = client(&["tcp://127.0.0.1:1".to_string()], params).await;
++        let stored = |base: u32, since: u32| {
++            crate::header_chain::HeaderChain::new(base, honest.headers[base as usize..].to_vec())
++                .unwrap()
++                .to_bytes(Network::Regtest, 2016, since)
++        };
++        // Window above the checkpoint: only a chain that started at it is used.
++        assert!(client.stored_chain(&stored(10, 5), Network::Regtest).is_ok());
++        let err = client.stored_chain(&stored(10, 10), Network::Regtest).unwrap_err();
++        assert!(format!("{err:#}").contains("not started from this release's checkpoint"), "{err:#}");
++        assert!(client.stored_chain(&stored(10, 2), Network::Regtest).is_err());
++        // Window that still holds the checkpoint block: checked against it, wherever it started.
++        assert!(client.stored_chain(&stored(3, 3), Network::Regtest).is_ok());
++        let liar = mine_chain(30, TEST_BITS, 9, &[]);
++        let other = crate::header_chain::HeaderChain::new(3, liar.headers[3..].to_vec())
++            .unwrap()
++            .to_bytes(Network::Regtest, 2016, 3);
++        assert!(client.stored_chain(&other, Network::Regtest).is_err());
++    }
++
+     /// Review N-1: a server that claims a tip far above ours does not make us start over.
+     #[tokio::test]
+     async fn far_tip_claim_does_not_reset_the_chain() {
+-- 
+2.43.0
+

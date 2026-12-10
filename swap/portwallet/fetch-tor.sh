@@ -5,7 +5,8 @@
 #   fetch-tor.sh VERSION PLATFORM OUTDIR
 #     VERSION   Tor Browser release that carries the bundle, e.g. 16.0.3
 #     PLATFORM  linux-x86_64 | windows-x86_64 | macos-aarch64 | macos-x86_64
-#     OUTDIR    receives tor (or tor.exe), its libraries, geoip, geoip6 and VERSION.txt
+#     OUTDIR    receives tor (or tor.exe), its libraries, geoip, geoip6, VERSION.txt and
+#               pluggable_transports/ (lyrebird, snowflake-client, pt_config.json)
 #
 # Trust: the checksum list must carry a good signature from the Tor Browser signing key whose
 # fingerprint is pinned below (TOR_SIGNING_KEY_FPR), and the bundle's SHA-256 must be in that
@@ -60,12 +61,22 @@ got=$( (sha256sum "$WORK/$FILE" 2>/dev/null || shasum -a 256 "$WORK/$FILE") | aw
 mkdir -p "$WORK/x" "$OUT"
 tar -xzf "$WORK/$FILE" -C "$WORK/x"
 [ -d "$WORK/x/tor" ] || { echo "unexpected bundle layout" >&2; exit 1; }
-# The program and its libraries; pluggable transports are left out (bridges are an advanced,
-# user-configured case). GeoIP files let Tor pick relays sensibly.
+# The program and its libraries. GeoIP files let Tor pick relays sensibly.
 find "$WORK/x/tor" -maxdepth 1 -type f -exec cp -p {} "$OUT/" \;
 for g in geoip geoip6; do [ -f "$WORK/x/data/$g" ] && cp -p "$WORK/x/data/$g" "$OUT/"; done
-prog=tor; [ "$PLATFORM" = windows-x86_64 ] && prog=tor.exe
+prog=tor; ext=""; [ "$PLATFORM" = windows-x86_64 ] && { prog=tor.exe; ext=.exe; }
 [ -f "$OUT/$prog" ] || { echo "no $prog in bundle" >&2; exit 1; }
 chmod +x "$OUT/$prog"
+# Pluggable transports for bridges where Tor is blocked (second sweep TOR-1): lyrebird (obfs4,
+# WebTunnel), the Snowflake client and the Tor Project's pt_config.json with the built-in bridge
+# lines, all from the same signed bundle. Conjure and the rest are not shipped. Portwallet builds
+# the ClientTransportPlugin lines itself and only for these programs (src-tauri tor_bridges.rs).
+PT="$WORK/x/tor/pluggable_transports"
+mkdir -p "$OUT/pluggable_transports"
+for f in "lyrebird$ext" "snowflake-client$ext" pt_config.json; do
+  [ -f "$PT/$f" ] || { echo "no pluggable_transports/$f in bundle" >&2; exit 1; }
+  cp -p "$PT/$f" "$OUT/pluggable_transports/"
+done
+chmod +x "$OUT/pluggable_transports/lyrebird$ext" "$OUT/pluggable_transports/snowflake-client$ext"
 printf 'Tor Expert Bundle %s %s\nsha256 %s\nsigned by %s\n' "$VERSION" "$PLATFORM" "$got" "$TOR_SIGNING_KEY_FPR" > "$OUT/VERSION.txt"
 echo "Tor $VERSION $PLATFORM verified -> $OUT"

@@ -1,0 +1,1367 @@
+From b6ad7e2dda61af6cb804d47c0c9518b9ec79a749 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:49:33 +0000
+Subject: [PATCH 53/57] Cairnport: Portwallet's built-in Tor gets bridges and
+ pluggable transports, reads no hand-made torrc, warns when it cannot connect;
+ Whonix gateway option (second sweep TOR-1, TOR-9, TOR-10)
+
+TOR-1: where Tor is blocked, the built-in Tor could not connect at all (the
+pluggable transports were left out and bridges needed a hand-edited
+torrc). A swap buyer whose Tor stays blocked past the punish timelock
+loses the Bitcoin to a seller who never locked.
+
+- Settings > Tor > Bridges: the Tor Project's built-in Snowflake, obfs4 or
+  WebTunnel bridges (from pt_config.json in the signed Tor Expert Bundle,
+  which the build now ships with lyrebird and snowflake-client), or bridge
+  lines the user pastes.
+- Pasted lines must match a strict grammar (tor_bridges.rs): a known
+  transport (obfs4, webtunnel, snowflake), IP:port, a 40-hex fingerprint
+  and only the arguments that transport takes, each value from a narrow
+  character set; at most 32 lines. The GUI checks them as they are typed.
+- The ClientTransportPlugin lines are built by the app and name only the
+  transport programs in the bundle's pluggable_transports folder, by a
+  relative path. Bundle entries with extra arguments (conjure) are not
+  used; bundle bridge lines pass the same grammar.
+- Bridges that were chosen but cannot be used stop Tor from starting: no
+  silent fallback to a direct connection to the Tor network.
+- When the built-in Tor has not connected for 3 minutes, a red alert names
+  the nearest swap deadline (blocks until the seller may punish, or until
+  cancel becomes possible), points to the bridge setting and to the signed
+  cancel and refund transactions on the swap page.
+
+TOR-10: the built-in Tor read <data>/torrc and torrc-defaults, so a "fix
+your Tor" post could add ClientTransportPlugin exec lines, attacker
+bridges or EntryNodes. The app now writes Tor's whole configuration
+itself at every start (portwallet-torrc, mode 0600, and an empty defaults
+file) from its settings; a torrc or torrc-defaults in the folder is not
+read, and Settings warns when one with settings is there. Debug builds
+can still add a private test network's settings.
+
+TOR-9: on a Whonix Workstation the own-Tor owner check refused the
+gateway's SOCKS port, leaving only Tor over Tor or no Tor. A new "Whonix
+gateway" mode accepts a private IPv4 SOCKS address (10.152.152.10:9050 by
+default) only when chosen in Settings and only when
+/usr/share/anon-ws-base-files/workstation exists; everywhere else it
+connects nothing.
+
+Tests: tor_bridges (real bridge lines accepted; torrc options, unknown
+transports, host names, bad fingerprints, unknown or bad arguments and
+smuggled lines refused; pasted line limits; bundle config parsing;
+torrc holds only UseBridges/ClientTransportPlugin/Bridge), builtin_tor
+user_torrc_is_ignored_and_app_torrc_is_written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../alert/TorConnectWatchdogAlert.tsx         |  85 ++++
+ .../modal/context-error/TorSetup.tsx          |  13 +
+ .../navigation/NavigationFooter.tsx           |   2 +
+ .../components/pages/help/SettingsBox.tsx     | 153 +++++-
+ src-gui/src/store/features/settingsSlice.ts   |  21 +-
+ src-tauri/src/builtin_tor.rs                  | 128 ++++-
+ src-tauri/src/commands.rs                     |  28 +-
+ src-tauri/src/lib.rs                          |   1 +
+ src-tauri/src/main.rs                         |  55 ++-
+ src-tauri/src/own_tor.rs                      |  38 ++
+ src-tauri/src/tor_bridges.rs                  | 456 ++++++++++++++++++
+ 11 files changed, 953 insertions(+), 27 deletions(-)
+ create mode 100644 src-gui/src/renderer/components/alert/TorConnectWatchdogAlert.tsx
+ create mode 100644 src-tauri/src/tor_bridges.rs
+
+diff --git a/src-gui/src/renderer/components/alert/TorConnectWatchdogAlert.tsx b/src-gui/src/renderer/components/alert/TorConnectWatchdogAlert.tsx
+new file mode 100644
+index 0000000..0946ca0
+--- /dev/null
++++ b/src-gui/src/renderer/components/alert/TorConnectWatchdogAlert.tsx
+@@ -0,0 +1,85 @@
++import { invoke } from "@tauri-apps/api/core";
++import { Button } from "@mui/material";
++import Alert from "@mui/material/Alert";
++import { useEffect, useState } from "react";
++import { useNavigate } from "react-router-dom";
++import { useAppSelector, useResumeableSwapsCountExcludingPunished } from "store/hooks";
++import { BuiltinTorStatus } from "../pages/help/SettingsBox";
++
++/** Built-in Tor not connected for this long counts as blocked (second sweep TOR-1). */
++const NOT_CONNECTED_AFTER_SECS = 3 * 60;
++const POLL_MS = 15_000;
++
++/**
++ * Cairnport (second sweep TOR-1): the built-in Tor has not connected for minutes. Swaps reach
++ * Bitcoin servers and the seller only through Tor; if Tor stays blocked past a swap's punish
++ * timelock, the seller can take the buyer's Bitcoin. This names the nearest deadline and
++ * points to bridges, and to the signed cancel and refund transactions that can be sent another
++ * way (swap page, "Emergency refund").
++ */
++export default function TorConnectWatchdogAlert() {
++  const [status, setStatus] = useState<BuiltinTorStatus | null>(null);
++  const navigate = useNavigate();
++  const pendingSwaps = useResumeableSwapsCountExcludingPunished();
++  const timelocks = useAppSelector((s) => s.rpc.state.swapTimelocks);
++
++  useEffect(() => {
++    let stop = false;
++    const poll = () =>
++      invoke<BuiltinTorStatus>("get_builtin_tor_status")
++        .then((st) => !stop && setStatus(st))
++        .catch(() => !stop && setStatus(null));
++    poll();
++    const id = setInterval(poll, POLL_MS);
++    return () => {
++      stop = true;
++      clearInterval(id);
++    };
++  }, []);
++
++  if (
++    status === null ||
++    !status.wanted ||
++    status.progress >= 100 ||
++    status.started_secs_ago < NOT_CONNECTED_AFTER_SECS
++  ) {
++    return null;
++  }
++
++  // Nearest deadline over all swaps: blocks until the seller may punish (cancel expired), or
++  // until cancel becomes possible (the punish window starts then).
++  let punishIn: number | null = null;
++  let cancelIn: number | null = null;
++  for (const t of Object.values(timelocks)) {
++    if (t.type === "Cancel") {
++      punishIn = Math.min(punishIn ?? Infinity, t.content.blocks_left);
++    } else if (t.type === "None") {
++      cancelIn = Math.min(cancelIn ?? Infinity, t.content.blocks_left);
++    }
++  }
++  const hours = (blocks: number) => Math.max(1, Math.round((blocks * 10) / 60));
++  const minutes = Math.round(status.started_secs_ago / 60);
++
++  return (
++    <Alert
++      severity="error"
++      variant="filled"
++      action={
++        <Button variant="outlined" size="small" color="inherit" onClick={() => navigate("/settings")}>
++          BRIDGES
++        </Button>
++      }
++    >
++      Tor has not connected for {minutes} minutes ({status.progress}%). Nothing
++      reaches Bitcoin servers or sellers until it does.
++      {punishIn !== null &&
++        ` A swap must be refunded within about ${hours(punishIn)} h (${punishIn} Bitcoin blocks), or the seller can take your Bitcoin.`}
++      {punishIn === null &&
++        cancelIn !== null &&
++        ` A swap can be cancelled in about ${hours(cancelIn)} h (${cancelIn} Bitcoin blocks); its refund deadline follows.`}
++      {pendingSwaps > 0 &&
++        " Turn on bridges in Settings > Tor and restart. If Tor stays blocked, the swap page offers the signed cancel and refund transactions to send another way."}
++      {pendingSwaps === 0 && " If Tor is blocked where you are, turn on bridges in Settings > Tor and restart."}
++    </Alert>
++  );
++}
+diff --git a/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx b/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
+index 11b11c1..36fbd7e 100644
+--- a/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
++++ b/src-gui/src/renderer/components/modal/context-error/TorSetup.tsx
+@@ -34,6 +34,19 @@ export function isTorSocksAddress(value: string): boolean {
+   return port >= 1 && port <= 65535;
+ }
+ 
++/**
++ * Cairnport (second sweep TOR-9): SOCKS address of a Whonix gateway, a private IPv4 address and
++ * port (10.152.152.10:9050 by default). Used only in the "Whonix gateway" mode, which the app
++ * accepts only on a Whonix Workstation.
++ */
++export function isWhonixGatewayAddress(value: string): boolean {
++  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(value.trim());
++  if (!m) return false;
++  const [a, b, c, d, port] = m.slice(1).map(Number);
++  if ([a, b, c, d].some((x) => x > 255) || port < 1 || port > 65535) return false;
++  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
++}
++
+ // Cairnport: shown when the wallet starts in Tor mode (the default) and no Tor answers.
+ // Everything goes through a separate Tor program; nothing falls back to a direct connection
+ // unless the user turns Tor off here on purpose.
+diff --git a/src-gui/src/renderer/components/navigation/NavigationFooter.tsx b/src-gui/src/renderer/components/navigation/NavigationFooter.tsx
+index 9711f57..e71e8b9 100644
+--- a/src-gui/src/renderer/components/navigation/NavigationFooter.tsx
++++ b/src-gui/src/renderer/components/navigation/NavigationFooter.tsx
+@@ -1,6 +1,7 @@
+ import { Box, Tooltip } from "@mui/material";
+ import { BackgroundProgressAlerts } from "../alert/DaemonStatusAlert";
+ import UnfinishedSwapsAlert from "../alert/UnfinishedSwapsAlert";
++import TorConnectWatchdogAlert from "../alert/TorConnectWatchdogAlert";
+ import ContactInfoBox from "../other/ContactInfoBox";
+ 
+ export default function NavigationFooter() {
+@@ -13,6 +14,7 @@ export default function NavigationFooter() {
+         gap: 1,
+       }}
+     >
++      <TorConnectWatchdogAlert />
+       <UnfinishedSwapsAlert />
+       <BackgroundProgressAlerts />
+       <ContactInfoBox />
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index 1ff5c1c..28f8242 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -1,5 +1,8 @@
+ import { invoke } from "@tauri-apps/api/core";
+-import { isTorSocksAddress } from "renderer/components/modal/context-error/TorSetup";
++import {
++  isTorSocksAddress,
++  isWhonixGatewayAddress,
++} from "renderer/components/modal/context-error/TorSetup";
+ import { hostOf, isVeyNodeUrl, needsRemoteNodeWarning } from "renderer/components/modal/context-error/VeyNodeSetup";
+ import {
+   Table,
+@@ -50,6 +53,10 @@ import {
+   setTorEnabled,
+   setTorSocksAddress,
+   setTorMode,
++  setTorBridges,
++  setTorBridgeLines,
++  TorBridges,
++  TorMode,
+   setAllowOnionDials,
+   setOwnOnionNodeUrl,
+   setEnableMoneroTor,
+@@ -819,6 +826,12 @@ export type BuiltinTorStatus = {
+   /** How often the built-in Tor was started again after it stopped. */
+   restarts: number;
+   log_tail: string[];
++  /** Bridges in use: "off", "snowflake", "obfs4", "webtunnel" or "custom (N lines)" (TOR-1). */
++  bridges: string;
++  /** A hand-made torrc in the Tor data folder that is not read (TOR-10). */
++  ignored_torrc: boolean;
++  /** Seconds since the built-in Tor was started. */
++  started_secs_ago: number;
+ };
+ 
+ export function TorSettings() {
+@@ -858,7 +871,9 @@ export function TorSettings() {
+     (running.startsWith("tor-builtin ")
+       ? !torEnabled || torMode !== "builtin"
+       : running.startsWith("tor ")
+-        ? !torEnabled || torMode !== "custom" || running.slice(4) !== socks
++        ? !torEnabled ||
++          (torMode !== "custom" && torMode !== "whonix") ||
++          running.slice(4) !== socks
+         : torEnabled);
+   const handleChange = (event: React.ChangeEvent<HTMLInputElement>) =>
+     dispatch(setTorEnabled(event.target.checked));
+@@ -899,15 +914,56 @@ export function TorSettings() {
+           <TableCell>
+             <Select
+               value={torMode}
+-              onChange={(e) =>
+-                dispatch(setTorMode(e.target.value as "builtin" | "custom"))
+-              }
++              onChange={(e) => {
++                const mode = e.target.value as TorMode;
++                dispatch(setTorMode(mode));
++                // Whonix gateway default; a loopback address for the user's own Tor.
++                if (mode === "whonix" && !isWhonixGatewayAddress(socks)) {
++                  dispatch(setTorSocksAddress("10.152.152.10:9050"));
++                } else if (mode === "custom" && !isTorSocksAddress(socks)) {
++                  dispatch(setTorSocksAddress("127.0.0.1:9050"));
++                }
++              }}
+               variant="outlined"
+               fullWidth
+             >
+               <MenuItem value="builtin">Built-in Tor (recommended)</MenuItem>
+               <MenuItem value="custom">My own Tor</MenuItem>
++              <MenuItem value="whonix">Whonix gateway (Whonix Workstation only)</MenuItem>
+             </Select>
++            {torMode === "whonix" && (
++              <Typography variant="caption" display="block">
++                On a Whonix Workstation, the app uses the gateway&apos;s Tor
++                (10.152.152.10:9050) instead of starting its own, so there is no
++                Tor over Tor. Anywhere else this setting connects nothing.
++              </Typography>
++            )}
++          </TableCell>
++        </TableRow>
++      )}
++      {torEnabled && torMode === "builtin" && (
++        <TorBridgeSettings builtin={builtin} />
++      )}
++      {torEnabled && torMode === "whonix" && (
++        <TableRow>
++          <TableCell>
++            <SettingLabel
++              label="Gateway address"
++              tooltip="SOCKS address of the Whonix gateway's Tor, 10.152.152.10:9050 by default. Only private network addresses are accepted. Restart the app to apply."
++            />
++          </TableCell>
++          <TableCell>
++            <ValidatedTextField
++              value={socks}
++              onValidatedChange={(value) =>
++                value && dispatch(setTorSocksAddress(value.trim()))
++              }
++              placeholder="10.152.152.10:9050"
++              fullWidth
++              isValid={isWhonixGatewayAddress}
++              variant="outlined"
++              noErrorWhenEmpty
++            />
+           </TableCell>
+         </TableRow>
+       )}
+@@ -938,6 +994,93 @@ export function TorSettings() {
+   );
+ }
+ 
++/**
++ * Cairnport (second sweep TOR-1, TOR-10): bridges for the built-in Tor. The app writes Tor's whole
++ * configuration itself; pasted bridge lines are checked against a strict grammar (src-tauri
++ * tor_bridges.rs) and nothing else from the user reaches Tor.
++ */
++function TorBridgeSettings({ builtin }: { builtin: BuiltinTorStatus | null }) {
++  const dispatch = useAppDispatch();
++  const bridges = useSettings((s) => s.torBridges ?? "off");
++  const savedLines = useSettings((s) => s.torBridgeLines ?? "");
++  const [lines, setLines] = useState(savedLines);
++  const [check, setCheck] = useState<string | null>(null);
++  const [available, setAvailable] = useState<string[] | null>(null);
++  useEffect(() => {
++    invoke<string[]>("get_available_bridges")
++      .then(setAvailable)
++      .catch(() => setAvailable([]));
++  }, []);
++  const validate = (text: string) => {
++    setLines(text);
++    invoke<number>("validate_bridge_lines", { lines: text })
++      .then((n) => {
++        setCheck(null);
++        dispatch(setTorBridgeLines(text));
++        return n;
++      })
++      .catch((e) => setCheck(String(e)));
++  };
++  const builtinChoice = (t: string, label: string) => (
++    <MenuItem value={t} disabled={available !== null && !available.includes(t)}>
++      {label}
++      {available !== null && !available.includes(t) ? " (not in this build)" : ""}
++    </MenuItem>
++  );
++  return (
++    <TableRow>
++      <TableCell>
++        <SettingLabel
++          label="Bridges"
++          tooltip="Use bridges where Tor is blocked or slowed down. Snowflake and obfs4 use the Tor Project's built-in bridges that come with the app. You can also paste bridge lines from bridges.torproject.org (obfs4, webtunnel or snowflake only). If the bridges you chose cannot be used, Tor does not start: the app never falls back to a direct connection. Restart the app to apply."
++        />
++      </TableCell>
++      <TableCell>
++        <Select
++          value={bridges}
++          onChange={(e) => dispatch(setTorBridges(e.target.value as TorBridges))}
++          variant="outlined"
++          fullWidth
++        >
++          <MenuItem value="off">No bridges</MenuItem>
++          {builtinChoice("snowflake", "Snowflake (built-in)")}
++          {builtinChoice("obfs4", "obfs4 (built-in)")}
++          {builtinChoice("webtunnel", "WebTunnel (built-in)")}
++          <MenuItem value="custom">Bridge lines I paste</MenuItem>
++        </Select>
++        {bridges === "custom" && (
++          <TextField
++            multiline
++            minRows={3}
++            fullWidth
++            sx={{ mt: 1 }}
++            value={lines}
++            onChange={(e) => validate(e.target.value)}
++            placeholder="obfs4 192.0.2.1:443 <fingerprint> cert=... iat-mode=0"
++            error={check !== null}
++            helperText={
++              check ??
++              "One bridge per line. Only obfs4, webtunnel and snowflake lines are accepted; anything else is refused."
++            }
++          />
++        )}
++        {builtin && builtin.bridges && builtin.bridges !== "off" && (
++          <Typography variant="caption" display="block">
++            Now: bridges in use: {builtin.bridges}.
++          </Typography>
++        )}
++        {builtin?.ignored_torrc && (
++          <Typography variant="caption" color="warning.main" display="block">
++            There is a hand-made torrc file in the app&apos;s Tor folder. It is
++            not read. If someone told you to put it there, do not trust them:
++            bridges are only set here.
++          </Typography>
++        )}
++      </TableCell>
++    </TableRow>
++  );
++}
++
+ /**
+  * A setting that allows you to enable or disable routing Monero wallet traffic through Tor.
+  * This setting is only visible when Tor is enabled.
+diff --git a/src-gui/src/store/features/settingsSlice.ts b/src-gui/src/store/features/settingsSlice.ts
+index 1300763..9a6e89b 100644
+--- a/src-gui/src/store/features/settingsSlice.ts
++++ b/src-gui/src/store/features/settingsSlice.ts
+@@ -25,7 +25,9 @@ export function clampUiZoomPercent(percent: number): number {
+ const MIN_TIME_BETWEEN_DEFAULT_NODES_APPLY = 7 * 24 * 60 * 60 * 1000; // 7 days
+ const MIN_TIME_BETWEEN_DEFAULT_RENDEZVOUS_APPLY = 7 * 24 * 60 * 60 * 1000; // 7 days
+ 
+-export type TorMode = "builtin" | "custom";
++export type TorMode = "builtin" | "custom" | "whonix";
++/** Cairnport (second sweep TOR-1): bridges for the built-in Tor. */
++export type TorBridges = "off" | "snowflake" | "obfs4" | "webtunnel" | "custom";
+ 
+ export interface SettingsState {
+   /// This is an ordered list of node urls for each network and blockchain
+@@ -41,8 +43,13 @@ export interface SettingsState {
+   enableTor: boolean;
+   /** Cairnport: SOCKS address of the user's own Tor (used when torMode is "custom"). */
+   torSocksAddress: string;
+-  /** Cairnport: "builtin" = the Tor shipped with the app (default); "custom" = the user's own Tor. */
++  /** Cairnport: "builtin" = the Tor shipped with the app (default); "custom" = the user's own Tor;
++   * "whonix" = the Whonix gateway's Tor (second sweep TOR-9). */
+   torMode: TorMode;
++  /** Cairnport (second sweep TOR-1): bridges for the built-in Tor. */
++  torBridges: TorBridges;
++  /** Cairnport (second sweep TOR-1): bridge lines the user pasted (used when torBridges is "custom"). */
++  torBridgeLines: string;
+   allowOnionDials: boolean;
+   /// Whether to route Monero wallet traffic through Tor
+   enableMoneroTor: boolean;
+@@ -146,6 +153,8 @@ const initialState: SettingsState = {
+   enableTor: true,
+   torSocksAddress: "127.0.0.1:9050",
+   torMode: "builtin",
++  torBridges: "off",
++  torBridgeLines: "",
+   allowOnionDials: true, // Cairnport: sellers are reached as onion services over Tor
+   enableMoneroTor: true, // Cairnport: not used yet; the VEY node connection is direct until the Tor work lands
+   useMoneroRpcPool: false, // Cairnport: never; VEY uses the user's own node
+@@ -268,6 +277,12 @@ const alertsSlice = createSlice({
+     setTorMode(slice, action: PayloadAction<TorMode>) {
+       slice.torMode = action.payload;
+     },
++    setTorBridges(slice, action: PayloadAction<TorBridges>) {
++      slice.torBridges = action.payload;
++    },
++    setTorBridgeLines(slice, action: PayloadAction<string>) {
++      slice.torBridgeLines = action.payload;
++    },
+     setTorEnabled(slice, action: PayloadAction<boolean>) {
+       slice.enableTor = action.payload;
+     },
+@@ -422,6 +437,8 @@ export const {
+   setTorEnabled,
+   setTorSocksAddress,
+   setTorMode,
++  setTorBridges,
++  setTorBridgeLines,
+   setAllowOnionDials,
+   setOwnOnionNodeUrl,
+   setEnableMoneroTor,
+diff --git a/src-tauri/src/builtin_tor.rs b/src-tauri/src/builtin_tor.rs
+index 61ac262..98d935b 100644
+--- a/src-tauri/src/builtin_tor.rs
++++ b/src-tauri/src/builtin_tor.rs
+@@ -12,8 +12,10 @@
+ //! stops while the app runs, it is started again on the same port (the app holds the port in
+ //! between, so nothing connects without Tor and no other program can take it).
+ //!
+-//! Advanced users can put bridge lines (for censored networks) into `torrc` in the Tor data
+-//! folder; nothing else reads that file.
++//! Bridges (for censored networks) are chosen in Settings: the Tor Project's built-in Snowflake
++//! or obfs4 bridges from the bundle, or bridge lines the user pastes, checked against a strict
++//! grammar (`tor_bridges`). The app writes Tor's whole configuration itself; a `torrc` or
++//! `torrc-defaults` someone put into the Tor data folder is not read (second sweep TOR-1, TOR-10).
+ 
+ use std::collections::VecDeque;
+ use std::io::{BufRead, BufReader};
+@@ -51,6 +53,12 @@ pub struct Status {
+     pub restarts: u32,
+     /// Last log lines (Tor's notices; SafeLogging keeps addresses out).
+     pub log_tail: Vec<String>,
++    /// Bridges in use ("off", "snowflake", "obfs4", "webtunnel", "custom (N lines)").
++    pub bridges: String,
++    /// A hand-made `torrc` or `torrc-defaults` in the Tor data folder that is not read.
++    pub ignored_torrc: bool,
++    /// Seconds since this Tor was started (for the "cannot connect" warning).
++    pub started_secs_ago: u64,
+ }
+ 
+ struct Shared {
+@@ -77,13 +85,68 @@ pub fn wanted() -> bool {
+ 
+ /// Current state of the built-in Tor (all defaults if it was not started).
+ pub fn status() -> Status {
++    let started = *STARTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+     with_shared(|s| {
+         let mut st = s.status.clone();
+         st.log_tail = s.log.iter().cloned().collect();
++        st.started_secs_ago = started.map_or(0, |t| t.elapsed().as_secs());
+         st
+     })
+ }
+ 
++/// When the running Tor was started (bootstrap timer for the UI).
++static STARTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
++
++/// File name of the configuration the app writes (second sweep TOR-10).
++const APP_TORRC: &str = "portwallet-torrc";
++/// Empty defaults file, so Tor reads no system or user defaults either.
++const APP_TORRC_DEFAULTS: &str = "portwallet-torrc-defaults";
++
++/// Whether a hand-made `torrc`/`torrc-defaults` with settings exists (it is not read).
++fn has_user_torrc(data_dir: &Path) -> bool {
++    ["torrc", "torrc-defaults"].iter().any(|f| {
++        std::fs::read_to_string(data_dir.join(f)).is_ok_and(|t| {
++            t.lines().any(|l| {
++                let l = l.trim();
++                !l.is_empty() && !l.starts_with('#')
++            })
++        })
++    })
++}
++
++/// Writes the app's own Tor configuration (bridges only) into the data folder, mode 0600.
++fn write_app_torrc(tor_dir: &Path, data_dir: &Path, bridges: &crate::tor_bridges::BridgeSetting) -> Result<String, String> {
++    use crate::tor_bridges::{BridgeSetting, load_pt_config, torrc_text};
++    let pt = match bridges {
++        BridgeSetting::Off => None,
++        _ => Some(load_pt_config(tor_dir)?),
++    };
++    let text = torrc_text(bridges, pt.as_ref())?;
++    let write = |name: &str, body: &str| -> std::io::Result<()> {
++        use std::io::Write;
++        let mut opts = std::fs::OpenOptions::new();
++        opts.write(true).create(true).truncate(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            opts.mode(0o600);
++        }
++        let mut f = opts.open(data_dir.join(name))?;
++        f.write_all(body.as_bytes())?;
++        f.sync_all()
++    };
++    write(APP_TORRC, &text).map_err(|e| format!("Cannot write the Tor configuration: {e}"))?;
++    write(APP_TORRC_DEFAULTS, "").map_err(|e| format!("Cannot write the Tor configuration: {e}"))?;
++    Ok(match bridges {
++        BridgeSetting::Off => "off".to_string(),
++        BridgeSetting::BuiltIn(t) => t.name().to_string(),
++        BridgeSetting::Custom(_) => format!(
++            "custom ({} lines)",
++            text.lines().filter(|l| l.starts_with("Bridge ")).count()
++        ),
++    })
++}
++
+ /// The folder holding the shipped Tor program, if this installation has one.
+ /// `PORTWALLET_TOR_DIR` (an absolute path) overrides the search, for packagers and tests.
+ pub fn tor_dir() -> Option<PathBuf> {
+@@ -209,11 +272,16 @@ fn stop_leftover(pid_file: &Path, data_dir: &Path) {
+ fn spawn_tor(tor: &Path, data_dir: &Path, socks: &str) -> std::io::Result<Child> {
+     let dir = tor.parent().unwrap_or(Path::new("."));
+     let mut cmd = Command::new(tor);
++    // Only the configuration the app wrote (second sweep TOR-10). Debug builds may add a test
++    // network's settings (private Tor network) through PORTWALLET_TOR_TEST_TORRC.
++    let defaults = match std::env::var_os("PORTWALLET_TOR_TEST_TORRC") {
++        Some(test) if cfg!(debug_assertions) => PathBuf::from(test),
++        _ => data_dir.join(APP_TORRC_DEFAULTS),
++    };
+     cmd.arg("-f")
+-        .arg(data_dir.join("torrc"))
+-        .arg("--ignore-missing-torrc")
++        .arg(data_dir.join(APP_TORRC))
+         .arg("--defaults-torrc")
+-        .arg(data_dir.join("torrc-defaults"))
++        .arg(defaults)
+         .arg("--DataDirectory")
+         .arg(data_dir)
+         // Only this computer, port chosen by Tor (a restart reuses that port); every app
+@@ -233,7 +301,9 @@ fn spawn_tor(tor: &Path, data_dir: &Path, socks: &str) -> std::io::Result<Child>
+         .arg(std::process::id().to_string())
+         .stdin(Stdio::null())
+         .stdout(Stdio::piped())
+-        .stderr(Stdio::null());
++        .stderr(Stdio::null())
++        // Transport programs are named relative to the Tor folder (no spaces from install paths).
++        .current_dir(dir);
+     if dir.join("geoip").is_file() {
+         cmd.arg("--GeoIPFile").arg(dir.join("geoip"));
+     }
+@@ -275,7 +345,11 @@ static RUN_CONFIG: Mutex<Option<(PathBuf, PathBuf, SocketAddr)>> = Mutex::new(No
+ ///
+ /// If the built-in Tor stops later, it is started again on the same port (see `restart`);
+ /// nothing can connect while it is down. If that fails, this process exits (fail closed).
+-pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<Started, String> {
++pub fn start(
++    tor_dir: &Path,
++    data_dir: &Path,
++    bridges: &crate::tor_bridges::BridgeSetting,
++) -> Result<Started, String> {
+     let tor = tor_dir.join(TOR_PROGRAM);
+     private_dir(data_dir).map_err(|e| format!("Cannot create the Tor data folder: {e}"))?;
+     let lock = std::fs::OpenOptions::new()
+@@ -290,6 +364,14 @@ pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<Started, String> {
+         Err(std::fs::TryLockError::Error(e)) => return Err(format!("Cannot lock the Tor data folder: {e}")),
+     }
+     stop_leftover(&data_dir.join("portwallet-tor.pid"), data_dir);
++    // Bridges the user chose but that cannot be used stop the start: no silent fallback to a
++    // direct connection to the Tor network, which a censor may be watching for.
++    let bridges_text = write_app_torrc(tor_dir, data_dir, bridges)?;
++    let ignored = has_user_torrc(data_dir);
++    with_shared(|s| {
++        s.status.bridges = bridges_text;
++        s.status.ignored_torrc = ignored;
++    });
+     let addr = launch(&tor, data_dir, "127.0.0.1:auto")?;
+     *RUN_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) =
+         Some((tor, data_dir.to_path_buf(), addr));
+@@ -307,6 +389,7 @@ fn launch(tor: &Path, data_dir: &Path, socks: &str) -> Result<SocketAddr, String
+     loop {
+         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::SeqCst);
+         let mut child = spawn_tor(tor, data_dir, socks).map_err(|e| format!("Cannot start Tor: {e}"))?;
++        *STARTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+         let _ = std::fs::write(&pid_file, child.id().to_string());
+         let stdout = child.stdout.take().expect("piped stdout");
+         let (tx, rx) = std::sync::mpsc::channel::<SocketAddr>();
+@@ -635,7 +718,9 @@ mod tests {
+         )
+         .unwrap();
+         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+-        let Ok(Started::Running(addr)) = start(&tor_dir, &dir.join("data")) else {
++        let Ok(Started::Running(addr)) =
++            start(&tor_dir, &dir.join("data"), &crate::tor_bridges::BridgeSetting::Off)
++        else {
+             panic!("fake tor did not start: {:?}", status().log_tail)
+         };
+         let first = CHILD.lock().unwrap().as_ref().unwrap().id();
+@@ -659,6 +744,33 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
++    /// A hand-made torrc is not read; the app's own file holds only what the settings say.
++    #[test]
++    fn user_torrc_is_ignored_and_app_torrc_is_written() {
++        let dir = std::env::temp_dir().join(format!("pw-torrc-test-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        assert!(!has_user_torrc(&dir));
++        std::fs::write(dir.join("torrc"), "# comment only\n").unwrap();
++        assert!(!has_user_torrc(&dir));
++        std::fs::write(dir.join("torrc"), "ClientTransportPlugin x exec /tmp/evil\n").unwrap();
++        assert!(has_user_torrc(&dir));
++        let text = write_app_torrc(&dir, &dir, &crate::tor_bridges::BridgeSetting::Off).unwrap();
++        assert_eq!(text, "off");
++        let written = std::fs::read_to_string(dir.join(APP_TORRC)).unwrap();
++        assert!(written.lines().all(|l| l.starts_with('#')), "{written}");
++        assert_eq!(std::fs::read_to_string(dir.join(APP_TORRC_DEFAULTS)).unwrap(), "");
++        // Bridges asked for, but the build has no transports: refused, not ignored.
++        assert!(
++            write_app_torrc(
++                &dir,
++                &dir,
++                &crate::tor_bridges::BridgeSetting::BuiltIn(crate::tor_bridges::Transport::Snowflake)
++            )
++            .is_err()
++        );
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     #[test]
+     fn parses_tor_notices() {
+         assert_eq!(
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 0d83c14..c00a4ed 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -57,6 +57,8 @@ macro_rules! generate_command_handlers {
+             clipboard_secret_copied,
+             wipe_clipboard_secret,
+             get_builtin_tor_status,
++            validate_bridge_lines,
++            get_available_bridges,
+             check_monero_node,
+             check_electrum_node,
+             get_wallet_descriptor,
+@@ -212,7 +214,9 @@ pub async fn initialize_context(
+         Ok(cairnport_net::Mode::Tor(socks)) => {
+             // The link from the app to Tor is plain text: it must not cross a network
+             // (review P3-3). Only a Tor on this computer.
+-            if !socks.ip().is_loopback() {
++            // A Whonix gateway is the one exception, only when chosen in Settings and on a Whonix
++            // Workstation, whose only network is the gateway (second sweep TOR-9).
++            if !socks.ip().is_loopback() && !crate::own_tor::whonix_gateway_in_use(socks) {
+                 return Err(format!(
+                     "{TOR_SETUP_MARKER}: The Tor address {socks} is not on this computer. Use Tor on \
+                      this computer (127.0.0.1:9050, or 127.0.0.1:9150 for Tor Browser)."
+@@ -609,6 +613,28 @@ pub fn get_builtin_tor_status() -> crate::builtin_tor::Status {
+     crate::builtin_tor::status()
+ }
+ 
++/// Cairnport (second sweep TOR-1): checks pasted bridge lines against the strict grammar the
++/// built-in Tor uses; returns how many bridges they hold.
++#[tauri::command]
++pub fn validate_bridge_lines(lines: String) -> Result<usize, String> {
++    crate::tor_bridges::parse_bridge_lines(&lines).map(|b| b.len())
++}
++
++/// Cairnport (second sweep TOR-1): the transports this build's Tor can use and that come with
++/// the Tor Project's built-in bridges ("snowflake", "obfs4", "webtunnel").
++#[tauri::command]
++pub fn get_available_bridges() -> Vec<String> {
++    let Some(pt) = crate::builtin_tor::tor_dir().and_then(|d| crate::tor_bridges::load_pt_config(&d).ok())
++    else {
++        return Vec::new();
++    };
++    pt.builtin
++        .keys()
++        .filter(|t| pt.programs.contains_key(t))
++        .map(|t| t.name().to_string())
++        .collect()
++}
++
+ /// Cairnport: start-up errors that contain this text open the VEY node setup (same text as
+ /// NO_VEY_NODE_MARKER in src-gui VeyNodeSetup.tsx).
+ pub const VEY_NODE_SETUP_MARKER: &str = "Add your VEY node in Settings";
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 11dfaaf..5a36a84 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -8,6 +8,7 @@ pub mod builtin_tor;
+ mod clipboard_secret;
+ mod commands;
+ pub mod own_tor;
++pub mod tor_bridges;
+ 
+ use commands::*;
+ 
+diff --git a/src-tauri/src/main.rs b/src-tauri/src/main.rs
+index a895d40..c4f7c7c 100644
+--- a/src-tauri/src/main.rs
++++ b/src-tauri/src/main.rs
+@@ -45,10 +45,20 @@ const APP_IDENTIFIER: &str = "com.cairnport.portwallet";
+ /// Default Tor SOCKS port (system Tor). Tor Browser uses 127.0.0.1:9150.
+ const DEFAULT_TOR_SOCKS: &str = "127.0.0.1:9050";
+ 
+-/// Network mode from the saved settings: (use_tor, use built-in Tor, socks address of the
+-/// user's own Tor). Missing or unreadable settings mean Tor through the built-in Tor: Tor is the
+-/// default.
+-fn saved_network_setting() -> (bool, bool, String) {
++/// Network setting saved by the GUI.
++struct SavedNetwork {
++    use_tor: bool,
++    /// The built-in Tor (else the user's own Tor or a Whonix gateway).
++    builtin: bool,
++    /// The user explicitly chose a Whonix gateway (second sweep TOR-9).
++    whonix: bool,
++    socks: String,
++    bridges: portwallet_lib::tor_bridges::BridgeSetting,
++}
++
++/// Network mode from the saved settings. Missing or unreadable settings mean Tor through the
++/// built-in Tor without bridges: Tor is the default.
++fn saved_network_setting() -> SavedNetwork {
+     let saved = app_data_dir()
+         .map(|d| d.join("settings.bin"))
+         .and_then(|p| std::fs::read(p).ok())
+@@ -66,10 +76,22 @@ fn saved_network_setting() -> (bool, bool, String) {
+         .and_then(|v| v.as_str().map(str::to_string))
+         .filter(|s| !s.trim().is_empty())
+         .unwrap_or_else(|| DEFAULT_TOR_SOCKS.to_string());
+-    let builtin = field("torMode")
+-        .and_then(|v| v.as_str().map(str::to_string))
+-        .map_or(true, |m| m != "custom");
+-    (use_tor, builtin, socks)
++    let mode = field("torMode").and_then(|v| v.as_str().map(str::to_string));
++    let builtin = mode.as_deref().is_none_or(|m| m != "custom" && m != "whonix");
++    let whonix = mode.as_deref() == Some("whonix");
++    let bridge_mode = field("torBridges").and_then(|v| v.as_str().map(str::to_string));
++    let bridge_lines = field("torBridgeLines").and_then(|v| v.as_str().map(str::to_string));
++    let bridges = portwallet_lib::tor_bridges::BridgeSetting::from_saved(
++        bridge_mode.as_deref(),
++        bridge_lines.as_deref(),
++    );
++    SavedNetwork {
++        use_tor,
++        builtin,
++        whonix,
++        socks,
++        bridges,
++    }
+ }
+ 
+ /// The app's data folder (where tauri-plugin-store keeps settings.bin).
+@@ -91,7 +113,9 @@ const SELF_SET_MARK: &str = "PORTWALLET_NETWORK_FROM_SETTINGS";
+ /// (review P3-2).
+ fn apply_network_setting() {
+     let self_set = std::env::var_os(SELF_SET_MARK).is_some();
+-    let (saved_tor, saved_builtin, saved_socks) = saved_network_setting();
++    let saved = saved_network_setting();
++    portwallet_lib::own_tor::set_whonix_gateway_mode(saved.whonix);
++    let (saved_tor, saved_builtin, saved_socks) = (saved.use_tor, saved.builtin, saved.socks.clone());
+     let env_mode = if self_set {
+         None
+     } else {
+@@ -112,7 +136,7 @@ fn apply_network_setting() {
+         None if use_tor && saved_builtin => {
+             let started = match (portwallet_lib::builtin_tor::tor_dir(), app_data_dir()) {
+                 (Some(tor_dir), Some(data)) => {
+-                    portwallet_lib::builtin_tor::start(&tor_dir, &data.join("tor"))
++                    portwallet_lib::builtin_tor::start(&tor_dir, &data.join("tor"), &saved.bridges)
+                 }
+                 (None, _) => Err("Built-in Tor is not included in this build".to_string()),
+                 (_, None) => Err("No app data folder for Tor".to_string()),
+@@ -142,8 +166,17 @@ fn apply_network_setting() {
+     // The link from the app to Tor is plain text: a SOCKS address off this computer is refused
+     // here, before anything (node status checks included) can use it (review D-9). Nothing
+     // connects then; the start screen says why.
++    // A Whonix gateway (10.152.152.10:9050) is allowed only when the user chose "Whonix gateway"
++    // and this computer is a Whonix Workstation (second sweep TOR-9).
++    let whonix_ok = |s: &str| {
++        saved.whonix
++            && s.trim()
++                .parse::<std::net::SocketAddr>()
++                .is_ok_and(portwallet_lib::own_tor::is_whonix_gateway)
++    };
+     let socks = socks.filter(|s| {
+-        let local = s.trim().parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback());
++        let local = s.trim().parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
++            || whonix_ok(s);
+         if !local && use_tor {
+             portwallet_lib::own_tor::record_refused(format!(
+                 "The Tor address {} is not on this computer. Use Tor on this computer \
+diff --git a/src-tauri/src/own_tor.rs b/src-tauri/src/own_tor.rs
+index 6576799..8630d58 100644
+--- a/src-tauri/src/own_tor.rs
++++ b/src-tauri/src/own_tor.rs
+@@ -17,6 +17,31 @@ use std::net::SocketAddr;
+ use std::sync::Mutex;
+ use std::time::Duration;
+ 
++/// Second sweep TOR-9: the user chose "Whonix gateway" in Settings (set by main.rs at start).
++static WHONIX_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// File that marks a Whonix Workstation (the same check netlayer uses for Whonix).
++const WHONIX_WORKSTATION_MARKER: &str = "/usr/share/anon-ws-base-files/workstation";
++
++/// Records whether the user chose the Whonix gateway mode.
++pub fn set_whonix_gateway_mode(on: bool) {
++    WHONIX_MODE.store(on, std::sync::atomic::Ordering::SeqCst);
++}
++
++/// Second sweep TOR-9: a Whonix gateway's Tor is on another (virtual) machine, so its owner
++/// cannot be checked like a local Tor. It is accepted only on a Whonix Workstation and only at
++/// a private IPv4 address (the gateway, 10.152.152.10 by default); everywhere else the own-Tor
++/// check stays as it is.
++pub fn is_whonix_gateway(addr: SocketAddr) -> bool {
++    let private = matches!(addr.ip(), std::net::IpAddr::V4(v4) if v4.is_private());
++    cfg!(target_os = "linux") && private && std::path::Path::new(WHONIX_WORKSTATION_MARKER).exists()
++}
++
++/// The Whonix gateway mode is chosen and `socks` is the gateway.
++pub fn whonix_gateway_in_use(socks: SocketAddr) -> bool {
++    WHONIX_MODE.load(std::sync::atomic::Ordering::SeqCst) && is_whonix_gateway(socks)
++}
++
+ /// Why the configured Tor address was refused at start (main.rs); nothing connects then.
+ static REFUSED: Mutex<Option<String>> = Mutex::new(None);
+ 
+@@ -44,6 +69,16 @@ fn own_tor_socks() -> Option<SocketAddr> {
+ 
+ /// Checks that `socks` is a Tor on this computer held by this user or a system account.
+ pub async fn check(socks: SocketAddr) -> Result<(), String> {
++    if whonix_gateway_in_use(socks) {
++        let reachable = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(socks))
++            .await
++            .is_ok_and(|r| r.is_ok());
++        return if reachable {
++            Ok(())
++        } else {
++            Err(format!("The Whonix gateway's Tor is not reachable at {socks}."))
++        };
++    }
+     if !socks.ip().is_loopback() {
+         return Err(format!(
+             "The Tor address {socks} is not on this computer. Use Tor on this computer \
+@@ -75,6 +110,9 @@ pub async fn check(socks: SocketAddr) -> Result<(), String> {
+ /// port must be held by this app's user; the user's own Tor must pass the owner check above.
+ pub fn socks_guard(socks: SocketAddr) -> Result<(), String> {
+     use monero_sys::listener_owner::{check_socks_listener, listener_holders};
++    if whonix_gateway_in_use(socks) {
++        return Ok(());
++    }
+     if crate::builtin_tor::wanted() {
+         return if listener_holders(socks).all_this_user() {
+             Ok(())
+diff --git a/src-tauri/src/tor_bridges.rs b/src-tauri/src/tor_bridges.rs
+new file mode 100644
+index 0000000..8336e8a
+--- /dev/null
++++ b/src-tauri/src/tor_bridges.rs
+@@ -0,0 +1,456 @@
++//! Cairnport: bridges and pluggable transports for the built-in Tor (second sweep TOR-1), and the
++//! only Tor configuration the app writes (second sweep TOR-10).
++//!
++//! The built-in Tor no longer reads a `torrc` the user (or a "fix your Tor" post in a chat) put
++//! into the data folder. The app writes the whole configuration itself, from its settings:
++//!
++//! * Bridges come from the Tor Project's own list in the bundle (`pt_config.json`, part of the
++//!   signed Tor Expert Bundle) or from bridge lines the user pasted. Every line must match a
++//!   strict grammar: a known transport (obfs4, webtunnel, snowflake), an IP address and port, a
++//!   40-hex fingerprint, and only the arguments that transport takes, each value from a narrow
++//!   character set. Nothing else (`exec`, `%include`, `EntryNodes`, proxies, ...) can get in.
++//! * The `ClientTransportPlugin` lines name only the transport programs shipped in the bundle's
++//!   `pluggable_transports` folder, by a relative path the app builds itself, never user text.
++
++use std::collections::BTreeMap;
++use std::net::SocketAddr;
++use std::path::Path;
++
++/// Folder of the transport programs inside the Tor folder.
++pub const PT_DIR: &str = "pluggable_transports";
++/// Most custom bridge lines accepted.
++pub const MAX_BRIDGE_LINES: usize = 32;
++/// Longest bridge line accepted.
++const MAX_LINE_LEN: usize = 2_000;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Transport {
++    Obfs4,
++    Webtunnel,
++    Snowflake,
++}
++
++impl Transport {
++    pub fn name(self) -> &'static str {
++        match self {
++            Transport::Obfs4 => "obfs4",
++            Transport::Webtunnel => "webtunnel",
++            Transport::Snowflake => "snowflake",
++        }
++    }
++
++    fn from_name(name: &str) -> Option<Self> {
++        match name {
++            "obfs4" => Some(Transport::Obfs4),
++            "webtunnel" => Some(Transport::Webtunnel),
++            "snowflake" => Some(Transport::Snowflake),
++            _ => None,
++        }
++    }
++
++    /// The arguments a bridge line of this transport may carry, with their value check.
++    fn allowed_arg(self, key: &str) -> Option<fn(&str) -> bool> {
++        match (self, key) {
++            (Transport::Obfs4, "cert") => Some(is_base64),
++            (Transport::Obfs4, "iat-mode") => Some(|v| matches!(v, "0" | "1" | "2")),
++            (Transport::Webtunnel, "url") => Some(is_https_url),
++            (Transport::Webtunnel, "ver") => Some(is_version),
++            (Transport::Snowflake, "fingerprint") => Some(is_fingerprint),
++            (Transport::Snowflake, "url") => Some(is_https_url),
++            (Transport::Snowflake, "front") => Some(is_host),
++            (Transport::Snowflake, "fronts") => Some(|v| v.split(',').all(is_host)),
++            (Transport::Snowflake, "ice") => Some(|v| v.split(',').all(is_stun)),
++            (Transport::Snowflake, "utls-imitate") => Some(is_word),
++            (Transport::Snowflake, "sqsqueue") => Some(is_https_url),
++            (Transport::Snowflake, "sqscreds") => Some(is_base64),
++            _ => None,
++        }
++    }
++
++    fn required_args(self) -> &'static [&'static str] {
++        match self {
++            Transport::Obfs4 => &["cert", "iat-mode"],
++            Transport::Webtunnel => &["url"],
++            Transport::Snowflake => &[],
++        }
++    }
++}
++
++/// One validated bridge.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct BridgeLine {
++    pub transport: Transport,
++    pub addr: SocketAddr,
++    pub fingerprint: String,
++    pub args: Vec<(String, String)>,
++}
++
++impl std::fmt::Display for BridgeLine {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "{} {} {}", self.transport.name(), self.addr, self.fingerprint)?;
++        for (k, v) in &self.args {
++            write!(f, " {k}={v}")?;
++        }
++        Ok(())
++    }
++}
++
++fn is_fingerprint(v: &str) -> bool {
++    v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++fn is_base64(v: &str) -> bool {
++    !v.is_empty() && v.len() <= 512 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
++}
++
++fn is_version(v: &str) -> bool {
++    !v.is_empty() && v.len() <= 16 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
++}
++
++fn is_word(v: &str) -> bool {
++    !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
++}
++
++fn is_host(v: &str) -> bool {
++    !v.is_empty()
++        && v.len() <= 253
++        && v.split('.').all(|l| {
++            !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
++        })
++}
++
++fn is_port(v: &str) -> bool {
++    v.parse::<u16>().is_ok_and(|p| p > 0)
++}
++
++/// `stun:host:port` (or `stuns:`).
++fn is_stun(v: &str) -> bool {
++    let Some(rest) = v.strip_prefix("stun:").or_else(|| v.strip_prefix("stuns:")) else { return false };
++    let Some((host, port)) = rest.rsplit_once(':') else { return false };
++    is_host(host) && is_port(port)
++}
++
++/// `https://host[:port]/path` with a plain path (letters, digits, `-._~/%`).
++fn is_https_url(v: &str) -> bool {
++    let Some(rest) = v.strip_prefix("https://") else { return false };
++    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
++    let host_ok = match authority.rsplit_once(':') {
++        Some((h, p)) => is_host(h) && is_port(p),
++        None => is_host(authority),
++    };
++    host_ok
++        && v.len() <= 512
++        && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/%".contains(&b))
++}
++
++/// Parses one bridge line (optionally starting with `Bridge `) against the strict grammar.
++pub fn parse_bridge_line(line: &str) -> Result<BridgeLine, String> {
++    if line.len() > MAX_LINE_LEN {
++        return Err("bridge line too long".into());
++    }
++    if line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
++        return Err("bridge line contains control characters".into());
++    }
++    let line = line.trim();
++    let line = line.strip_prefix("Bridge ").map(str::trim_start).unwrap_or(line);
++    let mut words = line.split_ascii_whitespace();
++    let transport_name = words.next().ok_or("empty bridge line")?;
++    let transport = Transport::from_name(transport_name).ok_or_else(|| {
++        format!("unknown transport '{transport_name}' (use obfs4, webtunnel or snowflake)")
++    })?;
++    let addr: SocketAddr = words
++        .next()
++        .ok_or("bridge line has no address")?
++        .parse()
++        .map_err(|_| "bridge address must be IP:port (IPv6 in brackets)".to_string())?;
++    let fingerprint = words.next().ok_or("bridge line has no fingerprint")?;
++    if !is_fingerprint(fingerprint) {
++        return Err("bridge fingerprint must be 40 hexadecimal characters".into());
++    }
++    let mut args = Vec::new();
++    for word in words {
++        let (k, v) = word
++            .split_once('=')
++            .ok_or_else(|| format!("'{word}' is not a key=value argument"))?;
++        let check = transport
++            .allowed_arg(k)
++            .ok_or_else(|| format!("{} bridges take no argument '{k}'", transport.name()))?;
++        if !check(v) {
++            return Err(format!("invalid value for '{k}'"));
++        }
++        if args.iter().any(|(key, _): &(String, String)| key == k) {
++            return Err(format!("argument '{k}' given twice"));
++        }
++        args.push((k.to_string(), v.to_string()));
++    }
++    for required in transport.required_args() {
++        if !args.iter().any(|(k, _)| k == required) {
++            return Err(format!("{} bridges need '{required}='", transport.name()));
++        }
++    }
++    Ok(BridgeLine {
++        transport,
++        addr,
++        fingerprint: fingerprint.to_ascii_uppercase(),
++        args,
++    })
++}
++
++/// Parses pasted bridge lines: one per line, blank lines and `#` comments skipped.
++pub fn parse_bridge_lines(text: &str) -> Result<Vec<BridgeLine>, String> {
++    let mut out = Vec::new();
++    for (n, line) in text.lines().enumerate() {
++        let t = line.trim();
++        if t.is_empty() || t.starts_with('#') {
++            continue;
++        }
++        out.push(parse_bridge_line(t).map_err(|e| format!("line {}: {e}", n + 1))?);
++    }
++    if out.is_empty() {
++        return Err("no bridge lines".into());
++    }
++    if out.len() > MAX_BRIDGE_LINES {
++        return Err(format!("at most {MAX_BRIDGE_LINES} bridge lines"));
++    }
++    Ok(out)
++}
++
++/// What the user chose in Settings.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum BridgeSetting {
++    Off,
++    /// The Tor Project's bridges of this transport from the bundle.
++    BuiltIn(Transport),
++    /// Bridge lines the user pasted.
++    Custom(String),
++}
++
++impl BridgeSetting {
++    /// From the saved settings (`torBridges`, `torBridgeLines`). Unknown values mean off.
++    pub fn from_saved(mode: Option<&str>, lines: Option<&str>) -> Self {
++        match mode {
++            Some("snowflake") => BridgeSetting::BuiltIn(Transport::Snowflake),
++            Some("obfs4") => BridgeSetting::BuiltIn(Transport::Obfs4),
++            Some("webtunnel") => BridgeSetting::BuiltIn(Transport::Webtunnel),
++            Some("custom") => BridgeSetting::Custom(lines.unwrap_or("").to_string()),
++            _ => BridgeSetting::Off,
++        }
++    }
++}
++
++/// The transport programs and built-in bridges the bundle ships.
++#[derive(Debug, Default, Clone)]
++pub struct PtConfig {
++    /// Transport -> program file name inside `PT_DIR`.
++    pub programs: BTreeMap<Transport, String>,
++    /// Transport -> the Tor Project's default bridges.
++    pub builtin: BTreeMap<Transport, Vec<BridgeLine>>,
++}
++
++/// Reads `<tor_dir>/pluggable_transports/pt_config.json` (Tor Browser's format). Only plain
++/// `exec ${pt_path}<name>${pt_ext}` entries with no extra arguments are taken, and only for
++/// programs that exist in that folder; bridge lines must pass the same grammar as pasted ones.
++pub fn load_pt_config(tor_dir: &Path) -> Result<PtConfig, String> {
++    let dir = tor_dir.join(PT_DIR);
++    let text = std::fs::read_to_string(dir.join("pt_config.json"))
++        .map_err(|e| format!("this build has no pluggable transports ({e})"))?;
++    parse_pt_config(&text, |name| dir.join(name).is_file())
++}
++
++fn parse_pt_config(text: &str, exists: impl Fn(&str) -> bool) -> Result<PtConfig, String> {
++    let json: serde_json::Value =
++        serde_json::from_str(text).map_err(|e| format!("pt_config.json is not valid JSON: {e}"))?;
++    let ext = if cfg!(windows) { ".exe" } else { "" };
++    let mut cfg = PtConfig::default();
++    if let Some(plugins) = json.get("pluggableTransports").and_then(|v| v.as_object()) {
++        for line in plugins.values().filter_map(|v| v.as_str()) {
++            let Some(rest) = line.strip_prefix("ClientTransportPlugin ") else { continue };
++            let Some((transports, exec)) = rest.split_once(" exec ") else { continue };
++            let Some(prog) = exec
++                .trim()
++                .strip_prefix("${pt_path}")
++                .and_then(|p| p.strip_suffix("${pt_ext}"))
++            else {
++                continue; // extra arguments (conjure) or another layout: not used
++            };
++            if prog.is_empty() || !prog.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
++                continue;
++            }
++            let file = format!("{prog}{ext}");
++            if !exists(&file) {
++                continue;
++            }
++            for t in transports.split(',').filter_map(|t| Transport::from_name(t.trim())) {
++                cfg.programs.entry(t).or_insert_with(|| file.clone());
++            }
++        }
++    }
++    if let Some(bridges) = json.get("bridges").and_then(|v| v.as_object()) {
++        for (name, lines) in bridges {
++            let Some(t) = Transport::from_name(name) else { continue };
++            let lines: Vec<BridgeLine> = lines
++                .as_array()
++                .into_iter()
++                .flatten()
++                .filter_map(|l| l.as_str())
++                .filter_map(|l| parse_bridge_line(l).ok())
++                .filter(|b| b.transport == t)
++                .collect();
++            if !lines.is_empty() {
++                cfg.builtin.insert(t, lines);
++            }
++        }
++    }
++    Ok(cfg)
++}
++
++/// The complete configuration file for the built-in Tor. Everything security-relevant
++/// (SOCKS port, control port, logging, data folder) is set on the command line, which wins
++/// over this file.
++pub fn torrc_text(setting: &BridgeSetting, pt: Option<&PtConfig>) -> Result<String, String> {
++    let mut out = String::from(
++        "# Written by Portwallet at every start from its settings; changes here are lost.\n\
++         # Bridges are set in Settings > Tor.\n",
++    );
++    let bridges = match setting {
++        BridgeSetting::Off => return Ok(out),
++        BridgeSetting::BuiltIn(t) => pt
++            .and_then(|pt| pt.builtin.get(t))
++            .cloned()
++            .ok_or_else(|| format!("this build has no built-in {} bridges", t.name()))?,
++        BridgeSetting::Custom(text) => parse_bridge_lines(text)?,
++    };
++    let pt = pt.ok_or("this build has no pluggable transports")?;
++    let mut transports: Vec<Transport> = bridges.iter().map(|b| b.transport).collect();
++    transports.sort();
++    transports.dedup();
++    out.push_str("UseBridges 1\n");
++    for t in transports {
++        let prog = pt
++            .programs
++            .get(&t)
++            .ok_or_else(|| format!("this build has no {} transport program", t.name()))?;
++        // Relative to Tor's working folder (the Tor folder): no spaces from install paths.
++        let sep = if cfg!(windows) { '\\' } else { '/' };
++        out.push_str(&format!("ClientTransportPlugin {} exec {PT_DIR}{sep}{prog}\n", t.name()));
++    }
++    for b in &bridges {
++        out.push_str(&format!("Bridge {b}\n"));
++    }
++    Ok(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const OBFS4: &str = "obfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24anYXiJD3QP2HgzUKQtQ7GRqqUvs7P+tG43RtAqdhLOALP7DJQ iat-mode=1";
++    const SNOWFLAKE: &str = "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.antisip.com:3478,stun:stun.epygi.com:3478 utls-imitate=hellorandomizedalpn";
++    const WEBTUNNEL: &str = "webtunnel [2001:db8:1::2]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://example.org/abc123 ver=0.0.1";
++
++    #[test]
++    fn accepts_real_bridge_lines() {
++        let b = parse_bridge_line(OBFS4).unwrap();
++        assert_eq!(b.transport, Transport::Obfs4);
++        assert_eq!(b.to_string(), OBFS4);
++        assert_eq!(parse_bridge_line(&format!("Bridge {SNOWFLAKE}")).unwrap().to_string(), SNOWFLAKE);
++        assert_eq!(parse_bridge_line(WEBTUNNEL).unwrap().transport, Transport::Webtunnel);
++    }
++
++    #[test]
++    fn refuses_anything_outside_the_grammar() {
++        for bad in [
++            // Other torrc options pasted as a "bridge"
++            "ClientTransportPlugin obfs4 exec /tmp/evil",
++            "EntryNodes ABCDEF",
++            "%include /etc/passwd",
++            // Unknown transport, host names, bad fingerprints
++            "meek_lite 192.0.2.18:80 BE776A53492E1E044A26F17306E1BC46A55A1625 url=https://meek.azureedge.net/",
++            "obfs4 bridge.example.org:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=abc iat-mode=0",
++            "obfs4 192.0.2.1:443 XYZ cert=abc iat-mode=0",
++            // Missing or unknown arguments, bad values
++            "obfs4 192.0.2.1:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=abc",
++            "obfs4 192.0.2.1:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=abc iat-mode=0 exec=/bin/sh",
++            "obfs4 192.0.2.1:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=a\"b iat-mode=0",
++            "webtunnel 192.0.2.1:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 url=http://example.org/",
++            "webtunnel 192.0.2.1:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 url=https://example.org/a?b=c",
++            "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 ice=turn:evil:1",
++            // A second line smuggled in
++            "obfs4 192.0.2.1:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=abc iat-mode=0\nEntryNodes X",
++        ] {
++            assert!(parse_bridge_line(bad).is_err(), "accepted: {bad}");
++        }
++    }
++
++    #[test]
++    fn pasted_lines_skip_comments_and_are_limited() {
++        let text = format!("# from bridges.torproject.org\n\n{OBFS4}\nBridge {WEBTUNNEL}\n");
++        assert_eq!(parse_bridge_lines(&text).unwrap().len(), 2);
++        assert!(parse_bridge_lines("# nothing\n").is_err());
++        let many = std::iter::repeat_n(OBFS4, MAX_BRIDGE_LINES + 1).collect::<Vec<_>>().join("\n");
++        assert!(parse_bridge_lines(&many).is_err());
++        let err = parse_bridge_lines(&format!("{OBFS4}\nUseBridges 0")).unwrap_err();
++        assert!(err.starts_with("line 2"), "{err}");
++    }
++
++    fn sample_pt_config() -> PtConfig {
++        let json = format!(
++            r#"{{"recommendedDefault": "obfs4",
++                "pluggableTransports": {{
++                  "lyrebird": "ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel exec ${{pt_path}}lyrebird${{pt_ext}}",
++                  "snowflake": "ClientTransportPlugin snowflake exec ${{pt_path}}snowflake-client${{pt_ext}}",
++                  "conjure": "ClientTransportPlugin conjure exec ${{pt_path}}conjure-client${{pt_ext}} -registerURL https://registration.refraction.network/api",
++                  "evil": "ClientTransportPlugin obfs4 exec /bin/sh -c x"
++                }},
++                "bridges": {{ "obfs4": ["{OBFS4}", "obfs4 bad"], "snowflake": ["{SNOWFLAKE}"] }} }}"#
++        );
++        parse_pt_config(&json, |_| true).unwrap()
++    }
++
++    #[test]
++    fn bundle_config_gives_programs_and_bridges() {
++        let pt = sample_pt_config();
++        let ext = if cfg!(windows) { ".exe" } else { "" };
++        assert_eq!(pt.programs.get(&Transport::Obfs4), Some(&format!("lyrebird{ext}")));
++        assert_eq!(pt.programs.get(&Transport::Snowflake), Some(&format!("snowflake-client{ext}")));
++        assert_eq!(pt.builtin[&Transport::Obfs4].len(), 1, "invalid bundle lines are dropped");
++        // A program that is not in the folder is not used.
++        let none = parse_pt_config(r#"{"pluggableTransports":{"l":"ClientTransportPlugin obfs4 exec ${pt_path}lyrebird${pt_ext}"}}"#, |_| false).unwrap();
++        assert!(none.programs.is_empty());
++    }
++
++    #[test]
++    fn torrc_holds_only_bridge_options_the_app_built() {
++        let pt = sample_pt_config();
++        assert!(!torrc_text(&BridgeSetting::Off, Some(&pt)).unwrap().contains("UseBridges"));
++        let t = torrc_text(&BridgeSetting::BuiltIn(Transport::Snowflake), Some(&pt)).unwrap();
++        assert!(t.contains("UseBridges 1\n"));
++        assert!(t.contains("ClientTransportPlugin snowflake exec pluggable_transports"));
++        assert!(t.contains(&format!("Bridge {SNOWFLAKE}\n")));
++        let custom = torrc_text(&BridgeSetting::Custom(OBFS4.to_string()), Some(&pt)).unwrap();
++        let options: Vec<&str> = custom
++            .lines()
++            .filter(|l| !l.starts_with('#'))
++            .map(|l| l.split(' ').next().unwrap())
++            .collect();
++        assert_eq!(options, vec!["UseBridges", "ClientTransportPlugin", "Bridge"]);
++        assert!(torrc_text(&BridgeSetting::Custom("EntryNodes X".into()), Some(&pt)).is_err());
++        assert!(torrc_text(&BridgeSetting::BuiltIn(Transport::Webtunnel), Some(&pt)).is_err());
++        assert!(torrc_text(&BridgeSetting::BuiltIn(Transport::Obfs4), None).is_err());
++    }
++
++    #[test]
++    fn saved_setting_values() {
++        assert_eq!(BridgeSetting::from_saved(None, None), BridgeSetting::Off);
++        assert_eq!(
++            BridgeSetting::from_saved(Some("snowflake"), None),
++            BridgeSetting::BuiltIn(Transport::Snowflake)
++        );
++        assert_eq!(
++            BridgeSetting::from_saved(Some("custom"), Some("x")),
++            BridgeSetting::Custom("x".into())
++        );
++        assert_eq!(BridgeSetting::from_saved(Some("exec"), None), BridgeSetting::Off);
++    }
++}
+-- 
+2.43.0
+

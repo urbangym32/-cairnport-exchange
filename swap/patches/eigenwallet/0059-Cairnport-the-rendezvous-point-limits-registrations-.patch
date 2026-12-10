@@ -1,0 +1,3464 @@
+From 671cff55adc03dcf56788bc3e349bd4f51857e7c Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:26:36 +0000
+Subject: [PATCH 59/66] Cairnport: the rendezvous point limits registrations
+ apart from discovery, per network and overall; buyers let go of sellers no
+ longer listed (review M-1)
+
+The earlier limit (second sweep N-10) was one budget of 20 new peers per
+minute for every inbound connection. Buyers connect to discover sellers
+with a fresh peer id each session, so anyone who opened 20 throwaway
+connections a minute locked out every new buyer and seller. It also let
+about 2,400 fake registrations live at once, and a buyer took the first
+24 sellers it heard of for the whole session.
+
+- libp2p-rendezvous 0.15.0 is vendored (vendor/, MIT, [patch.crates-io])
+  with one addition: the server asks a RegisterPolicy before it stores a
+  REGISTER request. Nothing else changes.
+- Connections (buyers and sellers): a large budget of new peers per
+  minute, per source (/24 for IPv4, /48 for IPv6) and overall, and at
+  most 32 open connections per source. Connections that arrive through
+  Tor have no visible source and share their own bucket, so they cannot
+  use up the budget of direct peers, nor the other way round. Sliding
+  windows.
+- Registrations (sellers): renewals of a live registration and verified
+  sellers (build list and the new --verified-seller option) always pass.
+  New registrations need room in the namespace (400 live) and in a
+  sliding one-hour budget: 4 per source, 30 for Tor arrivals, 60 overall.
+  With the two-hour registration lifetime that bounds the fake sellers
+  listed at once to about 120, whatever an attacker spends on peer ids.
+- Buyers let go of a seller that has not been in any rendezvous answer
+  for 10 minutes, so sellers that register later get a place; sellers
+  still listed keep theirs.
+
+Tests: per-source and Tor buckets keep others' connections open, sliding
+window, per-source connection cap, registration limits apart from
+discovery (renewal, verified, namespace cap, overall budget), stale
+sellers make room.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                                    |   3 +-
+ Cargo.toml                                    |   5 +
+ libp2p-rendezvous-node/src/behaviour.rs       |  11 +-
+ libp2p-rendezvous-node/src/gate.rs            | 464 ++++++++--
+ libp2p-rendezvous-node/src/main.rs            |  15 +-
+ libp2p-rendezvous-node/src/swarm.rs           |   4 +
+ .../src/protocols/rendezvous/discovery.rs     |  70 +-
+ vendor/libp2p-rendezvous/Cargo.toml           |  36 +
+ vendor/libp2p-rendezvous/src/client.rs        | 441 +++++++++
+ vendor/libp2p-rendezvous/src/codec.rs         | 663 ++++++++++++++
+ vendor/libp2p-rendezvous/src/generated/mod.rs |   2 +
+ .../src/generated/rendezvous/mod.rs           |   2 +
+ .../src/generated/rendezvous/pb.rs            | 364 ++++++++
+ .../libp2p-rendezvous/src/generated/rpc.proto |  61 ++
+ vendor/libp2p-rendezvous/src/lib.rs           |  53 ++
+ vendor/libp2p-rendezvous/src/server.rs        | 860 ++++++++++++++++++
+ 16 files changed, 2974 insertions(+), 80 deletions(-)
+ create mode 100644 vendor/libp2p-rendezvous/Cargo.toml
+ create mode 100644 vendor/libp2p-rendezvous/src/client.rs
+ create mode 100644 vendor/libp2p-rendezvous/src/codec.rs
+ create mode 100644 vendor/libp2p-rendezvous/src/generated/mod.rs
+ create mode 100644 vendor/libp2p-rendezvous/src/generated/rendezvous/mod.rs
+ create mode 100644 vendor/libp2p-rendezvous/src/generated/rendezvous/pb.rs
+ create mode 100644 vendor/libp2p-rendezvous/src/generated/rpc.proto
+ create mode 100644 vendor/libp2p-rendezvous/src/lib.rs
+ create mode 100644 vendor/libp2p-rendezvous/src/server.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 8351a01..81ea965 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5924,8 +5924,6 @@ dependencies = [
+ [[package]]
+ name = "libp2p-rendezvous"
+ version = "0.15.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1b7e42a1a3315589649590228bbea53fa980e7e8e523dbe6edfbd9c1eb26de3e"
+ dependencies = [
+  "async-trait",
+  "asynchronous-codec",
+@@ -5940,6 +5938,7 @@ dependencies = [
+  "quick-protobuf-codec",
+  "rand 0.8.5",
+  "thiserror 1.0.69",
++ "tokio",
+  "tracing",
+  "void",
+  "web-time",
+diff --git a/Cargo.toml b/Cargo.toml
+index 9f136b6..564e5c1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -27,6 +27,7 @@ members = [
+   "swap-proptest",
+   "swap-serde",
+   "throttle",
++  "vendor/libp2p-rendezvous",
+   "tracing-ext",
+   "utxo-ownership-proof",
+ ]
+@@ -122,6 +123,10 @@ jsonrpc_client = { git = "https://github.com/delta1/rust-jsonrpc-client.git", re
+ # Force up to date version of crunchy that fixes linux->windows cross compilation
+ crunchy = { git = "https://github.com/eira-fransham/crunchy", rev = "ba7b86cea6ba89ccfc72ccb24cc4a4ac6d9c6272" }
+ 
++# Cairnport (review M-1): libp2p-rendezvous 0.15.0 with a registration policy hook for the
++# rendezvous server (vendor/libp2p-rendezvous/Cargo.toml says what changed).
++libp2p-rendezvous = { path = "vendor/libp2p-rendezvous" }
++
+ [workspace.lints]
+ rust.unused_crate_dependencies = "warn"
+ # prevents accidental infinite recursion when implementing a trait method by calling a method with the same name
+diff --git a/libp2p-rendezvous-node/src/behaviour.rs b/libp2p-rendezvous-node/src/behaviour.rs
+index f2ec9f5..8316fd0 100644
+--- a/libp2p-rendezvous-node/src/behaviour.rs
++++ b/libp2p-rendezvous-node/src/behaviour.rs
+@@ -1,12 +1,13 @@
+ use anyhow::Result;
+ use libp2p::swarm::NetworkBehaviour;
+ use libp2p::{PeerId, identity};
++use std::collections::HashSet;
+ use swap_p2p::protocols::rendezvous::{XmrBtcNamespace, register};
+ 
+ /// Acts as both a rendezvous server and registers at other rendezvous points
+ #[derive(NetworkBehaviour)]
+ pub struct Behaviour {
+-    /// Cairnport (second sweep N-10): new-peer rate limit, before the server sees anything.
++    /// Cairnport (second sweep N-10, review M-1): connection limits, before the server sees anything.
+     pub gate: crate::gate::Behaviour,
+     pub server: libp2p::rendezvous::server::Behaviour,
+     pub register: register::Behaviour,
+@@ -17,17 +18,21 @@ impl Behaviour {
+         identity: identity::Keypair,
+         rendezvous_nodes: Vec<PeerId>,
+         namespace: XmrBtcNamespace,
++        verified_sellers: HashSet<PeerId>,
+     ) -> Result<Self> {
++        let gate = crate::gate::Behaviour::new(verified_sellers);
+         let server = libp2p::rendezvous::server::Behaviour::new(
+             // Cairnport (second sweep N-10): short registration lifetime, so fake
+             // registrations admitted at the limited rate do not pile up.
+             libp2p::rendezvous::server::Config::default().with_max_ttl(crate::gate::MAX_TTL_SECS),
+-        );
++        )
++        // Cairnport (review M-1): registrations have their own limits, apart from discovery.
++        .with_register_policy(gate.register_policy());
+ 
+         let register = register::Behaviour::new(identity, rendezvous_nodes, namespace.into());
+ 
+         Ok(Self {
+-            gate: crate::gate::Behaviour::new(),
++            gate,
+             server,
+             register,
+         })
+diff --git a/libp2p-rendezvous-node/src/gate.rs b/libp2p-rendezvous-node/src/gate.rs
+index 3036ac0..a7e7fea 100644
+--- a/libp2p-rendezvous-node/src/gate.rs
++++ b/libp2p-rendezvous-node/src/gate.rs
+@@ -1,99 +1,346 @@
+-//! Cairnport (second sweep N-10): limits how fast new peers can reach the rendezvous point.
++//! Cairnport (second sweep N-10, review M-1): limits on who can reach the rendezvous point
++//! and who can register at it.
+ //!
+ //! libp2p rendezvous registration is open to anyone and peer ids are free, so one attacker can
+-//! register thousands of fake sellers and push honest ones out of buyers' lists. Every
+-//! registration needs its own peer id and so its own connection: admitting at most
+-//! `NEW_PEERS_PER_MINUTE` new peers per minute (and one connection per peer) bounds how many
+-//! fake registrations can exist at once, together with the short registration lifetime
+-//! (`MAX_TTL_SECS`). Peers already admitted recently are not counted again. Buyers also cap and
+-//! order what they take from a rendezvous point (swap-p2p discovery).
++//! register thousands of fake sellers and push honest ones out of buyers' lists. An earlier
++//! version had a single small budget for all new peers; an attacker could use it up and lock out
++//! every buyer (buyers use a fresh peer id each session). Now there are two separate limits:
++//!
++//! - **Connections** (buyers discovering, sellers registering): a large budget of new peers per
++//!   minute, per source and overall, and a cap on open connections per source. A source is the
++//!   /24 (IPv4) or /48 (IPv6) the connection comes from. Connections that arrive through Tor
++//!   (the onion service forwards them from loopback) have no visible source and share one
++//!   "anonymous" bucket with its own budget, so they cannot use up the budget of direct peers.
++//! - **Registrations** (sellers): checked on every REGISTER request, through the server's
++//!   [`libp2p::rendezvous::server::RegisterPolicy`]. Renewals of a live registration and
++//!   verified sellers always pass. New registrations need room in the namespace
++//!   (`MAX_LIVE_REGISTRATIONS`) and in a sliding one-hour budget per source and overall. With
++//!   the short registration lifetime (`MAX_TTL_SECS`) this bounds how many fake sellers can be
++//!   listed at once: about `2 × REGISTRATIONS_PER_HOUR`, whatever the attacker spends on peer
++//!   ids. Honest sellers that are already listed keep their place by renewing.
++//!
++//! Buyers also cap, shuffle and age out what they take from a rendezvous point (swap-p2p
++//! discovery), and always take verified sellers.
+ use libp2p::core::Endpoint;
++use libp2p::core::multiaddr::Protocol;
+ use libp2p::core::transport::PortUse;
++use libp2p::rendezvous::Namespace;
++use libp2p::rendezvous::server::RegisterPolicy;
+ use libp2p::swarm::{
+     ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
+     THandlerOutEvent, ToSwarm, dummy,
+ };
+ use libp2p::{Multiaddr, PeerId};
+-use std::collections::{HashMap, HashSet};
++use std::collections::{HashMap, HashSet, VecDeque};
++use std::net::{Ipv4Addr, Ipv6Addr};
++use std::sync::{Arc, Mutex};
+ use std::task::{Context, Poll};
+ use std::time::{Duration, Instant};
+ 
+-/// New peers admitted per minute.
+-pub const NEW_PEERS_PER_MINUTE: u32 = 20;
+ /// Longest registration lifetime accepted (2 hours, the libp2p default sellers ask for).
+ pub const MAX_TTL_SECS: u64 = 2 * 60 * 60;
+-/// Peers remembered as admitted (forgotten oldest-window-first beyond this).
++
++/// New peers per minute, all sources together.
++pub const NEW_PEERS_PER_MINUTE: usize = 1200;
++/// New peers per minute from one IP source (/24 or /48).
++pub const NEW_PEERS_PER_MINUTE_PER_SOURCE: usize = 60;
++/// New peers per minute arriving through Tor (no visible source).
++pub const NEW_PEERS_PER_MINUTE_ANONYMOUS: usize = 600;
++/// Open connections from one IP source.
++pub const CONNECTIONS_PER_SOURCE: usize = 32;
++
++/// Live registrations per namespace (renewals always pass).
++pub const MAX_LIVE_REGISTRATIONS: usize = 400;
++/// New registrations per hour, all sources together.
++pub const REGISTRATIONS_PER_HOUR: usize = 60;
++/// New registrations per hour from one IP source.
++pub const REGISTRATIONS_PER_HOUR_PER_SOURCE: usize = 4;
++/// New registrations per hour arriving through Tor.
++pub const REGISTRATIONS_PER_HOUR_ANONYMOUS: usize = 30;
++
++/// Peers remembered as recently admitted (they pass the connection budget again).
+ const REMEMBERED: usize = 20_000;
+ 
+-/// Fixed-window budget for new peers; pure logic, kept apart for tests.
++/// Where a connection comes from, as far as it can be seen.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum Source {
++    V4([u8; 3]),
++    V6([u16; 3]),
++    /// Through Tor (forwarded from loopback by the onion service) or not an IP address.
++    Anonymous,
++}
++
++impl Source {
++    pub fn of(addr: &Multiaddr) -> Self {
++        match addr.iter().next() {
++            Some(Protocol::Ip4(ip)) if !ip.is_loopback() && !ip.is_unspecified() => {
++                let o = ip.octets();
++                Source::V4([o[0], o[1], o[2]])
++            }
++            Some(Protocol::Ip6(ip)) if !ip.is_loopback() && !ip.is_unspecified() => {
++                if let Some(v4) = ip.to_ipv4_mapped() {
++                    return Source::of(&Multiaddr::from(v4));
++                }
++                let s = ip.segments();
++                Source::V6([s[0], s[1], s[2]])
++            }
++            _ => Source::Anonymous,
++        }
++    }
++}
++
++impl From<Ipv4Addr> for Source {
++    fn from(ip: Ipv4Addr) -> Self {
++        Source::of(&Multiaddr::from(ip))
++    }
++}
++
++impl From<Ipv6Addr> for Source {
++    fn from(ip: Ipv6Addr) -> Self {
++        Source::of(&Multiaddr::from(ip))
++    }
++}
++
++/// Sliding-window counter: at most `limit` events in any `window`.
++#[derive(Debug)]
++struct Sliding {
++    limit: usize,
++    window: Duration,
++    events: VecDeque<Instant>,
++}
++
++impl Sliding {
++    fn new(limit: usize, window: Duration) -> Self {
++        Self {
++            limit,
++            window,
++            events: VecDeque::new(),
++        }
++    }
++
++    fn prune(&mut self, now: Instant) {
++        while let Some(&first) = self.events.front() {
++            if now.duration_since(first) >= self.window {
++                self.events.pop_front();
++            } else {
++                break;
++            }
++        }
++    }
++
++    fn has_room(&mut self, now: Instant) -> bool {
++        self.prune(now);
++        self.events.len() < self.limit
++    }
++
++    fn record(&mut self, now: Instant) {
++        self.events.push_back(now);
++    }
++
++    fn is_idle(&mut self, now: Instant) -> bool {
++        self.prune(now);
++        self.events.is_empty()
++    }
++}
++
++/// Per-source and overall sliding budgets.
+ #[derive(Debug)]
+-pub struct NewPeerBudget {
+-    per_window: u32,
++struct Budgets {
++    overall: Sliding,
++    per_source: HashMap<Source, Sliding>,
++    per_source_limit: usize,
++    anonymous_limit: usize,
+     window: Duration,
+-    window_start: Instant,
+-    admitted_in_window: u32,
++}
++
++impl Budgets {
++    fn new(overall: usize, per_source: usize, anonymous: usize, window: Duration) -> Self {
++        Self {
++            overall: Sliding::new(overall, window),
++            per_source: HashMap::new(),
++            per_source_limit: per_source,
++            anonymous_limit: anonymous,
++            window,
++        }
++    }
++
++    /// Takes one unit for `source` if both its budget and the overall one have room.
++    fn take(&mut self, source: Source, now: Instant) -> bool {
++        let limit = match source {
++            Source::Anonymous => self.anonymous_limit,
++            _ => self.per_source_limit,
++        };
++        let window = self.window;
++        if !self.overall.has_room(now) {
++            return false;
++        }
++        let entry = self
++            .per_source
++            .entry(source)
++            .or_insert_with(|| Sliding::new(limit, window));
++        if !entry.has_room(now) {
++            return false;
++        }
++        entry.record(now);
++        self.overall.record(now);
++        if self.per_source.len() > 4096 {
++            self.per_source.retain(|_, s| !s.is_idle(now));
++        }
++        true
++    }
++}
++
++/// The shared state of the connection gate and the registration policy.
++#[derive(Debug)]
++pub struct GateState {
++    peers: Budgets,
++    registrations: Budgets,
++    verified: HashSet<PeerId>,
++    /// Source of each connected peer (from its inbound connection).
++    source_of: HashMap<PeerId, Source>,
++    open_per_source: HashMap<Source, usize>,
+     recent: HashSet<PeerId>,
+     previous: HashSet<PeerId>,
+ }
+ 
+-impl NewPeerBudget {
+-    pub fn new(per_window: u32, window: Duration, now: Instant) -> Self {
++impl GateState {
++    pub fn new(verified: HashSet<PeerId>) -> Self {
+         Self {
+-            per_window,
+-            window,
+-            window_start: now,
+-            admitted_in_window: 0,
++            peers: Budgets::new(
++                NEW_PEERS_PER_MINUTE,
++                NEW_PEERS_PER_MINUTE_PER_SOURCE,
++                NEW_PEERS_PER_MINUTE_ANONYMOUS,
++                Duration::from_secs(60),
++            ),
++            registrations: Budgets::new(
++                REGISTRATIONS_PER_HOUR,
++                REGISTRATIONS_PER_HOUR_PER_SOURCE,
++                REGISTRATIONS_PER_HOUR_ANONYMOUS,
++                Duration::from_secs(60 * 60),
++            ),
++            verified,
++            source_of: HashMap::new(),
++            open_per_source: HashMap::new(),
+             recent: HashSet::new(),
+             previous: HashSet::new(),
+         }
+     }
+ 
+-    /// Whether `peer` may connect now. A peer admitted in this or the last window passes.
+-    pub fn admit(&mut self, peer: PeerId, now: Instant) -> bool {
+-        if now.duration_since(self.window_start) >= self.window {
+-            self.window_start = now;
+-            self.admitted_in_window = 0;
++    /// Whether a new inbound connection from `peer` at `source` is let in.
++    pub fn admit_connection(&mut self, peer: PeerId, source: Source, now: Instant) -> Result<(), Refused> {
++        if source != Source::Anonymous
++            && self.open_per_source.get(&source).copied().unwrap_or(0) >= CONNECTIONS_PER_SOURCE
++        {
++            return Err(Refused::SourceFull);
++        }
++        let known = self.verified.contains(&peer)
++            || self.recent.contains(&peer)
++            || self.previous.contains(&peer);
++        if !known {
++            if !self.peers.take(source, now) {
++                return Err(Refused::Rate);
++            }
+             if self.recent.len() >= REMEMBERED / 2 {
+                 self.previous = std::mem::take(&mut self.recent);
+             }
++            self.recent.insert(peer);
++        }
++        Ok(())
++    }
++
++    fn connected(&mut self, peer: PeerId, source: Source) {
++        self.source_of.insert(peer, source);
++        if source != Source::Anonymous {
++            *self.open_per_source.entry(source).or_default() += 1;
++        }
++    }
++
++    fn disconnected(&mut self, peer: PeerId, source: Source, last: bool) {
++        if source != Source::Anonymous {
++            if let Some(n) = self.open_per_source.get_mut(&source) {
++                *n = n.saturating_sub(1);
++                if *n == 0 {
++                    self.open_per_source.remove(&source);
++                }
++            }
++        }
++        if last {
++            self.source_of.remove(&peer);
+         }
+-        if self.recent.contains(&peer) || self.previous.contains(&peer) {
++    }
++
++    /// Whether a REGISTER request from `peer` is stored.
++    pub fn admit_registration(
++        &mut self,
++        peer: PeerId,
++        renewal: bool,
++        live_in_namespace: usize,
++        now: Instant,
++    ) -> bool {
++        if renewal || self.verified.contains(&peer) {
+             return true;
+         }
+-        if self.admitted_in_window >= self.per_window {
++        if live_in_namespace >= MAX_LIVE_REGISTRATIONS {
+             return false;
+         }
+-        self.admitted_in_window += 1;
+-        self.recent.insert(peer);
+-        true
++        let source = self
++            .source_of
++            .get(&peer)
++            .copied()
++            .unwrap_or(Source::Anonymous);
++        self.registrations.take(source, now)
+     }
+ }
+ 
+-#[derive(Debug, thiserror::Error)]
+-enum Refused {
++#[derive(Debug, thiserror::Error, PartialEq, Eq)]
++pub enum Refused {
+     #[error("too many new peers; try again in a minute")]
+     Rate,
++    #[error("too many connections from this network")]
++    SourceFull,
+     #[error("one connection per peer")]
+     Duplicate,
+ }
+ 
++/// Registration policy handed to the rendezvous server; shares state with the gate.
++pub struct Policy(Arc<Mutex<GateState>>);
++
++impl RegisterPolicy for Policy {
++    fn allow(
++        &mut self,
++        peer: PeerId,
++        namespace: &Namespace,
++        renewal: bool,
++        live_in_namespace: usize,
++    ) -> bool {
++        let allowed = self
++            .0
++            .lock()
++            .expect("gate state lock")
++            .admit_registration(peer, renewal, live_in_namespace, Instant::now());
++        if !allowed {
++            tracing::info!(%peer, %namespace, live_in_namespace, "Refused a registration: limit");
++        }
++        allowed
++    }
++}
++
+ pub struct Behaviour {
+-    budget: NewPeerBudget,
++    state: Arc<Mutex<GateState>>,
+     connections: HashMap<PeerId, usize>,
+ }
+ 
+ impl Behaviour {
+-    pub fn new() -> Self {
++    pub fn new(verified: HashSet<PeerId>) -> Self {
+         Self {
+-            budget: NewPeerBudget::new(NEW_PEERS_PER_MINUTE, Duration::from_secs(60), Instant::now()),
++            state: Arc::new(Mutex::new(GateState::new(verified))),
+             connections: HashMap::new(),
+         }
+     }
+-}
+ 
+-impl Default for Behaviour {
+-    fn default() -> Self {
+-        Self::new()
++    /// The registration policy for the rendezvous server, sharing this gate's state.
++    pub fn register_policy(&self) -> Policy {
++        Policy(self.state.clone())
+     }
+ }
+ 
+@@ -106,14 +353,20 @@ impl NetworkBehaviour for Behaviour {
+         _connection_id: ConnectionId,
+         peer: PeerId,
+         _local_addr: &Multiaddr,
+-        _remote_addr: &Multiaddr,
++        remote_addr: &Multiaddr,
+     ) -> Result<THandler<Self>, ConnectionDenied> {
+         if self.connections.get(&peer).copied().unwrap_or(0) >= 1 {
+             return Err(ConnectionDenied::new(Refused::Duplicate));
+         }
+-        if !self.budget.admit(peer, Instant::now()) {
+-            tracing::debug!(%peer, "Refused a new peer: rate limit");
+-            return Err(ConnectionDenied::new(Refused::Rate));
++        let source = Source::of(remote_addr);
++        if let Err(refused) = self
++            .state
++            .lock()
++            .expect("gate state lock")
++            .admit_connection(peer, source, Instant::now())
++        {
++            tracing::debug!(%peer, ?source, %refused, "Refused a connection");
++            return Err(ConnectionDenied::new(refused));
+         }
+         Ok(dummy::ConnectionHandler)
+     }
+@@ -133,14 +386,26 @@ impl NetworkBehaviour for Behaviour {
+         match event {
+             FromSwarm::ConnectionEstablished(e) if e.endpoint.is_listener() => {
+                 *self.connections.entry(e.peer_id).or_default() += 1;
++                let source = Source::of(e.endpoint.get_remote_address());
++                self.state
++                    .lock()
++                    .expect("gate state lock")
++                    .connected(e.peer_id, source);
+             }
+             FromSwarm::ConnectionClosed(e) if e.endpoint.is_listener() => {
++                let mut last = false;
+                 if let Some(n) = self.connections.get_mut(&e.peer_id) {
+                     *n = n.saturating_sub(1);
+                     if *n == 0 {
+                         self.connections.remove(&e.peer_id);
++                        last = true;
+                     }
+                 }
++                let source = Source::of(e.endpoint.get_remote_address());
++                self.state
++                    .lock()
++                    .expect("gate state lock")
++                    .disconnected(e.peer_id, source, last);
+             }
+             _ => {}
+         }
+@@ -164,21 +429,104 @@ impl NetworkBehaviour for Behaviour {
+ mod tests {
+     use super::*;
+ 
++    fn v4(a: u8, b: u8, c: u8, d: u8) -> Source {
++        Source::from(Ipv4Addr::new(a, b, c, d))
++    }
++
+     #[test]
+-    fn new_peers_are_limited_per_window_and_known_peers_pass() {
++    fn sources_group_by_network_and_tor_is_anonymous() {
++        assert_eq!(v4(198, 51, 100, 7), v4(198, 51, 100, 200));
++        assert_ne!(v4(198, 51, 100, 7), v4(198, 51, 101, 7));
++        assert_eq!(v4(127, 0, 0, 1), Source::Anonymous);
++        assert_eq!(Source::from(Ipv6Addr::LOCALHOST), Source::Anonymous);
++        let a: Ipv6Addr = "2001:db8:1:2::1".parse().unwrap();
++        let b: Ipv6Addr = "2001:db8:1:ffff::9".parse().unwrap();
++        assert_eq!(Source::from(a), Source::from(b));
++        let mapped: Ipv6Addr = "::ffff:198.51.100.9".parse().unwrap();
++        assert_eq!(Source::from(mapped), v4(198, 51, 100, 1));
++    }
++
++    /// An attacker that uses up its own budget does not lock out buyers from elsewhere (the
++    /// earlier single budget did), and Tor arrivals cannot use up direct peers' budget.
++    #[test]
++    fn one_source_cannot_use_up_everyone_elses_connections() {
+         let t0 = Instant::now();
+-        let mut b = NewPeerBudget::new(3, Duration::from_secs(60), t0);
+-        let peers: Vec<PeerId> = (0..5).map(|_| PeerId::random()).collect();
+-        assert!(b.admit(peers[0], t0));
+-        assert!(b.admit(peers[1], t0));
+-        assert!(b.admit(peers[2], t0));
+-        // Budget used up: a fourth new peer is refused, a known one passes.
+-        assert!(!b.admit(peers[3], t0));
+-        assert!(b.admit(peers[1], t0));
+-        // Next window: new budget, earlier peers still known.
++        let mut g = GateState::new(HashSet::new());
++        let attacker = v4(203, 0, 113, 5);
++        let mut refused = 0;
++        for _ in 0..1000 {
++            if g.admit_connection(PeerId::random(), attacker, t0).is_err() {
++                refused += 1;
++            }
++        }
++        assert_eq!(refused, 1000 - NEW_PEERS_PER_MINUTE_PER_SOURCE);
++        // A buyer from another network, and one over Tor, still get in.
++        assert!(g.admit_connection(PeerId::random(), v4(192, 0, 2, 1), t0).is_ok());
++        for _ in 0..NEW_PEERS_PER_MINUTE_ANONYMOUS {
++            assert!(g.admit_connection(PeerId::random(), Source::Anonymous, t0).is_ok());
++        }
++        assert_eq!(
++            g.admit_connection(PeerId::random(), Source::Anonymous, t0),
++            Err(Refused::Rate)
++        );
++        assert!(g.admit_connection(PeerId::random(), v4(192, 0, 2, 2), t0).is_ok());
++        // Sliding window: the attacker's source has room again a minute later.
+         let t1 = t0 + Duration::from_secs(61);
+-        assert!(b.admit(peers[3], t1));
+-        assert!(b.admit(peers[0], t1));
+-        assert!(b.admit(peers[4], t1));
++        assert!(g.admit_connection(PeerId::random(), attacker, t1).is_ok());
++    }
++
++    #[test]
++    fn open_connections_per_source_are_capped() {
++        let t0 = Instant::now();
++        let mut g = GateState::new(HashSet::new());
++        let s = v4(203, 0, 113, 5);
++        for _ in 0..CONNECTIONS_PER_SOURCE {
++            let p = PeerId::random();
++            g.admit_connection(p, s, t0).unwrap();
++            g.connected(p, s);
++        }
++        assert_eq!(g.admit_connection(PeerId::random(), s, t0), Err(Refused::SourceFull));
++    }
++
++    /// Registrations have their own, smaller budget; discovery-only peers never touch it.
++    /// Renewals and verified sellers always pass; the namespace has a cap.
++    #[test]
++    fn registrations_are_limited_apart_from_discovery() {
++        let t0 = Instant::now();
++        let verified = PeerId::random();
++        let mut g = GateState::new([verified].into_iter().collect());
++        let s = v4(203, 0, 113, 5);
++        let mut admitted = Vec::new();
++        for _ in 0..10 {
++            let p = PeerId::random();
++            g.connected(p, s);
++            if g.admit_registration(p, false, 0, t0) {
++                admitted.push(p);
++            }
++        }
++        assert_eq!(admitted.len(), REGISTRATIONS_PER_HOUR_PER_SOURCE);
++        // Renewal of a live registration passes.
++        let p = PeerId::random();
++        g.connected(p, s);
++        assert!(g.admit_registration(p, true, 0, t0));
++        // A verified seller passes even at the namespace cap.
++        assert!(g.admit_registration(verified, false, MAX_LIVE_REGISTRATIONS, t0));
++        // Anyone else is refused at the cap.
++        let q = PeerId::random();
++        g.connected(q, v4(192, 0, 2, 1));
++        assert!(!g.admit_registration(q, false, MAX_LIVE_REGISTRATIONS, t0));
++        assert!(g.admit_registration(q, false, 0, t0));
++        // Overall hourly budget: many sources together are capped too.
++        let mut overall = REGISTRATIONS_PER_HOUR_PER_SOURCE + 1;
++        for i in 0..=255u8 {
++            let p = PeerId::random();
++            g.connected(p, v4(10, i, 0, 1));
++            if g.admit_registration(p, false, 0, t0) {
++                overall += 1;
++            }
++        }
++        assert_eq!(overall, REGISTRATIONS_PER_HOUR);
++        // Discovery connections were not affected by any of this.
++        assert!(g.admit_connection(PeerId::random(), v4(192, 0, 2, 9), t0).is_ok());
+     }
+ }
+diff --git a/libp2p-rendezvous-node/src/main.rs b/libp2p-rendezvous-node/src/main.rs
+index b912662..c46cc67 100644
+--- a/libp2p-rendezvous-node/src/main.rs
++++ b/libp2p-rendezvous-node/src/main.rs
+@@ -37,6 +37,12 @@ struct Cli {
+     /// Enable listening on Tor onion service
+     #[structopt(long)]
+     no_onion: bool,
++
++    /// Cairnport (review M-1): a seller peer id that may always register (from the operator's
++    /// signed seller list). Repeat for each seller. Sellers named at build time
++    /// (CAIRNPORT_VERIFIED_SELLERS) are added.
++    #[structopt(long = "verified-seller")]
++    verified_sellers: Vec<libp2p::PeerId>,
+ }
+ 
+ #[tokio::main]
+@@ -64,10 +70,15 @@ async fn main() -> Result<()> {
+ 
+     let rendezvous_addrs = swap_env::defaults::default_rendezvous_points();
+ 
++    let mut verified_sellers = swap_p2p::protocols::rendezvous::discovery::verified_sellers();
++    verified_sellers.extend(cli.verified_sellers.iter().copied());
++    tracing::info!(count = verified_sellers.len(), "Verified sellers that may always register");
++
+     let mut swarm = if cli.no_onion {
+-        create_swarm(identity, rendezvous_addrs)?
++        create_swarm(identity, rendezvous_addrs, verified_sellers)?
+     } else {
+-        create_swarm_with_onion(identity, cli.port, &cli.data_dir, rendezvous_addrs).await?
++        create_swarm_with_onion(identity, cli.port, &cli.data_dir, rendezvous_addrs, verified_sellers)
++            .await?
+     };
+ 
+     tracing::info!(peer_id=%swarm.local_peer_id(), "Rendezvous server peer id");
+diff --git a/libp2p-rendezvous-node/src/swarm.rs b/libp2p-rendezvous-node/src/swarm.rs
+index 2b85b6b..d9c8c5e 100644
+--- a/libp2p-rendezvous-node/src/swarm.rs
++++ b/libp2p-rendezvous-node/src/swarm.rs
+@@ -32,6 +32,7 @@ mod defaults {
+ pub fn create_swarm(
+     identity: identity::Keypair,
+     rendezvous_nodes: Vec<Multiaddr>,
++    verified_sellers: std::collections::HashSet<libp2p::PeerId>,
+ ) -> Result<Swarm<Behaviour>> {
+     let rendezvous_nodes = rendezvous_nodes.extract_peer_addresses();
+     let rendezvous_nodes_peer_ids = rendezvous_nodes
+@@ -44,6 +45,7 @@ pub fn create_swarm(
+         identity.clone(),
+         rendezvous_nodes_peer_ids,
+         swap_p2p::protocols::rendezvous::XmrBtcNamespace::RendezvousPoint,
++        verified_sellers,
+     )?;
+ 
+     let mut swarm = SwarmBuilder::with_existing_identity(identity)
+@@ -70,6 +72,7 @@ pub async fn create_swarm_with_onion(
+     onion_port: u16,
+     data_dir: &Path,
+     rendezvous_nodes: Vec<Multiaddr>,
++    verified_sellers: std::collections::HashSet<libp2p::PeerId>,
+ ) -> Result<Swarm<Behaviour>> {
+     let rendezvous_nodes = rendezvous_nodes.extract_peer_addresses();
+     let rendezvous_nodes_peer_ids = rendezvous_nodes
+@@ -85,6 +88,7 @@ pub async fn create_swarm_with_onion(
+         identity.clone(),
+         rendezvous_nodes_peer_ids,
+         swap_p2p::protocols::rendezvous::XmrBtcNamespace::RendezvousPoint,
++        verified_sellers,
+     )?;
+ 
+     let mut swarm = SwarmBuilder::with_existing_identity(identity)
+diff --git a/swap-p2p/src/protocols/rendezvous/discovery.rs b/swap-p2p/src/protocols/rendezvous/discovery.rs
+index ae334cf..41fbfa0 100644
+--- a/swap-p2p/src/protocols/rendezvous/discovery.rs
++++ b/swap-p2p/src/protocols/rendezvous/discovery.rs
+@@ -5,8 +5,9 @@ use libp2p::{
+     swarm::{NetworkBehaviour, THandlerInEvent, ToSwarm},
+ };
+ use std::{
+-    collections::{HashSet, VecDeque},
++    collections::{HashMap, HashSet, VecDeque},
+     task::Poll,
++    time::Instant,
+ };
+ 
+ use crate::{
+@@ -33,26 +34,36 @@ pub fn verified_sellers() -> HashSet<PeerId> {
+         .collect()
+ }
+ 
+-/// Cairnport (second sweep N-10): which registrations of one discovery answer to take, in
+-/// random order (so a flood of fake sellers cannot win by position): preferred sellers always,
+-/// others while fewer than `MAX_DISCOVERED_SELLERS` other sellers are known.
++/// Cairnport (review M-1): a seller taken from a rendezvous point that has not been in any
++/// answer for this long is let go, so its place can go to another seller (registrations expire
++/// after at most two hours; answers come about every minute). The first answer of a session no
++/// longer fills the list for good.
++pub const ADMITTED_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
++
++/// Cairnport (second sweep N-10, review M-1): which registrations of one discovery answer to
++/// take, in random order (so a flood of fake sellers cannot win by position): preferred sellers
++/// always, others while fewer than `MAX_DISCOVERED_SELLERS` other sellers are held. Sellers not
++/// seen in any answer for `ADMITTED_STALE_AFTER` are dropped first.
+ fn admit_registrations(
+     mut peers: Vec<PeerId>,
+     preferred: &HashSet<PeerId>,
+-    already: &mut HashSet<PeerId>,
++    already: &mut HashMap<PeerId, Instant>,
++    now: Instant,
+     rng: &mut impl rand::Rng,
+ ) -> Vec<PeerId> {
+     use rand::seq::SliceRandom;
++    already.retain(|_, seen| now.saturating_duration_since(*seen) < ADMITTED_STALE_AFTER);
+     peers.shuffle(rng);
+     let mut out = Vec::new();
+     for peer in peers {
+-        if already.contains(&peer) {
++        if let Some(seen) = already.get_mut(&peer) {
++            *seen = now;
+             out.push(peer);
+             continue;
+         }
+-        let others = already.iter().filter(|p| !preferred.contains(p)).count();
++        let others = already.keys().filter(|p| !preferred.contains(p)).count();
+         if preferred.contains(&peer) || others < MAX_DISCOVERED_SELLERS {
+-            already.insert(peer);
++            already.insert(peer, now);
+             out.push(peer);
+         }
+     }
+@@ -63,8 +74,9 @@ pub struct Behaviour {
+     inner: InnerBehaviour,
+     namespace: rendezvous::Namespace,
+ 
+-    /// Cairnport (second sweep N-10): sellers taken from rendezvous points so far.
+-    admitted: HashSet<PeerId>,
++    /// Cairnport (second sweep N-10, review M-1): sellers taken from rendezvous points, with
++    /// when each was last in an answer.
++    admitted: HashMap<PeerId, Instant>,
+     /// Cairnport (second sweep N-10): verified sellers and sellers we swapped with before.
+     preferred: HashSet<PeerId>,
+ 
+@@ -139,7 +151,7 @@ impl Behaviour {
+ 
+         Self {
+             inner: InnerBehaviour { rendezvous, redial },
+-            admitted: HashSet::new(),
++            admitted: HashMap::new(),
+             preferred: verified_sellers(),
+             discovered: HashSet::new(),
+             backoff,
+@@ -240,6 +252,7 @@ impl NetworkBehaviour for Behaviour {
+                         registrations.iter().map(|r| r.record.peer_id()).collect(),
+                         &self.preferred,
+                         &mut self.admitted,
++                        Instant::now(),
+                         &mut rand::thread_rng(),
+                     );
+                     if admitted.len() < registrations.len() {
+@@ -410,18 +423,45 @@ mod cairnport_admit_tests {
+     #[test]
+     fn a_flood_of_sellers_is_capped_and_preferred_sellers_always_pass() {
+         let mut rng = rand::thread_rng();
++        let t0 = Instant::now();
+         let honest = PeerId::random();
+         let preferred: HashSet<PeerId> = [honest].into_iter().collect();
+-        let mut already = HashSet::new();
++        let mut already = HashMap::new();
+         let mut flood: Vec<PeerId> = (0..1000).map(|_| PeerId::random()).collect();
+         flood.push(honest);
+-        let taken = admit_registrations(flood.clone(), &preferred, &mut already, &mut rng);
++        let taken = admit_registrations(flood.clone(), &preferred, &mut already, t0, &mut rng);
+         assert!(taken.contains(&honest));
+         assert_eq!(taken.len(), MAX_DISCOVERED_SELLERS + 1);
+         // A later answer adds no more unknown sellers, but keeps the known ones.
+         let more: Vec<PeerId> = (0..100).map(|_| PeerId::random()).collect();
+-        assert!(admit_registrations(more, &preferred, &mut already, &mut rng).is_empty());
+-        let again = admit_registrations(taken.clone(), &preferred, &mut already, &mut rng);
++        assert!(admit_registrations(more, &preferred, &mut already, t0, &mut rng).is_empty());
++        let again = admit_registrations(taken.clone(), &preferred, &mut already, t0, &mut rng);
+         assert_eq!(again.len(), taken.len());
+     }
++
++    /// Cairnport (review M-1): sellers that leave the answers are let go, so sellers that
++    /// register later get a place; sellers still in the answers keep theirs.
++    #[test]
++    fn sellers_no_longer_listed_make_room_for_new_ones() {
++        let mut rng = rand::thread_rng();
++        let t0 = Instant::now();
++        let preferred = HashSet::new();
++        let mut already = HashMap::new();
++        let first: Vec<PeerId> = (0..MAX_DISCOVERED_SELLERS).map(|_| PeerId::random()).collect();
++        admit_registrations(first.clone(), &preferred, &mut already, t0, &mut rng);
++        let stays = first[0];
++        let late = PeerId::random();
++        // Half way: only `stays` is still listed; the newcomer does not fit yet.
++        let t1 = t0 + ADMITTED_STALE_AFTER / 2;
++        let taken = admit_registrations(vec![stays, late], &preferred, &mut already, t1, &mut rng);
++        assert_eq!(taken, vec![stays]);
++        // Later the others have gone stale: the newcomer gets a place, `stays` keeps its own.
++        let t2 = t0 + ADMITTED_STALE_AFTER + std::time::Duration::from_secs(1);
++        let mut taken = admit_registrations(vec![stays, late], &preferred, &mut already, t2, &mut rng);
++        taken.sort();
++        let mut want = vec![stays, late];
++        want.sort();
++        assert_eq!(taken, want);
++        assert_eq!(already.len(), 2);
++    }
+ }
+diff --git a/vendor/libp2p-rendezvous/Cargo.toml b/vendor/libp2p-rendezvous/Cargo.toml
+new file mode 100644
+index 0000000..d18634e
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/Cargo.toml
+@@ -0,0 +1,36 @@
++# Cairnport: copy of libp2p-rendezvous 0.15.0 (MIT, https://github.com/libp2p/rust-libp2p),
++# used through [patch.crates-io] in the workspace. The only change: the server asks a
++# RegisterPolicy before it stores a REGISTER request (see server.rs, review M-1), so the
++# rendezvous node can limit registrations apart from discovery.
++[package]
++edition = "2021"
++rust-version = "1.75.0"
++name = "libp2p-rendezvous"
++version = "0.15.0"
++authors = ["The COMIT guys <hello@comit.network>"]
++description = "Rendezvous protocol for libp2p"
++license = "MIT"
++repository = "https://github.com/libp2p/rust-libp2p"
++publish = false
++
++[dependencies]
++async-trait = "0.1"
++asynchronous-codec = "0.7.0"
++bimap = "0.6.3"
++futures = { version = "0.3.30", features = ["std"] }
++futures-timer = "3.0.3"
++libp2p-core = "0.42.0"
++libp2p-identity = "0.2.9"
++libp2p-request-response = "0.27.0"
++libp2p-swarm = "0.45.0"
++quick-protobuf = "0.8"
++quick-protobuf-codec = "0.3.1"
++rand = "0.8"
++thiserror = "1"
++tracing = "0.1.37"
++void = "1"
++web-time = "1.1.0"
++
++[dev-dependencies]
++tokio = { version = "1.38", default-features = false, features = ["rt-multi-thread", "time", "macros"] }
++libp2p-identity = { version = "0.2.9", features = ["ed25519", "rand"] }
+diff --git a/vendor/libp2p-rendezvous/src/client.rs b/vendor/libp2p-rendezvous/src/client.rs
+new file mode 100644
+index 0000000..a794252
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/client.rs
+@@ -0,0 +1,441 @@
++// Copyright 2021 COMIT Network.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a
++// copy of this software and associated documentation files (the "Software"),
++// to deal in the Software without restriction, including without limitation
++// the rights to use, copy, modify, merge, publish, distribute, sublicense,
++// and/or sell copies of the Software, and to permit persons to whom the
++// Software is furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++// DEALINGS IN THE SOFTWARE.
++
++use crate::codec::Message::*;
++use crate::codec::{Cookie, ErrorCode, Message, Namespace, NewRegistration, Registration, Ttl};
++use futures::future::BoxFuture;
++use futures::future::FutureExt;
++use futures::stream::FuturesUnordered;
++use futures::stream::StreamExt;
++use libp2p_core::transport::PortUse;
++use libp2p_core::{Endpoint, Multiaddr, PeerRecord};
++use libp2p_identity::{Keypair, PeerId, SigningError};
++use libp2p_request_response::{OutboundRequestId, ProtocolSupport};
++use libp2p_swarm::{
++    ConnectionDenied, ConnectionId, ExternalAddresses, FromSwarm, NetworkBehaviour, THandler,
++    THandlerInEvent, THandlerOutEvent, ToSwarm,
++};
++use std::collections::HashMap;
++use std::iter;
++use std::task::{Context, Poll};
++use std::time::Duration;
++
++pub struct Behaviour {
++    inner: libp2p_request_response::Behaviour<crate::codec::Codec>,
++
++    keypair: Keypair,
++
++    waiting_for_register: HashMap<OutboundRequestId, (PeerId, Namespace)>,
++    waiting_for_discovery: HashMap<OutboundRequestId, (PeerId, Option<Namespace>)>,
++
++    /// Hold addresses of all peers that we have discovered so far.
++    ///
++    /// Storing these internally allows us to assist the [`libp2p_swarm::Swarm`] in dialing by returning addresses from [`NetworkBehaviour::handle_pending_outbound_connection`].
++    discovered_peers: HashMap<(PeerId, Namespace), Vec<Multiaddr>>,
++
++    registered_namespaces: HashMap<(PeerId, Namespace), Ttl>,
++
++    /// Tracks the expiry of registrations that we have discovered and stored in `discovered_peers` otherwise we have a memory leak.
++    expiring_registrations: FuturesUnordered<BoxFuture<'static, (PeerId, Namespace)>>,
++
++    external_addresses: ExternalAddresses,
++}
++
++impl Behaviour {
++    /// Create a new instance of the rendezvous [`NetworkBehaviour`].
++    pub fn new(keypair: Keypair) -> Self {
++        Self {
++            inner: libp2p_request_response::Behaviour::with_codec(
++                crate::codec::Codec::default(),
++                iter::once((crate::PROTOCOL_IDENT, ProtocolSupport::Outbound)),
++                libp2p_request_response::Config::default(),
++            ),
++            keypair,
++            waiting_for_register: Default::default(),
++            waiting_for_discovery: Default::default(),
++            discovered_peers: Default::default(),
++            registered_namespaces: Default::default(),
++            expiring_registrations: FuturesUnordered::from_iter(vec![
++                futures::future::pending().boxed()
++            ]),
++            external_addresses: Default::default(),
++        }
++    }
++
++    /// Register our external addresses in the given namespace with the given rendezvous peer.
++    ///
++    /// External addresses are either manually added via [`libp2p_swarm::Swarm::add_external_address`] or reported
++    /// by other [`NetworkBehaviour`]s via [`ToSwarm::ExternalAddrConfirmed`].
++    pub fn register(
++        &mut self,
++        namespace: Namespace,
++        rendezvous_node: PeerId,
++        ttl: Option<Ttl>,
++    ) -> Result<(), RegisterError> {
++        let external_addresses = self.external_addresses.iter().cloned().collect::<Vec<_>>();
++        if external_addresses.is_empty() {
++            return Err(RegisterError::NoExternalAddresses);
++        }
++
++        let peer_record = PeerRecord::new(&self.keypair, external_addresses)?;
++        let req_id = self.inner.send_request(
++            &rendezvous_node,
++            Register(NewRegistration::new(namespace.clone(), peer_record, ttl)),
++        );
++        self.waiting_for_register
++            .insert(req_id, (rendezvous_node, namespace));
++
++        Ok(())
++    }
++
++    /// Unregister ourselves from the given namespace with the given rendezvous peer.
++    pub fn unregister(&mut self, namespace: Namespace, rendezvous_node: PeerId) {
++        self.registered_namespaces
++            .retain(|(rz_node, ns), _| rz_node.ne(&rendezvous_node) && ns.ne(&namespace));
++
++        self.inner
++            .send_request(&rendezvous_node, Unregister(namespace));
++    }
++
++    /// Discover other peers at a given rendezvous peer.
++    ///
++    /// If desired, the registrations can be filtered by a namespace.
++    /// If no namespace is given, peers from all namespaces will be returned.
++    /// A successfully discovery returns a cookie within [`Event::Discovered`].
++    /// Such a cookie can be used to only fetch the _delta_ of registrations since
++    /// the cookie was acquired.
++    pub fn discover(
++        &mut self,
++        namespace: Option<Namespace>,
++        cookie: Option<Cookie>,
++        limit: Option<u64>,
++        rendezvous_node: PeerId,
++    ) {
++        let req_id = self.inner.send_request(
++            &rendezvous_node,
++            Discover {
++                namespace: namespace.clone(),
++                cookie,
++                limit,
++            },
++        );
++
++        self.waiting_for_discovery
++            .insert(req_id, (rendezvous_node, namespace));
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum RegisterError {
++    #[error("We don't know about any externally reachable addresses of ours")]
++    NoExternalAddresses,
++    #[error("Failed to make a new PeerRecord")]
++    FailedToMakeRecord(#[from] SigningError),
++}
++
++#[derive(Debug)]
++#[allow(clippy::large_enum_variant)]
++pub enum Event {
++    /// We successfully discovered other nodes with using the contained rendezvous node.
++    Discovered {
++        rendezvous_node: PeerId,
++        registrations: Vec<Registration>,
++        cookie: Cookie,
++    },
++    /// We failed to discover other nodes on the contained rendezvous node.
++    DiscoverFailed {
++        rendezvous_node: PeerId,
++        namespace: Option<Namespace>,
++        error: ErrorCode,
++    },
++    /// We successfully registered with the contained rendezvous node.
++    Registered {
++        rendezvous_node: PeerId,
++        ttl: Ttl,
++        namespace: Namespace,
++    },
++    /// We failed to register with the contained rendezvous node.
++    RegisterFailed {
++        rendezvous_node: PeerId,
++        namespace: Namespace,
++        error: ErrorCode,
++    },
++    /// The connection details we learned from this node expired.
++    Expired { peer: PeerId },
++}
++
++impl NetworkBehaviour for Behaviour {
++    type ConnectionHandler = <libp2p_request_response::Behaviour<
++        crate::codec::Codec,
++    > as NetworkBehaviour>::ConnectionHandler;
++
++    type ToSwarm = Event;
++
++    fn handle_established_inbound_connection(
++        &mut self,
++        connection_id: ConnectionId,
++        peer: PeerId,
++        local_addr: &Multiaddr,
++        remote_addr: &Multiaddr,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        self.inner.handle_established_inbound_connection(
++            connection_id,
++            peer,
++            local_addr,
++            remote_addr,
++        )
++    }
++
++    fn handle_established_outbound_connection(
++        &mut self,
++        connection_id: ConnectionId,
++        peer: PeerId,
++        addr: &Multiaddr,
++        role_override: Endpoint,
++        port_use: PortUse,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        self.inner.handle_established_outbound_connection(
++            connection_id,
++            peer,
++            addr,
++            role_override,
++            port_use,
++        )
++    }
++
++    fn on_connection_handler_event(
++        &mut self,
++        peer_id: PeerId,
++        connection_id: ConnectionId,
++        event: THandlerOutEvent<Self>,
++    ) {
++        self.inner
++            .on_connection_handler_event(peer_id, connection_id, event);
++    }
++
++    fn on_swarm_event(&mut self, event: FromSwarm) {
++        let changed = self.external_addresses.on_swarm_event(&event);
++
++        self.inner.on_swarm_event(event);
++
++        if changed && self.external_addresses.iter().count() > 0 {
++            let registered = self.registered_namespaces.clone();
++            for ((rz_node, ns), ttl) in registered {
++                if let Err(e) = self.register(ns, rz_node, Some(ttl)) {
++                    tracing::warn!("refreshing registration failed: {e}")
++                }
++            }
++        }
++    }
++
++    #[tracing::instrument(level = "trace", name = "NetworkBehaviour::poll", skip(self, cx))]
++    fn poll(
++        &mut self,
++        cx: &mut Context<'_>,
++    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
++        use libp2p_request_response as req_res;
++
++        loop {
++            match self.inner.poll(cx) {
++                Poll::Ready(ToSwarm::GenerateEvent(req_res::Event::Message {
++                    message:
++                        req_res::Message::Response {
++                            request_id,
++                            response,
++                        },
++                    ..
++                })) => {
++                    if let Some(event) = self.handle_response(&request_id, response) {
++                        return Poll::Ready(ToSwarm::GenerateEvent(event));
++                    }
++
++                    continue; // not a request we care about
++                }
++                Poll::Ready(ToSwarm::GenerateEvent(req_res::Event::OutboundFailure {
++                    request_id,
++                    ..
++                })) => {
++                    if let Some(event) = self.event_for_outbound_failure(&request_id) {
++                        return Poll::Ready(ToSwarm::GenerateEvent(event));
++                    }
++
++                    continue; // not a request we care about
++                }
++                Poll::Ready(ToSwarm::GenerateEvent(
++                    req_res::Event::InboundFailure { .. }
++                    | req_res::Event::ResponseSent { .. }
++                    | req_res::Event::Message {
++                        message: req_res::Message::Request { .. },
++                        ..
++                    },
++                )) => {
++                    unreachable!("rendezvous clients never receive requests")
++                }
++                Poll::Ready(other) => {
++                    let new_to_swarm =
++                        other.map_out(|_| unreachable!("we manually map `GenerateEvent` variants"));
++
++                    return Poll::Ready(new_to_swarm);
++                }
++                Poll::Pending => {}
++            }
++
++            if let Poll::Ready(Some(expired_registration)) =
++                self.expiring_registrations.poll_next_unpin(cx)
++            {
++                self.discovered_peers.remove(&expired_registration);
++                return Poll::Ready(ToSwarm::GenerateEvent(Event::Expired {
++                    peer: expired_registration.0,
++                }));
++            }
++
++            return Poll::Pending;
++        }
++    }
++
++    fn handle_pending_outbound_connection(
++        &mut self,
++        _connection_id: ConnectionId,
++        maybe_peer: Option<PeerId>,
++        _addresses: &[Multiaddr],
++        _effective_role: Endpoint,
++    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
++        let peer = match maybe_peer {
++            None => return Ok(vec![]),
++            Some(peer) => peer,
++        };
++
++        let addresses = self
++            .discovered_peers
++            .iter()
++            .filter_map(|((candidate, _), addresses)| (candidate == &peer).then_some(addresses))
++            .flatten()
++            .cloned()
++            .collect();
++
++        Ok(addresses)
++    }
++}
++
++impl Behaviour {
++    fn event_for_outbound_failure(&mut self, req_id: &OutboundRequestId) -> Option<Event> {
++        if let Some((rendezvous_node, namespace)) = self.waiting_for_register.remove(req_id) {
++            return Some(Event::RegisterFailed {
++                rendezvous_node,
++                namespace,
++                error: ErrorCode::Unavailable,
++            });
++        };
++
++        if let Some((rendezvous_node, namespace)) = self.waiting_for_discovery.remove(req_id) {
++            return Some(Event::DiscoverFailed {
++                rendezvous_node,
++                namespace,
++                error: ErrorCode::Unavailable,
++            });
++        };
++
++        None
++    }
++
++    fn handle_response(
++        &mut self,
++        request_id: &OutboundRequestId,
++        response: Message,
++    ) -> Option<Event> {
++        match response {
++            RegisterResponse(Ok(ttl)) => {
++                if let Some((rendezvous_node, namespace)) =
++                    self.waiting_for_register.remove(request_id)
++                {
++                    self.registered_namespaces
++                        .insert((rendezvous_node, namespace.clone()), ttl);
++
++                    return Some(Event::Registered {
++                        rendezvous_node,
++                        ttl,
++                        namespace,
++                    });
++                }
++
++                None
++            }
++            RegisterResponse(Err(error_code)) => {
++                if let Some((rendezvous_node, namespace)) =
++                    self.waiting_for_register.remove(request_id)
++                {
++                    return Some(Event::RegisterFailed {
++                        rendezvous_node,
++                        namespace,
++                        error: error_code,
++                    });
++                }
++
++                None
++            }
++            DiscoverResponse(Ok((registrations, cookie))) => {
++                if let Some((rendezvous_node, _ns)) = self.waiting_for_discovery.remove(request_id)
++                {
++                    self.discovered_peers
++                        .extend(registrations.iter().map(|registration| {
++                            let peer_id = registration.record.peer_id();
++                            let namespace = registration.namespace.clone();
++
++                            let addresses = registration.record.addresses().to_vec();
++
++                            ((peer_id, namespace), addresses)
++                        }));
++
++                    self.expiring_registrations
++                        .extend(registrations.iter().cloned().map(|registration| {
++                            async move {
++                                // if the timer errors we consider it expired
++                                futures_timer::Delay::new(Duration::from_secs(registration.ttl))
++                                    .await;
++
++                                (registration.record.peer_id(), registration.namespace)
++                            }
++                            .boxed()
++                        }));
++
++                    return Some(Event::Discovered {
++                        rendezvous_node,
++                        registrations,
++                        cookie,
++                    });
++                }
++
++                None
++            }
++            DiscoverResponse(Err(error_code)) => {
++                if let Some((rendezvous_node, ns)) = self.waiting_for_discovery.remove(request_id) {
++                    return Some(Event::DiscoverFailed {
++                        rendezvous_node,
++                        namespace: ns,
++                        error: error_code,
++                    });
++                }
++
++                None
++            }
++            _ => unreachable!("rendezvous clients never receive requests"),
++        }
++    }
++}
+diff --git a/vendor/libp2p-rendezvous/src/codec.rs b/vendor/libp2p-rendezvous/src/codec.rs
+new file mode 100644
+index 0000000..cad3688
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/codec.rs
+@@ -0,0 +1,663 @@
++// Copyright 2021 COMIT Network.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a
++// copy of this software and associated documentation files (the "Software"),
++// to deal in the Software without restriction, including without limitation
++// the rights to use, copy, modify, merge, publish, distribute, sublicense,
++// and/or sell copies of the Software, and to permit persons to whom the
++// Software is furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++// DEALINGS IN THE SOFTWARE.
++
++use crate::DEFAULT_TTL;
++use async_trait::async_trait;
++use asynchronous_codec::{BytesMut, Decoder, Encoder};
++use asynchronous_codec::{FramedRead, FramedWrite};
++use futures::{AsyncRead, AsyncWrite, SinkExt, StreamExt};
++use libp2p_core::{peer_record, signed_envelope, PeerRecord, SignedEnvelope};
++use libp2p_swarm::StreamProtocol;
++use quick_protobuf_codec::Codec as ProtobufCodec;
++use rand::RngCore;
++use std::{fmt, io};
++
++pub type Ttl = u64;
++pub(crate) type Limit = u64;
++
++const MAX_MESSAGE_LEN_BYTES: usize = 1024 * 1024;
++
++#[allow(clippy::large_enum_variant)]
++#[derive(Debug, Clone, PartialEq)]
++pub enum Message {
++    Register(NewRegistration),
++    RegisterResponse(Result<Ttl, ErrorCode>),
++    Unregister(Namespace),
++    Discover {
++        namespace: Option<Namespace>,
++        cookie: Option<Cookie>,
++        limit: Option<Limit>,
++    },
++    DiscoverResponse(Result<(Vec<Registration>, Cookie), ErrorCode>),
++}
++
++#[derive(Debug, PartialEq, Eq, Hash, Clone)]
++pub struct Namespace(String);
++
++impl Namespace {
++    /// Creates a new [`Namespace`] from a static string.
++    ///
++    /// This will panic if the namespace is too long. We accepting panicking in this case because we are enforcing a `static lifetime which means this value can only be a constant in the program and hence we hope the developer checked that it is of an acceptable length.
++    pub fn from_static(value: &'static str) -> Self {
++        if value.len() > crate::MAX_NAMESPACE {
++            panic!("Namespace '{value}' is too long!")
++        }
++
++        Namespace(value.to_owned())
++    }
++
++    pub fn new(value: String) -> Result<Self, NamespaceTooLong> {
++        if value.len() > crate::MAX_NAMESPACE {
++            return Err(NamespaceTooLong);
++        }
++
++        Ok(Namespace(value))
++    }
++}
++
++impl From<Namespace> for String {
++    fn from(namespace: Namespace) -> Self {
++        namespace.0
++    }
++}
++
++impl fmt::Display for Namespace {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{}", self.0)
++    }
++}
++
++impl PartialEq<str> for Namespace {
++    fn eq(&self, other: &str) -> bool {
++        self.0.eq(other)
++    }
++}
++
++impl PartialEq<Namespace> for str {
++    fn eq(&self, other: &Namespace) -> bool {
++        other.0.eq(self)
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++#[error("Namespace is too long")]
++pub struct NamespaceTooLong;
++
++#[derive(Debug, Eq, PartialEq, Hash, Clone)]
++pub struct Cookie {
++    id: u64,
++    namespace: Option<Namespace>,
++}
++
++impl Cookie {
++    /// Construct a new [`Cookie`] for a given namespace.
++    ///
++    /// This cookie will only be valid for subsequent DISCOVER requests targeting the same namespace.
++    pub fn for_namespace(namespace: Namespace) -> Self {
++        Self {
++            id: rand::thread_rng().next_u64(),
++            namespace: Some(namespace),
++        }
++    }
++
++    /// Construct a new [`Cookie`] for a DISCOVER request that inquires about all namespaces.
++    pub fn for_all_namespaces() -> Self {
++        Self {
++            id: rand::random(),
++            namespace: None,
++        }
++    }
++
++    pub fn into_wire_encoding(self) -> Vec<u8> {
++        let id_bytes = self.id.to_be_bytes();
++        let namespace = self.namespace.map(|ns| ns.0).unwrap_or_default();
++
++        let mut buffer = Vec::with_capacity(id_bytes.len() + namespace.len());
++        buffer.extend_from_slice(&id_bytes);
++        buffer.extend_from_slice(namespace.as_bytes());
++
++        buffer
++    }
++
++    pub fn from_wire_encoding(mut bytes: Vec<u8>) -> Result<Self, InvalidCookie> {
++        // check length early to avoid panic during slicing
++        if bytes.len() < 8 {
++            return Err(InvalidCookie);
++        }
++
++        let namespace = bytes.split_off(8);
++        let namespace = if namespace.is_empty() {
++            None
++        } else {
++            Some(
++                Namespace::new(String::from_utf8(namespace).map_err(|_| InvalidCookie)?)
++                    .map_err(|_| InvalidCookie)?,
++            )
++        };
++
++        let bytes = <[u8; 8]>::try_from(bytes).map_err(|_| InvalidCookie)?;
++        let id = u64::from_be_bytes(bytes);
++
++        Ok(Self { id, namespace })
++    }
++
++    pub fn namespace(&self) -> Option<&Namespace> {
++        self.namespace.as_ref()
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++#[error("The cookie was malformed")]
++pub struct InvalidCookie;
++
++#[derive(Debug, Clone, PartialEq)]
++pub struct NewRegistration {
++    pub namespace: Namespace,
++    pub record: PeerRecord,
++    pub ttl: Option<u64>,
++}
++
++impl NewRegistration {
++    pub fn new(namespace: Namespace, record: PeerRecord, ttl: Option<Ttl>) -> Self {
++        Self {
++            namespace,
++            record,
++            ttl,
++        }
++    }
++
++    pub fn effective_ttl(&self) -> Ttl {
++        self.ttl.unwrap_or(DEFAULT_TTL)
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Registration {
++    pub namespace: Namespace,
++    pub record: PeerRecord,
++    pub ttl: Ttl,
++}
++
++#[derive(Debug, Copy, Clone, PartialEq, Eq)]
++pub enum ErrorCode {
++    InvalidNamespace,
++    InvalidSignedPeerRecord,
++    InvalidTtl,
++    InvalidCookie,
++    NotAuthorized,
++    InternalError,
++    Unavailable,
++}
++
++impl Encoder for Codec {
++    type Item<'a> = Message;
++    type Error = Error;
++
++    fn encode(&mut self, item: Self::Item<'_>, dst: &mut BytesMut) -> Result<(), Self::Error> {
++        let mut pb: ProtobufCodec<proto::Message> = ProtobufCodec::new(MAX_MESSAGE_LEN_BYTES);
++
++        pb.encode(proto::Message::from(item), dst)?;
++
++        Ok(())
++    }
++}
++
++impl Decoder for Codec {
++    type Item = Message;
++    type Error = Error;
++
++    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
++        let mut pb: ProtobufCodec<proto::Message> = ProtobufCodec::new(MAX_MESSAGE_LEN_BYTES);
++
++        let Some(message) = pb.decode(src)? else {
++            return Ok(None);
++        };
++
++        Ok(Some(message.try_into()?))
++    }
++}
++
++#[derive(Clone, Default)]
++pub struct Codec {}
++
++#[async_trait]
++impl libp2p_request_response::Codec for Codec {
++    type Protocol = StreamProtocol;
++    type Request = Message;
++    type Response = Message;
++
++    async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Request>
++    where
++        T: AsyncRead + Unpin + Send,
++    {
++        let message = FramedRead::new(io, self.clone())
++            .next()
++            .await
++            .ok_or(io::ErrorKind::UnexpectedEof)??;
++
++        Ok(message)
++    }
++
++    async fn read_response<T>(
++        &mut self,
++        _: &Self::Protocol,
++        io: &mut T,
++    ) -> io::Result<Self::Response>
++    where
++        T: AsyncRead + Unpin + Send,
++    {
++        let message = FramedRead::new(io, self.clone())
++            .next()
++            .await
++            .ok_or(io::ErrorKind::UnexpectedEof)??;
++
++        Ok(message)
++    }
++
++    async fn write_request<T>(
++        &mut self,
++        _: &Self::Protocol,
++        io: &mut T,
++        req: Self::Request,
++    ) -> io::Result<()>
++    where
++        T: AsyncWrite + Unpin + Send,
++    {
++        FramedWrite::new(io, self.clone()).send(req).await?;
++
++        Ok(())
++    }
++
++    async fn write_response<T>(
++        &mut self,
++        _: &Self::Protocol,
++        io: &mut T,
++        res: Self::Response,
++    ) -> io::Result<()>
++    where
++        T: AsyncWrite + Unpin + Send,
++    {
++        FramedWrite::new(io, self.clone()).send(res).await?;
++
++        Ok(())
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum Error {
++    #[error(transparent)]
++    Codec(#[from] quick_protobuf_codec::Error),
++    #[error("Failed to read/write")]
++    Io(#[from] std::io::Error),
++    #[error("Failed to convert wire message to internal data model")]
++    Conversion(#[from] ConversionError),
++}
++
++impl From<Error> for std::io::Error {
++    fn from(value: Error) -> Self {
++        match value {
++            Error::Io(e) => e,
++            Error::Codec(e) => io::Error::from(e),
++            Error::Conversion(e) => io::Error::new(io::ErrorKind::InvalidInput, e),
++        }
++    }
++}
++
++impl From<Message> for proto::Message {
++    fn from(message: Message) -> Self {
++        match message {
++            Message::Register(NewRegistration {
++                namespace,
++                record,
++                ttl,
++            }) => proto::Message {
++                type_pb: Some(proto::MessageType::REGISTER),
++                register: Some(proto::Register {
++                    ns: Some(namespace.into()),
++                    ttl,
++                    signedPeerRecord: Some(record.into_signed_envelope().into_protobuf_encoding()),
++                }),
++                registerResponse: None,
++                unregister: None,
++                discover: None,
++                discoverResponse: None,
++            },
++            Message::RegisterResponse(Ok(ttl)) => proto::Message {
++                type_pb: Some(proto::MessageType::REGISTER_RESPONSE),
++                registerResponse: Some(proto::RegisterResponse {
++                    status: Some(proto::ResponseStatus::OK),
++                    statusText: None,
++                    ttl: Some(ttl),
++                }),
++                register: None,
++                discover: None,
++                unregister: None,
++                discoverResponse: None,
++            },
++            Message::RegisterResponse(Err(error)) => proto::Message {
++                type_pb: Some(proto::MessageType::REGISTER_RESPONSE),
++                registerResponse: Some(proto::RegisterResponse {
++                    status: Some(proto::ResponseStatus::from(error)),
++                    statusText: None,
++                    ttl: None,
++                }),
++                register: None,
++                discover: None,
++                unregister: None,
++                discoverResponse: None,
++            },
++            Message::Unregister(namespace) => proto::Message {
++                type_pb: Some(proto::MessageType::UNREGISTER),
++                unregister: Some(proto::Unregister {
++                    ns: Some(namespace.into()),
++                    id: None,
++                }),
++                register: None,
++                registerResponse: None,
++                discover: None,
++                discoverResponse: None,
++            },
++            Message::Discover {
++                namespace,
++                cookie,
++                limit,
++            } => proto::Message {
++                type_pb: Some(proto::MessageType::DISCOVER),
++                discover: Some(proto::Discover {
++                    ns: namespace.map(|ns| ns.into()),
++                    cookie: cookie.map(|cookie| cookie.into_wire_encoding()),
++                    limit,
++                }),
++                register: None,
++                registerResponse: None,
++                unregister: None,
++                discoverResponse: None,
++            },
++            Message::DiscoverResponse(Ok((registrations, cookie))) => proto::Message {
++                type_pb: Some(proto::MessageType::DISCOVER_RESPONSE),
++                discoverResponse: Some(proto::DiscoverResponse {
++                    registrations: registrations
++                        .into_iter()
++                        .map(|reggo| proto::Register {
++                            ns: Some(reggo.namespace.into()),
++                            ttl: Some(reggo.ttl),
++                            signedPeerRecord: Some(
++                                reggo.record.into_signed_envelope().into_protobuf_encoding(),
++                            ),
++                        })
++                        .collect(),
++                    status: Some(proto::ResponseStatus::OK),
++                    statusText: None,
++                    cookie: Some(cookie.into_wire_encoding()),
++                }),
++                register: None,
++                discover: None,
++                unregister: None,
++                registerResponse: None,
++            },
++            Message::DiscoverResponse(Err(error)) => proto::Message {
++                type_pb: Some(proto::MessageType::DISCOVER_RESPONSE),
++                discoverResponse: Some(proto::DiscoverResponse {
++                    registrations: Vec::new(),
++                    status: Some(proto::ResponseStatus::from(error)),
++                    statusText: None,
++                    cookie: None,
++                }),
++                register: None,
++                discover: None,
++                unregister: None,
++                registerResponse: None,
++            },
++        }
++    }
++}
++
++impl TryFrom<proto::Message> for Message {
++    type Error = ConversionError;
++
++    fn try_from(message: proto::Message) -> Result<Self, Self::Error> {
++        let message = match message {
++            proto::Message {
++                type_pb: Some(proto::MessageType::REGISTER),
++                register:
++                    Some(proto::Register {
++                        ns,
++                        ttl,
++                        signedPeerRecord: Some(signed_peer_record),
++                    }),
++                ..
++            } => Message::Register(NewRegistration {
++                namespace: ns
++                    .map(Namespace::new)
++                    .transpose()?
++                    .ok_or(ConversionError::MissingNamespace)?,
++                ttl,
++                record: PeerRecord::from_signed_envelope(SignedEnvelope::from_protobuf_encoding(
++                    &signed_peer_record,
++                )?)?,
++            }),
++            proto::Message {
++                type_pb: Some(proto::MessageType::REGISTER_RESPONSE),
++                registerResponse:
++                    Some(proto::RegisterResponse {
++                        status: Some(proto::ResponseStatus::OK),
++                        ttl,
++                        ..
++                    }),
++                ..
++            } => Message::RegisterResponse(Ok(ttl.ok_or(ConversionError::MissingTtl)?)),
++            proto::Message {
++                type_pb: Some(proto::MessageType::DISCOVER),
++                discover: Some(proto::Discover { ns, limit, cookie }),
++                ..
++            } => Message::Discover {
++                namespace: ns.map(Namespace::new).transpose()?,
++                cookie: cookie.map(Cookie::from_wire_encoding).transpose()?,
++                limit,
++            },
++            proto::Message {
++                type_pb: Some(proto::MessageType::DISCOVER_RESPONSE),
++                discoverResponse:
++                    Some(proto::DiscoverResponse {
++                        registrations,
++                        status: Some(proto::ResponseStatus::OK),
++                        cookie: Some(cookie),
++                        ..
++                    }),
++                ..
++            } => {
++                let registrations = registrations
++                    .into_iter()
++                    .map(|reggo| {
++                        Ok(Registration {
++                            namespace: reggo
++                                .ns
++                                .map(Namespace::new)
++                                .transpose()?
++                                .ok_or(ConversionError::MissingNamespace)?,
++                            record: PeerRecord::from_signed_envelope(
++                                SignedEnvelope::from_protobuf_encoding(
++                                    &reggo
++                                        .signedPeerRecord
++                                        .ok_or(ConversionError::MissingSignedPeerRecord)?,
++                                )?,
++                            )?,
++                            ttl: reggo.ttl.ok_or(ConversionError::MissingTtl)?,
++                        })
++                    })
++                    .collect::<Result<Vec<_>, ConversionError>>()?;
++                let cookie = Cookie::from_wire_encoding(cookie)?;
++
++                Message::DiscoverResponse(Ok((registrations, cookie)))
++            }
++            proto::Message {
++                type_pb: Some(proto::MessageType::REGISTER_RESPONSE),
++                registerResponse:
++                    Some(proto::RegisterResponse {
++                        status: Some(response_status),
++                        ..
++                    }),
++                ..
++            } => Message::RegisterResponse(Err(response_status.try_into()?)),
++            proto::Message {
++                type_pb: Some(proto::MessageType::UNREGISTER),
++                unregister: Some(proto::Unregister { ns, .. }),
++                ..
++            } => Message::Unregister(
++                ns.map(Namespace::new)
++                    .transpose()?
++                    .ok_or(ConversionError::MissingNamespace)?,
++            ),
++            proto::Message {
++                type_pb: Some(proto::MessageType::DISCOVER_RESPONSE),
++                discoverResponse:
++                    Some(proto::DiscoverResponse {
++                        status: Some(response_status),
++                        ..
++                    }),
++                ..
++            } => Message::DiscoverResponse(Err(response_status.try_into()?)),
++            _ => return Err(ConversionError::InconsistentWireMessage),
++        };
++
++        Ok(message)
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum ConversionError {
++    #[error("The wire message is consistent")]
++    InconsistentWireMessage,
++    #[error("Missing namespace field")]
++    MissingNamespace,
++    #[error("Invalid namespace")]
++    InvalidNamespace(#[from] NamespaceTooLong),
++    #[error("Missing signed peer record field")]
++    MissingSignedPeerRecord,
++    #[error("Missing TTL field")]
++    MissingTtl,
++    #[error("Bad status code")]
++    BadStatusCode,
++    #[error("Failed to decode signed envelope")]
++    BadSignedEnvelope(#[from] signed_envelope::DecodingError),
++    #[error("Failed to decode envelope as signed peer record")]
++    BadSignedPeerRecord(#[from] peer_record::FromEnvelopeError),
++    #[error(transparent)]
++    BadCookie(#[from] InvalidCookie),
++    #[error("The requested PoW difficulty is out of range")]
++    PoWDifficultyOutOfRange,
++    #[error("The provided PoW hash is not 32 bytes long")]
++    BadPoWHash,
++}
++
++impl ConversionError {
++    pub fn to_error_code(&self) -> ErrorCode {
++        match self {
++            ConversionError::MissingNamespace => ErrorCode::InvalidNamespace,
++            ConversionError::MissingSignedPeerRecord => ErrorCode::InvalidSignedPeerRecord,
++            ConversionError::BadSignedEnvelope(_) => ErrorCode::InvalidSignedPeerRecord,
++            ConversionError::BadSignedPeerRecord(_) => ErrorCode::InvalidSignedPeerRecord,
++            ConversionError::BadCookie(_) => ErrorCode::InvalidCookie,
++            ConversionError::MissingTtl => ErrorCode::InvalidTtl,
++            ConversionError::InconsistentWireMessage => ErrorCode::InternalError,
++            ConversionError::BadStatusCode => ErrorCode::InternalError,
++            ConversionError::PoWDifficultyOutOfRange => ErrorCode::InternalError,
++            ConversionError::BadPoWHash => ErrorCode::InternalError,
++            ConversionError::InvalidNamespace(_) => ErrorCode::InvalidNamespace,
++        }
++    }
++}
++
++impl TryFrom<proto::ResponseStatus> for ErrorCode {
++    type Error = UnmappableStatusCode;
++
++    fn try_from(value: proto::ResponseStatus) -> Result<Self, Self::Error> {
++        use proto::ResponseStatus::*;
++
++        let code = match value {
++            OK => return Err(UnmappableStatusCode(value)),
++            E_INVALID_NAMESPACE => ErrorCode::InvalidNamespace,
++            E_INVALID_SIGNED_PEER_RECORD => ErrorCode::InvalidSignedPeerRecord,
++            E_INVALID_TTL => ErrorCode::InvalidTtl,
++            E_INVALID_COOKIE => ErrorCode::InvalidCookie,
++            E_NOT_AUTHORIZED => ErrorCode::NotAuthorized,
++            E_INTERNAL_ERROR => ErrorCode::InternalError,
++            E_UNAVAILABLE => ErrorCode::Unavailable,
++        };
++
++        Ok(code)
++    }
++}
++
++impl From<ErrorCode> for proto::ResponseStatus {
++    fn from(error_code: ErrorCode) -> Self {
++        use proto::ResponseStatus::*;
++
++        match error_code {
++            ErrorCode::InvalidNamespace => E_INVALID_NAMESPACE,
++            ErrorCode::InvalidSignedPeerRecord => E_INVALID_SIGNED_PEER_RECORD,
++            ErrorCode::InvalidTtl => E_INVALID_TTL,
++            ErrorCode::InvalidCookie => E_INVALID_COOKIE,
++            ErrorCode::NotAuthorized => E_NOT_AUTHORIZED,
++            ErrorCode::InternalError => E_INTERNAL_ERROR,
++            ErrorCode::Unavailable => E_UNAVAILABLE,
++        }
++    }
++}
++
++impl From<UnmappableStatusCode> for ConversionError {
++    fn from(_: UnmappableStatusCode) -> Self {
++        ConversionError::InconsistentWireMessage
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++#[error("The response code ({0:?}) cannot be mapped to our ErrorCode enum")]
++pub struct UnmappableStatusCode(proto::ResponseStatus);
++
++mod proto {
++    #![allow(unreachable_pub)]
++    include!("generated/mod.rs");
++    pub(crate) use self::rendezvous::pb::{mod_Message::*, Message};
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cookie_wire_encoding_roundtrip() {
++        let cookie = Cookie::for_namespace(Namespace::from_static("foo"));
++
++        let bytes = cookie.clone().into_wire_encoding();
++        let parsed = Cookie::from_wire_encoding(bytes).unwrap();
++
++        assert_eq!(parsed, cookie);
++    }
++
++    #[test]
++    fn cookie_wire_encoding_length() {
++        let cookie = Cookie::for_namespace(Namespace::from_static("foo"));
++
++        let bytes = cookie.into_wire_encoding();
++
++        assert_eq!(bytes.len(), 8 + 3)
++    }
++}
+diff --git a/vendor/libp2p-rendezvous/src/generated/mod.rs b/vendor/libp2p-rendezvous/src/generated/mod.rs
+new file mode 100644
+index 0000000..448a020
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/generated/mod.rs
+@@ -0,0 +1,2 @@
++// Automatically generated mod.rs
++pub mod rendezvous;
+diff --git a/vendor/libp2p-rendezvous/src/generated/rendezvous/mod.rs b/vendor/libp2p-rendezvous/src/generated/rendezvous/mod.rs
+new file mode 100644
+index 0000000..aec6164
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/generated/rendezvous/mod.rs
+@@ -0,0 +1,2 @@
++// Automatically generated mod.rs
++pub mod pb;
+diff --git a/vendor/libp2p-rendezvous/src/generated/rendezvous/pb.rs b/vendor/libp2p-rendezvous/src/generated/rendezvous/pb.rs
+new file mode 100644
+index 0000000..2419ecf
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/generated/rendezvous/pb.rs
+@@ -0,0 +1,364 @@
++// Automatically generated rust module for 'rpc.proto' file
++
++#![allow(non_snake_case)]
++#![allow(non_upper_case_globals)]
++#![allow(non_camel_case_types)]
++#![allow(unused_imports)]
++#![allow(unknown_lints)]
++#![allow(clippy::all)]
++#![cfg_attr(rustfmt, rustfmt_skip)]
++
++
++use quick_protobuf::{MessageInfo, MessageRead, MessageWrite, BytesReader, Writer, WriterBackend, Result};
++use quick_protobuf::sizeofs::*;
++use super::super::*;
++
++#[allow(clippy::derive_partial_eq_without_eq)]
++#[derive(Debug, Default, PartialEq, Clone)]
++pub struct Message {
++    pub type_pb: Option<rendezvous::pb::mod_Message::MessageType>,
++    pub register: Option<rendezvous::pb::mod_Message::Register>,
++    pub registerResponse: Option<rendezvous::pb::mod_Message::RegisterResponse>,
++    pub unregister: Option<rendezvous::pb::mod_Message::Unregister>,
++    pub discover: Option<rendezvous::pb::mod_Message::Discover>,
++    pub discoverResponse: Option<rendezvous::pb::mod_Message::DiscoverResponse>,
++}
++
++impl<'a> MessageRead<'a> for Message {
++    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
++        let mut msg = Self::default();
++        while !r.is_eof() {
++            match r.next_tag(bytes) {
++                Ok(8) => msg.type_pb = Some(r.read_enum(bytes)?),
++                Ok(18) => msg.register = Some(r.read_message::<rendezvous::pb::mod_Message::Register>(bytes)?),
++                Ok(26) => msg.registerResponse = Some(r.read_message::<rendezvous::pb::mod_Message::RegisterResponse>(bytes)?),
++                Ok(34) => msg.unregister = Some(r.read_message::<rendezvous::pb::mod_Message::Unregister>(bytes)?),
++                Ok(42) => msg.discover = Some(r.read_message::<rendezvous::pb::mod_Message::Discover>(bytes)?),
++                Ok(50) => msg.discoverResponse = Some(r.read_message::<rendezvous::pb::mod_Message::DiscoverResponse>(bytes)?),
++                Ok(t) => { r.read_unknown(bytes, t)?; }
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(msg)
++    }
++}
++
++impl MessageWrite for Message {
++    fn get_size(&self) -> usize {
++        0
++        + self.type_pb.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
++        + self.register.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
++        + self.registerResponse.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
++        + self.unregister.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
++        + self.discover.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
++        + self.discoverResponse.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
++    }
++
++    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
++        if let Some(ref s) = self.type_pb { w.write_with_tag(8, |w| w.write_enum(*s as i32))?; }
++        if let Some(ref s) = self.register { w.write_with_tag(18, |w| w.write_message(s))?; }
++        if let Some(ref s) = self.registerResponse { w.write_with_tag(26, |w| w.write_message(s))?; }
++        if let Some(ref s) = self.unregister { w.write_with_tag(34, |w| w.write_message(s))?; }
++        if let Some(ref s) = self.discover { w.write_with_tag(42, |w| w.write_message(s))?; }
++        if let Some(ref s) = self.discoverResponse { w.write_with_tag(50, |w| w.write_message(s))?; }
++        Ok(())
++    }
++}
++
++pub mod mod_Message {
++
++use super::*;
++
++#[allow(clippy::derive_partial_eq_without_eq)]
++#[derive(Debug, Default, PartialEq, Clone)]
++pub struct Register {
++    pub ns: Option<String>,
++    pub signedPeerRecord: Option<Vec<u8>>,
++    pub ttl: Option<u64>,
++}
++
++impl<'a> MessageRead<'a> for Register {
++    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
++        let mut msg = Self::default();
++        while !r.is_eof() {
++            match r.next_tag(bytes) {
++                Ok(10) => msg.ns = Some(r.read_string(bytes)?.to_owned()),
++                Ok(18) => msg.signedPeerRecord = Some(r.read_bytes(bytes)?.to_owned()),
++                Ok(24) => msg.ttl = Some(r.read_uint64(bytes)?),
++                Ok(t) => { r.read_unknown(bytes, t)?; }
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(msg)
++    }
++}
++
++impl MessageWrite for Register {
++    fn get_size(&self) -> usize {
++        0
++        + self.ns.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++        + self.signedPeerRecord.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++        + self.ttl.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
++    }
++
++    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
++        if let Some(ref s) = self.ns { w.write_with_tag(10, |w| w.write_string(&**s))?; }
++        if let Some(ref s) = self.signedPeerRecord { w.write_with_tag(18, |w| w.write_bytes(&**s))?; }
++        if let Some(ref s) = self.ttl { w.write_with_tag(24, |w| w.write_uint64(*s))?; }
++        Ok(())
++    }
++}
++
++#[allow(clippy::derive_partial_eq_without_eq)]
++#[derive(Debug, Default, PartialEq, Clone)]
++pub struct RegisterResponse {
++    pub status: Option<rendezvous::pb::mod_Message::ResponseStatus>,
++    pub statusText: Option<String>,
++    pub ttl: Option<u64>,
++}
++
++impl<'a> MessageRead<'a> for RegisterResponse {
++    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
++        let mut msg = Self::default();
++        while !r.is_eof() {
++            match r.next_tag(bytes) {
++                Ok(8) => msg.status = Some(r.read_enum(bytes)?),
++                Ok(18) => msg.statusText = Some(r.read_string(bytes)?.to_owned()),
++                Ok(24) => msg.ttl = Some(r.read_uint64(bytes)?),
++                Ok(t) => { r.read_unknown(bytes, t)?; }
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(msg)
++    }
++}
++
++impl MessageWrite for RegisterResponse {
++    fn get_size(&self) -> usize {
++        0
++        + self.status.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
++        + self.statusText.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++        + self.ttl.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
++    }
++
++    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
++        if let Some(ref s) = self.status { w.write_with_tag(8, |w| w.write_enum(*s as i32))?; }
++        if let Some(ref s) = self.statusText { w.write_with_tag(18, |w| w.write_string(&**s))?; }
++        if let Some(ref s) = self.ttl { w.write_with_tag(24, |w| w.write_uint64(*s))?; }
++        Ok(())
++    }
++}
++
++#[allow(clippy::derive_partial_eq_without_eq)]
++#[derive(Debug, Default, PartialEq, Clone)]
++pub struct Unregister {
++    pub ns: Option<String>,
++    pub id: Option<Vec<u8>>,
++}
++
++impl<'a> MessageRead<'a> for Unregister {
++    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
++        let mut msg = Self::default();
++        while !r.is_eof() {
++            match r.next_tag(bytes) {
++                Ok(10) => msg.ns = Some(r.read_string(bytes)?.to_owned()),
++                Ok(18) => msg.id = Some(r.read_bytes(bytes)?.to_owned()),
++                Ok(t) => { r.read_unknown(bytes, t)?; }
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(msg)
++    }
++}
++
++impl MessageWrite for Unregister {
++    fn get_size(&self) -> usize {
++        0
++        + self.ns.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++        + self.id.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++    }
++
++    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
++        if let Some(ref s) = self.ns { w.write_with_tag(10, |w| w.write_string(&**s))?; }
++        if let Some(ref s) = self.id { w.write_with_tag(18, |w| w.write_bytes(&**s))?; }
++        Ok(())
++    }
++}
++
++#[allow(clippy::derive_partial_eq_without_eq)]
++#[derive(Debug, Default, PartialEq, Clone)]
++pub struct Discover {
++    pub ns: Option<String>,
++    pub limit: Option<u64>,
++    pub cookie: Option<Vec<u8>>,
++}
++
++impl<'a> MessageRead<'a> for Discover {
++    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
++        let mut msg = Self::default();
++        while !r.is_eof() {
++            match r.next_tag(bytes) {
++                Ok(10) => msg.ns = Some(r.read_string(bytes)?.to_owned()),
++                Ok(16) => msg.limit = Some(r.read_uint64(bytes)?),
++                Ok(26) => msg.cookie = Some(r.read_bytes(bytes)?.to_owned()),
++                Ok(t) => { r.read_unknown(bytes, t)?; }
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(msg)
++    }
++}
++
++impl MessageWrite for Discover {
++    fn get_size(&self) -> usize {
++        0
++        + self.ns.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++        + self.limit.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
++        + self.cookie.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++    }
++
++    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
++        if let Some(ref s) = self.ns { w.write_with_tag(10, |w| w.write_string(&**s))?; }
++        if let Some(ref s) = self.limit { w.write_with_tag(16, |w| w.write_uint64(*s))?; }
++        if let Some(ref s) = self.cookie { w.write_with_tag(26, |w| w.write_bytes(&**s))?; }
++        Ok(())
++    }
++}
++
++#[allow(clippy::derive_partial_eq_without_eq)]
++#[derive(Debug, Default, PartialEq, Clone)]
++pub struct DiscoverResponse {
++    pub registrations: Vec<rendezvous::pb::mod_Message::Register>,
++    pub cookie: Option<Vec<u8>>,
++    pub status: Option<rendezvous::pb::mod_Message::ResponseStatus>,
++    pub statusText: Option<String>,
++}
++
++impl<'a> MessageRead<'a> for DiscoverResponse {
++    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
++        let mut msg = Self::default();
++        while !r.is_eof() {
++            match r.next_tag(bytes) {
++                Ok(10) => msg.registrations.push(r.read_message::<rendezvous::pb::mod_Message::Register>(bytes)?),
++                Ok(18) => msg.cookie = Some(r.read_bytes(bytes)?.to_owned()),
++                Ok(24) => msg.status = Some(r.read_enum(bytes)?),
++                Ok(34) => msg.statusText = Some(r.read_string(bytes)?.to_owned()),
++                Ok(t) => { r.read_unknown(bytes, t)?; }
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(msg)
++    }
++}
++
++impl MessageWrite for DiscoverResponse {
++    fn get_size(&self) -> usize {
++        0
++        + self.registrations.iter().map(|s| 1 + sizeof_len((s).get_size())).sum::<usize>()
++        + self.cookie.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++        + self.status.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
++        + self.statusText.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
++    }
++
++    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
++        for s in &self.registrations { w.write_with_tag(10, |w| w.write_message(s))?; }
++        if let Some(ref s) = self.cookie { w.write_with_tag(18, |w| w.write_bytes(&**s))?; }
++        if let Some(ref s) = self.status { w.write_with_tag(24, |w| w.write_enum(*s as i32))?; }
++        if let Some(ref s) = self.statusText { w.write_with_tag(34, |w| w.write_string(&**s))?; }
++        Ok(())
++    }
++}
++
++#[derive(Debug, PartialEq, Eq, Clone, Copy)]
++pub enum MessageType {
++    REGISTER = 0,
++    REGISTER_RESPONSE = 1,
++    UNREGISTER = 2,
++    DISCOVER = 3,
++    DISCOVER_RESPONSE = 4,
++}
++
++impl Default for MessageType {
++    fn default() -> Self {
++        MessageType::REGISTER
++    }
++}
++
++impl From<i32> for MessageType {
++    fn from(i: i32) -> Self {
++        match i {
++            0 => MessageType::REGISTER,
++            1 => MessageType::REGISTER_RESPONSE,
++            2 => MessageType::UNREGISTER,
++            3 => MessageType::DISCOVER,
++            4 => MessageType::DISCOVER_RESPONSE,
++            _ => Self::default(),
++        }
++    }
++}
++
++impl<'a> From<&'a str> for MessageType {
++    fn from(s: &'a str) -> Self {
++        match s {
++            "REGISTER" => MessageType::REGISTER,
++            "REGISTER_RESPONSE" => MessageType::REGISTER_RESPONSE,
++            "UNREGISTER" => MessageType::UNREGISTER,
++            "DISCOVER" => MessageType::DISCOVER,
++            "DISCOVER_RESPONSE" => MessageType::DISCOVER_RESPONSE,
++            _ => Self::default(),
++        }
++    }
++}
++
++#[derive(Debug, PartialEq, Eq, Clone, Copy)]
++pub enum ResponseStatus {
++    OK = 0,
++    E_INVALID_NAMESPACE = 100,
++    E_INVALID_SIGNED_PEER_RECORD = 101,
++    E_INVALID_TTL = 102,
++    E_INVALID_COOKIE = 103,
++    E_NOT_AUTHORIZED = 200,
++    E_INTERNAL_ERROR = 300,
++    E_UNAVAILABLE = 400,
++}
++
++impl Default for ResponseStatus {
++    fn default() -> Self {
++        ResponseStatus::OK
++    }
++}
++
++impl From<i32> for ResponseStatus {
++    fn from(i: i32) -> Self {
++        match i {
++            0 => ResponseStatus::OK,
++            100 => ResponseStatus::E_INVALID_NAMESPACE,
++            101 => ResponseStatus::E_INVALID_SIGNED_PEER_RECORD,
++            102 => ResponseStatus::E_INVALID_TTL,
++            103 => ResponseStatus::E_INVALID_COOKIE,
++            200 => ResponseStatus::E_NOT_AUTHORIZED,
++            300 => ResponseStatus::E_INTERNAL_ERROR,
++            400 => ResponseStatus::E_UNAVAILABLE,
++            _ => Self::default(),
++        }
++    }
++}
++
++impl<'a> From<&'a str> for ResponseStatus {
++    fn from(s: &'a str) -> Self {
++        match s {
++            "OK" => ResponseStatus::OK,
++            "E_INVALID_NAMESPACE" => ResponseStatus::E_INVALID_NAMESPACE,
++            "E_INVALID_SIGNED_PEER_RECORD" => ResponseStatus::E_INVALID_SIGNED_PEER_RECORD,
++            "E_INVALID_TTL" => ResponseStatus::E_INVALID_TTL,
++            "E_INVALID_COOKIE" => ResponseStatus::E_INVALID_COOKIE,
++            "E_NOT_AUTHORIZED" => ResponseStatus::E_NOT_AUTHORIZED,
++            "E_INTERNAL_ERROR" => ResponseStatus::E_INTERNAL_ERROR,
++            "E_UNAVAILABLE" => ResponseStatus::E_UNAVAILABLE,
++            _ => Self::default(),
++        }
++    }
++}
++
++}
++
+diff --git a/vendor/libp2p-rendezvous/src/generated/rpc.proto b/vendor/libp2p-rendezvous/src/generated/rpc.proto
+new file mode 100644
+index 0000000..d4e388c
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/generated/rpc.proto
+@@ -0,0 +1,61 @@
++syntax = "proto2";
++
++package rendezvous.pb;
++
++message Message {
++  enum MessageType {
++    REGISTER = 0;
++    REGISTER_RESPONSE = 1;
++    UNREGISTER = 2;
++    DISCOVER = 3;
++    DISCOVER_RESPONSE = 4;
++  }
++
++  enum ResponseStatus {
++    OK = 0;
++    E_INVALID_NAMESPACE = 100;
++    E_INVALID_SIGNED_PEER_RECORD = 101;
++    E_INVALID_TTL = 102;
++    E_INVALID_COOKIE = 103;
++    E_NOT_AUTHORIZED = 200;
++    E_INTERNAL_ERROR = 300;
++    E_UNAVAILABLE = 400;
++  }
++
++  message Register {
++    optional string ns = 1;
++    optional bytes signedPeerRecord = 2;
++    optional uint64 ttl = 3; // in seconds
++  }
++
++  message RegisterResponse {
++    optional ResponseStatus status = 1;
++    optional string statusText = 2;
++    optional uint64 ttl = 3; // in seconds
++  }
++
++  message Unregister {
++    optional string ns = 1;
++    optional bytes id = 2;
++  }
++
++  message Discover {
++    optional string ns = 1;
++    optional uint64 limit = 2;
++    optional bytes cookie = 3;
++  }
++
++  message DiscoverResponse {
++    repeated Register registrations = 1;
++    optional bytes cookie = 2;
++    optional ResponseStatus status = 3;
++    optional string statusText = 4;
++  }
++
++  optional MessageType type = 1;
++  optional Register register = 2;
++  optional RegisterResponse registerResponse = 3;
++  optional Unregister unregister = 4;
++  optional Discover discover = 5;
++  optional DiscoverResponse discoverResponse = 6;
++}
+diff --git a/vendor/libp2p-rendezvous/src/lib.rs b/vendor/libp2p-rendezvous/src/lib.rs
+new file mode 100644
+index 0000000..7c60708
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/lib.rs
+@@ -0,0 +1,53 @@
++// Copyright 2021 COMIT Network.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a
++// copy of this software and associated documentation files (the "Software"),
++// to deal in the Software without restriction, including without limitation
++// the rights to use, copy, modify, merge, publish, distribute, sublicense,
++// and/or sell copies of the Software, and to permit persons to whom the
++// Software is furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++// DEALINGS IN THE SOFTWARE.
++
++//! Implementation of the [Rendezvous](https://github.com/libp2p/specs/blob/master/rendezvous/README.md) protocol.
++
++#![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
++
++pub use self::codec::{Cookie, ErrorCode, Namespace, NamespaceTooLong, Registration, Ttl};
++use libp2p_swarm::StreamProtocol;
++
++mod codec;
++
++/// If unspecified, rendezvous nodes should assume a TTL of 2h.
++///
++/// See <https://github.com/libp2p/specs/blob/d21418638d5f09f2a4e5a1ceca17058df134a300/rendezvous/README.md#L116-L117>.
++pub const DEFAULT_TTL: Ttl = 60 * 60 * 2;
++
++/// By default, nodes should require a minimum TTL of 2h
++///
++/// <https://github.com/libp2p/specs/tree/master/rendezvous#recommendations-for-rendezvous-points-configurations>.
++pub const MIN_TTL: Ttl = 60 * 60 * 2;
++
++/// By default, nodes should allow a maximum TTL of 72h
++///
++/// <https://github.com/libp2p/specs/tree/master/rendezvous#recommendations-for-rendezvous-points-configurations>.
++pub const MAX_TTL: Ttl = 60 * 60 * 72;
++
++/// The maximum namespace length.
++///
++/// <https://github.com/libp2p/specs/tree/master/rendezvous#recommendations-for-rendezvous-points-configurations>.
++pub const MAX_NAMESPACE: usize = 255;
++
++pub(crate) const PROTOCOL_IDENT: StreamProtocol = StreamProtocol::new("/rendezvous/1.0.0");
++
++pub mod client;
++pub mod server;
+diff --git a/vendor/libp2p-rendezvous/src/server.rs b/vendor/libp2p-rendezvous/src/server.rs
+new file mode 100644
+index 0000000..e8f116e
+--- /dev/null
++++ b/vendor/libp2p-rendezvous/src/server.rs
+@@ -0,0 +1,860 @@
++// Copyright 2021 COMIT Network.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a
++// copy of this software and associated documentation files (the "Software"),
++// to deal in the Software without restriction, including without limitation
++// the rights to use, copy, modify, merge, publish, distribute, sublicense,
++// and/or sell copies of the Software, and to permit persons to whom the
++// Software is furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++// DEALINGS IN THE SOFTWARE.
++
++use crate::codec::{Cookie, ErrorCode, Message, Namespace, NewRegistration, Registration, Ttl};
++use crate::{MAX_TTL, MIN_TTL};
++use bimap::BiMap;
++use futures::future::BoxFuture;
++use futures::stream::FuturesUnordered;
++use futures::{FutureExt, StreamExt};
++use libp2p_core::transport::PortUse;
++use libp2p_core::{Endpoint, Multiaddr};
++use libp2p_identity::PeerId;
++use libp2p_request_response::ProtocolSupport;
++use libp2p_swarm::behaviour::FromSwarm;
++use libp2p_swarm::{
++    ConnectionDenied, ConnectionId, NetworkBehaviour, THandler, THandlerInEvent, THandlerOutEvent,
++    ToSwarm,
++};
++use std::collections::{HashMap, HashSet};
++use std::iter;
++use std::task::{ready, Context, Poll};
++use std::time::Duration;
++
++pub struct Behaviour {
++    inner: libp2p_request_response::Behaviour<crate::codec::Codec>,
++
++    registrations: Registrations,
++
++    /// Cairnport (review M-1): asked before a REGISTER request is stored.
++    register_policy: Option<Box<dyn RegisterPolicy>>,
++}
++
++/// Cairnport (review M-1): decides on each REGISTER request before it is stored, so a
++/// rendezvous point can limit registrations (sellers) apart from discovery (buyers).
++pub trait RegisterPolicy: Send + 'static {
++    /// `renewal`: the peer has a live registration in this namespace already.
++    /// `live_in_namespace`: live registrations in this namespace now.
++    fn allow(
++        &mut self,
++        peer: PeerId,
++        namespace: &Namespace,
++        renewal: bool,
++        live_in_namespace: usize,
++    ) -> bool;
++}
++
++pub struct Config {
++    min_ttl: Ttl,
++    max_ttl: Ttl,
++}
++
++impl Config {
++    pub fn with_min_ttl(mut self, min_ttl: Ttl) -> Self {
++        self.min_ttl = min_ttl;
++        self
++    }
++
++    pub fn with_max_ttl(mut self, max_ttl: Ttl) -> Self {
++        self.max_ttl = max_ttl;
++        self
++    }
++}
++
++impl Default for Config {
++    fn default() -> Self {
++        Self {
++            min_ttl: MIN_TTL,
++            max_ttl: MAX_TTL,
++        }
++    }
++}
++
++impl Behaviour {
++    /// Create a new instance of the rendezvous [`NetworkBehaviour`].
++    pub fn new(config: Config) -> Self {
++        Self {
++            inner: libp2p_request_response::Behaviour::with_codec(
++                crate::codec::Codec::default(),
++                iter::once((crate::PROTOCOL_IDENT, ProtocolSupport::Inbound)),
++                libp2p_request_response::Config::default(),
++            ),
++
++            registrations: Registrations::with_config(config),
++            register_policy: None,
++        }
++    }
++
++    /// Cairnport (review M-1): sets the policy asked before each registration is stored.
++    pub fn with_register_policy(mut self, policy: impl RegisterPolicy) -> Self {
++        self.register_policy = Some(Box::new(policy));
++        self
++    }
++}
++
++#[derive(Debug)]
++#[allow(clippy::large_enum_variant)]
++pub enum Event {
++    /// We successfully served a discover request from a peer.
++    DiscoverServed {
++        enquirer: PeerId,
++        registrations: Vec<Registration>,
++    },
++    /// We failed to serve a discover request for a peer.
++    DiscoverNotServed { enquirer: PeerId, error: ErrorCode },
++    /// A peer successfully registered with us.
++    PeerRegistered {
++        peer: PeerId,
++        registration: Registration,
++    },
++    /// We declined a registration from a peer.
++    PeerNotRegistered {
++        peer: PeerId,
++        namespace: Namespace,
++        error: ErrorCode,
++    },
++    /// A peer successfully unregistered with us.
++    PeerUnregistered { peer: PeerId, namespace: Namespace },
++    /// A registration from a peer expired.
++    RegistrationExpired(Registration),
++}
++
++impl NetworkBehaviour for Behaviour {
++    type ConnectionHandler = <libp2p_request_response::Behaviour<
++        crate::codec::Codec,
++    > as NetworkBehaviour>::ConnectionHandler;
++
++    type ToSwarm = Event;
++
++    fn handle_established_inbound_connection(
++        &mut self,
++        connection_id: ConnectionId,
++        peer: PeerId,
++        local_addr: &Multiaddr,
++        remote_addr: &Multiaddr,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        self.inner.handle_established_inbound_connection(
++            connection_id,
++            peer,
++            local_addr,
++            remote_addr,
++        )
++    }
++
++    fn handle_established_outbound_connection(
++        &mut self,
++        connection_id: ConnectionId,
++        peer: PeerId,
++        addr: &Multiaddr,
++        role_override: Endpoint,
++        port_use: PortUse,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        self.inner.handle_established_outbound_connection(
++            connection_id,
++            peer,
++            addr,
++            role_override,
++            port_use,
++        )
++    }
++
++    fn on_connection_handler_event(
++        &mut self,
++        peer_id: PeerId,
++        connection: ConnectionId,
++        event: THandlerOutEvent<Self>,
++    ) {
++        self.inner
++            .on_connection_handler_event(peer_id, connection, event);
++    }
++
++    #[tracing::instrument(level = "trace", name = "NetworkBehaviour::poll", skip(self, cx))]
++    fn poll(
++        &mut self,
++        cx: &mut Context<'_>,
++    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
++        if let Poll::Ready(ExpiredRegistration(registration)) = self.registrations.poll(cx) {
++            return Poll::Ready(ToSwarm::GenerateEvent(Event::RegistrationExpired(
++                registration,
++            )));
++        }
++
++        loop {
++            if let Poll::Ready(to_swarm) = self.inner.poll(cx) {
++                match to_swarm {
++                    ToSwarm::GenerateEvent(libp2p_request_response::Event::Message {
++                        peer: peer_id,
++                        message:
++                            libp2p_request_response::Message::Request {
++                                request, channel, ..
++                            },
++                    }) => {
++                        if let Some((event, response)) =
++                            handle_request(
++                            peer_id,
++                            request,
++                            &mut self.registrations,
++                            &mut self.register_policy,
++                        )
++                        {
++                            if let Some(resp) = response {
++                                self.inner
++                                    .send_response(channel, resp)
++                                    .expect("Send response");
++                            }
++
++                            return Poll::Ready(ToSwarm::GenerateEvent(event));
++                        }
++
++                        continue;
++                    }
++                    ToSwarm::GenerateEvent(libp2p_request_response::Event::InboundFailure {
++                        peer,
++                        request_id,
++                        error,
++                    }) => {
++                        tracing::warn!(
++                            %peer,
++                            request=%request_id,
++                            "Inbound request with peer failed: {error}"
++                        );
++
++                        continue;
++                    }
++                    ToSwarm::GenerateEvent(libp2p_request_response::Event::ResponseSent {
++                        ..
++                    })
++                    | ToSwarm::GenerateEvent(libp2p_request_response::Event::Message {
++                        peer: _,
++                        message: libp2p_request_response::Message::Response { .. },
++                    })
++                    | ToSwarm::GenerateEvent(libp2p_request_response::Event::OutboundFailure {
++                        ..
++                    }) => {
++                        continue;
++                    }
++                    other => {
++                        let new_to_swarm = other
++                            .map_out(|_| unreachable!("we manually map `GenerateEvent` variants"));
++
++                        return Poll::Ready(new_to_swarm);
++                    }
++                };
++            }
++
++            return Poll::Pending;
++        }
++    }
++
++    fn on_swarm_event(&mut self, event: FromSwarm) {
++        self.inner.on_swarm_event(event);
++    }
++}
++
++fn handle_request(
++    peer_id: PeerId,
++    message: Message,
++    registrations: &mut Registrations,
++    register_policy: &mut Option<Box<dyn RegisterPolicy>>,
++) -> Option<(Event, Option<Message>)> {
++    match message {
++        Message::Register(registration) => {
++            if registration.record.peer_id() != peer_id {
++                let error = ErrorCode::NotAuthorized;
++
++                let event = Event::PeerNotRegistered {
++                    peer: peer_id,
++                    namespace: registration.namespace,
++                    error,
++                };
++
++                return Some((event, Some(Message::RegisterResponse(Err(error)))));
++            }
++
++            let namespace = registration.namespace.clone();
++
++            if let Some(policy) = register_policy.as_mut() {
++                let renewal = registrations.is_registered(peer_id, &namespace);
++                let live = registrations.count_in(&namespace);
++                if !policy.allow(peer_id, &namespace, renewal, live) {
++                    let error = ErrorCode::Unavailable;
++                    let event = Event::PeerNotRegistered {
++                        peer: peer_id,
++                        namespace,
++                        error,
++                    };
++                    return Some((event, Some(Message::RegisterResponse(Err(error)))));
++                }
++            }
++
++            match registrations.add(registration) {
++                Ok(registration) => {
++                    let response = Message::RegisterResponse(Ok(registration.ttl));
++
++                    let event = Event::PeerRegistered {
++                        peer: peer_id,
++                        registration,
++                    };
++
++                    Some((event, Some(response)))
++                }
++                Err(TtlOutOfRange::TooLong { .. }) | Err(TtlOutOfRange::TooShort { .. }) => {
++                    let error = ErrorCode::InvalidTtl;
++
++                    let response = Message::RegisterResponse(Err(error));
++
++                    let event = Event::PeerNotRegistered {
++                        peer: peer_id,
++                        namespace,
++                        error,
++                    };
++
++                    Some((event, Some(response)))
++                }
++            }
++        }
++        Message::Unregister(namespace) => {
++            registrations.remove(namespace.clone(), peer_id);
++
++            let event = Event::PeerUnregistered {
++                peer: peer_id,
++                namespace,
++            };
++
++            Some((event, None))
++        }
++        Message::Discover {
++            namespace,
++            cookie,
++            limit,
++        } => match registrations.get(namespace, cookie, limit) {
++            Ok((registrations, cookie)) => {
++                let discovered = registrations.cloned().collect::<Vec<_>>();
++
++                let response = Message::DiscoverResponse(Ok((discovered.clone(), cookie)));
++
++                let event = Event::DiscoverServed {
++                    enquirer: peer_id,
++                    registrations: discovered,
++                };
++
++                Some((event, Some(response)))
++            }
++            Err(_) => {
++                let error = ErrorCode::InvalidCookie;
++
++                let response = Message::DiscoverResponse(Err(error));
++
++                let event = Event::DiscoverNotServed {
++                    enquirer: peer_id,
++                    error,
++                };
++
++                Some((event, Some(response)))
++            }
++        },
++        Message::RegisterResponse(_) => None,
++        Message::DiscoverResponse(_) => None,
++    }
++}
++
++#[derive(Debug, Eq, PartialEq, Hash, Copy, Clone)]
++struct RegistrationId(u64);
++
++impl RegistrationId {
++    fn new() -> Self {
++        Self(rand::random())
++    }
++}
++
++#[derive(Debug, PartialEq)]
++struct ExpiredRegistration(Registration);
++
++pub struct Registrations {
++    registrations_for_peer: BiMap<(PeerId, Namespace), RegistrationId>,
++    registrations: HashMap<RegistrationId, Registration>,
++    cookies: HashMap<Cookie, HashSet<RegistrationId>>,
++    min_ttl: Ttl,
++    max_ttl: Ttl,
++    next_expiry: FuturesUnordered<BoxFuture<'static, RegistrationId>>,
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum TtlOutOfRange {
++    #[error("Requested TTL ({requested}s) is too long; max {bound}s")]
++    TooLong { bound: Ttl, requested: Ttl },
++    #[error("Requested TTL ({requested}s) is too short; min {bound}s")]
++    TooShort { bound: Ttl, requested: Ttl },
++}
++
++impl Default for Registrations {
++    fn default() -> Self {
++        Registrations::with_config(Config::default())
++    }
++}
++
++impl Registrations {
++    pub fn with_config(config: Config) -> Self {
++        Self {
++            registrations_for_peer: Default::default(),
++            registrations: Default::default(),
++            min_ttl: config.min_ttl,
++            max_ttl: config.max_ttl,
++            cookies: Default::default(),
++            next_expiry: FuturesUnordered::from_iter(vec![futures::future::pending().boxed()]),
++        }
++    }
++
++    pub fn add(
++        &mut self,
++        new_registration: NewRegistration,
++    ) -> Result<Registration, TtlOutOfRange> {
++        let ttl = new_registration.effective_ttl();
++        if ttl > self.max_ttl {
++            return Err(TtlOutOfRange::TooLong {
++                bound: self.max_ttl,
++                requested: ttl,
++            });
++        }
++        if ttl < self.min_ttl {
++            return Err(TtlOutOfRange::TooShort {
++                bound: self.min_ttl,
++                requested: ttl,
++            });
++        }
++
++        let namespace = new_registration.namespace;
++        let registration_id = RegistrationId::new();
++
++        if let Some(old_registration) = self
++            .registrations_for_peer
++            .get_by_left(&(new_registration.record.peer_id(), namespace.clone()))
++        {
++            self.registrations.remove(old_registration);
++        }
++
++        self.registrations_for_peer.insert(
++            (new_registration.record.peer_id(), namespace.clone()),
++            registration_id,
++        );
++
++        let registration = Registration {
++            namespace,
++            record: new_registration.record,
++            ttl,
++        };
++        self.registrations
++            .insert(registration_id, registration.clone());
++
++        let next_expiry = futures_timer::Delay::new(Duration::from_secs(ttl))
++            .map(move |_| registration_id)
++            .boxed();
++
++        self.next_expiry.push(next_expiry);
++
++        Ok(registration)
++    }
++
++    /// Cairnport (review M-1): whether `peer` has a live registration in `namespace`.
++    pub fn is_registered(&self, peer_id: PeerId, namespace: &Namespace) -> bool {
++        self.registrations_for_peer
++            .contains_left(&(peer_id, namespace.clone()))
++    }
++
++    /// Cairnport (review M-1): live registrations in `namespace`.
++    pub fn count_in(&self, namespace: &Namespace) -> usize {
++        self.registrations_for_peer
++            .iter()
++            .filter(|((_, ns), _)| ns == namespace)
++            .count()
++    }
++
++    pub fn remove(&mut self, namespace: Namespace, peer_id: PeerId) {
++        let reggo_to_remove = self
++            .registrations_for_peer
++            .remove_by_left(&(peer_id, namespace));
++
++        if let Some((_, reggo_to_remove)) = reggo_to_remove {
++            self.registrations.remove(&reggo_to_remove);
++        }
++    }
++
++    pub fn get(
++        &mut self,
++        discover_namespace: Option<Namespace>,
++        cookie: Option<Cookie>,
++        limit: Option<u64>,
++    ) -> Result<(impl Iterator<Item = &Registration> + '_, Cookie), CookieNamespaceMismatch> {
++        let cookie_namespace = cookie.as_ref().and_then(|cookie| cookie.namespace());
++
++        match (discover_namespace.as_ref(), cookie_namespace) {
++            // discover all namespace but cookie is specific to a namespace? => bad
++            (None, Some(_)) => return Err(CookieNamespaceMismatch),
++            // discover for a namespace but cookie is for a different namespace? => bad
++            (Some(namespace), Some(cookie_namespace)) if namespace != cookie_namespace => {
++                return Err(CookieNamespaceMismatch)
++            }
++            // every other combination is fine
++            _ => {}
++        }
++
++        let mut reggos_of_last_discover = cookie
++            .and_then(|cookie| self.cookies.get(&cookie))
++            .cloned()
++            .unwrap_or_default();
++
++        let ids = self
++            .registrations_for_peer
++            .iter()
++            .filter_map({
++                |((_, namespace), registration_id)| {
++                    if reggos_of_last_discover.contains(registration_id) {
++                        return None;
++                    }
++
++                    match discover_namespace.as_ref() {
++                        Some(discover_namespace) if discover_namespace == namespace => {
++                            Some(registration_id)
++                        }
++                        Some(_) => None,
++                        None => Some(registration_id),
++                    }
++                }
++            })
++            .take(limit.unwrap_or(u64::MAX) as usize)
++            .cloned()
++            .collect::<Vec<_>>();
++
++        reggos_of_last_discover.extend(&ids);
++
++        let new_cookie = discover_namespace
++            .map(Cookie::for_namespace)
++            .unwrap_or_else(Cookie::for_all_namespaces);
++        self.cookies
++            .insert(new_cookie.clone(), reggos_of_last_discover);
++
++        let regs = &self.registrations;
++        let registrations = ids
++            .into_iter()
++            .map(move |id| regs.get(&id).expect("bad internal data structure"));
++
++        Ok((registrations, new_cookie))
++    }
++
++    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ExpiredRegistration> {
++        loop {
++            let expired_registration = ready!(self.next_expiry.poll_next_unpin(cx)).expect(
++                "This stream should never finish because it is initialised with a pending future",
++            );
++
++            // clean up our cookies
++            self.cookies.retain(|_, registrations| {
++                registrations.remove(&expired_registration);
++
++                // retain all cookies where there are still registrations left
++                !registrations.is_empty()
++            });
++
++            self.registrations_for_peer
++                .remove_by_right(&expired_registration);
++            match self.registrations.remove(&expired_registration) {
++                None => {
++                    continue;
++                }
++                Some(registration) => {
++                    return Poll::Ready(ExpiredRegistration(registration));
++                }
++            }
++        }
++    }
++}
++
++#[derive(Debug, thiserror::Error, Eq, PartialEq)]
++#[error("The provided cookie is not valid for a DISCOVER request for the given namespace")]
++pub struct CookieNamespaceMismatch;
++
++#[cfg(test)]
++mod tests {
++    use web_time::SystemTime;
++
++    use libp2p_core::PeerRecord;
++    use libp2p_identity as identity;
++
++    use super::*;
++
++    #[test]
++    fn given_cookie_from_discover_when_discover_again_then_only_get_diff() {
++        let mut registrations = Registrations::default();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++
++        let (initial_discover, cookie) = registrations.get(None, None, None).unwrap();
++        assert_eq!(initial_discover.count(), 2);
++
++        let (subsequent_discover, _) = registrations.get(None, Some(cookie), None).unwrap();
++        assert_eq!(subsequent_discover.count(), 0);
++    }
++
++    #[test]
++    fn given_registrations_when_discover_all_then_all_are_returned() {
++        let mut registrations = Registrations::default();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++
++        let (discover, _) = registrations.get(None, None, None).unwrap();
++
++        assert_eq!(discover.count(), 2);
++    }
++
++    #[test]
++    fn given_registrations_when_discover_only_for_specific_namespace_then_only_those_are_returned()
++    {
++        let mut registrations = Registrations::default();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++        registrations.add(new_dummy_registration("bar")).unwrap();
++
++        let (discover, _) = registrations
++            .get(Some(Namespace::from_static("foo")), None, None)
++            .unwrap();
++
++        assert_eq!(
++            discover.map(|r| &r.namespace).collect::<Vec<_>>(),
++            vec!["foo"]
++        );
++    }
++
++    #[test]
++    fn given_reregistration_old_registration_is_discarded() {
++        let alice = identity::Keypair::generate_ed25519();
++        let mut registrations = Registrations::default();
++        registrations
++            .add(new_registration("foo", alice.clone(), None))
++            .unwrap();
++        registrations
++            .add(new_registration("foo", alice, None))
++            .unwrap();
++
++        let (discover, _) = registrations
++            .get(Some(Namespace::from_static("foo")), None, None)
++            .unwrap();
++
++        assert_eq!(
++            discover.map(|r| &r.namespace).collect::<Vec<_>>(),
++            vec!["foo"]
++        );
++    }
++
++    #[test]
++    fn given_cookie_from_2nd_discover_does_not_return_nodes_from_first_discover() {
++        let mut registrations = Registrations::default();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++
++        let (initial_discover, cookie1) = registrations.get(None, None, None).unwrap();
++        assert_eq!(initial_discover.count(), 2);
++
++        let (subsequent_discover, cookie2) = registrations.get(None, Some(cookie1), None).unwrap();
++        assert_eq!(subsequent_discover.count(), 0);
++
++        let (subsequent_discover, _) = registrations.get(None, Some(cookie2), None).unwrap();
++        assert_eq!(subsequent_discover.count(), 0);
++    }
++
++    #[test]
++    fn cookie_from_different_discover_request_is_not_valid() {
++        let mut registrations = Registrations::default();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++        registrations.add(new_dummy_registration("bar")).unwrap();
++
++        let (_, foo_discover_cookie) = registrations
++            .get(Some(Namespace::from_static("foo")), None, None)
++            .unwrap();
++        let result = registrations.get(
++            Some(Namespace::from_static("bar")),
++            Some(foo_discover_cookie),
++            None,
++        );
++
++        assert!(matches!(result, Err(CookieNamespaceMismatch)))
++    }
++
++    #[tokio::test]
++    async fn given_two_registration_ttls_one_expires_one_lives() {
++        let mut registrations = Registrations::with_config(Config {
++            min_ttl: 0,
++            max_ttl: 4,
++        });
++
++        let start_time = SystemTime::now();
++
++        registrations
++            .add(new_dummy_registration_with_ttl("foo", 1))
++            .unwrap();
++        registrations
++            .add(new_dummy_registration_with_ttl("bar", 4))
++            .unwrap();
++
++        let event = registrations.next_event().await;
++
++        let elapsed = start_time.elapsed().unwrap();
++        assert!(elapsed.as_secs() >= 1);
++        assert!(elapsed.as_secs() < 2);
++
++        assert_eq!(event.0.namespace, Namespace::from_static("foo"));
++
++        {
++            let (mut discovered_foo, _) = registrations
++                .get(Some(Namespace::from_static("foo")), None, None)
++                .unwrap();
++            assert!(discovered_foo.next().is_none());
++        }
++        let (mut discovered_bar, _) = registrations
++            .get(Some(Namespace::from_static("bar")), None, None)
++            .unwrap();
++        assert!(discovered_bar.next().is_some());
++    }
++
++    #[tokio::test]
++    async fn given_peer_unregisters_before_expiry_do_not_emit_registration_expired() {
++        let mut registrations = Registrations::with_config(Config {
++            min_ttl: 1,
++            max_ttl: 10,
++        });
++        let dummy_registration = new_dummy_registration_with_ttl("foo", 2);
++        let namespace = dummy_registration.namespace.clone();
++        let peer_id = dummy_registration.record.peer_id();
++
++        registrations.add(dummy_registration).unwrap();
++        registrations.no_event_for(1).await;
++        registrations.remove(namespace, peer_id);
++
++        registrations.no_event_for(3).await
++    }
++
++    /// FuturesUnordered stop polling for ready futures when poll_next() is called until a None
++    /// value is returned. To prevent the next_expiry future from going to "sleep", next_expiry
++    /// is initialised with a future that always returns pending. This test ensures that
++    /// FuturesUnordered does not stop polling for ready futures.
++    #[tokio::test]
++    async fn given_all_registrations_expired_then_successfully_handle_new_registration_and_expiry()
++    {
++        let mut registrations = Registrations::with_config(Config {
++            min_ttl: 0,
++            max_ttl: 10,
++        });
++        let dummy_registration = new_dummy_registration_with_ttl("foo", 1);
++
++        registrations.add(dummy_registration.clone()).unwrap();
++        let _ = registrations.next_event_in_at_most(2).await;
++
++        registrations.no_event_for(1).await;
++
++        registrations.add(dummy_registration).unwrap();
++        let _ = registrations.next_event_in_at_most(2).await;
++    }
++
++    #[tokio::test]
++    async fn cookies_are_cleaned_up_if_registrations_expire() {
++        let mut registrations = Registrations::with_config(Config {
++            min_ttl: 1,
++            max_ttl: 10,
++        });
++
++        registrations
++            .add(new_dummy_registration_with_ttl("foo", 2))
++            .unwrap();
++        let (_, _) = registrations.get(None, None, None).unwrap();
++
++        assert_eq!(registrations.cookies.len(), 1);
++
++        let _ = registrations.next_event_in_at_most(3).await;
++
++        assert_eq!(registrations.cookies.len(), 0);
++    }
++
++    #[test]
++    fn given_limit_discover_only_returns_n_results() {
++        let mut registrations = Registrations::default();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++
++        let (registrations, _) = registrations.get(None, None, Some(1)).unwrap();
++
++        assert_eq!(registrations.count(), 1);
++    }
++
++    #[test]
++    fn given_limit_cookie_can_be_used_for_pagination() {
++        let mut registrations = Registrations::default();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++        registrations.add(new_dummy_registration("foo")).unwrap();
++
++        let (discover1, cookie) = registrations.get(None, None, Some(1)).unwrap();
++        assert_eq!(discover1.count(), 1);
++
++        let (discover2, _) = registrations.get(None, Some(cookie), None).unwrap();
++        assert_eq!(discover2.count(), 1);
++    }
++
++    fn new_dummy_registration(namespace: &'static str) -> NewRegistration {
++        let identity = identity::Keypair::generate_ed25519();
++
++        new_registration(namespace, identity, None)
++    }
++
++    fn new_dummy_registration_with_ttl(namespace: &'static str, ttl: Ttl) -> NewRegistration {
++        let identity = identity::Keypair::generate_ed25519();
++
++        new_registration(namespace, identity, Some(ttl))
++    }
++
++    fn new_registration(
++        namespace: &'static str,
++        identity: identity::Keypair,
++        ttl: Option<Ttl>,
++    ) -> NewRegistration {
++        NewRegistration::new(
++            Namespace::from_static(namespace),
++            PeerRecord::new(&identity, vec!["/ip4/127.0.0.1/tcp/1234".parse().unwrap()]).unwrap(),
++            ttl,
++        )
++    }
++
++    /// Defines utility functions that make the tests more readable.
++    impl Registrations {
++        async fn next_event(&mut self) -> ExpiredRegistration {
++            futures::future::poll_fn(|cx| self.poll(cx)).await
++        }
++
++        /// Polls [`Registrations`] for `seconds` and panics if it returns a event during this time.
++        async fn no_event_for(&mut self, seconds: u64) {
++            tokio::time::timeout(Duration::from_secs(seconds), self.next_event())
++                .await
++                .unwrap_err();
++        }
++
++        /// Polls [`Registrations`] for at most `seconds` and panics if doesn't return an event within that time.
++        async fn next_event_in_at_most(&mut self, seconds: u64) -> ExpiredRegistration {
++            tokio::time::timeout(Duration::from_secs(seconds), self.next_event())
++                .await
++                .unwrap()
++        }
++    }
++}
+-- 
+2.43.0
+

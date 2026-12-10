@@ -1,0 +1,832 @@
+From 0c623923cf77563aaf44f2dca6febbde35c5303f Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:26:39 +0000
+Subject: [PATCH 166/183] Cairnport: Tor guard per Tor: stopping the swap
+ seller never stops the wallets, a restarted system Tor is attached again
+ (review R4-4)
+
+The TOR-6 guard kept one global "lost" flag. Stopping the user's swap seller
+stopped its separate Tor first and told the guard only afterwards, so within the
+250 ms poll the guard saw a Tor exit and killed every wallet-rpc (main wallet and
+trade wallets, with SIGKILL after 5 s) and every swap program, and refused all
+later wallet starts until the app restarted. A crash of the seller's Tor, or a
+restart of a system Tor in --torControlPort mode, did the same.
+
+- Each watched Tor has its own state. Losing the app's own Tor stops wallets and
+  swaps as before; losing a separate Tor (the swap seller's) runs only that
+  service's handler, which stops the seller.
+- A planned stop is announced before it happens (expectStop(port)), so it is
+  never taken for a loss; the port is still held afterwards.
+- For a Tor this app did not start, the guard asks the Tor control port every 5
+  seconds, over a short read-only connection (GETINFO process/pid and
+  net/listeners/socks, password, cookie or safe-cookie authentication), which
+  process now serves the SOCKS port, checks on Linux that this process owns the
+  listener, and attaches to it. Wallets may then start again (the main wallet is
+  restarted) and paused swaps resume, without an app restart. The bundled Tor is
+  not restarted by anyone, so losing it still needs an app restart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../common/cairnport/TorSocksGuard.java       | 178 ++++++++++++-----
+ .../common/cairnport/CairnportNetTest.java    |  78 ++++++++
+ .../swaps/CairnportSwapUserService.java       |   8 +-
+ .../core/xmr/wallet/XmrWalletService.java     |  17 +-
+ .../p2p/network/CairnportTorControlProbe.java | 179 ++++++++++++++++++
+ .../network/p2p/network/RunningTor.java       |   1 +
+ .../p2p/network/TorNetworkNodeNetlayer.java   |  29 ++-
+ .../network/CairnportTorControlProbeTest.java |  76 ++++++++
+ 8 files changed, 517 insertions(+), 49 deletions(-)
+ create mode 100644 p2p/src/main/java/haveno/network/p2p/network/CairnportTorControlProbe.java
+ create mode 100644 p2p/src/test/java/haveno/network/p2p/network/CairnportTorControlProbeTest.java
+
+diff --git a/common/src/main/java/haveno/common/cairnport/TorSocksGuard.java b/common/src/main/java/haveno/common/cairnport/TorSocksGuard.java
+index f446d3f29..ee72e1a03 100644
+--- a/common/src/main/java/haveno/common/cairnport/TorSocksGuard.java
++++ b/common/src/main/java/haveno/common/cairnport/TorSocksGuard.java
+@@ -15,63 +15,95 @@ import java.util.concurrent.CopyOnWriteArrayList;
+ import lombok.extern.slf4j.Slf4j;
+ 
+ /**
+- * Watches the Tor process behind the SOCKS port that this app hands to its wallet-rpc processes and swap programs
++ * Watches the Tor processes behind the SOCKS ports that this app hands to its wallet-rpc processes and swap programs
+  * (second sweep TOR-6).
+  *
+  * <p>The bundled Tor listens on {@code SOCKSPort auto}. If it exits, the port is free, while running wallet-rpc
+  * processes keep {@code --proxy 127.0.0.1:<port>}; another local account that binds the port then receives their node
+  * traffic and can answer as the node. The guard therefore:
+  * <ul>
+- *   <li>notices within a fraction of a second when the Tor process is gone, or when the listener on the port no longer
+- *       belongs to it (Linux);</li>
+- *   <li>then binds the port itself (port hold, for the app's own bundled Tor only), so nothing else can take it;</li>
+- *   <li>and runs the loss handlers, which stop every wallet-rpc process and swap program that was given the port.</li>
++ *   <li>notices within a fraction of a second when a watched Tor process is gone, or when the listener on its port no
++ *       longer belongs to it (Linux);</li>
++ *   <li>then binds the port itself (port hold, for a Tor this app started only), so nothing else can take it;</li>
++ *   <li>and runs the loss handlers of that Tor only (review R4-4): losing the app's own Tor stops every wallet-rpc
++ *       process and swap program; losing the separate Tor of the user's swap seller stops only the seller.</li>
+  * </ul>
+- * Before a wallet-rpc process or swap program is started with the port, {@link #checkTrusted(InetSocketAddress)}
+- * verifies that Tor still owns it. Once lost, the port stays refused until the app restarts.
++ * Before a wallet-rpc process or swap program is started with a port, {@link #checkTrusted(InetSocketAddress)}
++ * verifies that its Tor still owns it. A Tor the app stops on purpose is announced first ({@link #expectStop(int)}),
++ * so its exit is not a loss. A Tor this app did not start (a system Tor, {@code --torControlPort}) may be restarted by
++ * its owner: the guard then asks the Tor control port again which process serves the port, checks that process owns
++ * the listener, and attaches to it, running the recovery handlers, instead of staying lost until the app restarts.
+  */
+ @Slf4j
+ public final class TorSocksGuard {
+ 
+     static final long POLL_MS = 250;
++    /** How often a lost external Tor is probed for a restarted one. */
++    static final long REPROBE_MS = 5_000;
+ 
+     private static final Object LOCK = new Object();
+     private static final List<Runnable> lossHandlers = new CopyOnWriteArrayList<>();
++    private static final List<Runnable> recoveryHandlers = new CopyOnWriteArrayList<>();
+ 
+     /** One watched Tor: its process and SOCKS port (the app's Tor, and the separate Tor of the user's swap seller). */
+     private static final class Watched {
+-        final long pid;
++        volatile long pid;
+         final int port;
+         final boolean holdOnLoss;
++        /** the app's own Tor: its loss stops every wallet and swap (the global loss handlers) */
++        final boolean primary;
++        /** the handler of a separate Tor (run instead of the global ones) */
++        final Runnable onLost;
++        /** for a Tor this app did not start: the pid of the Tor that now serves the port, checked on its control port, or -1 */
++        final java.util.function.LongSupplier reprobe;
++        volatile boolean stopping;
++        volatile boolean lost;
++        volatile String reason;
++        volatile long lastProbe;
+         volatile ServerSocket hold;
+ 
+-        Watched(long pid, int port, boolean holdOnLoss) {
++        Watched(long pid, int port, boolean holdOnLoss, boolean primary, Runnable onLost, java.util.function.LongSupplier reprobe) {
+             this.pid = pid;
+             this.port = port;
+             this.holdOnLoss = holdOnLoss;
++            this.primary = primary;
++            this.onLost = onLost;
++            this.reprobe = reprobe;
+         }
+     }
+ 
+     private static final java.util.Map<Integer, Watched> watched = new java.util.concurrent.ConcurrentHashMap<>();
+     private static volatile boolean stopExpected;
+-    private static volatile boolean lost;
+-    private static volatile String lostReason;
+     private static volatile Thread watcher;
+ 
+     private TorSocksGuard() {}
+ 
+     /**
+-     * Starts watching Tor process {@code pid}, which listens for SOCKS on 127.0.0.1:{@code socksPort}.
++     * Starts watching the app's own Tor process {@code pid}, which listens for SOCKS on 127.0.0.1:{@code socksPort}.
+      *
+      * @param holdPort bind the port when Tor is lost; only for a Tor this app started itself (never a system Tor, which
+      *                 must be able to bind its port again after a restart)
+      */
+     public static void watch(long pid, int socksPort, boolean holdPort) {
++        watch(pid, socksPort, holdPort, true, null, null);
++    }
++
++    /** The app's own Tor when this app did not start it: {@code reprobe} finds a restarted one (see the class comment). */
++    public static void watchExternal(long pid, int socksPort, java.util.function.LongSupplier reprobe) {
++        watch(pid, socksPort, false, true, null, reprobe);
++    }
++
++    /** A separate Tor this app started (the swap seller's): its loss runs {@code onLost} only, never the global handlers. */
++    public static void watchSeparate(long pid, int socksPort, Runnable onLost) {
++        watch(pid, socksPort, true, false, onLost, null);
++    }
++
++    private static void watch(long pid, int socksPort, boolean holdPort, boolean primary, Runnable onLost, java.util.function.LongSupplier reprobe) {
++        if (socksPort <= 0) return;
+         synchronized (LOCK) {
+-            if (socksPort <= 0) return;
+             if (pid <= 0) log.warn("Tor SOCKS guard: no Tor process id for port {}; it cannot be checked", socksPort);
+-            watched.put(socksPort, new Watched(pid, socksPort, holdPort));
+-            stopExpected = false;
++            watched.put(socksPort, new Watched(pid, socksPort, holdPort, primary, onLost, reprobe));
++            if (primary) stopExpected = false;
+             if (watcher == null) {
+                 Thread t = new Thread(TorSocksGuard::run, "TorSocksGuard");
+                 t.setDaemon(true);
+@@ -79,22 +111,30 @@ public final class TorSocksGuard {
+                 t.start();
+             }
+         }
+-        if (socksPort > 0) log.info("Tor SOCKS guard watching Tor pid {} on 127.0.0.1:{} (port hold {})", pid, socksPort, holdPort ? "on" : "off");
++        log.info("Tor SOCKS guard watching {} Tor pid {} on 127.0.0.1:{} (port hold {})", primary ? "the app's" : "a separate", pid, socksPort, holdPort ? "on" : "off");
+     }
+ 
+-    /** Called before the app stops its own Tor: the port is still held, but the loss handlers are not run. */
++    /** Called before the app stops its own Tor at shutdown: the ports are held, but no loss handler runs. */
+     public static void expectStop() {
+         stopExpected = true;
+     }
+ 
++    /** Review R4-4: called before the app stops the Tor on {@code socksPort} on purpose, so its exit is not a loss. */
++    public static void expectStop(int socksPort) {
++        Watched w = watched.get(socksPort);
++        if (w != null) w.stopping = true;
++    }
++
+     /**
+      * Stops watching a Tor that the app stops on purpose while it keeps running (the swap seller's separate Tor); its
+-     * port is held if it was to be held, so nothing else takes it while a process might still use it.
++     * port is held if it was to be held, so nothing else takes it while a process might still use it. Call
++     * {@link #expectStop(int)} before stopping that Tor.
+      */
+     public static void unwatch(int socksPort) {
+-        Watched w = watched.remove(socksPort);
+-        if (w == null || !w.holdOnLoss) return;
+-        if (w.pid > 0) { // wait briefly for the stopping Tor to let the port go
++        Watched w = watched.get(socksPort);
++        if (w == null) return;
++        w.stopping = true;
++        if (w.holdOnLoss && w.pid > 0) { // wait briefly for the stopping Tor to let the port go
+             ProcessHandle.of(w.pid).ifPresent(h -> {
+                 try {
+                     h.onExit().get(10, java.util.concurrent.TimeUnit.SECONDS);
+@@ -102,36 +142,48 @@ public final class TorSocksGuard {
+                 }
+             });
+         }
+-        holdPort(w);
++        if (w.holdOnLoss) holdPort(w);
++        watched.remove(socksPort, w);
+     }
+ 
+-    /** Runs {@code handler} once when Tor is lost (on the guard's thread). */
++    /** Runs {@code handler} once each time the app's own Tor is lost (on the guard's thread). */
+     public static void addLossHandler(Runnable handler) {
+         lossHandlers.add(handler);
+-        if (lost && !stopExpected) runHandler(handler);
++        if (isLost() && !stopExpected) runHandler(handler);
+     }
+ 
++    /** Runs {@code handler} when a lost external Tor was restarted and verified again (on the guard's thread). */
++    public static void addRecoveryHandler(Runnable handler) {
++        recoveryHandlers.add(handler);
++    }
++
++    /** True while the app's own Tor is lost (a separate Tor's loss does not count here). */
+     public static boolean isLost() {
+-        return lost;
++        for (Watched w : watched.values()) if (w.primary && w.lost) return true;
++        return false;
+     }
+ 
+-    /** Null while Tor is fine, else why the SOCKS port is no longer trusted. */
++    /** Null while the app's own Tor is fine, else why its SOCKS port is no longer trusted. */
+     public static String lostReason() {
+-        return lostReason;
++        for (Watched w : watched.values()) if (w.primary && w.lost) return w.reason;
++        return null;
+     }
+ 
+     /**
+-     * Throws if the given SOCKS address must not be handed to a new process: Tor was lost, or (on Linux) the listener
+-     * on the watched port is not Tor's. Addresses other than the watched port (an external proxy) are not judged here.
++     * Throws if the given SOCKS address must not be handed to a new process: the app's Tor was lost, the Tor of that
++     * port was lost, or (on Linux) the listener on the watched port is not its Tor's. Addresses other than a watched port
++     * (an external proxy) are not judged here.
+      */
+     public static void checkTrusted(InetSocketAddress socks) throws IOException {
+-        if (lost) throw new IOException("Tor stopped (" + lostReason + "); restart the app before any wallet or swap uses the network again");
+         Watched w = socks == null ? null : watched.get(socks.getPort());
++        if (w != null && w.lost) throw new IOException("Tor stopped (" + w.reason + "); " + (w.reprobe != null ? "waiting for it to come back" : "restart the app")
++                + " before anything uses that port again");
++        if ((w == null || w.primary) && isLost()) throw new IOException("Tor stopped (" + lostReason() + "); restart the app before any wallet or swap uses the network again");
+         if (w == null) return;
+         String problem = problem(w);
+         if (problem != null) {
+-            onLost(problem);
+-            throw new IOException("Tor's SOCKS port cannot be trusted (" + problem + "); restart the app");
++            onLost(w, problem);
++            throw new IOException("Tor's SOCKS port cannot be trusted (" + problem + ")");
+         }
+     }
+ 
+@@ -160,9 +212,15 @@ public final class TorSocksGuard {
+         while (true) {
+             try {
+                 Thread.sleep(POLL_MS);
+-                if (lost) continue;
+-                String problem = problem();
+-                if (problem != null) onLost(problem);
++                for (Watched w : watched.values()) {
++                    if (w.stopping) continue;
++                    if (w.lost) {
++                        maybeReattach(w);
++                        continue;
++                    }
++                    String problem = problem(w);
++                    if (problem != null) onLost(w, problem);
++                }
+             } catch (InterruptedException e) {
+                 return;
+             } catch (Throwable t) {
+@@ -171,21 +229,54 @@ public final class TorSocksGuard {
+         }
+     }
+ 
+-    static void onLost(String reason) {
++    private static void onLost(Watched w, String reason) {
+         synchronized (LOCK) {
+-            if (lost) return;
+-            lost = true;
+-            lostReason = reason;
+-            for (Watched w : watched.values()) if (w.holdOnLoss) holdPort(w);
++            if (w.lost) return;
++            w.lost = true;
++            w.reason = reason;
++            if (w.holdOnLoss) holdPort(w);
++        }
++        if (stopExpected || w.stopping) {
++            log.info("Tor on port {} stopped as planned ({}){}", w.port, reason, w.holdOnLoss ? "; its SOCKS port is held" : "");
++            return;
+         }
+-        if (stopExpected) {
+-            log.info("Tor stopped as the app shuts down ({}); its SOCKS ports are held", reason);
++        if (!w.primary) {
++            log.error("Tor SOCKS guard: the separate Tor on port {} is gone ({}); stopping only what used it", w.port, reason);
++            if (w.onLost != null) runHandler(w.onLost);
+             return;
+         }
+         log.error("Tor SOCKS guard: {}. Stopping every wallet-rpc process and swap program that was given a Tor SOCKS port", reason);
+         for (Runnable r : lossHandlers) runHandler(r);
+     }
+ 
++    /** Review R4-4: a restarted external Tor that owns the port again (checked on its control port and, on Linux, in /proc). */
++    private static void maybeReattach(Watched w) {
++        if (w.reprobe == null || stopExpected) return;
++        long now = System.currentTimeMillis();
++        if (now - w.lastProbe < REPROBE_MS) return;
++        w.lastProbe = now;
++        long pid;
++        try {
++            pid = w.reprobe.getAsLong();
++        } catch (Throwable t) {
++            return;
++        }
++        if (pid <= 0) return;
++        Optional<ProcessHandle> h = ProcessHandle.of(pid);
++        if (h.isEmpty() || !h.get().isAlive()) return;
++        if (Boolean.FALSE.equals(ownsListener(pid, w.port))) {
++            log.warn("Tor SOCKS guard: Tor pid {} answers on the control port, but the listener on port {} is not its own", pid, w.port);
++            return;
++        }
++        synchronized (LOCK) {
++            w.pid = pid;
++            w.lost = false;
++            w.reason = null;
++        }
++        log.warn("Tor SOCKS guard: Tor is back on port {} (pid {}); wallets and swaps may use it again", w.port, pid);
++        if (w.primary && !isLost()) for (Runnable r : recoveryHandlers) runHandler(r);
++    }
++
+     private static void runHandler(Runnable r) {
+         try {
+             r.run();
+@@ -250,9 +341,8 @@ public final class TorSocksGuard {
+     static void reset() {
+         synchronized (LOCK) {
+             stopExpected = false;
+-            lost = false;
+-            lostReason = null;
+             lossHandlers.clear();
++            recoveryHandlers.clear();
+             for (Watched w : watched.values()) {
+                 if (w.hold != null) {
+                     try {
+diff --git a/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+index 80a696d91..69533bbd4 100644
+--- a/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
++++ b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+@@ -209,6 +209,84 @@ public class CairnportNetTest {
+         assertFalse(ran.get());
+     }
+ 
++    // review R4-4: a fake Tor on a given port
++    private static Process fakeTorProcess(int port) throws IOException {
++        return new ProcessBuilder("python3", "-c", "import socket,sys,time\n"
++                + "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1'," + port + ")); s.listen(1)\n"
++                + "print(s.getsockname()[1]); sys.stdout.flush(); time.sleep(120)").redirectErrorStream(true).start();
++    }
++
++    private static int readPort(Process p) throws IOException {
++        return Integer.parseInt(new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream())).readLine().trim());
++    }
++
++    @Test
++    public void socksGuardSeparateTorLossStopsOnlyItsOwnUser() throws Exception {
++        org.junit.jupiter.api.Assumptions.assumeTrue(linux(), "listener owners are read from /proc");
++        Process main = fakeTorProcess();
++        Process seller = fakeTorProcess();
++        Process seller2 = fakeTorProcess();
++        try {
++            int mainPort = readPort(main), sellerPort = readPort(seller), seller2Port = readPort(seller2);
++            java.util.concurrent.atomic.AtomicBoolean walletsStopped = new java.util.concurrent.atomic.AtomicBoolean();
++            java.util.concurrent.CountDownLatch sellerStopped = new java.util.concurrent.CountDownLatch(1);
++            TorSocksGuard.addLossHandler(() -> walletsStopped.set(true));
++            TorSocksGuard.watch(main.pid(), mainPort, true);
++            TorSocksGuard.watchSeparate(seller.pid(), sellerPort, sellerStopped::countDown);
++            // the seller's Tor crashes: only the seller stops
++            seller.destroyForcibly();
++            seller.waitFor();
++            assertTrue(sellerStopped.await(5, java.util.concurrent.TimeUnit.SECONDS));
++            Thread.sleep(3 * TorSocksGuard.POLL_MS);
++            assertFalse(walletsStopped.get(), "the wallets keep running");
++            assertFalse(TorSocksGuard.isLost());
++            TorSocksGuard.checkTrusted(new InetSocketAddress(InetAddress.getLoopbackAddress(), mainPort));
++            assertThrows(IOException.class, () -> TorSocksGuard.checkTrusted(new InetSocketAddress(InetAddress.getLoopbackAddress(), sellerPort)));
++            // a planned stop of a separate Tor (announced first) runs nothing at all
++            java.util.concurrent.atomic.AtomicBoolean seller2Handler = new java.util.concurrent.atomic.AtomicBoolean();
++            TorSocksGuard.watchSeparate(seller2.pid(), seller2Port, () -> seller2Handler.set(true));
++            TorSocksGuard.expectStop(seller2Port);
++            seller2.destroyForcibly();
++            seller2.waitFor();
++            TorSocksGuard.unwatch(seller2Port);
++            Thread.sleep(3 * TorSocksGuard.POLL_MS);
++            assertFalse(seller2Handler.get());
++            assertFalse(walletsStopped.get());
++        } finally {
++            main.destroyForcibly();
++            seller.destroyForcibly();
++            seller2.destroyForcibly();
++        }
++    }
++
++    @Test
++    public void socksGuardAttachesToARestartedSystemTor() throws Exception {
++        org.junit.jupiter.api.Assumptions.assumeTrue(linux(), "listener owners are read from /proc");
++        Process tor = fakeTorProcess();
++        int port = readPort(tor);
++        java.util.concurrent.atomic.AtomicLong controlPortAnswer = new java.util.concurrent.atomic.AtomicLong(-1);
++        java.util.concurrent.CountDownLatch stopped = new java.util.concurrent.CountDownLatch(1);
++        java.util.concurrent.CountDownLatch back = new java.util.concurrent.CountDownLatch(1);
++        TorSocksGuard.addLossHandler(stopped::countDown);
++        TorSocksGuard.addRecoveryHandler(back::countDown);
++        TorSocksGuard.watchExternal(tor.pid(), port, controlPortAnswer::get);
++        tor.destroyForcibly();
++        tor.waitFor();
++        assertTrue(stopped.await(5, java.util.concurrent.TimeUnit.SECONDS));
++        assertTrue(TorSocksGuard.isLost());
++        // the system Tor comes back on the same port; its control port names the new process
++        Process restarted = fakeTorProcess(port);
++        try {
++            assertEquals(port, readPort(restarted));
++            controlPortAnswer.set(restarted.pid());
++            assertTrue(back.await(TorSocksGuard.REPROBE_MS / 1000 + 5, java.util.concurrent.TimeUnit.SECONDS), "the guard attaches to the restarted Tor");
++            assertFalse(TorSocksGuard.isLost());
++            TorSocksGuard.checkTrusted(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
++        } finally {
++            restarted.destroyForcibly();
++        }
++    }
++
+     @Test
+     public void torVersionNotRecommendedStopsNewTrades() {
+         // second sweep TOR-3
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+index 3fc529684..7a9b6a4e0 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+@@ -246,7 +246,7 @@ public class CairnportSwapUserService {
+                 if (!waitExit(h, 10)) h.destroyForcibly();
+             }
+             synchronized (this) {
+-                j.text = "Tor stopped, so this swap was paused. Restart the app; the swap goes on from where it was";
++                j.text = "Tor stopped, so this swap was paused. It goes on from where it was when Tor is back (a system Tor that restarts) or after the app restarts";
+                 saveAndNotify(j);
+             }
+         }
+@@ -678,8 +678,12 @@ public class CairnportSwapUserService {
+                 if (socks == null) throw new IOException("Tor is not running");
+                 return new SellerOnion(host, socks.getPort());
+             }
++            // review R4-4: if the seller's own Tor dies, only the seller stops (never the wallets or the other swaps)
+             haveno.network.p2p.network.TorNetworkNodeNetlayer.SeparateService s = node.publishOnSeparateTor(SELLER_ONION_NAME, SELLER_ONION_PORT, localPort,
+-                    List.of(), List.of()).get(5, java.util.concurrent.TimeUnit.MINUTES);
++                    List.of(), List.of(), () -> {
++                        CairnportSwapUserService.log.warn("Cairnport swap: the seller's own Tor stopped; the seller is stopped (start it again from the swap screen)");
++                        stopXmrSeller();
++                    }).get(5, java.util.concurrent.TimeUnit.MINUTES);
+             return new SellerOnion(s.hostname, s.socksPort);
+         } catch (InterruptedException e) {
+             Thread.currentThread().interrupt();
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 70ae2789c..a966d9a02 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -135,7 +135,22 @@ public class XmrWalletService extends XmrWalletBase {
+         haveno.common.cairnport.TorSocksGuard.addLossHandler(() -> {
+             if (!haveno.common.cairnport.CairnportNet.torMode()) return;
+             MONERO_WALLET_RPC_MANAGER.stopAllNow();
+-            HavenoUtils.setTopError("Tor stopped (" + haveno.common.cairnport.TorSocksGuard.lostReason() + "). The wallets were stopped so nothing uses the network without Tor. Restart the app.");
++            HavenoUtils.setTopError("Tor stopped (" + haveno.common.cairnport.TorSocksGuard.lostReason() + "). The wallets were stopped so nothing uses the network without Tor."
++                    + " With a system Tor they start again when it is back; otherwise restart the app.");
++        });
++        // review R4-4: a restarted system Tor that the guard checked again: wallets may start again
++        haveno.common.cairnport.TorSocksGuard.addRecoveryHandler(() -> {
++            if (!haveno.common.cairnport.CairnportNet.torMode()) return;
++            MONERO_WALLET_RPC_MANAGER.onStartUp();
++            XmrWalletService service = HavenoUtils.xmrWalletService;
++            if (service != null) new Thread(() -> {
++                try {
++                    service.forceRestartMainWallet();
++                } catch (Throwable t) {
++                    log.warn("Could not restart the main wallet after Tor came back: {}", t.getMessage());
++                }
++            }, "XmrWalletRestartAfterTor").start();
++            HavenoUtils.setTopError("Tor is back; the wallets are starting again.");
+         });
+     }
+     private static final String MONERO_WALLET_NAME = "haveno_XMR";
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/CairnportTorControlProbe.java b/p2p/src/main/java/haveno/network/p2p/network/CairnportTorControlProbe.java
+new file mode 100644
+index 000000000..a36d84d32
+--- /dev/null
++++ b/p2p/src/main/java/haveno/network/p2p/network/CairnportTorControlProbe.java
+@@ -0,0 +1,179 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.network.p2p.network;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.InetSocketAddress;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.security.SecureRandom;
++import java.util.ArrayList;
++import java.util.List;
++import javax.annotation.Nullable;
++import javax.crypto.Mac;
++import javax.crypto.spec.SecretKeySpec;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Review R4-4: a short, separate Tor control connection that asks a Tor this app did not start (a system Tor) which
++ * process it is and whether it serves SOCKS on a given loopback port. Used by the Tor SOCKS guard to attach to a
++ * restarted system Tor. It only reads (GETINFO) and closes; it never changes the Tor's configuration.
++ */
++@Slf4j
++public final class CairnportTorControlProbe {
++
++    private static final int TIMEOUT_MS = 5_000;
++    private static final String SERVER_KEY = "Tor safe cookie authentication server-to-controller hash";
++    private static final String CLIENT_KEY = "Tor safe cookie authentication controller-to-server hash";
++
++    private CairnportTorControlProbe() {}
++
++    /** The pid of the Tor on the control port if it serves SOCKS on 127.0.0.1:{@code socksPort}, else -1. */
++    public static long torPidServing(String host, int controlPort, @Nullable String password, @Nullable File cookieFile, boolean safeCookie, int socksPort) {
++        try (Socket s = new Socket()) {
++            s.connect(new InetSocketAddress(host, controlPort), TIMEOUT_MS);
++            s.setSoTimeout(TIMEOUT_MS);
++            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
++            OutputStream out = s.getOutputStream();
++            authenticate(in, out, password, cookieFile, safeCookie);
++            String pid = getInfo(in, out, "process/pid");
++            String listeners = getInfo(in, out, "net/listeners/socks");
++            send(out, "QUIT");
++            if (pid == null || !pid.trim().matches("[0-9]{1,10}") || listeners == null) return -1;
++            return servesSocks(listeners, socksPort) ? Long.parseLong(pid.trim()) : -1;
++        } catch (IOException | RuntimeException e) {
++            log.debug("Tor control probe on {}:{} failed: {}", host, controlPort, e.toString());
++            return -1;
++        }
++    }
++
++    /** True if a {@code net/listeners/socks} answer lists 127.0.0.1:{@code port} (or [::1]:port). */
++    static boolean servesSocks(String listeners, int port) {
++        for (String l : listeners.split("\\s+")) {
++            String a = l.replace("\"", "");
++            if (a.equals("127.0.0.1:" + port) || a.equals("[::1]:" + port)) return true;
++        }
++        return false;
++    }
++
++    private static void authenticate(BufferedReader in, OutputStream out, @Nullable String password, @Nullable File cookieFile, boolean safeCookie) throws IOException {
++        if (password != null && !password.isEmpty()) {
++            expectOk(command(in, out, "AUTHENTICATE \"" + password.replace("\\", "\\\\").replace("\"", "\\\"") + "\""));
++            return;
++        }
++        if (cookieFile != null && cookieFile.isFile()) {
++            byte[] cookie = Files.readAllBytes(cookieFile.toPath());
++            if (!safeCookie) {
++                expectOk(command(in, out, "AUTHENTICATE " + hex(cookie)));
++                return;
++            }
++            byte[] clientNonce = new byte[32];
++            new SecureRandom().nextBytes(clientNonce);
++            List<String> reply = command(in, out, "AUTHCHALLENGE SAFECOOKIE " + hex(clientNonce));
++            expectOk(reply);
++            String line = reply.get(reply.size() - 1);
++            byte[] serverHash = unhex(field(line, "SERVERHASH"));
++            byte[] serverNonce = unhex(field(line, "SERVERNONCE"));
++            byte[] msg = concat(cookie, clientNonce, serverNonce);
++            if (!java.security.MessageDigest.isEqual(serverHash, hmac(SERVER_KEY, msg))) throw new IOException("the Tor control port does not know the cookie");
++            expectOk(command(in, out, "AUTHENTICATE " + hex(hmac(CLIENT_KEY, msg))));
++            return;
++        }
++        expectOk(command(in, out, "AUTHENTICATE"));
++    }
++
++    @Nullable
++    private static String getInfo(BufferedReader in, OutputStream out, String key) throws IOException {
++        List<String> reply = command(in, out, "GETINFO " + key);
++        expectOk(reply);
++        for (String l : reply) {
++            if (l.length() > 4 && l.substring(4).startsWith(key + "=")) return l.substring(4 + key.length() + 1);
++        }
++        return null;
++    }
++
++    private static void send(OutputStream out, String line) throws IOException {
++        out.write((line + "\r\n").getBytes(StandardCharsets.US_ASCII));
++        out.flush();
++    }
++
++    /** Sends a command and reads its reply lines up to the final "NNN " line (data blocks are not needed here). */
++    private static List<String> command(BufferedReader in, OutputStream out, String line) throws IOException {
++        send(out, line);
++        List<String> reply = new ArrayList<>();
++        for (int i = 0; i < 100; i++) {
++            String l = in.readLine();
++            if (l == null) throw new IOException("the Tor control port closed the connection");
++            reply.add(l);
++            if (l.length() >= 4 && l.charAt(3) == ' ') return reply;
++        }
++        throw new IOException("reply too long");
++    }
++
++    private static void expectOk(List<String> reply) throws IOException {
++        String last = reply.get(reply.size() - 1);
++        if (!last.startsWith("250")) throw new IOException("Tor control port refused: " + last);
++    }
++
++    private static String field(String line, String name) throws IOException {
++        for (String part : line.split("\\s+")) if (part.startsWith(name + "=")) return part.substring(name.length() + 1);
++        throw new IOException("missing " + name);
++    }
++
++    private static byte[] hmac(String key, byte[] msg) throws IOException {
++        try {
++            Mac mac = Mac.getInstance("HmacSHA256");
++            mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
++            return mac.doFinal(msg);
++        } catch (java.security.GeneralSecurityException e) {
++            throw new IOException(e);
++        }
++    }
++
++    private static byte[] concat(byte[]... parts) {
++        int n = 0;
++        for (byte[] p : parts) n += p.length;
++        byte[] out = new byte[n];
++        int i = 0;
++        for (byte[] p : parts) {
++            System.arraycopy(p, 0, out, i, p.length);
++            i += p.length;
++        }
++        return out;
++    }
++
++    static String hex(byte[] b) {
++        StringBuilder sb = new StringBuilder();
++        for (byte x : b) sb.append(String.format("%02X", x));
++        return sb.toString();
++    }
++
++    private static byte[] unhex(String s) throws IOException {
++        if (s.length() % 2 != 0 || !s.matches("[0-9A-Fa-f]*")) throw new IOException("bad hex");
++        byte[] out = new byte[s.length() / 2];
++        for (int i = 0; i < out.length; i++) out[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
++        return out;
++    }
++}
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/RunningTor.java b/p2p/src/main/java/haveno/network/p2p/network/RunningTor.java
+index 0441e49f2..580a1c8ae 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/RunningTor.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/RunningTor.java
+@@ -39,6 +39,7 @@ import java.net.UnknownHostException;
+  *
+  */
+ @Slf4j
++@lombok.Getter
+ public class RunningTor extends TorMode {
+ 
+     private final String controlHost;
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+index 7305923cc..b31ab5e69 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+@@ -326,6 +326,15 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+      * outgoing connections. Needs the bundled Tor (also with an external Tor for the app).
+      */
+     public CompletableFuture<SeparateService> publishOnSeparateTor(String name, int onionPort, int localPort, List<String> flags, List<String> options) {
++        return publishOnSeparateTor(name, onionPort, localPort, flags, options, null);
++    }
++
++    /**
++     * As above; review R4-4: {@code onLost} runs (on the Tor guard's thread) if that separate Tor dies while it should be
++     * running. Only that service is affected: the app's Tor, wallets and swaps are not.
++     */
++    public CompletableFuture<SeparateService> publishOnSeparateTor(String name, int onionPort, int localPort, List<String> flags, List<String> options,
++                                                                   @Nullable Runnable onLost) {
+         unpublishSeparateTor(name);
+         CompletableFuture<SeparateService> result = new CompletableFuture<>();
+         Thread t = new Thread(() -> {
+@@ -341,7 +350,12 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+                 int socksPort = separate.getProxy("127.0.0.1").getPort();
+                 separateSocksPorts.put(name, socksPort);
+                 String pid = org.berndpruenster.netlayer.tor.CairnportTorInfo.getInfo(separate, "process/pid");
+-                haveno.common.cairnport.TorSocksGuard.watch(pid != null && pid.trim().matches("[0-9]{1,10}") ? Long.parseLong(pid.trim()) : -1, socksPort, true);
++                // review R4-4: watched on its own, so its loss (or its planned stop) never stops the app's wallets
++                haveno.common.cairnport.TorSocksGuard.watchSeparate(pid != null && pid.trim().matches("[0-9]{1,10}") ? Long.parseLong(pid.trim()) : -1, socksPort, () -> {
++                    log.warn("The separate Tor of {} stopped; stopping {}", name, name);
++                    if (onLost != null) onLost.run();
++                    else unpublishSeparateTor(name);
++                });
+                 HsContainer hs = flags.isEmpty() && options.isEmpty()
+                         ? separate.publishHiddenService(name, onionPort, localPort)
+                         : separate.publishHiddenService(name, onionPort, localPort, flags, options);
+@@ -368,6 +382,8 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+         Tor separate = separateTors.remove(name);
+         Integer socksPort = separateSocksPorts.remove(name);
+         if (separate == null) return;
++        // review R4-4: announce the stop before it happens, so the guard never takes it for a loss
++        if (socksPort != null) haveno.common.cairnport.TorSocksGuard.expectStop(socksPort);
+         try {
+             separate.shutdown();
+         } catch (Throwable e) {
+@@ -451,7 +467,16 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+             int socksPort = started.getProxy(torControlHost).getPort();
+             String pid = org.berndpruenster.netlayer.tor.CairnportTorInfo.getInfo(started, "process/pid");
+             long torPid = pid != null && pid.trim().matches("[0-9]{1,10}") ? Long.parseLong(pid.trim()) : -1;
+-            haveno.common.cairnport.TorSocksGuard.watch(torPid, socksPort, torMode instanceof NewTor);
++            if (torMode instanceof RunningTor) {
++                // review R4-4: a system Tor may be restarted by its owner; the guard then finds the new process through
++                // the control port and checks that it owns the SOCKS listener, instead of needing an app restart
++                RunningTor running = (RunningTor) torMode;
++                haveno.common.cairnport.TorSocksGuard.watchExternal(torPid, socksPort,
++                        () -> CairnportTorControlProbe.torPidServing(running.getControlHost(), running.getControlPort(), running.getPassword(),
++                                running.getCookieFile(), running.isUseSafeCookieAuthentication(), socksPort));
++            } else {
++                haveno.common.cairnport.TorSocksGuard.watch(torPid, socksPort, torMode instanceof NewTor);
++            }
+         } catch (Throwable t) {
+             log.error("Could not start the Tor SOCKS guard", t);
+         }
+diff --git a/p2p/src/test/java/haveno/network/p2p/network/CairnportTorControlProbeTest.java b/p2p/src/test/java/haveno/network/p2p/network/CairnportTorControlProbeTest.java
+new file mode 100644
+index 000000000..bc9a403f6
+--- /dev/null
++++ b/p2p/src/test/java/haveno/network/p2p/network/CairnportTorControlProbeTest.java
+@@ -0,0 +1,76 @@
++package haveno.network.p2p.network;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Review R4-4: the read-only control-port probe that finds a restarted system Tor. */
++public class CairnportTorControlProbeTest {
++
++    /** A Tor control port that accepts one password and answers the two GETINFO keys. */
++    private static ServerSocket fakeControl(String password, long pid, String listeners) throws Exception {
++        ServerSocket server = new ServerSocket(0, 5, InetAddress.getLoopbackAddress());
++        Thread t = new Thread(() -> {
++            while (!server.isClosed()) {
++                try (Socket s = server.accept()) {
++                    BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
++                    OutputStream out = s.getOutputStream();
++                    boolean authed = false;
++                    String line;
++                    while ((line = in.readLine()) != null) {
++                        String reply;
++                        if (line.startsWith("AUTHENTICATE")) {
++                            authed = line.equals("AUTHENTICATE \"" + password + "\"");
++                            reply = authed ? "250 OK" : "515 Authentication failed";
++                        } else if (!authed) {
++                            reply = "514 Authentication required.";
++                        } else if (line.equals("GETINFO process/pid")) {
++                            reply = "250-process/pid=" + pid + "\r\n250 OK";
++                        } else if (line.equals("GETINFO net/listeners/socks")) {
++                            reply = "250-net/listeners/socks=" + listeners + "\r\n250 OK";
++                        } else if (line.equals("QUIT")) {
++                            out.write("250 closing connection\r\n".getBytes(StandardCharsets.US_ASCII));
++                            break;
++                        } else {
++                            reply = "510 Unrecognized command";
++                        }
++                        out.write((reply + "\r\n").getBytes(StandardCharsets.US_ASCII));
++                        out.flush();
++                    }
++                } catch (Exception ignored) {
++                }
++            }
++        });
++        t.setDaemon(true);
++        t.start();
++        return server;
++    }
++
++    @Test
++    public void probeFindsTheTorThatServesThePort() throws Exception {
++        try (ServerSocket control = fakeControl("secret", 4321, "\"127.0.0.1:9050\" \"[::1]:9050\"")) {
++            assertEquals(4321, CairnportTorControlProbe.torPidServing("127.0.0.1", control.getLocalPort(), "secret", null, false, 9050));
++            // another SOCKS port: not this Tor's
++            assertEquals(-1, CairnportTorControlProbe.torPidServing("127.0.0.1", control.getLocalPort(), "secret", null, false, 9150));
++            // wrong password: nothing
++            assertEquals(-1, CairnportTorControlProbe.torPidServing("127.0.0.1", control.getLocalPort(), "wrong", null, false, 9050));
++        }
++        // nobody listening
++        try (ServerSocket gone = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
++            int port = gone.getLocalPort();
++            gone.close();
++            assertEquals(-1, CairnportTorControlProbe.torPidServing("127.0.0.1", port, "secret", null, false, 9050));
++        }
++        assertTrue(CairnportTorControlProbe.servesSocks("\"127.0.0.1:9050\"", 9050));
++        assertFalse(CairnportTorControlProbe.servesSocks("\"0.0.0.0:9050\"", 9050));
++    }
++}
+-- 
+2.43.0
+

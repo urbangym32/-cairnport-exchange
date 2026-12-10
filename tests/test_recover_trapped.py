@@ -74,6 +74,11 @@ class SignPolicy(unittest.TestCase):
         rt.deposit_output_keys = lambda daemon, h: {KEY, "ef" * 32}
         rt.log = lambda msg: None
         FakeWallet.desc, FakeWallet.balance, FakeWallet.deposit_in = good_desc(), BAL, BAL
+        FakeWallet.calls = []
+        self.binding = os.path.join(self.tmp, "status.json")
+        with open(self.binding, "w") as f:
+            json.dump({"recovery_state": None, "settlement_status": "", "recovery_destinations": {DEP: TO, "ef" * 32: "OTHERTRADER"}}, f)
+        os.chmod(self.binding, 0o600)
         self.argv = sys.argv[:]
 
     def tearDown(self):
@@ -81,7 +86,8 @@ class SignPolicy(unittest.TestCase):
 
     def args(self, **kw):
         d = dict(wallet="w", workdir=self.tmp, password_file=None, daemon="http://x", rpc_bin="x", testnet=True,
-                 import_=self.info, txset=self.txset, expect_to=TO, expect_deposit=DEP, max_fee=2 * FEE, min_amount=BAL - 2 * FEE)
+                 import_=self.info, txset=self.txset, expect_to=TO, expect_deposit=DEP, max_fee=2 * FEE, min_amount=BAL - 2 * FEE,
+                 binding=self.binding)
         d.update(kw)
         return types.SimpleNamespace(**d)
 
@@ -141,6 +147,38 @@ class SignPolicy(unittest.TestCase):
     def test_zero_amount_destination(self):
         FakeWallet.desc[0]["recipients"].append({"address": TO, "amount": 0})
         self.refused(self.args(), "not positive")
+
+    # second sweep P-6: the payout is bound to the depositor's contract payout address on the arbitrator's own node
+    def test_payout_to_another_address_than_the_depositors(self):
+        self.refused(self.args(expect_to="OTHERTRADER"), "pay only to the depositor's own address")
+
+    def test_deposit_not_in_the_binding(self):
+        self.refused(self.args(expect_deposit="12" * 32), "not a trader's deposit")
+
+    def test_binding_required(self):
+        self.refused(self.args(binding=None), "--binding")
+
+    def test_binding_writable_by_others(self):
+        os.chmod(self.binding, 0o666)
+        self.refused(self.args(), "nobody else can write")
+
+    def test_binding_as_cli_reply(self):
+        with open(self.binding, "w") as f:
+            json.dump({"status_json": json.dumps({"settlement_status": "", "recovery_destinations": {DEP: TO}})}, f)
+        rt.cmd_sign_submit(self.args())
+        self.assertIn("sign_multisig", FakeWallet.calls)
+
+    # review R4 L-2: a node that does not report recovery_destinations yet stops the tool with a plain reason
+    def test_binding_without_recovery_destinations(self):
+        with open(self.binding, "w") as f:
+            json.dump({"recovery_state": None, "settlement_status": ""}, f)
+        self.refused(self.args(), "does not report the contract payout address")
+        self.assertNotIn("sign_multisig", FakeWallet.calls)
+
+    def test_binding_that_is_not_a_status_answer(self):
+        with open(self.binding, "w") as f:
+            json.dump({"recovery_destinations": {DEP: TO}}, f)
+        self.refused(self.args(), "not your node's Trades.GetCairnportStatus answer")
 
     def test_deposit_not_in_this_escrow(self):
         FakeWallet.deposit_in = None

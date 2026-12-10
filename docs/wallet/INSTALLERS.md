@@ -45,7 +45,7 @@ uploads `portwallet-release` with:
 ## What goes in, and how it is checked
 
 1. **VEY wallet-rpc** (`veylorah-wallet-rpc`): Veylorah source at `806e8a8` plus
-   every patch in `patches/veylorah-fcmp/` (0001-0011 today; applied without fuzz), built with Veylorah's own static
+   every patch in `patches/veylorah-fcmp/` (0001-0017 today; applied without fuzz), built with Veylorah's own static
    "depends" system for each platform. Its SHA-256 is compiled into the app; the app refuses
    any other wallet-rpc on mainnet. After bundling, the workflow unpacks each installer and
    checks that the wallet-rpc inside still has that hash.
@@ -68,7 +68,7 @@ uploads `portwallet-release` with:
    expired key, and an expired old subkey beside the current one (accepted). Before tagging a
    release, run `swap/portwallet/fetch-tor.sh <version> linux-x86_64 /tmp/t` once against the
    real key.
-3. **The app**: eigenwallet core `93839a2` plus `swap/patches/eigenwallet/0001-0046`, with
+3. **The app**: eigenwallet core `93839a2` plus every patch in `swap/patches/eigenwallet/`, with
    arti `0f225bd` and monero-oxide `c8be5d3` + `swap/patches/monero-oxide/0001` beside it
    (`swap/portwallet/prepare-tree.sh`). Cargo runs with `--locked`. All GitHub actions are
    pinned to commit SHAs and build containers to image digests. Node, Yarn (by version and
@@ -84,40 +84,69 @@ uploads `portwallet-release` with:
 
 ## Settings for a release
 
-- Repository variable `CAIRNPORT_ELECTRUM_MAINNET`: Cairnport's own Electrum servers
-  (see `deploy/electrum/README.md`), comma-separated `ssl://host:port` or
-  `tcp://<56-char>.onion:port`. **Required for a release**: a tag build fails without it. A
-  manual run without it builds (with a warning), but its artifacts are development builds
-  (`-dev-unsigned`), never a release. The
-  app always adds a fixed list of independent public Electrum servers (TLS,
+Release trust inputs live in reviewed files in the repository, not in GitHub repository
+variables (second sweep EP-5): a variable can be changed by anyone with admin access shortly before
+a tag, leaves no trace in git, and is covered by neither the signed tag nor the signed checksums.
+The files change only in a reviewed, signed commit (`.github/CODEOWNERS`, `docs/RELEASE-SIGNING.md`),
+and their values go into `RELEASE-INPUTS.txt`, which is listed in the signed `SHA256SUMS.txt` and
+attested. If the old repository variables `CAIRNPORT_ELECTRUM_MAINNET` or
+`CAIRNPORT_BTC_CHECKPOINTS` are still set, they must equal the files or the build fails: delete
+them once the files are filled.
+
+- `swap/portwallet/release-inputs/electrum-mainnet.txt`: Cairnport's own Electrum servers (see
+  `deploy/electrum/README.md`), one per line, `ssl://host:port` or `tcp://<56-char>.onion:port`.
+  **Required for a release** (at least two): a tag build fails without them. A manual run without
+  them builds (with a warning), but its artifacts are development builds (`-dev-unsigned`), never
+  a release. The app always adds a fixed list of independent public Electrum servers (TLS,
   `INDEPENDENT_ELECTRUM_MAINNET` in `src-gui/src/store/defaults.ts`) after Cairnport's, so the
   wallet's view of the Bitcoin chain never depends on Cairnport alone. Onion addresses of
   independent operators may be added to that list once checked against what the operators
   publish themselves. A swap also refuses an Electrum list whose servers all belong to one operator
-  (swap patch 0027). Builds without the variable (pull requests, development) use upstream's
-  public list.
-- Repository variable `CAIRNPORT_BTC_CHECKPOINTS`: the Bitcoin mainnet checkpoint compiled into
-  the app (`height:blockhash`, several separated by commas). **Required for a release**: a tag
-  build fails without it, and so does a build whose checkpoint is more than about twelve weeks
-  of blocks below the expected tip. Without a checkpoint the swap engine takes the first header
-  chain the Electrum servers offer on trust, which a lying server can fake cheaply; with one,
-  every chain must contain that block. Set it shortly before **every** release:
+  (swap patch 0027). Builds without servers in the file (pull requests, development) use
+  upstream's public list.
+- `swap/portwallet/release-inputs/btc-checkpoints.txt`: the Bitcoin mainnet checkpoint compiled
+  into the app, one line `<height> <block hash> <80-byte block header in hex>`. **Required for a
+  release**: a tag build fails without it, and so does a checkpoint more than about twelve weeks
+  old. Without a checkpoint the swap engine takes the first header chain the Electrum servers
+  offer on trust, which a lying server can fake cheaply; with one, every chain must contain that
+  block. Update it shortly before **every** release:
   1. Pick a block about 100 or more blocks below the current tip (deep enough that it will not
      be reorganized away, recent enough that a fresh install fetches few headers; a year is
      about 52,000 headers, 4 MB).
-  2. Get its hash from at least three independent sources and check that they agree, for
-     example your own Bitcoin Core (`bitcoin-cli getblockhash <height>`), mempool.space
-     (`https://mempool.space/api/block-height/<height>`) and blockstream.info
-     (`https://blockstream.info/api/block-height/<height>`). Take the block hash (64 hex digits
-     starting with many zeros), not a transaction id.
-  3. Set the variable (Settings > Secrets and variables > Actions > Variables), for example
-     `CAIRNPORT_BTC_CHECKPOINTS=930000:00000000000000000000...` (with the real hash). Only
-     people who can push release tags should be able to change repository variables.
-  4. Push the release tag. The build checks the format (height above 900000, 64 hex digits)
-     and that the checkpoint is recent.
+  2. Run `scripts/release-inputs.py fetch <height>`. It takes the hash and header from two
+     independent block explorers (mempool.space and blockstream.info), refuses if they differ,
+     and checks the header. Check the hash in a third place you control, for example your own
+     Bitcoin Core (`bitcoin-cli getblockhash <height>`, then
+     `bitcoin-cli getblockheader <hash> false` for the header).
+  3. Put the printed line into the file, run `scripts/release-inputs.py check --release`, and
+     commit it in a reviewed, signed commit. Run `scripts/check-trust-anchors.py --update` and
+     re-sign the manifest (the file is a trust anchor).
+  4. Push the release tag. The build checks the full header: that it hashes to the given hash,
+     that its proof of work meets the target in its own `bits`, that its difficulty is at least
+     the wallet's floor (`MAINNET_MIN_WORK_TARGET_BITS`, difficulty 2^45: a forged header costs
+     about a quarter of a real block, where the old "starts with 00000000" check cost about 2^32
+     hashes), and its age. The release job then fetches the hash and header again from the two
+     explorers and fails on any difference.
 
   The app also keeps the chain it follows on disk and resumes from it, so a checkpoint matters
-  most for a fresh install. Development builds without the variable have no checkpoint.
+  most for a fresh install. Development builds without a checkpoint have none.
+- `swap/portwallet/release-inputs/release-notice.txt` (review L-3): two lines,
+  `key <ed25519 public key, 64 lowercase hex>` and `url <https://... or http://<onion>/...>`.
+  The key is the release team's notice key (private half offline); the app fetches the notice
+  from the URL and its signature from `<url>.sig`. **Required for a release**: tag and release
+  builds fail without both lines (the app's build script, `CAIRNPORT_RELEASE=1`, refuses too).
+  The notice is JSON with `app`, `version`, `page`, `message`, `sequence`, `issued` and
+  `expires` (unix seconds). Raise `sequence` with every notice, keep `expires - issued` at 90
+  days or less, and publish a fresh notice at least every 30 days, or users see "could not check
+  for a current notice".
+- `swap/portwallet/release-inputs/verified-sellers.txt` (review L-3): the libp2p peer ids of the
+  sellers on the operator's signed seller list, one per line. **Required for a release** (at
+  least one). The same ids go to the rendezvous node (`--verified-seller <peer id>`, once per
+  seller), so these sellers can always register.
+- If repository variables `CAIRNPORT_RELEASE_NOTICE_KEY`, `CAIRNPORT_RELEASE_NOTICE_URL` or
+  `CAIRNPORT_VERIFIED_SELLERS` are set, they must equal these files or the build fails.
+- Before a tag: the trust-anchor manifest must be signed by a key in `security/allowed_signers`
+  (`docs/RELEASE-SIGNING.md`); tag and release builds check it with `--require-signature`.
 - Branding: `VITE_BRAND_*` variables (see `BRANDING.md`) if the name or links change.
 
 ## Signing: what Cairnport must provide

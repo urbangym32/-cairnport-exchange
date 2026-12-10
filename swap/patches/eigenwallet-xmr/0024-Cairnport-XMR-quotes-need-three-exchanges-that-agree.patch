@@ -1,0 +1,817 @@
+From 887b0d617c7db8387f20112f5a47631a4ebb80af Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 05:25:27 +0000
+Subject: [PATCH 24/24] Cairnport XMR: quotes need three exchanges that agree
+ within 1 % (median); the operator price moves at most 5 % per hour unless set
+ by hand (second sweep P-3)
+
+The XMR seller averaged whatever exchange feeds answered: one remaining
+feed priced every quote alone, and feeds could disagree by up to 10 %.
+Someone who moved one thin XMR market, or the only feed left, moved the
+seller's price (second sweep P-3).
+
+- swap-feed: a quote needs fresh prices from at least three independent
+  exchanges (MIN_AGREEING_SOURCES). The price is their median, not the
+  mean, and every fresh price must be within 1 % of it; otherwise the
+  seller stops quoting (TooFewSources, SpreadTooWide) instead of letting one
+  feed move the price. The seller refuses to start with fewer than three
+  feeds enabled (four are on by default).
+- Operator fixed price: set_fixed_price takes an optional `manual` flag;
+  without it a change may move the price at most 5 % from the price at the
+  start of the current hour; changes by hand start a new window (same as
+  the VEY seller).
+
+Tests: average_ask (three agreeing give the median; one or two never set
+the price, failed and stale feeds do not count; one feed off by more than
+1 % stops quotes; all failing, all stale), automatic_price_moves_are_limited_per_hour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap-asb/src/main.rs           |  21 ++
+ swap-controller-api/src/lib.rs |   3 +
+ swap-feed/src/lib.rs           |   4 +-
+ swap-feed/src/rate.rs          | 559 +++++++++------------------------
+ swap/src/asb/rpc/server.rs     |  12 +-
+ 5 files changed, 184 insertions(+), 415 deletions(-)
+
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index ec058a6..b777ca7 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -268,6 +268,8 @@ pub async fn main() -> Result<()> {
+                             policy_hash: String::new(),
+                             sequence: 0,
+                             set_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
++                            anchor_sat: fixed.to_sat(),
++                            anchor_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+                         }
+                     }
+                 };
+@@ -278,6 +280,25 @@ pub async fn main() -> Result<()> {
+             } else if cairnport_net::is_tor() {
+                 bail!("Cairnport Tor mode needs the operator fixed price (maker.cairnport_fixed_price_btc_per_vey): the live exchange price feeds connect outside Tor");
+             } else {
++            // Cairnport (second sweep P-3): quotes need fresh, agreeing prices from at least
++                // three independent exchanges (median, each within 1 %), so fewer enabled feeds
++                // could never quote.
++                let enabled_feeds = [
++                    config.maker.price_ticker_source_kraken_enabled,
++                    config.maker.price_ticker_source_bitfinex_enabled,
++                    config.maker.price_ticker_source_htx_enabled,
++                    config.maker.price_ticker_source_hyperliquid_enabled,
++                    config.maker.price_ticker_source_exolix_api_key.is_some(),
++                ]
++                .into_iter()
++                .filter(|on| *on)
++                .count();
++                if enabled_feeds < swap_feed::MIN_AGREEING_SOURCES {
++                    bail!(
++                        "{enabled_feeds} price feeds are enabled; quotes need at least {} independent feeds that agree (second sweep P-3)",
++                        swap_feed::MIN_AGREEING_SOURCES
++                    );
++                }
+             // Connect to each enabled price feed. Each source is
+                 // independently toggleable via config; Exolix additionally
+                 // requires an API key.
+diff --git a/swap-controller-api/src/lib.rs b/swap-controller-api/src/lib.rs
+index d09a539..72f4355 100644
+--- a/swap-controller-api/src/lib.rs
++++ b/swap-controller-api/src/lib.rs
+@@ -233,11 +233,14 @@ pub trait AsbApi {
+     async fn get_fixed_price(&self) -> Result<FixedPriceResponse, ErrorObjectOwned>;
+     /// Cairnport: change the fixed price for new quotes. Agreed swaps keep their price.
+     /// `sequence` must be higher than the one in force; `policy_hash` is 64 hex chars.
++    /// Without `manual: true` the price moves at most 5 % per hour (second sweep P-3); larger
++    /// moves must be made by hand.
+     #[method(name = "set_fixed_price")]
+     async fn set_fixed_price(
+         &self,
+         btc_per_xmr_sat: u64,
+         policy_hash: String,
+         sequence: u64,
++        manual: Option<bool>,
+     ) -> Result<FixedPriceResponse, ErrorObjectOwned>;
+ }
+diff --git a/swap-feed/src/lib.rs b/swap-feed/src/lib.rs
+index 03e0515..2a8e5e9 100644
+--- a/swap-feed/src/lib.rs
++++ b/swap-feed/src/lib.rs
+@@ -9,8 +9,8 @@ pub mod traits;
+ // Re-exports for convenience
+ pub use kraken::{Error as KrakenError, PriceUpdates, connect};
+ pub use rate::{
+-    ExchangeRate, FixedRate, OperatorPrice, OperatorPriceHandle, Rate, load_operator_price,
+-    persist_operator_price,
++    ExchangeRate, FixedRate, MAX_AUTOMATIC_MOVE_PERMILLE, MIN_AGREEING_SOURCES, MOVE_WINDOW_SECS, OperatorPrice,
++    OperatorPriceHandle, Rate, check_price_move, load_operator_price, persist_operator_price,
+ };
+ pub use traits::LatestRate;
+ 
+diff --git a/swap-feed/src/rate.rs b/swap-feed/src/rate.rs
+index 2721e44..7a70926 100644
+--- a/swap-feed/src/rate.rs
++++ b/swap-feed/src/rate.rs
+@@ -20,6 +20,49 @@ pub struct OperatorPrice {
+     pub sequence: u64,
+     /// Unix time the price came into force.
+     pub set_at: i64,
++    /// Cairnport (second sweep P-3): price at the start of the current move window, and when that
++    /// window started. Automatic changes may move at most `MAX_AUTOMATIC_MOVE_PERMILLE` from it.
++    #[serde(default)]
++    pub anchor_sat: u64,
++    #[serde(default)]
++    pub anchor_at: i64,
++}
++
++/// Cairnport (second sweep P-3): an automatic price change (the admin node following its price
++/// feeds) may move the price at most this much (per mille, 5 %) within `MOVE_WINDOW_SECS` of the
++/// price at the start of the window. Larger moves must be made by hand (`manual`).
++pub const MAX_AUTOMATIC_MOVE_PERMILLE: u64 = 50;
++pub const MOVE_WINDOW_SECS: i64 = 60 * 60;
++
++/// Cairnport (second sweep P-3): checks a price change against the move limit and returns the
++/// anchor (price, time) to store with the new price.
++pub fn check_price_move(
++    current: &OperatorPrice,
++    new_sat: u64,
++    now: i64,
++    manual: bool,
++) -> std::result::Result<(u64, i64), String> {
++    if manual {
++        // A change made by hand starts a new window at the new price.
++        return Ok((new_sat, now));
++    }
++    let (anchor_sat, anchor_at) = if current.anchor_sat == 0
++        || now.saturating_sub(current.anchor_at) >= MOVE_WINDOW_SECS
++        || now < current.anchor_at
++    {
++        (current.ask_sat, now)
++    } else {
++        (current.anchor_sat, current.anchor_at)
++    };
++    let diff = u128::from(new_sat.abs_diff(anchor_sat));
++    if diff * 1000 > u128::from(anchor_sat) * u128::from(MAX_AUTOMATIC_MOVE_PERMILLE) {
++        return Err(format!(
++            "an automatic price change may move at most {}.{} % per hour (from {anchor_sat} sat to {new_sat} sat is more); make this change by hand",
++            MAX_AUTOMATIC_MOVE_PERMILLE / 10,
++            MAX_AUTOMATIC_MOVE_PERMILLE % 10
++        ));
++    }
++    Ok((anchor_sat, anchor_at))
+ }
+ 
+ pub type OperatorPriceHandle = Arc<RwLock<OperatorPrice>>;
+@@ -262,8 +305,11 @@ pub enum Error {
+     },
+     #[error("All exchange data is stale beyond the configured validity window")]
+     AllStaleData,
+-    #[error("Exchanges disagree by more than 10%")]
++    #[error("An exchange is more than 1% away from the median of the others")]
+     SpreadTooWide,
++    /// Cairnport (second sweep P-3): fewer than `MIN_AGREEING_SOURCES` fresh prices.
++    #[error("Only {fresh} exchanges have a fresh price; quotes need at least {MIN_AGREEING_SOURCES} that agree")]
++    TooFewSources { fresh: usize },
+ }
+ 
+ fn format_feed_error<E: std::fmt::Display>(err: &Option<E>) -> String {
+@@ -273,7 +319,12 @@ fn format_feed_error<E: std::fmt::Display>(err: &Option<E>) -> String {
+     }
+ }
+ 
+-const MAX_INTEREXCHANGE_SPREAD: Decimal = Decimal::from_parts(1, 0, 0, false, 1); // 10%
++/// Cairnport (second sweep P-3): every fresh exchange price must be within this share of the
++/// median (1 %). One exchange that is off stops quoting rather than moving the price.
++const MAX_INTEREXCHANGE_SPREAD: Decimal = Decimal::from_parts(1, 0, 0, false, 2); // 1%
++/// Cairnport (second sweep P-3): fresh prices from at least this many independent exchanges are
++/// needed for a quote; one or two feeds never set the price alone.
++pub const MIN_AGREEING_SOURCES: usize = 3;
+ 
+ impl crate::traits::LatestRate for ExchangeRate {
+     type Error = Error;
+@@ -373,27 +424,38 @@ fn average_ask(
+     if asks.is_empty() {
+         return Err(Error::AllStaleData);
+     }
++    if asks.len() < MIN_AGREEING_SOURCES {
++        tracing::warn!(?kraken_update, ?bitfinex_update, ?exolix_update, ?htx_update, ?hyperliquid_update, fresh = asks.len(), "Too few fresh exchange prices for a quote");
++        return Err(Error::TooFewSources { fresh: asks.len() });
++    }
+     let degraded = asks.len() < enabled_sources;
+ 
+-    let average_ask = asks.iter().copied().sum::<bitcoin::Amount>() / (asks.len() as u64);
+-    let min_ask = asks.iter().min().expect(">0 asks");
+-    let max_ask = asks.iter().max().expect(">0 asks");
+-    assert!(*max_ask >= *min_ask, "bitcoin::Amount violates Ord");
+-
+-    let spread = *max_ask - *min_ask;
++    // Cairnport (second sweep P-3): the median, not the mean, so that one exchange cannot pull
++    // the price; and every fresh price must be close to it.
++    let mut sorted = asks.clone();
++    sorted.sort();
++    let mid = sorted.len() / 2;
++    let median_ask = if sorted.len() % 2 == 1 {
++        sorted[mid]
++    } else {
++        (sorted[mid - 1] + sorted[mid]) / 2
++    };
++    let max_deviation = asks
++        .iter()
++        .map(|ask| ask.to_sat().abs_diff(median_ask.to_sat()))
++        .max()
++        .unwrap_or(0);
+     if degraded {
+-        tracing::warn!(?kraken_update, ?bitfinex_update, ?exolix_update, ?htx_update, ?hyperliquid_update, %average_ask, %spread, %degraded, "Computing latest XMR/BTC rate");
++        tracing::warn!(?kraken_update, ?bitfinex_update, ?exolix_update, ?htx_update, ?hyperliquid_update, %median_ask, max_deviation, %degraded, "Computing latest XMR/BTC rate");
+     } else {
+-        tracing::debug!(?kraken_update, ?bitfinex_update, ?exolix_update, ?htx_update, ?hyperliquid_update, %average_ask, %spread, %degraded, "Computing latest XMR/BTC rate");
++        tracing::debug!(?kraken_update, ?bitfinex_update, ?exolix_update, ?htx_update, ?hyperliquid_update, %median_ask, max_deviation, %degraded, "Computing latest XMR/BTC rate");
+     }
+ 
+-    if Decimal::from(spread.to_sat())
+-        > Decimal::from(average_ask.to_sat()) * MAX_INTEREXCHANGE_SPREAD
+-    {
++    if Decimal::from(max_deviation) > Decimal::from(median_ask.to_sat()) * MAX_INTEREXCHANGE_SPREAD {
+         return Err(Error::SpreadTooWide);
+     }
+ 
+-    Ok(average_ask)
++    Ok(median_ask)
+ }
+ 
+ #[cfg(test)]
+@@ -404,6 +466,36 @@ mod tests {
+     const ONE: Decimal = Decimal::from_parts(1, 0, 0, false, 0);
+     const TEST_VALIDITY: Duration = Duration::from_secs(10 * 60);
+ 
++    fn price(ask_sat: u64, anchor_sat: u64, anchor_at: i64) -> OperatorPrice {
++        OperatorPrice {
++            ask_sat,
++            policy_hash: String::new(),
++            sequence: 1,
++            set_at: anchor_at,
++            anchor_sat,
++            anchor_at,
++        }
++    }
++
++    #[test]
++    fn automatic_price_moves_are_limited_per_hour() {
++        let t = 1_000_000;
++        let p = price(100_000, 100_000, t);
++        // Within 5 % of the anchor: allowed, anchor kept.
++        assert_eq!(check_price_move(&p, 105_000, t + 60, false), Ok((100_000, t)));
++        // A second step that adds up to more than 5 % in the same hour: refused.
++        let p2 = price(105_000, 100_000, t);
++        assert!(check_price_move(&p2, 106_000, t + 120, false).is_err());
++        // A 19 % move (one bad feed) is refused; by hand it passes and starts a new window.
++        assert!(check_price_move(&p, 81_000, t + 60, false).is_err());
++        assert_eq!(check_price_move(&p, 81_000, t + 60, true), Ok((81_000, t + 60)));
++        // After an hour the window starts again from the price in force.
++        assert_eq!(check_price_move(&p2, 110_000, t + 3_600, false), Ok((105_000, t + 3_600)));
++        // A file from before this rule (no anchor) anchors at the price in force.
++        assert!(check_price_move(&price(100_000, 0, 0), 104_000, t, false).is_ok());
++        assert!(check_price_move(&price(100_000, 0, 0), 120_000, t, false).is_err());
++    }
++
+     #[test]
+     fn sell_quote() {
+         let asking_price = bitcoin::Amount::from_btc(0.002_500).unwrap();
+@@ -453,453 +545,96 @@ mod tests {
+     mod average_ask {
+         use super::*;
+ 
+-        #[test]
+-        fn normal() {
+-            let now = Instant::now();
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(0.95).unwrap(),
+-                },
+-            ));
+-            let bitfinex_update = Ok((
+-                now,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.05).unwrap(),
+-                },
+-            ));
+-            assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
+-            );
++        fn kraken(age: Duration, btc: f64) -> Option<crate::kraken::PriceUpdate> {
++            Some(Ok((Instant::now() - age, crate::kraken::wire::PriceUpdate { ask: bitcoin::Amount::from_btc(btc).unwrap() })))
+         }
+-
+-        #[test]
+-        fn err1() {
+-            let now = Instant::now();
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.00).unwrap(),
+-                },
+-            ));
+-            let bitfinex_update = Err(crate::bitfinex::Error::NotYetAvailable);
+-            assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
+-            );
++        fn bitfinex(age: Duration, btc: f64) -> Option<crate::bitfinex::PriceUpdate> {
++            Some(Ok((Instant::now() - age, crate::bitfinex::wire::PriceUpdate { ask: bitcoin::Amount::from_btc(btc).unwrap() })))
+         }
+-
+-        #[test]
+-        fn err2() {
+-            let now = Instant::now();
+-            let kraken_update = Err(crate::kraken::Error::NotYetAvailable);
+-            let bitfinex_update = Ok((
+-                now,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.00).unwrap(),
+-                },
+-            ));
+-            assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
+-            );
++        fn exolix(age: Duration, btc: f64) -> Option<crate::exolix::PriceUpdate> {
++            Some(Ok((Instant::now() - age, crate::exolix::wire::PriceUpdate { ask: bitcoin::Amount::from_btc(btc).unwrap() })))
+         }
+-
+-        #[test]
+-        fn err3() {
+-            let kraken_update = Err(crate::kraken::Error::NotYetAvailable);
+-            let bitfinex_update = Err(crate::bitfinex::Error::NotYetAvailable);
+-            assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Err(Error::AllExchanges {
+-                    kraken: Some(crate::kraken::Error::NotYetAvailable),
+-                    bitfinex: Some(crate::bitfinex::Error::NotYetAvailable),
+-                    exolix: None,
+-                    htx: None,
+-                    hyperliquid: None,
+-                })
+-            );
++        fn htx(age: Duration, btc: f64) -> Option<crate::htx::PriceUpdate> {
++            Some(Ok((Instant::now() - age, crate::htx::wire::PriceUpdate { ask: bitcoin::Amount::from_btc(btc).unwrap() })))
+         }
+-
+-        #[test]
+-        fn spread_too_wide() {
+-            let now = Instant::now();
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(0.85).unwrap(),
+-                },
+-            ));
+-            let bitfinex_update = Ok((
+-                now,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.00).unwrap(),
+-                },
+-            ));
+-            assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Err(Error::SpreadTooWide)
+-            );
++        fn hyperliquid(age: Duration, btc: f64) -> Option<crate::hyperliquid::PriceUpdate> {
++            Some(Ok((Instant::now() - age, crate::hyperliquid::wire::PriceUpdate { ask: bitcoin::Amount::from_btc(btc).unwrap() })))
+         }
++        const FRESH: Duration = Duration::ZERO;
++        const OLD: Duration = Duration::from_secs(11 * 60);
+ 
+         #[test]
+-        fn old() {
+-            let now = Instant::now();
+-            let old = Instant::now() - TEST_VALIDITY - Duration::from_secs(1);
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.00).unwrap(),
+-                },
+-            ));
+-            let bitfinex_update = Ok((
+-                old,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(200.00).unwrap(),
+-                },
+-            ));
++        fn three_agreeing_exchanges_give_the_median() {
+             assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
++                average_ask(kraken(FRESH, 0.995), bitfinex(FRESH, 1.0), None, htx(FRESH, 1.005), None, TEST_VALIDITY),
+                 Ok(bitcoin::Amount::ONE_BTC)
+             );
+-        }
+-
+-        #[test]
+-        fn old_err() {
+-            let now = Instant::now();
+-            let old = Instant::now() - TEST_VALIDITY - Duration::from_secs(1);
+-            let kraken_update = Err(crate::kraken::Error::NotYetAvailable);
+-            let bitfinex_update = Ok((
+-                old,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(200.00).unwrap(),
+-                },
+-            ));
+-            let exolix_update = Ok((
+-                now,
+-                crate::exolix::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.00).unwrap(),
+-                },
+-            ));
++            // Four: the mean of the middle two.
+             assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    Some(exolix_update),
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
++                average_ask(kraken(FRESH, 0.996), bitfinex(FRESH, 0.998), exolix(FRESH, 1.002), htx(FRESH, 1.004), None, TEST_VALIDITY),
+                 Ok(bitcoin::Amount::ONE_BTC)
+             );
+         }
+ 
+         #[test]
+-        fn with_exolix() {
+-            let now = Instant::now();
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(0.95).unwrap(),
+-                },
+-            ));
+-            let bitfinex_update = Ok((
+-                now,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.00).unwrap(),
+-                },
+-            ));
+-            let exolix_update = Some(Ok((
+-                now,
+-                crate::exolix::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.05).unwrap(),
+-                },
+-            )));
++        fn one_or_two_exchanges_never_set_the_price() {
+             assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    exolix_update,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
++                average_ask(kraken(FRESH, 1.0), None, None, None, None, TEST_VALIDITY),
++                Err(Error::TooFewSources { fresh: 1 })
+             );
+-        }
+-
+-        #[test]
+-        fn with_exolix_configured_but_failing() {
+-            let now = Instant::now();
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(0.95).unwrap(),
+-                },
+-            ));
+-            let bitfinex_update = Ok((
+-                now,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.05).unwrap(),
+-                },
+-            ));
+-            // Exolix is configured but currently unavailable. We should
+-            // still produce the average of the working feeds rather than
+-            // erroring out.
+-            let exolix_update = Some(Err(crate::exolix::Error::NotYetAvailable));
+             assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    exolix_update,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
++                average_ask(kraken(FRESH, 1.0), bitfinex(FRESH, 1.0), None, None, None, TEST_VALIDITY),
++                Err(Error::TooFewSources { fresh: 2 })
+             );
+-        }
+-
+-        #[test]
+-        fn all_three_sources_failing_includes_exolix_in_error() {
+-            let kraken_update = Err(crate::kraken::Error::NotYetAvailable);
+-            let bitfinex_update = Err(crate::bitfinex::Error::NotYetAvailable);
+-            let exolix_update = Some(Err(crate::exolix::Error::NotYetAvailable));
++            // Failed and stale feeds do not count.
+             assert_eq!(
+                 average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    exolix_update,
+-                    None,
++                    kraken(FRESH, 1.0),
++                    Some(Err(crate::bitfinex::Error::NotYetAvailable)),
+                     None,
++                    htx(OLD, 1.0),
++                    hyperliquid(FRESH, 1.0),
+                     TEST_VALIDITY
+                 ),
+-                Err(Error::AllExchanges {
+-                    kraken: Some(crate::kraken::Error::NotYetAvailable),
+-                    bitfinex: Some(crate::bitfinex::Error::NotYetAvailable),
+-                    exolix: Some(crate::exolix::Error::NotYetAvailable),
+-                    htx: None,
+-                    hyperliquid: None,
+-                })
++                Err(Error::TooFewSources { fresh: 2 })
+             );
+         }
+ 
+         #[test]
+-        fn with_htx() {
+-            let now = Instant::now();
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(0.95).unwrap(),
+-                },
+-            ));
+-            let htx_update = Ok((
+-                now,
+-                crate::htx::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.05).unwrap(),
+-                },
+-            ));
++        fn one_exchange_off_by_more_than_one_percent_stops_quotes() {
++            // A pushed thin venue 19 % low: refused, not averaged in.
+             assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    None,
+-                    None,
+-                    Some(htx_update),
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
++                average_ask(kraken(FRESH, 1.0), bitfinex(FRESH, 1.0), None, htx(FRESH, 1.0), hyperliquid(FRESH, 0.81), TEST_VALIDITY),
++                Err(Error::SpreadTooWide)
+             );
+-        }
+-
+-        #[test]
+-        fn with_hyperliquid() {
+-            let now = Instant::now();
+-            let kraken_update = Ok((
+-                now,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(0.95).unwrap(),
+-                },
+-            ));
+-            let hyperliquid_update = Ok((
+-                now,
+-                crate::hyperliquid::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.05).unwrap(),
+-                },
+-            ));
+             assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    None,
+-                    None,
+-                    None,
+-                    Some(hyperliquid_update),
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
++                average_ask(kraken(FRESH, 1.0), bitfinex(FRESH, 1.0), None, htx(FRESH, 1.011), None, TEST_VALIDITY),
++                Err(Error::SpreadTooWide)
+             );
++            assert!(average_ask(kraken(FRESH, 1.0), bitfinex(FRESH, 1.0), None, htx(FRESH, 1.009), None, TEST_VALIDITY).is_ok());
+         }
+ 
+         #[test]
+-        fn htx_only_all_others_failed() {
+-            let now = Instant::now();
+-            let kraken_update = Err(crate::kraken::Error::NotYetAvailable);
+-            let bitfinex_update = Err(crate::bitfinex::Error::NotYetAvailable);
+-            let htx_update = Ok((
+-                now,
+-                crate::htx::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::ONE_BTC,
+-                },
+-            ));
++        fn all_failing_and_all_stale() {
+             assert_eq!(
+                 average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    Some(htx_update),
++                    Some(Err(crate::kraken::Error::NotYetAvailable)),
++                    Some(Err(crate::bitfinex::Error::NotYetAvailable)),
+                     None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
+-            );
+-        }
+-
+-        #[test]
+-        fn hyperliquid_only_all_others_failed() {
+-            let now = Instant::now();
+-            let kraken_update = Err(crate::kraken::Error::NotYetAvailable);
+-            let bitfinex_update = Err(crate::bitfinex::Error::NotYetAvailable);
+-            let hyperliquid_update = Ok((
+-                now,
+-                crate::hyperliquid::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::ONE_BTC,
+-                },
+-            ));
+-            assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+                     None,
+                     None,
+-                    Some(hyperliquid_update),
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
+-            );
+-        }
+-
+-        #[test]
+-        fn all_five_sources_failing_are_all_in_error() {
+-            assert_eq!(
+-                average_ask(
+-                    Some(Err(crate::kraken::Error::NotYetAvailable)),
+-                    Some(Err(crate::bitfinex::Error::NotYetAvailable)),
+-                    Some(Err(crate::exolix::Error::NotYetAvailable)),
+-                    Some(Err(crate::htx::Error::NotYetAvailable)),
+-                    Some(Err(crate::hyperliquid::Error::NotYetAvailable)),
+                     TEST_VALIDITY
+                 ),
+                 Err(Error::AllExchanges {
+                     kraken: Some(crate::kraken::Error::NotYetAvailable),
+                     bitfinex: Some(crate::bitfinex::Error::NotYetAvailable),
+-                    exolix: Some(crate::exolix::Error::NotYetAvailable),
+-                    htx: Some(crate::htx::Error::NotYetAvailable),
+-                    hyperliquid: Some(crate::hyperliquid::Error::NotYetAvailable),
++                    exolix: None,
++                    htx: None,
++                    hyperliquid: None,
+                 })
+             );
+-        }
+-
+-        #[test]
+-        fn exolix_only_all_others_failed() {
+-            let now = Instant::now();
+-            let kraken_update = Err(crate::kraken::Error::NotYetAvailable);
+-            let bitfinex_update = Err(crate::bitfinex::Error::NotYetAvailable);
+-            let exolix_update = Some(Ok((
+-                now,
+-                crate::exolix::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::ONE_BTC,
+-                },
+-            )));
+-            assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    exolix_update,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
+-                Ok(bitcoin::Amount::ONE_BTC)
+-            );
+-        }
+-
+-        #[test]
+-        fn old_and_dry() {
+-            let old = Instant::now() - TEST_VALIDITY - Duration::from_secs(1);
+-            let kraken_update = Ok((
+-                old,
+-                crate::kraken::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(0.95).unwrap(),
+-                },
+-            ));
+-            let bitfinex_update = Ok((
+-                old,
+-                crate::bitfinex::wire::PriceUpdate {
+-                    ask: bitcoin::Amount::from_btc(1.00).unwrap(),
+-                },
+-            ));
+             assert_eq!(
+-                average_ask(
+-                    Some(kraken_update),
+-                    Some(bitfinex_update),
+-                    None,
+-                    None,
+-                    None,
+-                    TEST_VALIDITY
+-                ),
++                average_ask(kraken(OLD, 0.95), bitfinex(OLD, 1.0), None, None, None, TEST_VALIDITY),
+                 Err(Error::AllStaleData)
+             );
+         }
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index 0b4533d..0d42177 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -481,6 +481,7 @@ impl AsbApiServer for RpcImpl {
+         btc_per_xmr_sat: u64,
+         policy_hash: String,
+         sequence: u64,
++        manual: Option<bool>,
+     ) -> Result<FixedPriceResponse, ErrorObjectOwned> {
+         let (handle, path) = self
+             .operator_price
+@@ -516,11 +517,19 @@ impl AsbApiServer for RpcImpl {
+                 current.sequence
+             )));
+         }
++        let now = time::OffsetDateTime::now_utc().unix_timestamp();
++        // Second sweep P-3: an automatic change (the admin node following its feeds) moves the
++        // price at most 5 % per hour; anything larger must be made by hand.
++        let (anchor_sat, anchor_at) =
++            swap_feed::check_price_move(&current, btc_per_xmr_sat, now, manual == Some(true))
++                .map_err(price_error)?;
+         let new = swap_feed::OperatorPrice {
+             ask_sat: btc_per_xmr_sat,
+             policy_hash,
+             sequence,
+-            set_at: time::OffsetDateTime::now_utc().unix_timestamp(),
++            set_at: now,
++            anchor_sat,
++            anchor_at,
+         };
+         // Persist first: a restart must never fall back to an older price.
+         swap_feed::persist_operator_price(path, &new).into_json_rpc_result()?;
+@@ -531,6 +540,7 @@ impl AsbApiServer for RpcImpl {
+             new_sat = new.ask_sat,
+             policy_hash = %new.policy_hash,
+             sequence = new.sequence,
++            manual = manual == Some(true),
+             "Cairnport operator price changed; new quotes and swap setups use it, agreed swaps keep theirs"
+         );
+         Ok(to_fixed_price_response(&new))
+-- 
+2.43.0
+

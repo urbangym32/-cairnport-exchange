@@ -1,0 +1,356 @@
+From 8d1110a49b126649de8f5c1835f5024a349d4105 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:59:34 +0000
+Subject: [PATCH 152/183] Cairnport: swaps: run the user's seller onion on a
+ Tor of its own (second sweep TOR-4)
+
+The in-app XMR seller's onion service ran on the app's own Tor, so uptime,
+congestion and guard tests could link it to the trading onion.
+
+By default it is now published on a separate Tor process with its own data
+directory (<tor dir>-cairnport-xmr-seller), guards and SOCKS port. The
+seller program's own connections go through that Tor too
+(CAIRNPORT_TOR_SOCKS). A running seller is adopted only while it was given
+the SOCKS port of that Tor. Running it on the app's Tor is opt-in only
+(-Dcairnport.swapSellerSharedTor=true) and logs a warning. The separate Tor's
+SOCKS port is watched and held like the main one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../swaps/CairnportSwapUserService.java       | 72 +++++++++++++++---
+ .../haveno/network/p2p/network/NewTor.java    | 57 +++++++++++---
+ .../p2p/network/TorNetworkNodeNetlayer.java   | 74 +++++++++++++++++++
+ .../p2p/network/NewTorPlaceholderTest.java    | 17 +++++
+ 4 files changed, 200 insertions(+), 20 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+index 95b9557dc..94d6f329b 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+@@ -459,6 +459,8 @@ public class CairnportSwapUserService {
+         @Nullable String xmrAddress;
+         /** Tor mode: the seller's loopback libp2p port behind its onion service (0 = none). */
+         int p2pPort;
++        /** Tor mode: the SOCKS port the seller was given (its own Tor's, second sweep TOR-4). */
++        int socksPort;
+     }
+ 
+     private File sellerDir() {
+@@ -492,9 +494,10 @@ public class CairnportSwapUserService {
+             SellerInfo info = loadSellerInfo();
+             boolean torMode = haveno.common.cairnport.CairnportNet.torMode();
+             boolean alive = info != null && sellerProcessAlive(info);
++            // second sweep TOR-4: in Tor mode a running seller is adopted only while the Tor it was given still runs
+             if (alive && info.password != null && info.port > 0 && ownsPort(info.pid, info.port)
+-                    && torMode == (info.p2pPort > 0) && (!torMode || ownsPort(info.pid, info.p2pPort))) { // review T2-3 // review T1-3: only a seller started in the current network mode
+-                if (haveno.common.cairnport.CairnportNet.torMode()) publishSellerOnion(info.p2pPort); // this app's Tor may have restarted
++                    && torMode == (info.p2pPort > 0) && (!torMode || ownsPort(info.pid, info.p2pPort)) // review T2-3 // review T1-3: only a seller started in the current network mode
++                    && (!torMode || (info.socksPort > 0 && Integer.valueOf(info.socksPort).equals(sellerTorSocksPort())))) {
+                 xmrSellerClient = new CairnportSwapSellerClient("http://127.0.0.1:" + info.port, info.password);
+                 xmrSellerAdopted = ProcessHandle.of(info.pid).orElse(null);
+                 j.leg1 = "Your XMR swap wallet is running";
+@@ -547,9 +550,18 @@ public class CairnportSwapUserService {
+                 // forwards to the seller's loopback port; the seller listens nowhere else
+                 int p2pPort = freeLoopbackPort();
+                 fresh.p2pPort = p2pPort;
+-                String onion = publishSellerOnion(p2pPort);
++                SellerOnion onion;
++                try {
++                    onion = publishSellerOnion(p2pPort);
++                } catch (IOException | RuntimeException e) {
++                    stopXmrSeller();
++                    throw e;
++                }
++                fresh.socksPort = onion.socksPort;
+                 pb.environment().put("CAIRNPORT_LISTEN", "/ip4/127.0.0.1/tcp/" + p2pPort);
+-                pb.environment().put("CAIRNPORT_EXTERNAL_ADDRESS", "/onion3/" + onion.replace(".onion", "") + ":" + SELLER_ONION_PORT);
++                pb.environment().put("CAIRNPORT_EXTERNAL_ADDRESS", "/onion3/" + onion.hostname.replace(".onion", "") + ":" + SELLER_ONION_PORT);
++                // the seller's own connections go through its own Tor too, never the trading Tor's guards
++                pb.environment().put("CAIRNPORT_TOR_SOCKS", "127.0.0.1:" + onion.socksPort);
+             }
+             try {
+                 xmrSeller = pb.start();
+@@ -614,7 +626,10 @@ public class CairnportSwapUserService {
+             if (xmrSellerAdopted != null) xmrSellerAdopted.destroy(); // review A5 N7: an adopted seller is stopped too
+             // review T1-3: take the onion service down too, so nothing that later takes its loopback port is reachable
+             haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
+-            if (node != null && haveno.common.cairnport.CairnportNet.torMode()) node.unpublishHiddenService("cairnport-xmr-seller");
++            if (node != null && haveno.common.cairnport.CairnportNet.torMode()) {
++                node.unpublishHiddenService(SELLER_ONION_NAME);
++                node.unpublishSeparateTor(SELLER_ONION_NAME); // second sweep TOR-4
++            }
+             xmrSeller = null;
+             xmrSellerAdopted = null;
+             xmrSellerClient = null;
+@@ -622,18 +637,57 @@ public class CairnportSwapUserService {
+     }
+ 
+     static final int SELLER_ONION_PORT = 9939;
++    static final String SELLER_ONION_NAME = "cairnport-xmr-seller";
++    /**
++     * Second sweep TOR-4: set to true to run the seller's onion on the app's own Tor (shared guards and process, so the
++     * seller onion can be linked to the trading onion). Only for builds without the bundled Tor.
++     */
++    static final String SHARED_TOR_PROPERTY = "cairnport.swapSellerSharedTor";
++
++    private static final class SellerOnion {
++        final String hostname;
++        final int socksPort;
+ 
+-    /** Publishes (or re-publishes) the user's seller onion service on this app's Tor; returns its host name. */
+-    private String publishSellerOnion(int localPort) throws IOException {
++        SellerOnion(String hostname, int socksPort) {
++            this.hostname = hostname;
++            this.socksPort = socksPort;
++        }
++    }
++
++    /** The SOCKS port of the seller's own Tor while it runs, else null. */
++    @Nullable
++    private static Integer sellerTorSocksPort() {
++        haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
++        return node == null ? null : node.separateSocksPort(SELLER_ONION_NAME);
++    }
++
++    /**
++     * Publishes the user's seller onion service. Second sweep TOR-4: by default on a Tor process of its own (own data
++     * directory and guards), never on the Tor of the trading onion, so the two identities cannot be linked through the
++     * shared process; the app's Tor is used only with the explicit {@value #SHARED_TOR_PROPERTY} opt-in.
++     */
++    private SellerOnion publishSellerOnion(int localPort) throws IOException {
+         haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
+         if (node == null) throw new IllegalStateException("Tor is not running yet; the swap starts once it is");
++        boolean shared = Boolean.getBoolean(SHARED_TOR_PROPERTY);
+         try {
+-            return node.publishHiddenService("cairnport-xmr-seller", SELLER_ONION_PORT, localPort).get(5, java.util.concurrent.TimeUnit.MINUTES);
++            if (shared) {
++                CairnportSwapUserService.log.warn("Cairnport swap: the seller's onion runs on the app's own Tor ({}=true); it can be linked to the trading onion", SHARED_TOR_PROPERTY);
++                String host = node.publishHiddenService(SELLER_ONION_NAME, SELLER_ONION_PORT, localPort).get(5, java.util.concurrent.TimeUnit.MINUTES);
++                java.net.InetSocketAddress socks = haveno.common.cairnport.CairnportNet.socksAddress();
++                if (socks == null) throw new IOException("Tor is not running");
++                return new SellerOnion(host, socks.getPort());
++            }
++            haveno.network.p2p.network.TorNetworkNodeNetlayer.SeparateService s = node.publishOnSeparateTor(SELLER_ONION_NAME, SELLER_ONION_PORT, localPort,
++                    List.of(), List.of()).get(5, java.util.concurrent.TimeUnit.MINUTES);
++            return new SellerOnion(s.hostname, s.socksPort);
+         } catch (InterruptedException e) {
+             Thread.currentThread().interrupt();
+             throw new IOException("interrupted while publishing the seller's onion service", e);
+         } catch (Exception e) {
+-            throw new IOException("could not publish the seller's onion service: " + e.getMessage(), e);
++            String msg = e instanceof java.util.concurrent.ExecutionException && e.getCause() != null ? e.getCause().getMessage() : e.getMessage();
++            throw new IOException("could not publish the seller's onion service" + (shared ? "" : " on a Tor of its own") + ": " + msg
++                    + (shared ? "" : ". The seller needs the bundled Tor; to run it on the app's Tor instead (linkable to your trading onion), start the app with -D" + SHARED_TOR_PROPERTY + "=true"), e);
+         }
+     }
+ 
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/NewTor.java b/p2p/src/main/java/haveno/network/p2p/network/NewTor.java
+index b31ee81b3..1ea336436 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/NewTor.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/NewTor.java
+@@ -77,6 +77,50 @@ public class NewTor extends TorMode {
+         if (bridgeEntries != null)
+             log.info("Using bridges: {}", bridgeEntries.stream().collect(Collectors.joining(",")));
+ 
++        Torrc torrcOverride = torrcOverride(Map.of());
++
++        checkBundledTorPresent(NewTor.class.getClassLoader());
++        log.info("Starting bundled Tor");
++        NativeTor result = new NativeTor(torDir, bridgeEntries, torrcOverride);
++        log.info(
++                "\n################################################################\n"
++                        + "Tor started after {} ms. Start publishing hidden service.\n"
++                        + "################################################################",
++                (new Date().getTime() - ts1)); // takes usually a few seconds
++
++        return result;
++    }
++
++    // the separate Tor always picks its own free ports, whatever fixed ports the user's settings give
++    static final Map<String, String> SEPARATE_TOR_OWN_PORTS = Map.of("SOCKSPort", "auto", "ControlPort", "auto");
++
++    /** The working (data) directory of a separate Tor: beside the app's Tor directory, never inside it. */
++    static File separateTorDir(File torDir, String name) {
++        return new File(torDir.getAbsoluteFile().getParentFile(), torDir.getName() + "-" + name);
++    }
++
++    /**
++     * Cairnport (second sweep TOR-4): starts another bundled Tor process with its own working and data directory (so
++     * its own guards, circuits and onion keys), with the same bridges and torrc settings as the app's Tor.
++     */
++    public static Tor startSeparateTor(File workingDirectory, @Nullable TorMode settingsFrom) throws IOException, TorCtlException {
++        checkBundledTorPresent(NewTor.class.getClassLoader());
++        Map<String, String> ownPorts = SEPARATE_TOR_OWN_PORTS;
++        Collection<String> bridgeEntries = null;
++        LinkedHashMap<String, String> options = new LinkedHashMap<>(TORRC_OPTIONS_DEFAULT);
++        options.putAll(ownPorts);
++        Torrc torrcOverride = new Torrc(options);
++        if (settingsFrom instanceof NewTor) {
++            NewTor from = (NewTor) settingsFrom;
++            bridgeEntries = from.bridgeAddressProvider.getBridgeAddresses();
++            torrcOverride = from.torrcOverride(ownPorts);
++        }
++        if (!workingDirectory.isDirectory() && !workingDirectory.mkdirs()) throw new IOException("Cannot create " + workingDirectory);
++        log.info("Starting a separate bundled Tor in {}", workingDirectory);
++        return new NativeTor(workingDirectory, bridgeEntries, torrcOverride);
++    }
++
++    Torrc torrcOverride(Map<String, String> forced) throws IOException {
+         // build map with torrc cli options
+         LinkedHashMap<String, String> torrcOptionsCli = new LinkedHashMap<>();
+         if (torrcOptions != null && !torrcOptions.isEmpty()) {
+@@ -95,6 +139,7 @@ public class NewTor extends TorMode {
+         // build map with all torrc overrides
+         LinkedHashMap<String, String> torrcOptionsOverride = new LinkedHashMap<>(TORRC_OPTIONS_DEFAULT);
+         torrcOptionsOverride.putAll(torrcOptionsCli);
++        torrcOptionsOverride.putAll(forced);
+ 
+         // build the final torrc object
+         Torrc torrcOverride;
+@@ -110,17 +155,7 @@ public class NewTor extends TorMode {
+         } else {
+             torrcOverride = new Torrc(torrcOptionsOverride);
+         }
+-
+-        checkBundledTorPresent(NewTor.class.getClassLoader());
+-        log.info("Starting bundled Tor");
+-        NativeTor result = new NativeTor(torDir, bridgeEntries, torrcOverride);
+-        log.info(
+-                "\n################################################################\n"
+-                        + "Tor started after {} ms. Start publishing hidden service.\n"
+-                        + "################################################################",
+-                (new Date().getTime() - ts1)); // takes usually a few seconds
+-
+-        return result;
++        return torrcOverride;
+     }
+ 
+     // marker in the tor-binary jars that scripts/build-jitpack-deps.sh builds without Tor for the localhost test network
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+index 03264f39d..f40a88ac9 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+@@ -156,6 +156,7 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+                     if (hiddenServiceSocket != null && !hiddenServiceSocket.isClosed()) hiddenServiceSocket.close();
+                 } finally {
+                     haveno.common.cairnport.TorSocksGuard.expectStop(); // second sweep TOR-6: a planned stop
++                    for (String name : new java.util.ArrayList<>(separateTors.keySet())) unpublishSeparateTor(name);
+                     if (currentTor != null) {
+                         if (Tor.getDefault() == currentTor) Tor.setDefault(null);
+                         stopTor(currentTor);
+@@ -300,6 +301,79 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+         return result;
+     }
+ 
++    /** An onion service on a Tor process of its own, and that Tor's SOCKS port for the service's outgoing connections. */
++    public static final class SeparateService {
++        public final String hostname;
++        public final int socksPort;
++
++        SeparateService(String hostname, int socksPort) {
++            this.hostname = hostname;
++            this.socksPort = socksPort;
++        }
++    }
++
++    // Cairnport (second sweep TOR-4): separate Tor processes, by service name
++    private final Map<String, Tor> separateTors = new java.util.concurrent.ConcurrentHashMap<>();
++    private final Map<String, Integer> separateSocksPorts = new java.util.concurrent.ConcurrentHashMap<>();
++
++    /**
++     * Second sweep TOR-4: publishes an onion service on a separate Tor process with its own data directory (its own
++     * guards and circuits), so that uptime, congestion and guard-discovery tests on this service cannot link it to the
++     * app's trading onion. The Tor's working directory is {@code <tor dir>-<name>} beside the app's Tor directory; the
++     * service key stays there, so the address survives restarts. The returned SOCKS port is for the service's own
++     * outgoing connections. Needs the bundled Tor (also with an external Tor for the app).
++     */
++    public CompletableFuture<SeparateService> publishOnSeparateTor(String name, int onionPort, int localPort, List<String> flags, List<String> options) {
++        unpublishSeparateTor(name);
++        CompletableFuture<SeparateService> result = new CompletableFuture<>();
++        Thread t = new Thread(() -> {
++            Tor separate = null;
++            try {
++                if (isShutDownStarted) throw new IllegalStateException("Shut down started");
++                java.io.File dir = NewTor.separateTorDir(torMode.torDir, name);
++                separate = NewTor.startSeparateTor(dir, torMode);
++                synchronized (torLock) {
++                    if (isShutDownStarted) throw new IllegalStateException("Shut down started");
++                    separateTors.put(name, separate);
++                }
++                int socksPort = separate.getProxy("127.0.0.1").getPort();
++                separateSocksPorts.put(name, socksPort);
++                String pid = org.berndpruenster.netlayer.tor.CairnportTorInfo.getInfo(separate, "process/pid");
++                haveno.common.cairnport.TorSocksGuard.watch(pid != null && pid.trim().matches("[0-9]{1,10}") ? Long.parseLong(pid.trim()) : -1, socksPort, true);
++                HsContainer hs = flags.isEmpty() && options.isEmpty()
++                        ? separate.publishHiddenService(name, onionPort, localPort)
++                        : separate.publishHiddenService(name, onionPort, localPort, flags, options);
++                log.info("Hidden service {} published on a separate Tor (SOCKS port {})", name, socksPort);
++                result.complete(new SeparateService(hs.getHostname(), socksPort));
++            } catch (Throwable e) {
++                if (separate != null) unpublishSeparateTor(name);
++                result.completeExceptionally(e);
++            }
++        }, "SeparateTor-" + name);
++        t.setDaemon(true);
++        t.start();
++        return result;
++    }
++
++    /** The SOCKS port of the separate Tor of the given service while it runs, else null. */
++    @Nullable
++    public Integer separateSocksPort(String name) {
++        return separateTors.containsKey(name) ? separateSocksPorts.get(name) : null;
++    }
++
++    /** Stops the separate Tor of {@link #publishOnSeparateTor}; its SOCKS port is held so nothing else takes it. */
++    public void unpublishSeparateTor(String name) {
++        Tor separate = separateTors.remove(name);
++        Integer socksPort = separateSocksPorts.remove(name);
++        if (separate == null) return;
++        try {
++            separate.shutdown();
++        } catch (Throwable e) {
++            log.warn("Could not stop the separate Tor of {}: {}", name, e.toString());
++        }
++        if (socksPort != null) haveno.common.cairnport.TorSocksGuard.unwatch(socksPort);
++    }
++
+     /** Removes an additional hidden service published with {@link #publishHiddenService(String, int, int)}. */
+     public void unpublishHiddenService(String name) {
+         try {
+diff --git a/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java b/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java
+index 321662525..090083f8e 100644
+--- a/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java
++++ b/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java
+@@ -32,6 +32,8 @@ import java.util.zip.ZipEntry;
+ import java.util.zip.ZipOutputStream;
+ 
+ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+@@ -64,4 +66,19 @@ class NewTorPlaceholderTest {
+             assertDoesNotThrow(() -> NewTor.checkBundledTorPresent(loader));
+         }
+     }
++
++    @Test
++    void separateTorHasItsOwnDirectoryAndPorts(@TempDir Path dir) throws Exception {
++        // second sweep TOR-4: the swap seller's Tor keeps its own data (guards) beside the app's Tor, and its own ports
++        java.io.File torDir = dir.resolve("tor").toFile();
++        java.io.File separate = NewTor.separateTorDir(torDir, "cairnport-xmr-seller");
++        assertEquals(dir.resolve("tor-cairnport-xmr-seller").toFile().getAbsoluteFile(), separate);
++        assertFalse(separate.toPath().startsWith(torDir.toPath()));
++        NewTor tor = new NewTor(torDir, null, "SOCKSPort 9050,ControlPort 9051,NumCPUs 2", () -> null);
++        String torrc = tor.torrcOverride(NewTor.SEPARATE_TOR_OWN_PORTS).toString();
++        assertTrue(torrc.contains("SOCKSPort auto"), torrc);
++        assertTrue(torrc.contains("ControlPort auto"), torrc);
++        assertFalse(torrc.contains("9050"), torrc);
++        assertTrue(torrc.contains("NumCPUs 2"), torrc);
++    }
+ }
+-- 
+2.43.0
+

@@ -124,8 +124,24 @@ The JSON-RPC 2.0 methods (`swap-controller-api`) are:
 | `set/clear/get_external_bitcoin_redeem_address` | send earned BTC straight to a cold address |
 | `set_burn_on_refund`, `grant_mercy` | dispute tools for refund deposits (only if deposits are turned on; default is off) |
 | `get_fixed_price` | the price in force: `{btc_per_vey_sat, policy_hash, sequence, set_at}` |
-| `set_fixed_price [btc_per_vey_sat, policy_hash, sequence]` | live price change from a signed admin policy (see section 3) |
+| `set_fixed_price [btc_per_vey_sat, policy_hash, sequence, manual?]` | live price change from a signed admin policy (see section 3) |
 | `bitcoin_seed`, `monero_seed` | **disabled**: they return error -32601 unless `CAIRNPORT_ALLOW_SEED_RPC=1` is set. Back up the seller's data directory offline instead. |
+
+### Rendezvous node limits (review R4 M-1)
+
+The rendezvous node (`rendezvous-node`) keeps discovery and registration apart, so a flood of new
+peers can no longer lock real sellers out:
+- **Connections:** at most 1,200 new peers a minute overall, 60 per source network (/24 for IPv4,
+  /48 for IPv6) and 600 from sources it cannot place (loopback, that is Tor onion traffic, or no
+  IP), and 32 open connections per source network. Buyers that only discover keep working while
+  registrations are limited.
+- **Registrations:** at most 400 live sellers per namespace, 60 new registrations an hour overall,
+  4 an hour per source network, and 30 an hour from sources it cannot place. A renewal of a live
+  registration and a seller named with `--verified-seller <peer id>` (repeat for each; the same
+  ids as `swap/portwallet/release-inputs/verified-sellers.txt`) always pass. A refused
+  registration gets the protocol's "unavailable" answer and tries again later.
+- Buyers forget a seller that the rendezvous point no longer lists after 10 minutes, so room for
+  new sellers comes back.
 
 ## 3. Pricing link (admin thread)
 
@@ -135,7 +151,15 @@ The admin section converts its signed USD policy record to BTC per VEY and calls
 - **Persistence.** The new price is first written to `<data dir>/cairnport-fixed-price.json`, atomically and with mode 0600. Only then does it come into force. On restart that file wins over `cairnport_fixed_price_btc_per_vey` in the config. The config value is used only on first start, with sequence 0 and an empty hash.
 - **What changes.** New quotes and swap setups use the new price at once, because the cached quotes are cleared. Swaps already agreed keep the price they were set up with.
 - **If a quote was already given.** A buyer may hold an older quote. If the price went up, that buyer's CLI refuses the setup, because the amount no longer matches the accepted quote. No BTC is locked in that case.
+- **Price limits (review L-5).** A change that is not by hand must stay within 5 % of every price in force during the last hour and within 15 % of every price in force during the last 24 hours. Both windows slide, so two steps around a window boundary cannot add up, and compounding is capped at 15 % a day. A change by hand (`manual: true`) skips the limits and starts the history afresh. A clock that went backwards refuses the change.
+- **Changes by hand need their own credential (review L-5).** `manual: true` is honoured only when the request's bearer password matches `<data dir>/rpc-manual-price-auth` (same format as the RPC verifier file, made with the same tool, and it must be a different password). The automation keeps only the normal RPC password, so a compromised automation or controller cannot skip the limits. Without that file, changes by hand over RPC are refused. Keep the manual-price password offline and use it only for a deliberate correction.
 - **Oversight.** Each change is logged with the old price, the new price, the hash and the sequence. `get_swaps` shows the `exchange_rate` used on each swap. To see which admin record was in force for a swap, match its start time against the logged changes.
+
+## Limits that protect buyers (reviews R4 M-5, M-2, L-4)
+
+- **Open swaps count against the lock-depth cap.** Each quote carries `open_lock_amount`, the VEY the seller has locked in swaps that have not finished. The seller quotes at most the cap minus that amount, and the buyer lowers its own cap by it too. A seller that reports 0 while having many swaps open defeats the buyer's half of the check, so the bound beyond the lock depth rests on the VEY nodes' deep-reorg limit and signed checkpoints (`../VEY-CHECKPOINTS.md`).
+- **Refused chain rewrite.** While the seller's VEY node reports a refused deep reorganization (in the last two hours), the seller quotes nothing and the buyer starts no swap.
+- **Same release on both sides.** Mainnet's cancel timelock is 72 blocks (was 30). A seller and a buyer on different releases fail at swap setup, before any Bitcoin is locked, with a message that says so. Upgrade sellers first, on an announced date, and finish running swaps before upgrading (`../wallet/PORTWALLET.md`, Upgrading). `open_lock_amount` is optional in quotes, so older quotes still parse.
 
 ## Not covered yet
 

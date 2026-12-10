@@ -1,0 +1,854 @@
+From b8c4d1ea3a327d4f551592a445738cf4362d31e8 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:31:49 +0000
+Subject: [PATCH 12/15] Cairnport: signed checkpoint files verified against
+ pinned keys (second sweep N-1)
+
+VEY uses stock RandomX, so rented or redirected Monero hash can outpace the
+whole VEY network for hours and rewrite any number of blocks. Proof of work
+alone cannot give escrows finality at VEY's size.
+
+This adds a checkpoint file format signed by a threshold (default 2 of 3)
+of Ed25519 keys held by different people. The file names the network and
+the genesis block hash, a sequence number, and one or more height/hash
+pairs; each signer signs the bytes up to the last checkpoint line with
+plain Ed25519 (OpenSSL "pkeyutl -sign -rawin" works). Verification counts
+each pinned key once, ignores keys outside the set, and refuses files for
+another network or genesis. The parser is strict (LF only, canonical
+decimals, lowercase hex, increasing heights, size limits).
+
+The signer keys are compiled in per network in src/cairnport_vey_network.h.
+The mainnet slots are empty until the signers' keys exist; a mainnet key
+set must use a threshold of at least 2. A build with
+-DCAIRNPORT_VEY_MAINNET_RELEASE=ON fails while the mainnet slots are unset.
+
+Tests: cairnport_checkpoint_tests (threshold, duplicate and outside
+signers, tampering, network/genesis binding, parser rules, key set rules,
+and a signature made by OpenSSL).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   7 +
+ src/cairnport_vey_network.h                   |  40 ++
+ src/checkpoints/CMakeLists.txt                |   4 +-
+ src/checkpoints/signed_checkpoints.cpp        | 358 ++++++++++++++++++
+ src/checkpoints/signed_checkpoints.h          |  96 +++++
+ tests/unit_tests/CMakeLists.txt               |  14 +
+ .../cairnport_signed_checkpoints.cpp          | 228 +++++++++++
+ 7 files changed, 746 insertions(+), 1 deletion(-)
+ create mode 100644 src/cairnport_vey_network.h
+ create mode 100644 src/checkpoints/signed_checkpoints.cpp
+ create mode 100644 src/checkpoints/signed_checkpoints.h
+ create mode 100644 tests/unit_tests/cairnport_signed_checkpoints.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 296a024..4824f1f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -415,6 +415,13 @@ endif()
+ list(INSERT CMAKE_MODULE_PATH 0
+   "${CMAKE_SOURCE_DIR}/cmake")
+ 
++# Cairnport: a mainnet release build refuses to compile while the network inputs in
++# src/cairnport_vey_network.h (checkpoint signer keys, seeds) are unset.
++option(CAIRNPORT_VEY_MAINNET_RELEASE "Fail the build while Cairnport's mainnet network inputs are unset" OFF)
++if(CAIRNPORT_VEY_MAINNET_RELEASE)
++  add_definitions(-DCAIRNPORT_VEY_MAINNET_RELEASE)
++endif()
++
+ option(BOOST_IGNORE_SYSTEM_PATHS "Ignore boost system paths for local boost installation" OFF)
+ if (BOOST_IGNORE_SYSTEM_PATHS)
+   set(Boost_NO_SYSTEM_PATHS TRUE)
+diff --git a/src/cairnport_vey_network.h b/src/cairnport_vey_network.h
+new file mode 100644
+index 0000000..ccc3ec6
+--- /dev/null
++++ b/src/cairnport_vey_network.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++// Network inputs that Cairnport maintains for VEY nodes. They are not part of the frozen
++// launch manifest (mainnet/launch-manifest.json and veylorah_mainnet_config.h), so changing
++// them never changes the genesis block or the network id.
++//
++// An empty string is an unused slot. Development builds run with empty slots. A build with
++// CAIRNPORT_VEY_MAINNET_RELEASE defined refuses to compile while the slots below are not filled.
++
++#include <array>
++#include <cstddef>
++
++namespace cairnport_vey
++{
++  // Signed checkpoints (docs: VEY-CHECKPOINTS.md in the Cairnport repository): Ed25519
++  // public keys (64 lowercase hex) of the checkpoint signers, and how many different
++  // signers must sign one checkpoint file. Private keys are never in any repository.
++  constexpr std::array<const char*, 3> mainnet_checkpoint_keys{{"", "", ""}};
++  constexpr std::size_t mainnet_checkpoint_threshold = 2;
++  constexpr std::array<const char*, 3> testnet_checkpoint_keys{{"", "", ""}};
++  constexpr std::size_t testnet_checkpoint_threshold = 2;
++  constexpr std::array<const char*, 3> stagenet_checkpoint_keys{{"", "", ""}};
++  constexpr std::size_t stagenet_checkpoint_threshold = 2;
++
++  template<std::size_t N>
++  constexpr std::size_t count_set(const std::array<const char*, N>& slots)
++  {
++    std::size_t n = 0;
++    for (std::size_t i = 0; i < N; ++i)
++      if (slots[i] != nullptr && slots[i][0] != '\0')
++        ++n;
++    return n;
++  }
++
++#ifdef CAIRNPORT_VEY_MAINNET_RELEASE
++  // Second sweep N-1: a mainnet release must not ship without enforced signed checkpoints.
++  static_assert(count_set(mainnet_checkpoint_keys) == mainnet_checkpoint_keys.size(), "mainnet release: every checkpoint key slot must be set");
++  static_assert(mainnet_checkpoint_threshold >= 2 && mainnet_checkpoint_threshold <= mainnet_checkpoint_keys.size(), "mainnet release: checkpoint threshold must be at least 2 and at most the number of keys");
++#endif
++}
+diff --git a/src/checkpoints/CMakeLists.txt b/src/checkpoints/CMakeLists.txt
+index beecc58..56e680b 100644
+--- a/src/checkpoints/CMakeLists.txt
++++ b/src/checkpoints/CMakeLists.txt
+@@ -27,7 +27,8 @@
+ # THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ set(checkpoints_sources
+-  checkpoints.cpp)
++  checkpoints.cpp
++  signed_checkpoints.cpp)
+ 
+ set(checkpoints_headers)
+ 
+@@ -43,6 +44,7 @@ target_link_libraries(checkpoints
+   PUBLIC
+     common
+     cncrypto
++    ${sodium_LIBRARIES}
+     ${Boost_DATE_TIME_LIBRARY}
+     ${Boost_PROGRAM_OPTIONS_LIBRARY}
+     ${Boost_SERIALIZATION_LIBRARY}
+diff --git a/src/checkpoints/signed_checkpoints.cpp b/src/checkpoints/signed_checkpoints.cpp
+new file mode 100644
+index 0000000..d04fe81
+--- /dev/null
++++ b/src/checkpoints/signed_checkpoints.cpp
+@@ -0,0 +1,358 @@
++// Cairnport (second sweep N-1): checkpoint files signed by a threshold of pinned Ed25519 keys.
++// See signed_checkpoints.h for the format.
++#include "checkpoints/signed_checkpoints.h"
++
++#include <algorithm>
++#include <set>
++#include <sodium/core.h>
++#include <sodium/crypto_sign_ed25519.h>
++
++#include "cairnport_vey_network.h"
++#include "string_tools.h"
++
++namespace cryptonote
++{
++namespace signed_checkpoints
++{
++namespace
++{
++  const char HEADER[] = "veylorah-signed-checkpoints v1";
++
++  bool is_lower_hex(const std::string& s, size_t len)
++  {
++    if (s.size() != len)
++      return false;
++    for (char c : s)
++      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
++        return false;
++    return true;
++  }
++
++  template<size_t N>
++  bool hex_to_array(const std::string& hex, std::array<uint8_t, N>& out)
++  {
++    if (!is_lower_hex(hex, 2 * N))
++      return false;
++    std::string bin;
++    if (!epee::string_tools::parse_hexstr_to_binbuff(hex, bin) || bin.size() != N)
++      return false;
++    std::copy(bin.begin(), bin.end(), out.begin());
++    return true;
++  }
++
++  bool parse_hash(const std::string& hex, crypto::hash& out)
++  {
++    std::array<uint8_t, 32> raw;
++    if (!hex_to_array(hex, raw))
++      return false;
++    static_assert(sizeof(out.data) == 32, "hash size");
++    std::copy(raw.begin(), raw.end(), reinterpret_cast<uint8_t*>(out.data));
++    return true;
++  }
++
++  // Canonical decimal: no sign, no leading zero (except "0"), fits in uint64_t.
++  bool parse_u64(const std::string& s, uint64_t& out)
++  {
++    if (s.empty() || s.size() > 20 || (s.size() > 1 && s[0] == '0'))
++      return false;
++    uint64_t v = 0;
++    for (char c : s)
++    {
++      if (c < '0' || c > '9')
++        return false;
++      const uint64_t d = c - '0';
++      if (v > (UINT64_MAX - d) / 10)
++        return false;
++      v = v * 10 + d;
++    }
++    out = v;
++    return true;
++  }
++
++  std::vector<std::string> split_words(const std::string& line)
++  {
++    std::vector<std::string> words;
++    size_t start = 0;
++    while (true)
++    {
++      const size_t pos = line.find(' ', start);
++      words.push_back(line.substr(start, pos == std::string::npos ? std::string::npos : pos - start));
++      if (pos == std::string::npos)
++        break;
++      start = pos + 1;
++    }
++    return words;
++  }
++
++  template<size_t N>
++  std::vector<std::string> to_strings(const std::array<const char*, N>& slots)
++  {
++    std::vector<std::string> out;
++    for (const char* s : slots)
++      if (s != nullptr && *s != '\0')
++        out.emplace_back(s);
++    return out;
++  }
++}
++
++const char* network_name(network_type nettype)
++{
++  switch (nettype)
++  {
++    case MAINNET: return "mainnet";
++    case TESTNET: return "testnet";
++    case STAGENET: return "stagenet";
++    case FAKECHAIN: return "fakechain";
++    default: return "undefined";
++  }
++}
++
++bool parse_public_key(const std::string& hex, public_key& out)
++{
++  return hex_to_array(hex, out);
++}
++
++bool make_key_set(const std::vector<std::string>& hex_keys, size_t threshold, bool require_multiple, key_set& out, std::string& error)
++{
++  out = key_set();
++  if (hex_keys.empty())
++    return true;
++  if (hex_keys.size() > MAX_KEYS)
++  {
++    error = "too many checkpoint keys";
++    return false;
++  }
++  std::set<public_key> seen;
++  for (const std::string& hex : hex_keys)
++  {
++    public_key key;
++    if (!parse_public_key(hex, key))
++    {
++      error = "checkpoint key is not 64 lowercase hex characters: " + hex;
++      return false;
++    }
++    if (!seen.insert(key).second)
++    {
++      error = "duplicate checkpoint key: " + hex;
++      return false;
++    }
++    out.keys.push_back(key);
++  }
++  if (threshold < 1 || threshold > out.keys.size())
++  {
++    error = "checkpoint threshold must be between 1 and the number of keys";
++    out = key_set();
++    return false;
++  }
++  if (require_multiple && threshold < 2)
++  {
++    error = "checkpoint threshold must be at least 2 on this network";
++    out = key_set();
++    return false;
++  }
++  out.threshold = threshold;
++  return true;
++}
++
++bool default_key_set(network_type nettype, key_set& out, std::string& error)
++{
++  switch (nettype)
++  {
++    case MAINNET:
++      return make_key_set(to_strings(cairnport_vey::mainnet_checkpoint_keys), cairnport_vey::mainnet_checkpoint_threshold, true, out, error);
++    case TESTNET:
++      return make_key_set(to_strings(cairnport_vey::testnet_checkpoint_keys), cairnport_vey::testnet_checkpoint_threshold, false, out, error);
++    case STAGENET:
++      return make_key_set(to_strings(cairnport_vey::stagenet_checkpoint_keys), cairnport_vey::stagenet_checkpoint_threshold, false, out, error);
++    default:
++      out = key_set();
++      return true;
++  }
++}
++
++bool parse(const std::string& text, document& out, std::string& error)
++{
++  out = document();
++  if (text.size() > MAX_DOCUMENT_SIZE)
++  {
++    error = "checkpoint file too large";
++    return false;
++  }
++  if (text.empty() || text.back() != '\n')
++  {
++    error = "checkpoint file must end with a newline";
++    return false;
++  }
++  if (text.find('\r') != std::string::npos || text.find('\0') != std::string::npos || text.find('\t') != std::string::npos)
++  {
++    error = "checkpoint file holds CR, TAB or NUL characters";
++    return false;
++  }
++
++  enum { S_HEADER, S_NETWORK, S_GENESIS, S_SEQUENCE, S_ISSUED, S_POINTS, S_SIGS } state = S_HEADER;
++  size_t pos = 0;
++  size_t line_no = 0;
++  size_t body_end = 0;
++  while (pos < text.size())
++  {
++    const size_t nl = text.find('\n', pos);
++    const std::string line = text.substr(pos, nl - pos);
++    const size_t next = nl + 1;
++    ++line_no;
++    const std::string where = " (line " + std::to_string(line_no) + ")";
++    if (line.empty() || line.front() == ' ' || line.back() == ' ' || line.find("  ") != std::string::npos)
++    {
++      error = "blank line or stray spaces" + where;
++      return false;
++    }
++    const std::vector<std::string> w = split_words(line);
++    switch (state)
++    {
++      case S_HEADER:
++        if (line != HEADER)
++        {
++          error = "not a v1 signed checkpoint file" + where;
++          return false;
++        }
++        state = S_NETWORK;
++        break;
++      case S_NETWORK:
++        if (w.size() != 2 || w[0] != "network" || (w[1] != "mainnet" && w[1] != "testnet" && w[1] != "stagenet" && w[1] != "fakechain"))
++        {
++          error = "expected: network <name>" + where;
++          return false;
++        }
++        out.network = w[1];
++        state = S_GENESIS;
++        break;
++      case S_GENESIS:
++        if (w.size() != 2 || w[0] != "genesis" || !parse_hash(w[1], out.genesis))
++        {
++          error = "expected: genesis <hash>" + where;
++          return false;
++        }
++        state = S_SEQUENCE;
++        break;
++      case S_SEQUENCE:
++        if (w.size() != 2 || w[0] != "sequence" || !parse_u64(w[1], out.sequence))
++        {
++          error = "expected: sequence <number>" + where;
++          return false;
++        }
++        state = S_ISSUED;
++        break;
++      case S_ISSUED:
++        if (w.size() != 2 || w[0] != "issued" || !parse_u64(w[1], out.issued))
++        {
++          error = "expected: issued <unix time>" + where;
++          return false;
++        }
++        state = S_POINTS;
++        break;
++      case S_POINTS:
++      case S_SIGS:
++        if (w.size() == 3 && w[0] == "checkpoint" && state == S_POINTS)
++        {
++          entry e;
++          if (!parse_u64(w[1], e.height) || e.height == 0 || !parse_hash(w[2], e.hash))
++          {
++            error = "bad checkpoint line" + where;
++            return false;
++          }
++          if (!out.points.empty() && e.height <= out.points.back().height)
++          {
++            error = "checkpoint heights must strictly increase" + where;
++            return false;
++          }
++          if (out.points.size() >= MAX_CHECKPOINTS)
++          {
++            error = "too many checkpoints";
++            return false;
++          }
++          out.points.push_back(e);
++          body_end = next;
++        }
++        else if (w.size() == 3 && w[0] == "signature" && !out.points.empty())
++        {
++          std::pair<public_key, signature> s;
++          if (!hex_to_array(w[1], s.first) || !hex_to_array(w[2], s.second))
++          {
++            error = "bad signature line" + where;
++            return false;
++          }
++          if (out.signatures.size() >= MAX_SIGNATURES)
++          {
++            error = "too many signatures";
++            return false;
++          }
++          out.signatures.push_back(s);
++          state = S_SIGS;
++        }
++        else
++        {
++          error = "unexpected line" + where;
++          return false;
++        }
++        break;
++    }
++    pos = next;
++  }
++  if (out.points.empty())
++  {
++    error = "no checkpoints";
++    return false;
++  }
++  if (out.signatures.empty())
++  {
++    error = "no signatures";
++    return false;
++  }
++  out.body = text.substr(0, body_end);
++  return true;
++}
++
++bool verify(const document& doc, const key_set& keys, network_type nettype, const crypto::hash& genesis, std::string& error, size_t* valid_signers)
++{
++  if (valid_signers)
++    *valid_signers = 0;
++  if (keys.empty() || keys.threshold == 0)
++  {
++    error = "no checkpoint keys are configured for this network";
++    return false;
++  }
++  if (doc.network != network_name(nettype))
++  {
++    error = "checkpoint file is for network " + doc.network + ", this node runs " + network_name(nettype);
++    return false;
++  }
++  if (doc.genesis != genesis)
++  {
++    error = "checkpoint file is for another genesis block";
++    return false;
++  }
++  if (sodium_init() < 0)
++  {
++    error = "libsodium failed to initialize";
++    return false;
++  }
++  std::set<public_key> good;
++  for (const auto& s : doc.signatures)
++  {
++    if (std::find(keys.keys.begin(), keys.keys.end(), s.first) == keys.keys.end())
++      continue;
++    if (good.count(s.first))
++      continue;
++    if (crypto_sign_ed25519_verify_detached(s.second.data(), reinterpret_cast<const unsigned char*>(doc.body.data()), doc.body.size(), s.first.data()) == 0)
++      good.insert(s.first);
++  }
++  if (valid_signers)
++    *valid_signers = good.size();
++  if (good.size() < keys.threshold)
++  {
++    error = "checkpoint file has " + std::to_string(good.size()) + " valid signature(s) from pinned keys, " + std::to_string(keys.threshold) + " needed";
++    return false;
++  }
++  return true;
++}
++}
++}
+diff --git a/src/checkpoints/signed_checkpoints.h b/src/checkpoints/signed_checkpoints.h
+new file mode 100644
+index 0000000..cee1320
+--- /dev/null
++++ b/src/checkpoints/signed_checkpoints.h
+@@ -0,0 +1,96 @@
++// Cairnport (second sweep N-1): checkpoint files signed by a threshold of pinned Ed25519 keys.
++//
++// A node that has the signers' public keys accepts a checkpoint file only when at least
++// `threshold` different pinned keys signed it, for this network and this genesis block. Every
++// accepted checkpoint is enforced like a compiled-in one: the node keeps (or rolls back to) the
++// chain that contains it and refuses alternative blocks at or below the latest one.
++//
++// File format (text, LF line ends, no blank lines, no trailing spaces; values in lowercase hex):
++//
++//   veylorah-signed-checkpoints v1
++//   network <mainnet|testnet|stagenet|fakechain>
++//   genesis <64 hex: hash of block 0>
++//   sequence <decimal, grows with every new file>
++//   issued <decimal unix time, informational>
++//   checkpoint <height> <64 hex block hash>          (one or more, heights strictly increasing)
++//   signature <64 hex Ed25519 public key> <128 hex Ed25519 signature>   (one or more)
++//
++// The signed message is the file's bytes from the start up to and including the newline that
++// ends the last "checkpoint" line. Signatures are plain Ed25519 (RFC 8032), as made by
++// "openssl pkeyutl -sign -rawin" with an Ed25519 key.
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "crypto/hash.h"
++#include "cryptonote_config.h"
++
++namespace cryptonote
++{
++namespace signed_checkpoints
++{
++  typedef std::array<uint8_t, 32> public_key;
++  typedef std::array<uint8_t, 64> signature;
++
++  constexpr size_t MAX_DOCUMENT_SIZE = 256 * 1024;
++  constexpr size_t MAX_CHECKPOINTS = 4096;
++  constexpr size_t MAX_SIGNATURES = 16;
++  constexpr size_t MAX_KEYS = 16;
++
++  struct entry
++  {
++    uint64_t height;
++    crypto::hash hash;
++  };
++
++  struct document
++  {
++    std::string network;
++    crypto::hash genesis;
++    uint64_t sequence = 0;
++    uint64_t issued = 0;
++    std::vector<entry> points;
++    std::vector<std::pair<public_key, signature>> signatures;
++    std::string body; // the signed bytes
++
++    const entry& top() const { return points.back(); }
++  };
++
++  struct key_set
++  {
++    std::vector<public_key> keys;
++    size_t threshold = 0;
++
++    bool empty() const { return keys.empty(); }
++  };
++
++  /** "mainnet", "testnet", "stagenet" or "fakechain". */
++  const char* network_name(network_type nettype);
++
++  /** Parses 64 hex characters into a key. */
++  bool parse_public_key(const std::string& hex, public_key& out);
++
++  /**
++   * Builds a key set and checks it: no duplicate keys, 1 <= threshold <= number of keys,
++   * at most MAX_KEYS keys, and a threshold of at least 2 when `require_multiple` is set.
++   * An empty key list with any threshold gives an empty (inactive) set.
++   */
++  bool make_key_set(const std::vector<std::string>& hex_keys, size_t threshold, bool require_multiple, key_set& out, std::string& error);
++
++  /** The compiled-in key set of a network (src/cairnport_vey_network.h). Empty when unset. */
++  bool default_key_set(network_type nettype, key_set& out, std::string& error);
++
++  /** Strict parser. Does not check signatures. */
++  bool parse(const std::string& text, document& out, std::string& error);
++
++  /**
++   * Checks network, genesis and that at least keys.threshold different keys of `keys` made a
++   * valid signature over doc.body. Signatures by keys outside the set are ignored. Fails for an
++   * empty key set.
++   */
++  bool verify(const document& doc, const key_set& keys, network_type nettype, const crypto::hash& genesis, std::string& error, size_t* valid_signers = nullptr);
++}
++}
+diff --git a/tests/unit_tests/CMakeLists.txt b/tests/unit_tests/CMakeLists.txt
+index 658a75e..d02d61e 100644
+--- a/tests/unit_tests/CMakeLists.txt
++++ b/tests/unit_tests/CMakeLists.txt
+@@ -237,3 +237,17 @@ target_link_libraries(cairnport_txkey_tests
+     ${CMAKE_THREAD_LIBS_INIT}
+     ${EXTRA_LIBRARIES})
+ add_test(NAME cairnport_txkey_tests COMMAND cairnport_txkey_tests)
++
++# Cairnport: signed checkpoint files (second sweep N-1); builds with the checkpoints library only.
++add_executable(cairnport_checkpoint_tests cairnport_signed_checkpoints.cpp)
++target_link_libraries(cairnport_checkpoint_tests
++  PRIVATE
++    checkpoints
++    cncrypto
++    epee
++    ${sodium_LIBRARIES}
++    gtest
++    gtest_main
++    ${CMAKE_THREAD_LIBS_INIT}
++    ${EXTRA_LIBRARIES})
++add_test(NAME cairnport_checkpoint_tests COMMAND cairnport_checkpoint_tests)
+diff --git a/tests/unit_tests/cairnport_signed_checkpoints.cpp b/tests/unit_tests/cairnport_signed_checkpoints.cpp
+new file mode 100644
+index 0000000..8b53b37
+--- /dev/null
++++ b/tests/unit_tests/cairnport_signed_checkpoints.cpp
+@@ -0,0 +1,228 @@
++// Cairnport (second sweep N-1): signed checkpoint files. Parser, threshold verification and
++// compatibility with signatures made by OpenSSL (the signing tool in the Cairnport repository).
++#include "gtest/gtest.h"
++
++#include <sodium/core.h>
++#include <sodium/crypto_sign_ed25519.h>
++
++#include "checkpoints/signed_checkpoints.h"
++#include "string_tools.h"
++
++namespace sc = cryptonote::signed_checkpoints;
++
++namespace
++{
++std::string hex(const uint8_t* p, size_t n)
++{
++  return epee::string_tools::buff_to_hex_nodelimer(std::string(reinterpret_cast<const char*>(p), n));
++}
++
++struct signer
++{
++  uint8_t pk[32];
++  uint8_t sk[64];
++  explicit signer(uint8_t tag)
++  {
++    uint8_t seed[32];
++    for (auto& b : seed) b = tag;
++    crypto_sign_ed25519_seed_keypair(pk, sk, seed);
++  }
++  std::string pub() const { return hex(pk, 32); }
++  std::string sign(const std::string& body) const
++  {
++    uint8_t sig[64];
++    crypto_sign_ed25519_detached(sig, nullptr, reinterpret_cast<const uint8_t*>(body.data()), body.size(), sk);
++    return "signature " + pub() + " " + hex(sig, 64) + "\n";
++  }
++};
++
++crypto::hash fill(uint8_t b)
++{
++  crypto::hash h;
++  memset(h.data, b, sizeof(h.data));
++  return h;
++}
++
++std::string body(const std::string& network = "fakechain", uint64_t sequence = 7, const std::string& points = "")
++{
++  return "veylorah-signed-checkpoints v1\nnetwork " + network + "\ngenesis " + std::string(64, '1') + "\nsequence " +
++    std::to_string(sequence) + "\nissued 1765000000\n" +
++    (points.empty() ? "checkpoint 10 " + std::string(64, 'a') + "\ncheckpoint 20 " + std::string(64, 'b') + "\n" : points);
++}
++
++struct fixture : public ::testing::Test
++{
++  signer a{1}, b{2}, c{3}, outsider{9};
++  sc::key_set keys;
++  crypto::hash genesis = fill(0x11);
++  void SetUp() override
++  {
++    ASSERT_GE(sodium_init(), 0);
++    std::string err;
++    ASSERT_TRUE(sc::make_key_set({a.pub(), b.pub(), c.pub()}, 2, true, keys, err)) << err;
++  }
++  bool check(const std::string& text, std::string& err, size_t* n = nullptr)
++  {
++    sc::document doc;
++    if (!sc::parse(text, doc, err))
++      return false;
++    return sc::verify(doc, keys, cryptonote::FAKECHAIN, genesis, err, n);
++  }
++};
++}
++
++TEST_F(fixture, two_of_three_accepted)
++{
++  const std::string t = body();
++  std::string err;
++  size_t n = 0;
++  EXPECT_TRUE(check(t + a.sign(t) + c.sign(t), err, &n)) << err;
++  EXPECT_EQ(n, 2u);
++  sc::document doc;
++  ASSERT_TRUE(sc::parse(t + a.sign(t) + c.sign(t), doc, err));
++  EXPECT_EQ(doc.sequence, 7u);
++  EXPECT_EQ(doc.issued, 1765000000u);
++  ASSERT_EQ(doc.points.size(), 2u);
++  EXPECT_EQ(doc.top().height, 20u);
++  EXPECT_EQ(doc.top().hash, fill(0xbb));
++  EXPECT_EQ(doc.body, t);
++}
++
++TEST_F(fixture, one_signature_is_not_enough)
++{
++  const std::string t = body();
++  std::string err;
++  EXPECT_FALSE(check(t + a.sign(t), err));
++  EXPECT_NE(err.find("1 valid signature"), std::string::npos) << err;
++}
++
++TEST_F(fixture, same_key_twice_counts_once)
++{
++  const std::string t = body();
++  std::string err;
++  EXPECT_FALSE(check(t + a.sign(t) + a.sign(t), err));
++}
++
++TEST_F(fixture, unpinned_signers_do_not_count)
++{
++  const std::string t = body();
++  std::string err;
++  EXPECT_FALSE(check(t + a.sign(t) + outsider.sign(t), err));
++  EXPECT_TRUE(check(t + outsider.sign(t) + a.sign(t) + b.sign(t), err)) << err;
++}
++
++TEST_F(fixture, changed_checkpoint_breaks_signatures)
++{
++  const std::string t = body();
++  std::string signed_text = t + a.sign(t) + b.sign(t);
++  const size_t p = signed_text.find(std::string(64, 'b'));
++  ASSERT_NE(p, std::string::npos);
++  signed_text[p] = 'c';
++  std::string err;
++  EXPECT_FALSE(check(signed_text, err));
++}
++
++TEST_F(fixture, bad_signature_from_pinned_key_does_not_count)
++{
++  const std::string t = body();
++  std::string sig = a.sign(t);
++  sig[sig.size() - 2] = sig[sig.size() - 2] == '0' ? '1' : '0';
++  std::string err;
++  EXPECT_FALSE(check(t + sig + b.sign(t), err));
++  EXPECT_TRUE(check(t + sig + b.sign(t) + c.sign(t), err)) << err;
++}
++
++TEST_F(fixture, network_and_genesis_are_bound)
++{
++  std::string err;
++  const std::string t = body("testnet");
++  EXPECT_FALSE(check(t + a.sign(t) + b.sign(t), err));
++  EXPECT_NE(err.find("network"), std::string::npos) << err;
++  const std::string u = body();
++  genesis = fill(0x12);
++  EXPECT_FALSE(check(u + a.sign(u) + b.sign(u), err));
++  EXPECT_NE(err.find("genesis"), std::string::npos) << err;
++}
++
++TEST_F(fixture, empty_key_set_verifies_nothing)
++{
++  const std::string t = body();
++  keys = sc::key_set();
++  std::string err;
++  EXPECT_FALSE(check(t + a.sign(t) + b.sign(t), err));
++}
++
++TEST_F(fixture, strict_parser)
++{
++  const std::string t = body();
++  const std::string good = t + a.sign(t) + b.sign(t);
++  std::string err;
++  ASSERT_TRUE(check(good, err)) << err;
++
++  sc::document doc;
++  auto bad = [&](const std::string& text) { return !sc::parse(text, doc, err); };
++  EXPECT_TRUE(bad(good.substr(0, good.size() - 1)));                                   // no final newline
++  EXPECT_TRUE(bad("veylorah-signed-checkpoints v2" + good.substr(good.find('\n'))));    // other version
++  std::string crlf = good; crlf.insert(crlf.find('\n'), "\r");
++  EXPECT_TRUE(bad(crlf));
++  EXPECT_TRUE(bad(good + "\n"));                                                       // blank line
++  EXPECT_TRUE(bad(good + "checkpoint 30 " + std::string(64, 'c') + "\n"));             // checkpoint after signatures
++  EXPECT_TRUE(bad(body("fakechain", 7, "checkpoint 20 " + std::string(64, 'a') + "\ncheckpoint 20 " + std::string(64, 'b') + "\n") + a.sign(t)));
++  EXPECT_TRUE(bad(body("fakechain", 7, "checkpoint 30 " + std::string(64, 'a') + "\ncheckpoint 20 " + std::string(64, 'b') + "\n") + a.sign(t)));
++  EXPECT_TRUE(bad(body("fakechain", 7, "checkpoint 0 " + std::string(64, 'a') + "\n") + a.sign(t)));
++  EXPECT_TRUE(bad(body("fakechain", 7, "checkpoint 010 " + std::string(64, 'a') + "\n") + a.sign(t)));
++  EXPECT_TRUE(bad(body("fakechain", 7, "checkpoint 10 " + std::string(64, 'A') + "\n") + a.sign(t)));
++  EXPECT_TRUE(bad(body("fakechain", 7, "checkpoint 10  " + std::string(64, 'a') + "\n") + a.sign(t)));
++  EXPECT_TRUE(bad(body("fakechain", 7, "checkpoint 18446744073709551616 " + std::string(64, 'a') + "\n") + a.sign(t)));
++  EXPECT_TRUE(bad(body("othernet") + a.sign(t)));
++  EXPECT_TRUE(bad(t));                                                                 // no signatures
++  EXPECT_TRUE(bad(std::string("veylorah-signed-checkpoints v1\nnetwork fakechain\n") + a.sign(t)));
++  std::string seq = good; seq.replace(seq.find("sequence 7"), 10, "sequence 07");
++  EXPECT_TRUE(bad(seq));
++  EXPECT_TRUE(bad(std::string(sc::MAX_DOCUMENT_SIZE + 1, 'x')));
++}
++
++TEST_F(fixture, key_set_rules)
++{
++  sc::key_set k;
++  std::string err;
++  EXPECT_FALSE(sc::make_key_set({a.pub(), a.pub()}, 1, false, k, err));
++  EXPECT_FALSE(sc::make_key_set({a.pub(), b.pub()}, 0, false, k, err));
++  EXPECT_FALSE(sc::make_key_set({a.pub(), b.pub()}, 3, false, k, err));
++  EXPECT_FALSE(sc::make_key_set({a.pub(), b.pub()}, 1, true, k, err));
++  EXPECT_FALSE(sc::make_key_set({std::string(63, 'a')}, 1, false, k, err));
++  EXPECT_FALSE(sc::make_key_set({std::string(64, 'A')}, 1, false, k, err));
++  EXPECT_TRUE(sc::make_key_set({}, 2, true, k, err));
++  EXPECT_TRUE(k.empty());
++  EXPECT_TRUE(sc::make_key_set({a.pub(), b.pub()}, 1, false, k, err)) << err;
++  EXPECT_EQ(k.threshold, 1u);
++}
++
++TEST_F(fixture, compiled_in_mainnet_keys_need_two_signers)
++{
++  // The shipped slots are empty until the signers' keys are set; a set key list must use a
++  // threshold of at least 2 (checked by make_key_set with require_multiple).
++  sc::key_set k;
++  std::string err;
++  EXPECT_TRUE(sc::default_key_set(cryptonote::MAINNET, k, err)) << err;
++  if (!k.empty())
++  {
++    EXPECT_GE(k.threshold, 2u);
++  }
++  EXPECT_TRUE(sc::default_key_set(cryptonote::FAKECHAIN, k, err));
++  EXPECT_TRUE(k.empty());
++}
++
++// A signature made by "openssl pkeyutl -sign -rawin -inkey key.pem -in body" (OpenSSL 3.0.13)
++// over body(): the format the signing script in the Cairnport repository produces.
++TEST_F(fixture, openssl_signature_verifies)
++{
++  const std::string pub = "8205b4d986ca751517090a30fabea5fa65a22bc18a95e46f6f124ea205b8a018";
++  const std::string sig = "96db5c2e223a79234e05c43570ea0b292eef4ce567868312dd731831ecda6124b3c361a226c375ebcb6cd262f1a887fe8857b7e12072da1c57a791e7fe7de006";
++  std::string err;
++  ASSERT_TRUE(sc::make_key_set({pub}, 1, false, keys, err)) << err;
++  const std::string t = body();
++  EXPECT_TRUE(check(t + "signature " + pub + " " + sig + "\n", err)) << err;
++  const std::string other = body("fakechain", 8);
++  EXPECT_FALSE(check(other + "signature " + pub + " " + sig + "\n", err));
++}
+-- 
+2.43.0
+

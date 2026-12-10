@@ -1,0 +1,104 @@
+From a95d62f647a344a7936a8c906c669d96565a9ed9 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:39:54 +0000
+Subject: [PATCH 16/17] Cairnport: the deep-reorg limit steps aside for a stale
+ tip or a much stronger chain (review M-2)
+
+The limit from second sweep N-1 held whatever the node's state. A node that
+synced while eclipsed, or came back after a partition, refused the network's
+chain for good once it was more than the limit deep, and an attacker with a
+short burst of majority hash could leave nodes split by the timing of a
+release.
+
+The limit now applies only to a node in step with the network. It does not
+apply, and the node follows the chain with more work, when:
+- its own tip is older than 2 x the limit x the block target (the node was
+  offline, partitioned or stalled); or
+- the other chain has at least 2x the work of the node's chain since the
+  split (the node was fed a weaker chain). Rewriting a node that is in step
+  with the network this way needs twice the honest hash rate.
+Both cases log "DEEP REORGANIZATION ACCEPTED" with the reason, the depth and
+the split height. Blocks at or below a signed checkpoint are never replaced,
+as before.
+
+The factors are in cairnport_vey_network.h (reorg_limit_stale_tip_factor,
+reorg_recovery_work_factor).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/cairnport_vey_network.h        | 11 +++++++++++
+ src/cryptonote_core/blockchain.cpp | 29 ++++++++++++++++++++++++++++-
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/src/cairnport_vey_network.h b/src/cairnport_vey_network.h
+index a0717e7..0b3221e 100644
+--- a/src/cairnport_vey_network.h
++++ b/src/cairnport_vey_network.h
+@@ -52,6 +52,17 @@ namespace cairnport_vey
+   // set_max_reorg_depth RPC). 0 turns the limit off. FAKECHAIN (tests, regtest) defaults to 0.
+   constexpr unsigned long long default_max_reorg_depth = 30;
+ 
++  // The limit protects a node that is in step with the network. It does not apply (the node
++  // follows the chain with more work, and says so loudly in its log) when:
++  // - its own tip is older than reorg_limit_stale_tip_factor x limit x block target: the node was
++  //   offline, partitioned or stalled, so it cannot tell its chain is the network's; or
++  // - the other chain has at least reorg_recovery_work_factor times the work of the node's own
++  //   chain since the split: the node was fed a weaker chain (eclipse, partition) and the network
++  //   is elsewhere. Rewriting a synced node's chain then needs twice the honest hash rate.
++  // Without these a short eclipse or a timed release could split nodes for good (review M-2).
++  constexpr unsigned long long reorg_limit_stale_tip_factor = 2;
++  constexpr unsigned long long reorg_recovery_work_factor = 2;
++
+   template<std::size_t N>
+   constexpr std::size_t count_set(const std::array<const char*, N>& slots)
+   {
+diff --git a/src/cryptonote_core/blockchain.cpp b/src/cryptonote_core/blockchain.cpp
+index 7100ec1..b8895d1 100644
+--- a/src/cryptonote_core/blockchain.cpp
++++ b/src/cryptonote_core/blockchain.cpp
+@@ -60,6 +60,7 @@
+ #include "tx_verification_utils.h"
+ #include "time_helper.h"
+ #include "veylorah_mainnet_config.h"
++#include "cairnport_vey_network.h"
+ #include "cryptonote_tx_utils.h"
+ 
+ #undef VEYLORAH_DEFAULT_LOG_CATEGORY
+@@ -2387,7 +2388,33 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
+           }
+         }
+       }
+-      if (max_depth != 0 && depth > max_depth && !alt_passed_checkpoint)
++      // Review M-2: the limit applies only to a node in step with the network (recent tip), and
++      // not against a chain with far more work since the split; see cairnport_vey_network.h.
++      bool limit_applies = max_depth != 0 && depth > max_depth && !alt_passed_checkpoint;
++      if (limit_applies)
++      {
++        const uint64_t tip_time = m_db->get_block_timestamp(m_db->height() - 1);
++        const uint64_t now = time(NULL);
++        const uint64_t stale_after = cairnport_vey::reorg_limit_stale_tip_factor * max_depth * get_difficulty_target();
++        const difficulty_type base = split_height > 0 ? m_db->get_block_cumulative_difficulty(split_height - 1) : difficulty_type(0);
++        const difficulty_type main_work = main_chain_cumulative_difficulty - base;
++        const difficulty_type alt_work = bei.cumulative_difficulty - base;
++        if (now > tip_time && now - tip_time > stale_after)
++        {
++          limit_applies = false;
++          MCWARNING("verify", "DEEP REORGANIZATION ACCEPTED: this node's tip is " << (now - tip_time) << " s old (more than " << stale_after
++              << " s), so it was not in step with the network; following the chain with more work, which replaces " << depth
++              << " blocks from height " << split_height << ". Check that this is the network's chain.");
++        }
++        else if (alt_work >= main_work * cairnport_vey::reorg_recovery_work_factor)
++        {
++          limit_applies = false;
++          MCWARNING("verify", "DEEP REORGANIZATION ACCEPTED: the other chain has at least " << cairnport_vey::reorg_recovery_work_factor
++              << "x the work of this node's chain since the split (" << alt_work << " vs " << main_work << "); this node was on a weaker chain. "
++              << "Replacing " << depth << " blocks from height " << split_height << ".");
++        }
++      }
++      if (limit_applies)
+       {
+         {
+           boost::lock_guard<boost::mutex> lock(m_refused_reorg_lock);
+-- 
+2.43.0
+

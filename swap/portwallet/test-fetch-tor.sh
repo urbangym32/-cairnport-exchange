@@ -12,8 +12,10 @@ gpg --batch --quiet --passphrase '' --quick-gen-key "Other <o@example.invalid>" 
 fpr() { gpg --with-colons --list-keys "$1" | awk -F: '$1=="fpr"{print $10;exit}'; }
 FPR=$(fpr t@example.invalid); OFPR=$(fpr o@example.invalid)
 gpg --armor --export t@example.invalid > "$T/key.asc"; gpg --armor --export o@example.invalid > "$T/other.asc"
-mkdir -p "$T/d/tor" "$T/d/data" "$T/dist"
+mkdir -p "$T/d/tor/pluggable_transports" "$T/d/data" "$T/dist"
 printf '#!/bin/sh\n' > "$T/d/tor/tor"; echo lib > "$T/d/tor/libevent.so"; echo g > "$T/d/data/geoip"
+for f in lyrebird snowflake-client conjure-client; do printf '#!/bin/sh\n' > "$T/d/tor/pluggable_transports/$f"; done
+echo '{"pluggableTransports":{}}' > "$T/d/tor/pluggable_transports/pt_config.json"
 F=tor-expert-bundle-linux-x86_64-9.9.tar.gz
 tar -czf "$T/dist/$F" -C "$T/d" tor data
 (cd "$T/dist" && sha256sum "$F" > sha256sums-signed-build.txt \
@@ -27,6 +29,17 @@ run() { # name expect(0|1) dist key fpr [version]
   if [ "$rc" = "$2" ]; then echo "PASS $1$why"; else echo "FAIL $1 (rc $rc): $(cat "$T/err")"; fails=$((fails+1)); fi
 }
 run good 0 "$T/dist" "$T/key.asc" "$FPR"
+# Second sweep TOR-1: lyrebird, snowflake-client and pt_config.json are shipped, conjure is not.
+for f in lyrebird snowflake-client pt_config.json; do
+  if [ -f "$T/out-good/pluggable_transports/$f" ]; then echo "PASS ships $f"; else echo "FAIL $f not shipped"; fails=$((fails+1)); fi
+done
+if [ -e "$T/out-good/pluggable_transports/conjure-client" ]; then echo "FAIL conjure-client shipped"; fails=$((fails+1)); else echo "PASS conjure-client left out"; fi
+# A bundle without the transports stops the build.
+mkdir -p "$T/d9/x"; cp -r "$T/d/tor" "$T/d/data" "$T/d9/x/"; rm "$T/d9/x/tor/pluggable_transports/snowflake-client"
+mkdir -p "$T/dist9"; tar -czf "$T/dist9/$F" -C "$T/d9/x" tor data
+(cd "$T/dist9" && sha256sum "$F" > sha256sums-signed-build.txt \
+  && GNUPGHOME=$T/g gpg --batch --quiet -u t@example.invalid --armor --detach-sign -o sha256sums-signed-build.txt.asc sha256sums-signed-build.txt)
+run no-transports 1 "$T/dist9" "$T/key.asc" "$FPR"
 run wrong-key 1 "$T/dist" "$T/other.asc" "$OFPR"
 cp -r "$T/dist" "$T/d2"; echo x >> "$T/d2/$F"; run changed-bundle 1 "$T/d2" "$T/key.asc" "$FPR"
 cp -r "$T/dist" "$T/d3"; echo "00 x" >> "$T/d3/sha256sums-signed-build.txt"; run changed-list 1 "$T/d3" "$T/key.asc" "$FPR"
