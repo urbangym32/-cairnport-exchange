@@ -1,0 +1,452 @@
+From 42b6fe22000c1362dd5e8f595f48bf01ca89b92d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:51:50 +0000
+Subject: [PATCH 40/43] Cairnport: check who owns the Tor SOCKS port on every
+ connection (review R-5)
+
+The SOCKS listener owner is now checked before each connection that
+goes through the proxy (Electrum, HTTP, libp2p), not only at start, and
+the background watch runs every second. While the builtin Tor is used,
+only a listener owned by this user is accepted, also right after a Tor
+restart. A listener owned by root counts only if it is a tor process;
+docker-proxy and other port forwarders are refused. Inside Flatpak and
+on macOS without the needed permission the error message says how to
+fix it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cairnport-net/src/lib.rs         |  23 +++++
+ electrum-pool/src/lib.rs         |   2 +
+ monero-sys/src/listener_owner.rs | 150 +++++++++++++++++++++++++++++--
+ src-tauri/src/builtin_tor.rs     |  13 +++
+ src-tauri/src/lib.rs             |   4 +-
+ src-tauri/src/own_tor.rs         |  58 +++++++++++-
+ 6 files changed, 238 insertions(+), 12 deletions(-)
+
+diff --git a/cairnport-net/src/lib.rs b/cairnport-net/src/lib.rs
+index 398168e..d5d7408 100644
+--- a/cairnport-net/src/lib.rs
++++ b/cairnport-net/src/lib.rs
+@@ -55,6 +55,24 @@ fn read_env() -> Result<Mode, String> {
+     }
+ }
+ 
++/// Check run before each connection through the Tor SOCKS port (review R-5), set by a program
++/// that can tell who holds the port (Portwallet): another account on this computer can take a
++/// loopback port while Tor is not running and pose as Tor.
++static SOCKS_GUARD: OnceLock<fn(SocketAddr) -> Result<(), String>> = OnceLock::new();
++
++/// Sets the check run before each connection through the Tor SOCKS port. Only the first call counts.
++pub fn set_socks_guard(guard: fn(SocketAddr) -> Result<(), String>) {
++    let _ = SOCKS_GUARD.set(guard);
++}
++
++/// Runs the SOCKS guard (see [`set_socks_guard`]) for the SOCKS port `proxy`. Without a guard: Ok.
++pub fn check_socks_guard(proxy: SocketAddr) -> std::io::Result<()> {
++    match SOCKS_GUARD.get() {
++        Some(guard) => guard(proxy).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)),
++        None => Ok(()),
++    }
++}
++
+ /// The mode, read once from the environment. An invalid setting is an error (fail closed).
+ pub fn mode() -> Result<Mode, String> {
+     MODE.get_or_init(read_env).clone()
+@@ -319,6 +337,7 @@ pub async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> std::io
+     if name.is_empty() || name.len() > 255 {
+         return Err(Error::new(ErrorKind::InvalidInput, "host name too long for SOCKS5"));
+     }
++    check_socks_guard(proxy)?;
+     let mut s = tokio::time::timeout(std::time::Duration::from_secs(30), TcpStream::connect(proxy))
+         .await
+         .map_err(|_| Error::new(ErrorKind::TimedOut, "Tor SOCKS port timed out"))??;
+@@ -400,6 +419,10 @@ pub fn reqwest_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilde
+                 let host = url.host_str().unwrap_or("");
+                 if is_loopback_host(host) {
+                     None
++                } else if let Err(e) = check_socks_guard(socks) {
++                    // A closed local port: the request fails, it is never sent elsewhere (review R-5).
++                    eprintln!("Cairnport: refusing to use the Tor SOCKS port: {e}");
++                    Some("socks5h://127.0.0.1:9".to_string())
+                 } else {
+                     let (user, pass) = isolation_login(host);
+                     Some(format!("socks5h://{user}:{pass}@{socks}"))
+diff --git a/electrum-pool/src/lib.rs b/electrum-pool/src/lib.rs
+index 764d03b..06b9542 100644
+--- a/electrum-pool/src/lib.rs
++++ b/electrum-pool/src/lib.rs
+@@ -813,6 +813,8 @@ impl ElectrumClientFactory<BdkElectrumClient<Client>> for BdkElectrumClientFacto
+         let socks = match cairnport_net::electrum_route(url) {
+             Ok(cairnport_net::Route::Direct) => None,
+             Ok(cairnport_net::Route::Socks(addr)) => {
++                // The SOCKS port must still be Tor's (review R-5).
++                cairnport_net::check_socks_guard(addr).map_err(Error::IOError)?;
+                 // per-host Tor circuit isolation (review T2-5)
+                 let host = url.split("://").last().unwrap_or(url).rsplit_once(':').map(|(h, _)| h).unwrap_or(url);
+                 let (user, pass) = cairnport_net::isolation_login(host);
+diff --git a/monero-sys/src/listener_owner.rs b/monero-sys/src/listener_owner.rs
+index aa2c8ca..1991f9c 100644
+--- a/monero-sys/src/listener_owner.rs
++++ b/monero-sys/src/listener_owner.rs
+@@ -22,6 +22,8 @@ pub struct Holder {
+     pub user: Option<String>,
+     /// True if the account is the app's own user or a system account.
+     pub trusted: bool,
++    /// True if the account is the app's own user.
++    pub this_user: bool,
+ }
+ 
+ /// Result of `listener_holders`.
+@@ -38,6 +40,16 @@ impl Listener {
+     pub fn all_trusted(&self) -> bool {
+         matches!(self, Listener::Found(h) if !h.is_empty() && h.iter().all(|h| h.trusted))
+     }
++
++    /// True if a listener was found and every holder is the app's own user (the built-in Tor).
++    pub fn all_this_user(&self) -> bool {
++        matches!(self, Listener::Found(h) if !h.is_empty() && h.iter().all(|h| h.this_user))
++    }
++}
++
++/// True inside a Flatpak sandbox, where other accounts show as "nobody" (uid 65534).
++pub fn in_flatpak() -> bool {
++    std::path::Path::new("/.flatpak-info").exists()
+ }
+ 
+ /// True if a listening socket bound to `local` would receive a connection made to `target`
+@@ -68,6 +80,14 @@ pub fn check_socks_listener(target: SocketAddr, connect_ok: bool) -> Result<(),
+     match listener_holders(target) {
+         Listener::Found(holders) if !holders.is_empty() => {
+             if let Some(bad) = holders.iter().find(|h| !h.trusted) {
++                // Review R-5: say why a system Tor is refused where it cannot be checked.
++                if in_flatpak() && matches!(bad.user.as_deref(), Some("nobody") | Some("uid 65534")) {
++                    return Err(format!(
++                        "Portwallet runs in a Flatpak sandbox, which hides the account of the program \
++                         at {target}, so it cannot check that this is your Tor and not another account \
++                         posing as Tor. Use the built-in Tor, or Tor Browser started as your user."
++                    ));
++                }
+                 let who = match (&bad.user, bad.pid) {
+                     (Some(u), _) => format!("the account \"{u}\""),
+                     (None, Some(p)) => format!("process {p}, whose account cannot be checked"),
+@@ -85,7 +105,13 @@ pub fn check_socks_listener(target: SocketAddr, connect_ok: bool) -> Result<(),
+         _ if connect_ok => Err(format!(
+             "Something answers at {target}, but Portwallet cannot see which program it is. \
+              Another account on this computer may be posing as Tor, so Portwallet will not use it. \
+-             Use the built-in Tor, or your own Tor running as your user."
++             Use the built-in Tor, or your own Tor running as your user.{}",
++            if cfg!(target_os = "macos") {
++                " On macOS a Tor started as administrator (for example a Homebrew service started \
++                 with sudo) is hidden from apps: start it as your user."
++            } else {
++                ""
++            }
+         )),
+         _ => Err(format!("Tor is not running at {target}.")),
+     }
+@@ -158,6 +184,54 @@ mod imp {
+         (trusted, name.or_else(|| Some(format!("uid {uid}"))))
+     }
+ 
++    /// The processes on this computer: (pid, command line, real uid), as far as /proc shows them
++    /// (command line and status are readable for every process).
++    fn processes() -> Vec<(u32, Vec<String>, Option<u32>)> {
++        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
++        dir.filter_map(|entry| {
++            let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
++            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
++            let args = cmdline
++                .split(|b| *b == 0)
++                .filter(|a| !a.is_empty())
++                .map(|a| String::from_utf8_lossy(a).into_owned())
++                .collect();
++            let uid = std::fs::read_to_string(format!("/proc/{pid}/status"))
++                .ok()
++                .and_then(|s| {
++                    s.lines()
++                        .find_map(|l| l.strip_prefix("Uid:"))
++                        .and_then(|l| l.split_whitespace().next()?.parse().ok())
++                });
++            Some((pid, args, uid))
++        })
++        .collect()
++    }
++
++    fn program_name(args: &[String]) -> &str {
++        args.first()
++            .and_then(|a| std::path::Path::new(a).file_name())
++            .and_then(|f| f.to_str())
++            .unwrap_or("")
++    }
++
++    /// Review R-5: a listener of root is trusted only if it is not Docker's port forwarder for
++    /// this port (any member of the `docker` group can publish a container on 127.0.0.1:9050),
++    /// and a `tor` program runs as root or a Tor service account. The Tor service opens its
++    /// ports as root before it switches to its own account, so its sockets show as root's.
++    pub(super) fn root_listener_is_tor(port: u16, procs: &[(u32, Vec<String>, Option<u32>)]) -> bool {
++        let port = port.to_string();
++        let forwarded = procs.iter().any(|(_, args, _)| {
++            matches!(program_name(args), "docker-proxy" | "rootlesskit" | "slirp4netns" | "podman" | "conmon")
++                && args.windows(2).any(|w| w[0].trim_start_matches('-') == "host-port" && w[1] == port)
++        });
++        let tor_runs = procs.iter().any(|(_, args, uid)| {
++            program_name(args) == "tor"
++                && uid.is_some_and(|uid| uid == 0 || user_name(uid).is_some_and(|n| TOR_SERVICE_USERS.contains(&n.as_str())))
++        });
++        !forwarded && tor_runs
++    }
++
+     pub fn listener_holders(target: SocketAddr) -> Listener {
+         let mut uids = Vec::new();
+         for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+@@ -168,11 +242,17 @@ mod imp {
+         if uids.is_empty() {
+             return Listener::NotFound;
+         }
++        let me = unsafe { libc::geteuid() };
++        let procs = if uids.contains(&0) && me != 0 { processes() } else { Vec::new() };
+         Listener::Found(
+             uids.into_iter()
+                 .map(|uid| {
+-                    let (trusted, user) = trusted_uid(uid);
+-                    Holder { pid: None, user, trusted }
++                    let (mut trusted, mut user) = trusted_uid(uid);
++                    if uid == 0 && me != 0 && !root_listener_is_tor(target.port(), &procs) {
++                        trusted = false;
++                        user = Some("root (not a Tor program, for example a Docker port forward)".to_string());
++                    }
++                    Holder { pid: None, user, trusted, this_user: uid == me }
+                 })
+                 .collect(),
+         )
+@@ -204,6 +284,24 @@ mod portable_imp {
+         sys.process(p)?.user_id().map(|u| format!("{}", &**u))
+     }
+ 
++    /// File name of the program of `pid`, if visible.
++    fn program_of(pid: u32) -> Option<String> {
++        let mut sys = System::new();
++        let p = Pid::from_u32(pid);
++        sys.refresh_processes_specifics(
++            ProcessesToUpdate::Some(&[p]),
++            true,
++            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
++        );
++        let process = sys.process(p)?;
++        let name = process
++            .exe()
++            .and_then(|e| e.file_name())
++            .map(|f| f.to_string_lossy().into_owned())
++            .unwrap_or_else(|| process.name().to_string_lossy().into_owned());
++        Some(name)
++    }
++
+     pub fn listener_holders(target: SocketAddr) -> Listener {
+         use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
+         let Some(sockets) = (0..3).find_map(|attempt| {
+@@ -229,15 +327,18 @@ mod portable_imp {
+                 continue;
+             }
+             if s.associated_pids.is_empty() {
+-                holders.push(Holder { pid: None, user: None, trusted: false });
++                holders.push(Holder { pid: None, user: None, trusted: false, this_user: false });
+             }
+             for pid in &s.associated_pids {
+                 let user = user_of(*pid);
+-                let trusted = match (&user, &me) {
+-                    (Some(u), Some(m)) => u == m || u == "0" || WINDOWS_SYSTEM_SIDS.contains(&u.as_str()),
+-                    _ => false,
+-                };
+-                holders.push(Holder { pid: Some(*pid), user, trusted });
++                let this_user = matches!((&user, &me), (Some(u), Some(m)) if u == m);
++                // Review R-5: a root-owned listener counts only if the program is Tor (not, for
++                // example, Docker's port forwarder).
++                let root_tor = user.as_deref() == Some("0") && program_of(*pid).is_some_and(|p| p == "tor" || p == "tor.exe");
++                let trusted = this_user
++                    || root_tor
++                    || user.as_deref().is_some_and(|u| WINDOWS_SYSTEM_SIDS.contains(&u) && program_of(*pid).is_some_and(|p| p.eq_ignore_ascii_case("tor.exe")));
++                holders.push(Holder { pid: Some(*pid), user, trusted, this_user });
+             }
+         }
+         if holders.is_empty() { Listener::NotFound } else { Listener::Found(holders) }
+@@ -317,6 +418,37 @@ mod tests {
+         assert!(refused.unwrap_err().contains("not to you"));
+     }
+ 
++    /// Review R-5: a root listener is Tor only if a Tor program runs as root or a Tor service
++    /// account and Docker does not forward that port.
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn root_listener_must_be_tor_not_docker() {
++        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
++        let tor = (10, s(&["/usr/bin/tor", "--defaults-torrc", "/usr/share/tor/tor-service-defaults-torrc"]), Some(0));
++        let docker = (
++            11,
++            s(&["/usr/bin/docker-proxy", "-proto", "tcp", "-host-ip", "127.0.0.1", "-host-port", "9050", "-container-ip", "172.17.0.2", "-container-port", "9050"]),
++            Some(0),
++        );
++        let user_tor = (12, s(&["/home/someone/tor"]), Some(4242));
++        assert!(imp::root_listener_is_tor(9050, &[tor.clone()]));
++        assert!(!imp::root_listener_is_tor(9050, &[tor.clone(), docker.clone()]));
++        // Docker forwards another port: not this one.
++        assert!(imp::root_listener_is_tor(9150, &[tor, docker.clone()]));
++        assert!(!imp::root_listener_is_tor(9050, &[docker]));
++        // A tor program of an ordinary account does not make a root listener Tor's.
++        assert!(!imp::root_listener_is_tor(9050, &[user_tor]));
++    }
++
++    /// The built-in Tor's listener must be held by the app's own user.
++    #[test]
++    fn own_listener_is_this_user() {
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = l.local_addr().unwrap();
++        assert!(listener_holders(addr).all_this_user());
++        assert!(portable_imp::listener_holders(addr).all_this_user());
++    }
++
+     #[cfg(target_os = "linux")]
+     #[test]
+     fn proc_table_owners() {
+diff --git a/src-tauri/src/builtin_tor.rs b/src-tauri/src/builtin_tor.rs
+index 321f832..61ac262 100644
+--- a/src-tauri/src/builtin_tor.rs
++++ b/src-tauri/src/builtin_tor.rs
+@@ -70,6 +70,11 @@ fn with_shared<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
+     f(shared)
+ }
+ 
++/// True when the saved settings ask for the built-in Tor (cheap; for the per-connection check).
++pub fn wanted() -> bool {
++    with_shared(|s| s.status.wanted)
++}
++
+ /// Current state of the built-in Tor (all defaults if it was not started).
+ pub fn status() -> Status {
+     with_shared(|s| {
+@@ -335,6 +340,14 @@ fn launch(tor: &Path, data_dir: &Path, socks: &str) -> Result<SocketAddr, String
+             .map_err(|e| format!("Cannot read Tor's output: {e}"))?;
+ 
+         match rx.recv_timeout(SOCKS_OPEN_TIMEOUT) {
++            // Review R-5: the port must be held by this app's user, that is by the Tor just
++            // started, not by another account that took it while it was free.
++            Ok(addr) if !monero_sys::listener_owner::listener_holders(addr).all_this_user() => {
++                let _ = child.kill();
++                let _ = child.wait();
++                let _ = std::fs::remove_file(&pid_file);
++                return Err(format!("another program holds Tor's port {addr}"));
++            }
+             Ok(addr) => {
+                 with_shared(|s| {
+                     s.status.running_builtin = true;
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index d033b01..98ccb6e 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -86,7 +86,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+     let state = State::new(handle);
+     app_handle.manage::<State>(state);
+ 
+-    // Cairnport: with the user's own Tor, keep checking who holds its port (review D-1).
++    // Cairnport: check who holds the Tor port before each connection through it, and keep
++    // checking every second (review D-1, R-5).
++    cairnport_net::set_socks_guard(own_tor::socks_guard);
+     own_tor::start_watch();
+ 
+     Ok(())
+diff --git a/src-tauri/src/own_tor.rs b/src-tauri/src/own_tor.rs
+index 6161342..6576799 100644
+--- a/src-tauri/src/own_tor.rs
++++ b/src-tauri/src/own_tor.rs
+@@ -6,6 +6,12 @@
+ //! to it, and again every few seconds while the app runs, the listener must belong to the app's
+ //! own OS user or to a system account (the Tor service). A SOCKS address off this computer is
+ //! refused before anything uses it (review D-9).
++//!
++//! Review R-5: the owner is also checked before each connection the app makes through the
++//! SOCKS port (`socks_guard`, run by cairnport-net and the Electrum client pool), and the watch
++//! runs every second, for the built-in Tor too: its port must be held by this app's user (the
++//! built-in Tor, or the app itself while it restarts Tor). Programs that connect by themselves
++//! (wallet-rpc) are covered by the watch only.
+ 
+ use std::net::SocketAddr;
+ use std::sync::Mutex;
+@@ -14,8 +20,8 @@ use std::time::Duration;
+ /// Why the configured Tor address was refused at start (main.rs); nothing connects then.
+ static REFUSED: Mutex<Option<String>> = Mutex::new(None);
+ 
+-/// How often the running app checks who holds the user's own Tor port.
+-const WATCH_INTERVAL: Duration = Duration::from_secs(10);
++/// How often the running app checks who holds the Tor port.
++const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+ 
+ /// Records that the configured SOCKS address was refused at start, and why.
+ pub fn record_refused(reason: String) {
+@@ -65,6 +71,22 @@ pub async fn check(socks: SocketAddr) -> Result<(), String> {
+     })
+ }
+ 
++/// Review R-5: checked before each connection through the Tor SOCKS port. The built-in Tor's
++/// port must be held by this app's user; the user's own Tor must pass the owner check above.
++pub fn socks_guard(socks: SocketAddr) -> Result<(), String> {
++    use monero_sys::listener_owner::{check_socks_listener, listener_holders};
++    if crate::builtin_tor::wanted() {
++        return if listener_holders(socks).all_this_user() {
++            Ok(())
++        } else {
++            Err(format!(
++                "The built-in Tor's port {socks} is not held by Portwallet's Tor right now; not connecting"
++            ))
++        };
++    }
++    check_socks_listener(socks, true)
++}
++
+ /// For commands that connect before the wallet is started (node status checks): refuses while
+ /// the configured Tor has not passed the checks above. Built-in Tor and clearnet pass.
+ pub async fn gate() -> Result<(), String> {
+@@ -81,6 +103,10 @@ pub async fn gate() -> Result<(), String> {
+ /// another account (the user's Tor stopped and something else took the port), close the app
+ /// so nothing more is sent to it, the same way the app closes when the built-in Tor stops.
+ pub fn start_watch() {
++    if crate::builtin_tor::wanted() {
++        start_builtin_watch();
++        return;
++    }
+     let Some(socks) = own_tor_socks() else { return };
+     if !socks.ip().is_loopback() {
+         return;
+@@ -119,3 +145,31 @@ pub fn start_watch() {
+         tracing::error!("Could not start the Tor port check: {e}");
+     }
+ }
++
++/// Review R-5: while the app runs with the built-in Tor, its port must be held by this app's
++/// user (the built-in Tor, or the app holding it during a restart). If another account holds
++/// it, close the app so nothing more is sent to it. No listener at all (Tor restarting) is fine:
++/// connections then fail.
++fn start_builtin_watch() {
++    let Ok(cairnport_net::Mode::Tor(socks)) = cairnport_net::check_mode() else { return };
++    let spawned = std::thread::Builder::new()
++        .name("portwallet-builtin-tor-watch".into())
++        .spawn(move || {
++            use monero_sys::listener_owner::{Listener, listener_holders};
++            loop {
++                std::thread::sleep(WATCH_INTERVAL);
++                let found = listener_holders(socks);
++                if found == Listener::NotFound || found.all_this_user() {
++                    continue;
++                }
++                let why = format!("Another account holds the built-in Tor's port {socks}.");
++                eprintln!("Portwallet: {why} Closing the app so nothing more is sent to it.");
++                tracing::error!("{why} Closing the app so nothing more is sent to it.");
++                monero_sys::stop_all_blocking();
++                std::process::exit(4);
++            }
++        });
++    if let Err(e) = spawned {
++        tracing::error!("Could not start the Tor port check: {e}");
++    }
++}
+-- 
+2.43.0
+

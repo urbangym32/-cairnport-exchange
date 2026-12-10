@@ -1,0 +1,442 @@
+From cbe88a899ee40bdf2efddd464fb120e97bb57d78 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:26:52 +0000
+Subject: [PATCH 26/28] Cairnport: a price change by hand needs its own
+ credential; price moves are limited over sliding windows (review L-5)
+
+The operator price limit (second sweep P-3) let any caller skip it with
+the request flag manual: true, so it protected against a faulty feed
+but not against a compromised automation or its credential. Its window
+reset every hour, so +5 % before the reset and +5 % after moved the
+price about 10 % in minutes.
+
+- manual: true is honoured only for a request that presented a second,
+  separate RPC credential (verifier file rpc-manual-price-auth in the
+  ASB data folder, made like the RPC auth file and different from it).
+  Without that file, changes by hand are refused over RPC. The HTTP
+  layer marks such requests; set_fixed_price reads the mark.
+- Automatic changes must stay within 5 % of every price in force during
+  the last hour and within 15 % of every price in force during the last
+  day. The stored price keeps the changes of the last day (history);
+  a price file from before has none and counts the price in force. A
+  clock that went backwards is refused rather than opening the windows.
+
+Tests: per-hour limit, by-hand reset, the window slides across what
+used to be the reset, the daily cap, a clock that went back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap-asb/src/main.rs           |  17 ++-
+ swap-controller-api/src/lib.rs |   7 +-
+ swap-feed/src/lib.rs           |   2 +-
+ swap-feed/src/rate.rs          | 182 ++++++++++++++++++++++++---------
+ swap/src/asb/rpc/server.rs     |  34 ++++--
+ swap/tests/harness/mod.rs      |   1 +
+ 6 files changed, 184 insertions(+), 59 deletions(-)
+
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index b777ca7..21c05e8 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -186,6 +186,19 @@ pub async fn main() -> Result<()> {
+                 }
+                 _ => None,
+             };
++            // Cairnport (review L-5): a separate credential that may change the price by hand.
++            // Without this file, changes by hand are refused over RPC.
++            let manual_price_auth_file = config.data.dir.join("rpc-manual-price-auth");
++            let rpc_manual_price_verifier = if rpc_auth_verifier.is_some() && manual_price_auth_file.exists() {
++                let verifier = swap_env::rpc_auth::load_verifier(&manual_price_auth_file)?;
++                anyhow::ensure!(
++                    Some(&verifier) != rpc_auth_verifier.as_ref(),
++                    "The manual-price credential must differ from the RPC credential"
++                );
++                Some(verifier)
++            } else {
++                None
++            };
+ 
+             let db = open_db(db_file, AccessMode::ReadWrite, None).await?;
+ 
+@@ -268,8 +281,7 @@ pub async fn main() -> Result<()> {
+                             policy_hash: String::new(),
+                             sequence: 0,
+                             set_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+-                            anchor_sat: fixed.to_sat(),
+-                            anchor_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
++                            history: vec![],
+                         }
+                     }
+                 };
+@@ -534,6 +546,7 @@ pub async fn main() -> Result<()> {
+                     host,
+                     port,
+                     rpc_auth_verifier,
++                    rpc_manual_price_verifier,
+                     bitcoin_wallet.clone(),
+                     monero_wallet.clone(),
+                     event_loop_service,
+diff --git a/swap-controller-api/src/lib.rs b/swap-controller-api/src/lib.rs
+index 72f4355..e01ade7 100644
+--- a/swap-controller-api/src/lib.rs
++++ b/swap-controller-api/src/lib.rs
+@@ -233,9 +233,10 @@ pub trait AsbApi {
+     async fn get_fixed_price(&self) -> Result<FixedPriceResponse, ErrorObjectOwned>;
+     /// Cairnport: change the fixed price for new quotes. Agreed swaps keep their price.
+     /// `sequence` must be higher than the one in force; `policy_hash` is 64 hex chars.
+-    /// Without `manual: true` the price moves at most 5 % per hour (second sweep P-3); larger
+-    /// moves must be made by hand.
+-    #[method(name = "set_fixed_price")]
++    /// Without `manual: true` the price moves at most 5 % from any price of the last hour and
++    /// 15 % from any price of the last day (second sweep P-3, review L-5); larger moves must be
++    /// made by hand, which needs the separate manual-price credential.
++    #[method(name = "set_fixed_price", with_extensions)]
+     async fn set_fixed_price(
+         &self,
+         btc_per_xmr_sat: u64,
+diff --git a/swap-feed/src/lib.rs b/swap-feed/src/lib.rs
+index 2a8e5e9..13855c8 100644
+--- a/swap-feed/src/lib.rs
++++ b/swap-feed/src/lib.rs
+@@ -10,7 +10,7 @@ pub mod traits;
+ pub use kraken::{Error as KrakenError, PriceUpdates, connect};
+ pub use rate::{
+     ExchangeRate, FixedRate, MAX_AUTOMATIC_MOVE_PERMILLE, MIN_AGREEING_SOURCES, MOVE_WINDOW_SECS, OperatorPrice,
+-    OperatorPriceHandle, Rate, check_price_move, load_operator_price, persist_operator_price,
++    OperatorPriceHandle, PricePoint, Rate, check_price_move, load_operator_price, persist_operator_price,
+ };
+ pub use traits::LatestRate;
+ 
+diff --git a/swap-feed/src/rate.rs b/swap-feed/src/rate.rs
+index 7a70926..d65de45 100644
+--- a/swap-feed/src/rate.rs
++++ b/swap-feed/src/rate.rs
+@@ -20,49 +20,100 @@ pub struct OperatorPrice {
+     pub sequence: u64,
+     /// Unix time the price came into force.
+     pub set_at: i64,
+-    /// Cairnport (second sweep P-3): price at the start of the current move window, and when that
+-    /// window started. Automatic changes may move at most `MAX_AUTOMATIC_MOVE_PERMILLE` from it.
++    /// Cairnport (second sweep P-3, review L-5): the price changes of the last day (and the one
++    /// in force before them), oldest first. Automatic changes are checked against every price
++    /// in force within each move window (a sliding window, not one that resets).
+     #[serde(default)]
+-    pub anchor_sat: u64,
+-    #[serde(default)]
+-    pub anchor_at: i64,
++    pub history: Vec<PricePoint>,
++}
++
++/// Cairnport (review L-5): a price that came into force at `at` (Unix seconds).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct PricePoint {
++    pub at: i64,
++    pub sat: u64,
+ }
+ 
+-/// Cairnport (second sweep P-3): an automatic price change (the admin node following its price
+-/// feeds) may move the price at most this much (per mille, 5 %) within `MOVE_WINDOW_SECS` of the
+-/// price at the start of the window. Larger moves must be made by hand (`manual`).
++/// Cairnport (second sweep P-3, review L-5): an automatic price change (the admin node following
++/// its price feeds) must stay within `MAX_AUTOMATIC_MOVE_PERMILLE` (5 %) of every price in force
++/// during the last `MOVE_WINDOW_SECS`, and within `MAX_DAILY_MOVE_PERMILLE` (15 %) of every price
++/// in force during the last `DAY_WINDOW_SECS`. Both windows slide, so two steps around a window
++/// boundary cannot add up to twice the limit. Larger moves must be made by hand, with the
++/// separate manual-price credential (asb RPC).
+ pub const MAX_AUTOMATIC_MOVE_PERMILLE: u64 = 50;
+ pub const MOVE_WINDOW_SECS: i64 = 60 * 60;
++pub const MAX_DAILY_MOVE_PERMILLE: u64 = 150;
++pub const DAY_WINDOW_SECS: i64 = 24 * 60 * 60;
++/// Most price changes kept (older ones beyond the day window are dropped first).
++const MAX_HISTORY: usize = 4096;
++
++/// Prices in force at some time within `(now - window, now]`.
++fn prices_in_window(current: &OperatorPrice, history: &[PricePoint], now: i64, window: i64) -> Vec<u64> {
++    let start = now.saturating_sub(window);
++    let mut prices = vec![current.ask_sat];
++    // The price in force at the start of the window: the last change at or before it.
++    if let Some(before) = history.iter().rev().find(|p| p.at <= start) {
++        prices.push(before.sat);
++    }
++    prices.extend(history.iter().filter(|p| p.at > start).map(|p| p.sat));
++    prices
++}
++
++fn within(new_sat: u64, prices: &[u64], permille: u64) -> bool {
++    prices.iter().all(|&p| {
++        u128::from(new_sat.abs_diff(p)) * 1000 <= u128::from(p) * u128::from(permille)
++    })
++}
+ 
+-/// Cairnport (second sweep P-3): checks a price change against the move limit and returns the
+-/// anchor (price, time) to store with the new price.
++/// Cairnport (second sweep P-3, review L-5): checks a price change against the move limits and
++/// returns the history to store with the new price. `manual` must only be set for a caller that
++/// presented the manual-price credential.
+ pub fn check_price_move(
+     current: &OperatorPrice,
+     new_sat: u64,
+     now: i64,
+     manual: bool,
+-) -> std::result::Result<(u64, i64), String> {
+-    if manual {
+-        // A change made by hand starts a new window at the new price.
+-        return Ok((new_sat, now));
++) -> std::result::Result<Vec<PricePoint>, String> {
++    // A file from before this rule has no history: the price in force counts from when it was set.
++    let mut history = current.history.clone();
++    if history.last().map(|p| p.sat) != Some(current.ask_sat) {
++        history.push(PricePoint { at: current.set_at.min(now), sat: current.ask_sat });
+     }
+-    let (anchor_sat, anchor_at) = if current.anchor_sat == 0
+-        || now.saturating_sub(current.anchor_at) >= MOVE_WINDOW_SECS
+-        || now < current.anchor_at
+-    {
+-        (current.ask_sat, now)
++    // A clock that went backwards must not open the windows.
++    if history.last().is_some_and(|p| now < p.at) {
++        return Err("the clock is behind the last price change; try again later".into());
++    }
++    if manual {
++        // A change made by hand starts the windows again at the new price.
++        history.clear();
+     } else {
+-        (current.anchor_sat, current.anchor_at)
+-    };
+-    let diff = u128::from(new_sat.abs_diff(anchor_sat));
+-    if diff * 1000 > u128::from(anchor_sat) * u128::from(MAX_AUTOMATIC_MOVE_PERMILLE) {
+-        return Err(format!(
+-            "an automatic price change may move at most {}.{} % per hour (from {anchor_sat} sat to {new_sat} sat is more); make this change by hand",
+-            MAX_AUTOMATIC_MOVE_PERMILLE / 10,
+-            MAX_AUTOMATIC_MOVE_PERMILLE % 10
+-        ));
+-    }
+-    Ok((anchor_sat, anchor_at))
++        let hour = prices_in_window(current, &history, now, MOVE_WINDOW_SECS);
++        if !within(new_sat, &hour, MAX_AUTOMATIC_MOVE_PERMILLE) {
++            return Err(format!(
++                "an automatic price change may move at most {}.{} % from any price of the last hour (to {new_sat} sat is more); make this change by hand",
++                MAX_AUTOMATIC_MOVE_PERMILLE / 10,
++                MAX_AUTOMATIC_MOVE_PERMILLE % 10
++            ));
++        }
++        let day = prices_in_window(current, &history, now, DAY_WINDOW_SECS);
++        if !within(new_sat, &day, MAX_DAILY_MOVE_PERMILLE) {
++            return Err(format!(
++                "an automatic price change may move at most {} % from any price of the last day (to {new_sat} sat is more); make this change by hand",
++                MAX_DAILY_MOVE_PERMILLE / 10
++            ));
++        }
++    }
++    // Keep the last day, plus the change in force at its start.
++    let start = now.saturating_sub(DAY_WINDOW_SECS);
++    if let Some(keep_from) = history.iter().rposition(|p| p.at <= start) {
++        history.drain(..keep_from);
++    }
++    history.push(PricePoint { at: now, sat: new_sat });
++    if history.len() > MAX_HISTORY {
++        let excess = history.len() - MAX_HISTORY;
++        history.drain(..excess);
++    }
++    Ok(history)
+ }
+ 
+ pub type OperatorPriceHandle = Arc<RwLock<OperatorPrice>>;
+@@ -466,34 +517,71 @@ mod tests {
+     const ONE: Decimal = Decimal::from_parts(1, 0, 0, false, 0);
+     const TEST_VALIDITY: Duration = Duration::from_secs(10 * 60);
+ 
+-    fn price(ask_sat: u64, anchor_sat: u64, anchor_at: i64) -> OperatorPrice {
++    fn price(ask_sat: u64, set_at: i64) -> OperatorPrice {
+         OperatorPrice {
+             ask_sat,
+             policy_hash: String::new(),
+             sequence: 1,
+-            set_at: anchor_at,
+-            anchor_sat,
+-            anchor_at,
++            set_at,
++            history: vec![],
+         }
+     }
+ 
++    /// Applies a change the way the RPC does.
++    fn apply(p: &OperatorPrice, new_sat: u64, now: i64, manual: bool) -> Result<OperatorPrice, String> {
++        let history = check_price_move(p, new_sat, now, manual)?;
++        Ok(OperatorPrice { ask_sat: new_sat, set_at: now, history, ..p.clone() })
++    }
++
+     #[test]
+     fn automatic_price_moves_are_limited_per_hour() {
+         let t = 1_000_000;
+-        let p = price(100_000, 100_000, t);
+-        // Within 5 % of the anchor: allowed, anchor kept.
+-        assert_eq!(check_price_move(&p, 105_000, t + 60, false), Ok((100_000, t)));
+-        // A second step that adds up to more than 5 % in the same hour: refused.
+-        let p2 = price(105_000, 100_000, t);
+-        assert!(check_price_move(&p2, 106_000, t + 120, false).is_err());
++        let p = price(100_000, t);
++        // Within 5 %: allowed.
++        let p2 = apply(&p, 105_000, t + 60, false).unwrap();
++        // A second step that adds up to more than 5 % within the hour: refused.
++        assert!(apply(&p2, 106_000, t + 120, false).is_err());
+         // A 19 % move (one bad feed) is refused; by hand it passes and starts a new window.
+-        assert!(check_price_move(&p, 81_000, t + 60, false).is_err());
+-        assert_eq!(check_price_move(&p, 81_000, t + 60, true), Ok((81_000, t + 60)));
+-        // After an hour the window starts again from the price in force.
+-        assert_eq!(check_price_move(&p2, 110_000, t + 3_600, false), Ok((105_000, t + 3_600)));
+-        // A file from before this rule (no anchor) anchors at the price in force.
+-        assert!(check_price_move(&price(100_000, 0, 0), 104_000, t, false).is_ok());
+-        assert!(check_price_move(&price(100_000, 0, 0), 120_000, t, false).is_err());
++        assert!(apply(&p, 81_000, t + 60, false).is_err());
++        let by_hand = apply(&p, 81_000, t + 60, true).unwrap();
++        assert!(apply(&by_hand, 84_000, t + 120, false).is_ok());
++        // A file from before this rule (no history) counts the price in force.
++        assert!(apply(&price(100_000, 0), 104_000, t, false).is_ok());
++        assert!(apply(&price(100_000, 0), 120_000, t, false).is_err());
++    }
++
++    /// Cairnport (review L-5): the window slides. +5 % just before an hour is up and +5 % just
++    /// after is refused (the earlier price is still within the last hour); moves add up to at
++    /// most 15 % a day.
++    #[test]
++    fn the_window_slides_and_a_day_is_capped() {
++        let t = 1_000_000;
++        let p = price(100_000, t);
++        let p1 = apply(&p, 105_000, t + 3_000, false).unwrap();
++        // The old fixed window reset at t + 3600 and allowed this; now 100_000 (in force until
++        // t + 3000) is still within the hour.
++        assert!(apply(&p1, 110_000, t + 3_700, false).is_err());
++        // Once 100_000 is out of the last hour, the next step is allowed.
++        let p2 = apply(&p1, 110_000, t + 3_000 + 3_601, false).unwrap();
++        // Keep stepping up 5 % per hour: the daily cap stops it before 1.05^24.
++        let mut cur = p2;
++        let mut now = t + 3_000 + 3_601;
++        let mut refused = false;
++        for _ in 0..24 {
++            now += 3_601;
++            let next = cur.ask_sat * 105 / 100;
++            match apply(&cur, next, now, false) {
++                Ok(n) => cur = n,
++                Err(_) => {
++                    refused = true;
++                    break;
++                }
++            }
++        }
++        assert!(refused);
++        assert!(cur.ask_sat <= 115_000, "{}", cur.ask_sat);
++        // A clock that went back is refused.
++        assert!(apply(&cur, cur.ask_sat, now - 10_000, false).is_err());
+     }
+ 
+     #[test]
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index 0d42177..161960d 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -31,6 +31,7 @@ impl RpcServer {
+         host: String,
+         port: u16,
+         auth_verifier: Option<String>,
++        manual_price_verifier: Option<String>,
+         bitcoin_wallet: Arc<dyn BitcoinWallet>,
+         monero_wallet: Arc<monero::Wallets>,
+         event_loop_service: EventLoopService,
+@@ -41,6 +42,7 @@ impl RpcServer {
+             tower::ServiceBuilder::new().option_layer(auth_verifier.map(|verifier| {
+                 ValidateRequestHeaderLayer::custom(BearerPasswordAuth {
+                     verifier: Arc::from(verifier),
++                    manual_price_verifier: manual_price_verifier.map(Arc::from),
+                 })
+             }));
+ 
+@@ -78,8 +80,15 @@ impl RpcServer {
+ #[derive(Clone)]
+ struct BearerPasswordAuth {
+     verifier: Arc<str>,
++    /// Cairnport (review L-5): a second credential, kept apart from the one the automation
++    /// uses, that may also make price changes by hand.
++    manual_price_verifier: Option<Arc<str>>,
+ }
+ 
++/// Cairnport (review L-5): set on a request that presented the manual-price credential.
++#[derive(Clone, Copy, Debug)]
++pub struct ManualPriceAuthorized;
++
+ impl<B> ValidateRequest<B> for BearerPasswordAuth {
+     type ResponseBody = HttpBody;
+ 
+@@ -90,6 +99,12 @@ impl<B> ValidateRequest<B> for BearerPasswordAuth {
+             .and_then(|value| value.to_str().ok())
+             .and_then(|value| value.strip_prefix("Bearer "));
+ 
++        if let (Some(password), Some(manual)) = (presented, self.manual_price_verifier.as_deref())
++            && swap_env::rpc_auth::verify(password, manual)
++        {
++            request.extensions_mut().insert(ManualPriceAuthorized);
++            return Ok(());
++        }
+         match presented {
+             Some(password) if swap_env::rpc_auth::verify(password, &self.verifier) => Ok(()),
+             _ => Err(HttpResponse::builder()
+@@ -478,6 +493,7 @@ impl AsbApiServer for RpcImpl {
+ 
+     async fn set_fixed_price(
+         &self,
++        ext: &jsonrpsee::Extensions,
+         btc_per_xmr_sat: u64,
+         policy_hash: String,
+         sequence: u64,
+@@ -520,16 +536,22 @@ impl AsbApiServer for RpcImpl {
+         let now = time::OffsetDateTime::now_utc().unix_timestamp();
+         // Second sweep P-3: an automatic change (the admin node following its feeds) moves the
+         // price at most 5 % per hour; anything larger must be made by hand.
+-        let (anchor_sat, anchor_at) =
+-            swap_feed::check_price_move(&current, btc_per_xmr_sat, now, manual == Some(true))
+-                .map_err(price_error)?;
++        // Review L-5: `manual` is honoured only for a caller that presented the separate
++        // manual-price credential, so the automation's credential cannot skip the limit.
++        let manual = manual == Some(true);
++        if manual && ext.get::<ManualPriceAuthorized>().is_none() {
++            return Err(price_error(
++                "a change by hand needs the manual-price credential (rpc-manual-price-auth in the data folder); this credential may only make automatic changes",
++            ));
++        }
++        let history = swap_feed::check_price_move(&current, btc_per_xmr_sat, now, manual)
++            .map_err(price_error)?;
+         let new = swap_feed::OperatorPrice {
+             ask_sat: btc_per_xmr_sat,
+             policy_hash,
+             sequence,
+             set_at: now,
+-            anchor_sat,
+-            anchor_at,
++            history,
+         };
+         // Persist first: a restart must never fall back to an older price.
+         swap_feed::persist_operator_price(path, &new).into_json_rpc_result()?;
+@@ -540,7 +562,7 @@ impl AsbApiServer for RpcImpl {
+             new_sat = new.ask_sat,
+             policy_hash = %new.policy_hash,
+             sequence = new.sequence,
+-            manual = manual == Some(true),
++            manual,
+             "Cairnport operator price changed; new quotes and swap setups use it, agreed swaps keep theirs"
+         );
+         Ok(to_fixed_price_response(&new))
+diff --git a/swap/tests/harness/mod.rs b/swap/tests/harness/mod.rs
+index 22157be..01b84f3 100644
+--- a/swap/tests/harness/mod.rs
++++ b/swap/tests/harness/mod.rs
+@@ -527,6 +527,7 @@ async fn start_alice(
+         "127.0.0.1".to_string(),
+         rpc_port,
+         None,
++        None,
+         bitcoin_wallet,
+         monero_wallet,
+         service,
+-- 
+2.43.0
+

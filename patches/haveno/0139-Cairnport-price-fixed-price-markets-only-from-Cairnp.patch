@@ -1,0 +1,588 @@
+From a6801bf376bcc0c18a3e968af119839a06c7208b Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:51:42 +0000
+Subject: [PATCH 139/183] Cairnport: price fixed-price markets only from
+ Cairnport price nodes that agree (second sweep P-3)
+
+A fixed USD price per VEY was converted with Haveno's public price nodes (Cake,
+Agorise, Glex, and clearnet fallbacks in localhost mode), read through whichever one
+node answered, and the swap admin node followed that one feed automatically up to 20%
+from the policy's anchor.
+
+On Cairnport networks:
+- The price nodes are Cairnport's own, pinned in the build
+  (CairnportPriceQuorum.PRICE_NODES, at least two on different hosts). Haveno's
+  price nodes and fallbacks are never used; --providers is honoured only by the
+  isolated testnet harness. None are pinned yet: the operator runs them and adds
+  their addresses; until then fixed-price markets cannot be priced (fail closed).
+- The node asks every pinned price node each minute on its own client. A coin's USD
+  price for policy pricing (and the swap seller's BTC price) counts only when at
+  least two different hosts answer with fresh prices that agree within 1% and are a
+  majority of the fresh answers; the median of those is used. One wrong or
+  compromised price node can only stop pricing, never move it. The testnet harness
+  may lower the quorum (cairnport.priceQuorum).
+- The swap admin node's automatic price follow may move a seller's price at most 5%
+  within an hour (and still at most 20% within one policy); more needs a push by
+  hand.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../swaps/CairnportSwapAdminService.java      |  25 ++-
+ .../cairnport/swaps/CairnportSwapPricing.java |  13 ++
+ .../haveno/core/provider/PriceHttpClient.java |   9 ++
+ .../core/provider/ProvidersRepository.java    |  10 +-
+ .../core/provider/price/PriceFeedService.java |  70 +++++++++
+ .../cairnport/CairnportPolicyPricing.java     |  21 ++-
+ .../trade/cairnport/CairnportPriceQuorum.java | 148 ++++++++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  |  42 +++++
+ 8 files changed, 330 insertions(+), 8 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java
+
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
+index 65186ae0b..59d79cc83 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapAdminService.java
+@@ -114,7 +114,7 @@ public class CairnportSwapAdminService {
+     private ScheduledExecutorService executor;
+     private final Object priceLock = new Object();
+     private final Map<String, Anchor> anchors = new ConcurrentHashMap<>();
+-    static final double MAX_FEED_MOVE = 0.20;
++    static final double MAX_FEED_MOVE = 0.20; // within one policy, overall; second sweep P-3 also limits each hour to 5%
+     static final long AUTO_INTERVAL_MS = 10 * 60_000L;
+ 
+     @Inject
+@@ -372,11 +372,24 @@ public class CairnportSwapAdminService {
+                     return "The new price " + target + " sat is more than 10 times away from " + base + " sat; send it by hand";
+                 if (anchor != null && System.currentTimeMillis() - anchor.lastAutoAt < AUTO_INTERVAL_MS && samePolicy)
+                     return "Waiting: at most one automatic change every " + (AUTO_INTERVAL_MS / 60_000) + " minutes";
++                // second sweep P-3: within one policy, automatic changes move the price at most 5% an hour
++                if (samePolicy && anchor.hourSat > 0 && System.currentTimeMillis() - anchor.hourAt < CairnportSwapPricing.AUTO_MOVE_WINDOW_MS
++                        && !CairnportSwapPricing.withinBand(anchor.hourSat, target, CairnportSwapPricing.MAX_AUTO_MOVE_PER_WINDOW))
++                    return "The BTC price has moved the price to " + target + " sat, more than " + Math.round(CairnportSwapPricing.MAX_AUTO_MOVE_PER_WINDOW * 100)
++                            + "% within the hour from " + anchor.hourSat + " sat; check the price feed and send it by hand";
++                if (samePolicy && curSat > 0 && !CairnportSwapPricing.withinBand(curSat, target, CairnportSwapPricing.MAX_AUTO_MOVE_PER_WINDOW))
++                    return "The new price " + target + " sat is more than " + Math.round(CairnportSwapPricing.MAX_AUTO_MOVE_PER_WINDOW * 100)
++                            + "% from the seller's " + curSat + " sat; send it by hand";
+             } else if (!CairnportSwapPricing.withinBand(previewedSat, target, CairnportSwapPricing.FOLLOW_THRESHOLD)) {
+                 throw new IOException("The price is now " + target + " sat, not the " + previewedSat + " sat you confirmed; check again");
+             }
+             c.setFixedPrice(target, p.getRecordHash(), nextSeq(cur));
+-            Anchor next = new Anchor(p.getRecordHash(), samePolicy && previewedSat == null ? anchor.sat : target, System.currentTimeMillis());
++            long nowMs = System.currentTimeMillis();
++            // second sweep P-3: the hourly window starts at the price in force before the first change in it
++            boolean windowOpen = samePolicy && previewedSat == null && anchor.hourSat > 0 && nowMs - anchor.hourAt < CairnportSwapPricing.AUTO_MOVE_WINDOW_MS;
++            long hourSat = windowOpen ? anchor.hourSat : previewedSat != null || !samePolicy ? target : curSat;
++            long hourAt = windowOpen ? anchor.hourAt : nowMs;
++            Anchor next = new Anchor(p.getRecordHash(), samePolicy && previewedSat == null ? anchor.sat : target, nowMs, hourSat, hourAt);
+             anchors.put(name, next);
+             saveAnchors();
+             log.info("Cairnport swaps: seller {} price {} -> {} sat per VEY (policy {}, ${} per VEY, ${} per BTC{})",
+@@ -391,6 +404,9 @@ public class CairnportSwapAdminService {
+         final String policy;
+         final long sat;
+         final long lastAutoAt;
++        /** Second sweep P-3: the price in force when the current hourly window began, and when it began. */
++        final long hourSat;
++        final long hourAt;
+     }
+ 
+     private void loadAnchors() {
+@@ -400,7 +416,8 @@ public class CairnportSwapAdminService {
+             JsonObject o = GSON.fromJson(Files.readString(f.toPath(), StandardCharsets.UTF_8), JsonObject.class);
+             for (Map.Entry<String, JsonElement> e : o.entrySet()) {
+                 JsonObject a = e.getValue().getAsJsonObject();
+-                anchors.put(e.getKey(), new Anchor(a.get("policy").getAsString(), a.get("sat").getAsLong(), a.get("lastAutoAt").getAsLong()));
++                anchors.put(e.getKey(), new Anchor(a.get("policy").getAsString(), a.get("sat").getAsLong(), a.get("lastAutoAt").getAsLong(),
++                        a.has("hourSat") ? a.get("hourSat").getAsLong() : 0, a.has("hourAt") ? a.get("hourAt").getAsLong() : 0));
+             }
+         } catch (IOException | RuntimeException e) {
+             log.error("Cairnport swaps: cannot read {}: {}", f, e.getMessage());
+@@ -414,6 +431,8 @@ public class CairnportSwapAdminService {
+             a.addProperty("policy", e.getValue().policy);
+             a.addProperty("sat", e.getValue().sat);
+             a.addProperty("lastAutoAt", e.getValue().lastAutoAt);
++            a.addProperty("hourSat", e.getValue().hourSat);
++            a.addProperty("hourAt", e.getValue().hourAt);
+             o.add(e.getKey(), a);
+         }
+         try {
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
+index 2a230f69a..d84809e50 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapPricing.java
+@@ -66,6 +66,13 @@ public final class CairnportSwapPricing {
+     }
+ 
+     /** True if an automatic change stays within {@link #MAX_AUTO_STEP} of the price in force (a first price always does). */
++    /**
++     * Second sweep P-3: an automatic change moves the seller's price at most this fraction within {@link #AUTO_MOVE_WINDOW_MS}
++     * (measured from the price in force when the window began); anything more is pushed by hand.
++     */
++    public static final double MAX_AUTO_MOVE_PER_WINDOW = 0.05;
++    public static final long AUTO_MOVE_WINDOW_MS = 60 * 60_000L;
++
+     public static boolean withinAutoStep(long currentSat, long targetSat) {
+         if (currentSat <= 0) return true;
+         double r = (double) targetSat / currentSat;
+@@ -77,6 +84,12 @@ public final class CairnportSwapPricing {
+     public static Double usdPerBtc(haveno.core.provider.price.PriceFeedService priceFeed) {
+         String test = System.getProperty("cairnport.testUsdPerBtc");
+         if (test != null && haveno.core.trade.cairnport.CairnportSettings.looseningAllowed()) return Double.parseDouble(test); // isolated testnet harness only
++        // second sweep P-3: on Cairnport networks the Cairnport price nodes must agree (CairnportPriceQuorum); one feed never decides
++        haveno.core.trade.cairnport.CairnportPriceQuorum quorum = priceFeed.getCairnportQuorum();
++        if (quorum != null) {
++            java.math.BigDecimal agreed = quorum.coinUsd(haveno.core.trade.cairnport.CairnportPaymentWatcher.BTC);
++            return agreed == null ? null : agreed.doubleValue();
++        }
+         haveno.core.provider.price.MarketPrice usd = priceFeed.getMarketPrice("USD"), btc = priceFeed.getMarketPrice("BTC");
+         if (usd == null || btc == null || !usd.isRecentExternalPriceAvailable() || !btc.isRecentExternalPriceAvailable()) return null;
+         return usdPerBtc(usd.getPrice(), btc.getPrice());
+diff --git a/core/src/main/java/haveno/core/provider/PriceHttpClient.java b/core/src/main/java/haveno/core/provider/PriceHttpClient.java
+index 1a67de067..a903cdde7 100644
+--- a/core/src/main/java/haveno/core/provider/PriceHttpClient.java
++++ b/core/src/main/java/haveno/core/provider/PriceHttpClient.java
+@@ -26,11 +26,20 @@ import javax.annotation.Nullable;
+ 
+ @Singleton
+ public class PriceHttpClient extends HttpClientImpl {
++    @Nullable
++    private final Socks5ProxyProvider socks5ProxyProvider;
++
+     @Inject
+     public PriceHttpClient(@Nullable Socks5ProxyProvider socks5ProxyProvider) {
+         super(socks5ProxyProvider);
++        this.socks5ProxyProvider = socks5ProxyProvider;
+         // onion connects legitimately take ~45s; a request outlasting the poll period is canceled by the price feed
+         connectTimeoutMs = (int) TimeUnit.SECONDS.toMillis(50);
+         readTimeoutMs = (int) TimeUnit.SECONDS.toMillis(50);
+     }
++
++    /** Second sweep P-3: a separate client with the same proxy and timeouts, to ask several price nodes at once. */
++    public PriceHttpClient newClient() {
++        return new PriceHttpClient(socks5ProxyProvider);
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/provider/ProvidersRepository.java b/core/src/main/java/haveno/core/provider/ProvidersRepository.java
+index e87910c84..017a0bfa2 100644
+--- a/core/src/main/java/haveno/core/provider/ProvidersRepository.java
++++ b/core/src/main/java/haveno/core/provider/ProvidersRepository.java
+@@ -131,7 +131,10 @@ public class ProvidersRepository {
+ 
+     private void fillProviderList() {
+         List<String> providers;
+-        if (providersFromProgramArgs.isEmpty()) {
++        if (haveno.core.cairnport.admin.CairnportGovernance.isCairnportNetwork()) {
++            // second sweep P-3: Cairnport's own pinned price nodes only, never Haveno's public ones or clearnet fallbacks
++            providers = haveno.core.trade.cairnport.CairnportPriceQuorum.providers(providersFromProgramArgs);
++        } else if (providersFromProgramArgs.isEmpty()) {
+             if (useLocalhostForP2P) {
+                 // If we run in localhost mode we don't have the tor node running, so we need a clearnet host
+                 // Use localhost for using a locally running provider
+@@ -154,6 +157,11 @@ public class ProvidersRepository {
+                 .collect(Collectors.toList());
+     }
+ 
++    /** All usable price nodes (second sweep P-3: a Cairnport node asks each of them for the price quorum). */
++    public synchronized List<String> getProviderList() {
++        return new ArrayList<>(providerList);
++    }
++
+     private boolean isBanned(String provider) {
+         if (bannedNodes == null) return false;
+         return bannedNodes.stream()
+diff --git a/core/src/main/java/haveno/core/provider/price/PriceFeedService.java b/core/src/main/java/haveno/core/provider/price/PriceFeedService.java
+index d845a6ed1..3818ac55d 100644
+--- a/core/src/main/java/haveno/core/provider/price/PriceFeedService.java
++++ b/core/src/main/java/haveno/core/provider/price/PriceFeedService.java
+@@ -28,6 +28,7 @@ import haveno.common.Timer;
+ import haveno.common.UserThread;
+ import haveno.common.handlers.FaultHandler;
+ import haveno.common.util.MathUtils;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.locale.CurrencyUtil;
+ import haveno.core.locale.TradeCurrency;
+ import haveno.core.monetary.CryptoMoney;
+@@ -35,6 +36,7 @@ import haveno.core.monetary.Price;
+ import haveno.core.monetary.TraditionalMoney;
+ import haveno.core.provider.PriceHttpClient;
+ import haveno.core.provider.ProvidersRepository;
++import haveno.core.trade.cairnport.CairnportPriceQuorum;
+ import haveno.core.trade.statistics.TradeStatistics3;
+ import haveno.core.user.Preferences;
+ import haveno.network.http.HttpClient;
+@@ -54,9 +56,14 @@ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Random;
++import java.util.Set;
+ import java.util.concurrent.CancellationException;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.ExecutionException;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.TimeoutException;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.function.Consumer;
+@@ -98,6 +105,13 @@ public class PriceFeedService {
+     private volatile boolean shutDownRequested;
+     private String requestAllPricesError = null;
+     private static final String THREAD_ID = PriceFeedService.class.getSimpleName();
++    // second sweep P-3: on Cairnport networks every pinned price node is asked and policy prices need their agreement
++    @Nullable
++    private final CairnportPriceQuorum cairnportQuorum;
++    private final Map<String, PriceHttpClient> quorumClients = new ConcurrentHashMap<>();
++    private final Set<String> quorumRequestsInFlight = ConcurrentHashMap.newKeySet();
++    @Nullable
++    private volatile ScheduledExecutorService quorumExecutor;
+ 
+ 
+     ///////////////////////////////////////////////////////////////////////////////////////////
+@@ -114,6 +128,13 @@ public class PriceFeedService {
+ 
+         // Do not use Guice for PriceProvider as we might create multiple instances
+         this.priceProvider = new PriceProvider(httpClient, providersRepository.getBaseUrl());
++        this.cairnportQuorum = CairnportGovernance.isCairnportNetwork() ? new CairnportPriceQuorum() : null;
++    }
++
++    /** Second sweep P-3: the price node quorum policy prices use on Cairnport networks, or null elsewhere. */
++    @Nullable
++    public CairnportPriceQuorum getCairnportQuorum() {
++        return cairnportQuorum;
+     }
+ 
+ 
+@@ -124,6 +145,8 @@ public class PriceFeedService {
+     public void shutDown() {
+         log.info("Shutting down {}", getClass().getSimpleName());
+         shutDownRequested = true;
++        ScheduledExecutorService quorum = quorumExecutor;
++        if (quorum != null) quorum.shutdownNow();
+         try {
+             ThreadUtils.await(() -> {
+                 if (requestTimer != null) {
+@@ -180,6 +203,51 @@ public class PriceFeedService {
+ 
+     public void startRequestingPrices() {
+         if (requestTimer == null) request(true); // ignore if already repeat requesting
++        startQuorumRequests();
++    }
++
++    // second sweep P-3: asks every price node once per period, each on its own client, for the price quorum
++    private synchronized void startQuorumRequests() {
++        if (cairnportQuorum == null || quorumExecutor != null || shutDownRequested) return;
++        ScheduledExecutorService executor = Executors.newScheduledThreadPool(2, r -> {
++            Thread t = new Thread(r, "CairnportPriceQuorum");
++            t.setDaemon(true);
++            return t;
++        });
++        quorumExecutor = executor;
++        executor.scheduleWithFixedDelay(() -> requestQuorum(false), 0, PERIOD_SEC, TimeUnit.SECONDS);
++    }
++
++    // asks each price node not already being asked; with wait, returns once they answered or after 30 seconds
++    private void requestQuorum(boolean wait) {
++        if (cairnportQuorum == null || shutDownRequested) return;
++        List<Thread> started = new java.util.ArrayList<>();
++        for (String baseUrl : providersRepository.getProviderList()) {
++            if (!quorumRequestsInFlight.add(baseUrl)) continue;
++            Thread t = new Thread(() -> {
++                try {
++                    PriceHttpClient client = quorumClients.computeIfAbsent(baseUrl, u -> ((PriceHttpClient) httpClient).newClient());
++                    cairnportQuorum.record(baseUrl, new PriceProvider(client, baseUrl).getAll());
++                } catch (Throwable e) {
++                    log.info("Cairnport: price node {} did not answer: {}", baseUrl, e.toString());
++                } finally {
++                    quorumRequestsInFlight.remove(baseUrl);
++                }
++            }, "CairnportPriceQuorum-request");
++            t.setDaemon(true);
++            t.start();
++            started.add(t);
++        }
++        if (!wait) return;
++        long deadline = System.currentTimeMillis() + 30_000;
++        for (Thread t : started) {
++            try {
++                t.join(Math.max(1, deadline - System.currentTimeMillis()));
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++                return;
++            }
++        }
+     }
+ 
+     public void startRequestingPrices(Consumer<Double> resultHandler, FaultHandler faultHandler) {
+@@ -426,6 +494,7 @@ public class PriceFeedService {
+      * TODO: instrument requestPrices() result and fault handlers instead of using CountDownLatch and timeout
+      */
+     public synchronized Map<String, MarketPrice> requestAllPrices() throws ExecutionException, InterruptedException, TimeoutException, CancellationException {
++        requestQuorum(true); // second sweep P-3: refresh the price node quorum too
+         CountDownLatch latch = new CountDownLatch(1);
+         ChangeListener<? super Number> listener = (observable, oldValue, newValue) -> latch.countDown();
+         UserThread.execute(() -> updateCounter.addListener(listener));
+@@ -539,6 +608,7 @@ public class PriceFeedService {
+                         synchronized (cache) {
+                             cache.putAll(result);
+                         }
++                        if (cairnportQuorum != null) cairnportQuorum.record(provider.getBaseUrl(), result);
+ 
+                         resultHandler.run();
+                     });
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+index 45a8b8faa..725c66029 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+@@ -46,7 +46,8 @@ import java.util.function.Function;
+  * <p>MARKET: each seller sets their own fixed price. VEY has no outside price, so a market-based (feed) price is never
+  * allowed without a policy.
+  *
+- * <p>The feed is a normal Haveno price feed run for Cairnport. Its "USD" entry is Monero's USD price and its "BTC" entry
++ * <p>The feed is a normal Haveno price feed (second sweep P-3: several Cairnport-run price nodes that must agree,
++ * {@link CairnportPriceQuorum}). Its "USD" entry is Monero's USD price and its "BTC" entry
+  * Bitcoin per Monero (Haveno's format), so BTC/USD = USD / BTC.
+  */
+ @Slf4j
+@@ -275,16 +276,28 @@ public final class CairnportPolicyPricing {
+         return coinUsdPrice(market, priceFeedService) != null;
+     }
+ 
+-    /** The payment coin's USD price from the feed, or null when it is missing, older than 10 minutes, or (BTC) its two entries are over 2 minutes apart. */
++    /**
++     * The payment coin's USD price, or null when it is missing, older than 10 minutes, or (BTC) its two entries are over
++     * 2 minutes apart. Second sweep P-3: on Cairnport networks the feed's price node quorum decides (several Cairnport
++     * price nodes must agree, {@link CairnportPriceQuorum}); one price node alone never does.
++     */
+     @Nullable
+     static BigDecimal coinUsdPrice(String market, @Nullable PriceFeedService priceFeedService) {
+         if (priceFeedService == null) return null;
+-        MarketPrice usd = priceFeedService.getMarketPrice("USD");
++        CairnportPriceQuorum quorum = priceFeedService.getCairnportQuorum();
++        if (quorum != null) return quorum.coinUsd(market);
++        return coinUsdFrom(market, priceFeedService::getMarketPrice);
++    }
++
++    /** The payment coin's USD price from one price source (a feed or one price node's answer), with the rules above. */
++    @Nullable
++    static BigDecimal coinUsdFrom(String market, Function<String, MarketPrice> source) {
++        MarketPrice usd = source.apply("USD");
+         BigDecimal xmrUsd = recent(usd);
+         if (xmrUsd == null) return null;
+         if (CairnportPaymentWatcher.XMR.equals(market)) return xmrUsd;
+         if (CairnportPaymentWatcher.BTC.equals(market)) {
+-            MarketPrice btc = priceFeedService.getMarketPrice("BTC");
++            MarketPrice btc = source.apply("BTC");
+             BigDecimal btcPerXmr = recent(btc);
+             if (btcPerXmr == null || Math.abs(usd.getTimestampMs() - btc.getTimestampMs()) > MAX_CROSS_RATE_SKEW_MS) return null;
+             return xmrUsd.divide(btcPerXmr, 12, RoundingMode.HALF_UP);
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java
+new file mode 100644
+index 000000000..87f43ce42
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java
+@@ -0,0 +1,148 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.trade.cairnport;
++
++import haveno.common.config.BaseCurrencyNetwork;
++import haveno.common.config.Config;
++import haveno.core.provider.price.MarketPrice;
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++import java.net.URI;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import javax.annotation.Nullable;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Second sweep P-3: the price that Cairnport's fixed USD prices are converted with no longer comes from one third-party
++ * price node.
++ * <ul>
++ *   <li>On Cairnport networks the price nodes are Cairnport's own, pinned in the build ({@link #PRICE_NODES}); Haveno's
++ *       public price nodes (and its clearnet fallbacks) are never used, and {@code --providers} is honoured only by the
++ *       isolated testnet harness.</li>
++ *   <li>Every pinned node is asked, and a coin's USD price counts only when at least {@link #minSources()} different
++ *       hosts answer with a fresh price and those answers agree within {@link #MAX_SPREAD} (and are a majority of the
++ *       fresh answers); the price used is the median of the agreeing answers. One wrong or compromised node can then
++ *       only stop policy pricing (fail closed), never move it.</li>
++ * </ul>
++ * Without such agreement, policy offers cannot be priced or taken and the swap seller's price is not followed.
++ */
++@Slf4j
++public final class CairnportPriceQuorum {
++
++    /**
++     * Cairnport-run price nodes per network, pinned in the build (at least two, on different hosts and operators). None
++     * are listed yet: the operator runs them and adds their onion addresses here; until then fixed-price markets cannot
++     * be priced on these networks (fail closed).
++     */
++    public static final Map<BaseCurrencyNetwork, List<String>> PRICE_NODES = Map.of(
++            BaseCurrencyNetwork.VEY_TESTNET, List.of());
++
++    /** Largest spread (max/min - 1) between the answers that agree. */
++    public static final double MAX_SPREAD = 0.01;
++    static final long DEFAULT_MIN_SOURCES = 2;
++
++    /** Fewest different price node hosts that must agree; only the testnet harness may ask for fewer. */
++    public static int minSources() {
++        return (int) Math.max(1, Math.min(16, CairnportSettings.atLeast("cairnport.priceQuorum", DEFAULT_MIN_SOURCES)));
++    }
++
++    /** The price nodes a Cairnport node uses: the pinned ones, or {@code --providers} on the isolated testnet harness only. */
++    public static List<String> providers(List<String> fromProgramArgs) {
++        if (fromProgramArgs != null && !fromProgramArgs.isEmpty()) {
++            if (CairnportSettings.looseningAllowed()) return new ArrayList<>(fromProgramArgs);
++            log.warn("Cairnport: --providers is ignored on this network; only the price nodes pinned in the build are used (second sweep P-3)");
++        }
++        List<String> pinned;
++        try {
++            pinned = PRICE_NODES.getOrDefault(Config.baseCurrencyNetwork(), List.of());
++        } catch (RuntimeException e) {
++            pinned = List.of();
++        }
++        if (pinned.size() < DEFAULT_MIN_SOURCES)
++            log.warn("Cairnport: fewer than {} price nodes are pinned in this build; fixed-price markets cannot be priced", DEFAULT_MIN_SOURCES);
++        List<String> out = new ArrayList<>(pinned);
++        Collections.shuffle(out);
++        return out;
++    }
++
++    /** The latest answer of each price node host. */
++    private final Map<String, Map<String, MarketPrice>> latestByHost = new ConcurrentHashMap<>();
++
++    /** Records a price node's full answer (replacing its earlier one). */
++    public void record(String baseUrl, @Nullable Map<String, MarketPrice> prices) {
++        if (baseUrl == null || prices == null) return;
++        latestByHost.put(host(baseUrl), Map.copyOf(prices));
++    }
++
++    /** The payment coin's USD price agreed by the price nodes, or null when they do not agree or too few answered. */
++    @Nullable
++    public BigDecimal coinUsd(String market) {
++        List<BigDecimal> values = new ArrayList<>();
++        for (Map<String, MarketPrice> answer : latestByHost.values()) {
++            BigDecimal v = CairnportPolicyPricing.coinUsdFrom(market, answer::get);
++            if (v != null) values.add(v);
++        }
++        BigDecimal agreed = agree(values, minSources());
++        if (agreed == null && !values.isEmpty())
++            log.debug("Cairnport: no price quorum for {} ({} fresh answers: {})", market, values.size(), values);
++        return agreed;
++    }
++
++    /**
++     * The median of the largest group of values whose spread is at most {@link #MAX_SPREAD}, if that group has at least
++     * {@code min} values and more than half of all values; else null.
++     */
++    @Nullable
++    static BigDecimal agree(List<BigDecimal> values, int min) {
++        if (values == null || values.size() < Math.max(1, min)) return null;
++        List<BigDecimal> v = new ArrayList<>(values);
++        Collections.sort(v);
++        int bestFrom = 0, bestSize = 0;
++        BigDecimal factor = BigDecimal.valueOf(1 + MAX_SPREAD);
++        for (int i = 0, j = 0; i < v.size(); i++) {
++            if (j < i) j = i;
++            while (j + 1 < v.size() && v.get(j + 1).compareTo(v.get(i).multiply(factor)) <= 0) j++;
++            if (j - i + 1 > bestSize) {
++                bestSize = j - i + 1;
++                bestFrom = i;
++            }
++        }
++        if (bestSize < min || bestSize * 2 <= v.size()) return null;
++        List<BigDecimal> group = v.subList(bestFrom, bestFrom + bestSize);
++        int n = group.size();
++        if (n % 2 == 1) return group.get(n / 2);
++        return group.get(n / 2 - 1).add(group.get(n / 2)).divide(BigDecimal.valueOf(2), 12, RoundingMode.HALF_UP);
++    }
++
++    /** The host of a price node's URL (lower case), so two ports on one host count once. */
++    static String host(String baseUrl) {
++        try {
++            String h = URI.create(baseUrl.startsWith("http") ? baseUrl : "http://" + baseUrl).getHost();
++            if (h != null) return h.toLowerCase();
++        } catch (RuntimeException e) {
++            // fall through
++        }
++        return baseUrl.toLowerCase();
++    }
++}
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 1096b8a2d..645cc23e9 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -860,6 +860,48 @@ public class CairnportSecurityPassTest {
+         assertTrue(t2.get("last_price").isJsonNull());
+     }
+ 
++    @Test
++    public void p3PolicyPriceNeedsAgreeingCairnportPriceNodes() {
++        long now = System.currentTimeMillis();
++        CairnportPriceQuorum quorum = new CairnportPriceQuorum();
++        haveno.core.provider.price.PriceFeedService feed = org.mockito.Mockito.mock(haveno.core.provider.price.PriceFeedService.class);
++        org.mockito.Mockito.when(feed.getCairnportQuorum()).thenReturn(quorum);
++        // the single feed's own price is never used once the quorum is there
++        org.mockito.Mockito.when(feed.getMarketPrice("USD")).thenReturn(new haveno.core.provider.price.MarketPrice("USD", 150.0, now, true));
++        org.mockito.Mockito.when(feed.getMarketPrice("BTC")).thenReturn(new haveno.core.provider.price.MarketPrice("BTC", 0.0015, now, true));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("XMRM", feed));
++        // one price node alone does not price
++        quorum.record("http://a.onion/", prices(150.0, 0.0015, now));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("BTC", feed));
++        // two ports on one host are one source
++        quorum.record("http://a.onion:8080/", prices(150.0, 0.0015, now));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("BTC", feed));
++        // a second host that disagrees by more than 1%: nothing (fail closed, one bad node cannot move the price)
++        quorum.record("http://b.onion/", prices(170.0, 0.0015, now));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("XMRM", feed));
++        // a third that agrees with the first: their median, the outlier is outvoted
++        quorum.record("http://c.onion/", prices(151.0, 0.0015, now));
++        assertEquals(0, new java.math.BigDecimal("150.5").compareTo(CairnportPolicyPricing.coinUsdPrice("XMRM", feed)));
++        // stale answers do not count
++        quorum.record("http://c.onion/", prices(151.0, 0.0015, now - 11 * 60 * 1000L));
++        assertNull(CairnportPolicyPricing.coinUsdPrice("XMRM", feed));
++        java.util.function.Function<String, java.math.BigDecimal> d = java.math.BigDecimal::new;
++        assertNull(CairnportPriceQuorum.agree(List.of(d.apply("100")), 2));
++        assertEquals(0, d.apply("100.5").compareTo(CairnportPriceQuorum.agree(List.of(d.apply("100"), d.apply("101")), 2)));
++        assertNull(CairnportPriceQuorum.agree(List.of(d.apply("100"), d.apply("101.5")), 2));
++        assertNull(CairnportPriceQuorum.agree(List.of(d.apply("100"), d.apply("100.5"), d.apply("150"), d.apply("160")), 2)); // no majority
++        assertEquals(0, d.apply("100.5").compareTo(CairnportPriceQuorum.agree(List.of(d.apply("100"), d.apply("100.5"), d.apply("101"), d.apply("150")), 2)));
++        assertEquals("a.onion", CairnportPriceQuorum.host("http://A.onion:8078/"));
++        // Haveno's public price nodes are never used on a Cairnport network, and --providers only by the testnet harness
++        assertTrue(CairnportPriceQuorum.providers(List.of()).stream().noneMatch(u -> u.contains("haveno") || u.contains("agorise") || u.contains("glex")));
++        assertTrue(CairnportPriceQuorum.providers(List.of("http://evil.onion/")).stream().noneMatch(u -> u.contains("evil")));
++    }
++
++    private static java.util.Map<String, haveno.core.provider.price.MarketPrice> prices(double usd, double btc, long at) {
++        return java.util.Map.of("USD", new haveno.core.provider.price.MarketPrice("USD", usd, at, true),
++                "BTC", new haveno.core.provider.price.MarketPrice("BTC", btc, at, true));
++    }
++
+     private static haveno.core.trade.Trade settledTrade(String market, boolean payout, boolean amountToBuyer, long at) {
+         haveno.core.trade.Trade t = org.mockito.Mockito.mock(haveno.core.trade.Trade.class);
+         Offer offer = org.mockito.Mockito.mock(Offer.class);
+-- 
+2.43.0
+

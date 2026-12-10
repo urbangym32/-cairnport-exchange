@@ -91,7 +91,10 @@ VEY core `veylorah-wallet@732625c` with Haveno's wallet patches `haveno-dex/mone
 (`patches/` and `scripts/build-jitpack-deps.sh`). Expected hashes: `build/*SHA256SUMS`.
 
 apt inputs for every image come from `snapshot.ubuntu.com` at `APT_SNAPSHOT=20261117T000000Z`
-(Dockerfile `ARG`; the archive's signed Release files are still verified). Each image records its
+(Dockerfile `ARG`; the archive's signed Release files are still verified). The Haveno image
+(`docker/Dockerfile.haveno`) uses `20261120T000000Z` and pins `openjdk-21-jre-headless=21.0.13.1+2-1~24.04.1`,
+the first Ubuntu build with the fix for CVE-2026-114938 (JDK Base64 decoder overflow), and sets
+`JAVA_TOOL_OPTIONS=-XX:-UseBASE64Intrinsics`; `docker/haveno-stack.sh` also passes that flag to every node. Each image records its
 installed packages (`/src-build-packages.txt`, `/runtime-packages.txt`, `/opt/haveno/packages.txt`).
 
 Build, in order:
@@ -102,17 +105,30 @@ Build, in order:
     git clone https://github.com/haveno-dex/haveno <haveno> && git -C <haveno> checkout 6af6f0bd
     git -C <haveno> am <repo>/patches/haveno/*.patch
     scripts/build-jitpack-deps.sh <haveno>       # jitpack deps from source into <haveno>/.localnet/m2
-                                                 # (Tor artifacts are placeholders; testnet uses localhost P2P)
+                                                 # (Tor artifacts are placeholders; testnet uses localhost P2P;
+                                                 # TOR_BINARY=real builds the real Tor, see docs/TOR.md)
     scripts/build-monero-java.sh <haveno>        # monero-java 0.8.65-vey2 into <haveno>/.localnet/m2;
                                                  # prints its sha256, which must be 56f1b73b...c1fc20
     cp build/cairnport-vey-bins-linux-x86_64.tar.gz <haveno>/.localnet/   # Gradle extracts the wallet binaries from here
-    (cd <haveno> && ./gradlew --no-daemon :daemon:shadowJar :seednode:shadowJar)
+    (cd <haveno> && ./gradlew --no-daemon -PcairnportTorPlaceholder=localhost-test :daemon:shadowJar :seednode:shadowJar)
+                                                 # the flag allows the placeholder Tor jars (localhost test network only)
     cp <haveno>/daemon/build/libs/daemon-all.jar build/haveno/daemon.jar
     cp <haveno>/seednode/build/libs/seednode-all.jar build/haveno/seednode.jar
     (cd build/haveno && sha256sum -c HAVENO-SHA256SUMS)   # optional; see the note below
     docker build -f docker/Dockerfile.haveno -t cairnport/haveno-phase4:v1.13.0-6af6f0bd .
     scripts/compare-clean-builds.sh              # optional: two --no-cache core builds compared
     tests/build/check-build-failure.sh           # optional: a failing build script must fail the image
+
+Which jars the image carries: `build/haveno/HAVENO-SHA256SUMS` pins the jars of
+`patches/haveno/0001..0036` that the phase-4 tests ran, and `docker/Dockerfile.haveno` refuses any
+other jars. So the image built from the committed sums carries series 0036
+(`HAVENO_SERIES=0036`, image label `org.cairnport.haveno-series`, file
+`/opt/haveno/HAVENO-SERIES`), without the later patches, among them 0113's code-level Base64 fix;
+in that image the CVE-2026-114938 mitigation is the JDK update plus
+`-XX:-UseBASE64Intrinsics`. The `git am <repo>/patches/haveno/*.patch` above applies the current
+series; to put it in the image, write the new jars' sums into `HAVENO-SHA256SUMS` (after the tests)
+and build with `--build-arg HAVENO_SERIES=<number of the last patch>`. To rebuild the tested
+0036 jars instead, apply only the first 36 patches: `git -C <haveno> am $(ls <repo>/patches/haveno/*.patch | head -n 36)`.
 
 Run all commands from the repository root (`<repo>`). The jar hashes in
 `HAVENO-SHA256SUMS` are those of the jars the tests ran; a rebuild on

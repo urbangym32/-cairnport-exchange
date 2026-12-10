@@ -1,0 +1,352 @@
+From 63a70e0dbf920eb18fbde6c8d119d59657e3fb0b Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:48:06 +0000
+Subject: [PATCH 132/133] Cairnport: admin records: limit refetches per key,
+ hold releases only for critical records (review R2 H-4)
+
+A stolen approved admin key could send a third record at one number (refused
+everywhere), then a record that chains to it. Every node then took the
+refused record off its declined list, asked for the network's data again
+and treated its data as incomplete until that sync had run, which held off
+automatic releases. Two records per round within the per-signer cap gave
+thousands of rounds per key, days of stalled releases until the key was
+revoked.
+
+The admission now reports which key each needed record belongs to and
+whether it is critical: a root record, or a record of a key with the
+SAFETY, PRICING or FEES role (any record of such a key can hold back the
+pause, tiers or policy records that follow it in its chain). The storage
+service lets one key set off at most two refetches an hour; further ones
+for that key are merged and set off when its next slot opens (checked once
+a minute), so a needed record is still asked for. Only a critical refetch
+makes the data count as incomplete until the next sync; for any other key
+the sync is asked for, but automatic releases go on once a full sync cycle
+has completed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../admin/CairnportAdminAdmission.java        | 64 ++++++++++++++-----
+ .../CairnportAdminRecordStorageService.java   | 60 +++++++++++++++--
+ .../cairnport/admin/CairnportAdminTest.java   | 48 ++++++++++++++
+ 3 files changed, 148 insertions(+), 24 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index 5adaa7b3b..167d8eb87 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -90,6 +90,27 @@ final class CairnportAdminAdmission {
+ 
+     enum Verdict { TAKE, WAIT, REFUSE }
+ 
++    /**
++     * A declined record found to be needed after all (review R2 H-4): whose it is, and whether it could change a pause,
++     * confirmation tiers or a market or fee policy (a root record, or a record of a key with the SAFETY, PRICING or FEES
++     * role: any record of such a key can hold back the ones that follow it in its chain).
++     */
++    static final class Refetch {
++        final String signer;
++        final boolean critical;
++
++        Refetch(String signer, boolean critical) {
++            this.signer = signer;
++            this.critical = critical;
++        }
++
++        static Refetch of(CairnportAdminRecord r) {
++            boolean critical = r.isRootRecord() || r.getCert().getRoleSet().stream()
++                    .anyMatch(role -> role == AdminRole.SAFETY || role == AdminRole.PRICING || role == AdminRole.FEES);
++            return new Refetch(r.getSignerHex(), critical);
++        }
++    }
++
+     private final Set<String> held = new HashSet<>();
+     private final Map<String, Map<Long, Integer>> perSeq = new HashMap<>();
+     private final Map<String, Integer> perSigner = new HashMap<>();
+@@ -110,8 +131,8 @@ final class CairnportAdminAdmission {
+     private final Map<String, LinkedHashSet<String>> waitingBySigner = new HashMap<>();
+     private final Map<String, Long> waitingBytesBySigner = new HashMap<>();
+     private long waitingBytes;
+-    /** Refused or dropped records (hex), oldest first. */
+-    private final LinkedHashSet<String> declined = new LinkedHashSet<>();
++    /** Refused or dropped records (hex), oldest first, with whose they are. */
++    private final LinkedHashMap<String, Refetch> declined = new LinkedHashMap<>();
+     /**
+      * Review R2 H-3: declined records that were dropped from the pool while their certificate lacked approvals, by
+      * certificate hash, and that certificate; they are asked for again once the certificate is approved.
+@@ -119,7 +140,8 @@ final class CairnportAdminAdmission {
+     private final Map<String, Set<String>> droppedByCert = new HashMap<>();
+     private final Map<String, CairnportAdminCert> droppedCerts = new HashMap<>();
+     private final Map<String, String> droppedCertOf = new HashMap<>();
+-    private boolean refetchNeeded;
++    /** Declined records found to be needed since {@link #takeRefetches()} was last called. */
++    private final List<Refetch> refetches = new ArrayList<>();
+     private int total;
+     /** {@link #MAX_TOTAL}, smaller in tests. */
+     int maxTotal = MAX_TOTAL;
+@@ -149,21 +171,26 @@ final class CairnportAdminAdmission {
+     }
+ 
+     synchronized boolean isDeclined(String hashHex) {
+-        return declined.contains(hashHex);
++        return declined.containsKey(hashHex);
+     }
+ 
+     /** Hashes (hex) a data request should list as known: refused or dropped records and the waiting ones (review R-1). */
+     synchronized Set<String> declinedKeys() {
+-        Set<String> out = new HashSet<>(declined);
++        Set<String> out = new HashSet<>(declined.keySet());
+         out.addAll(waiting.keySet());
+         return out;
+     }
+ 
+     /** True (once) if a record this node had declined is now needed, so the network's data should be asked for again. */
+     synchronized boolean takeRefetchNeeded() {
+-        boolean r = refetchNeeded;
+-        refetchNeeded = false;
+-        return r;
++        return !takeRefetches().isEmpty();
++    }
++
++    /** The declined records found to be needed since the last call (once each): the network's data should be asked again. */
++    synchronized List<Refetch> takeRefetches() {
++        List<Refetch> out = new ArrayList<>(refetches);
++        refetches.clear();
++        return out;
+     }
+ 
+     /**
+@@ -176,7 +203,7 @@ final class CairnportAdminAdmission {
+         if (held.contains(r.getHashHex())) return out;
+         Verdict v = judge(r, now);
+         if (v == Verdict.WAIT) wait(r);
+-        if (v == Verdict.REFUSE) decline(r.getHashHex());
++        if (v == Verdict.REFUSE) decline(r);
+         if (v != Verdict.TAKE) return out;
+         take(r, now, out);
+         return out;
+@@ -191,7 +218,7 @@ final class CairnportAdminAdmission {
+             if (v == Verdict.TAKE) take(r, now, out);
+             else if (v == Verdict.REFUSE) {
+                 unwait(r.getHashHex());
+-                decline(r.getHashHex());
++                decline(r);
+             }
+         }
+         return out;
+@@ -307,11 +334,12 @@ final class CairnportAdminAdmission {
+         if (r.getSeq() > 1) namedByChain.add(signer + ":" + AdminCrypto.hex(r.getPrevHash()));
+     }
+ 
+-    private void decline(String hashHex) {
++    private void decline(CairnportAdminRecord r) {
++        String hashHex = r.getHashHex();
+         if (held.contains(hashHex)) return;
+         declined.remove(hashHex);
+-        declined.add(hashHex);
+-        while (declined.size() > MAX_DECLINED) forget(declined.iterator().next());
++        declined.put(hashHex, Refetch.of(r));
++        while (declined.size() > MAX_DECLINED) forget(declined.keySet().iterator().next());
+     }
+ 
+     /**
+@@ -319,7 +347,8 @@ final class CairnportAdminAdmission {
+      * again (review R-4, R2 H-3).
+      */
+     private void undecline(String hashHex) {
+-        if (forget(hashHex)) refetchNeeded = true;
++        Refetch f = declined.get(hashHex);
++        if (forget(hashHex)) refetches.add(f);
+     }
+ 
+     /** Takes a hash off the declined list (and the dropped-for-approval index); true if it was there. */
+@@ -335,7 +364,7 @@ final class CairnportAdminAdmission {
+                 }
+             }
+         }
+-        return declined.remove(hashHex);
++        return declined.remove(hashHex) != null;
+     }
+ 
+     private void wait(CairnportAdminRecord r) {
+@@ -390,9 +419,10 @@ final class CairnportAdminAdmission {
+      */
+     private void drop(String hashHex) {
+         CairnportAdminRecord r = waiting.get(hashHex);
++        if (r == null) return;
+         unwait(hashHex);
+-        decline(hashHex);
+-        if (r != null && !r.isRootRecord() && declined.contains(hashHex) && !isApproved(r.getCert())) {
++        decline(r);
++        if (!r.isRootRecord() && declined.containsKey(hashHex) && !isApproved(r.getCert())) {
+             String certHash = r.getCert().getCertHashHex();
+             droppedByCert.computeIfAbsent(certHash, k -> new HashSet<>()).add(hashHex);
+             droppedCerts.putIfAbsent(certHash, r.getCert());
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+index ef0d6e5d4..928b3e92f 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+@@ -28,6 +28,9 @@ import haveno.network.p2p.storage.P2PDataStorage;
+ import haveno.network.p2p.storage.payload.PersistableNetworkPayload;
+ import haveno.network.p2p.storage.persistence.MapStoreService;
+ import java.io.File;
++import java.util.ArrayDeque;
++import java.util.Deque;
++import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Map;
+@@ -72,6 +75,19 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+     /** When a record this node had declined was last found to be needed (0 = never); see {@link #getRefetchNeededAt()}. */
+     private volatile long refetchNeededAt;
+ 
++    /**
++     * Review R2 H-4: how often one key's records may set off a refetch per hour. A stolen key could otherwise chain a
++     * record to one of its own refused ones again and again, each time making every node ask for the network's data and
++     * hold automatic releases until that sync ran. Further refetches for that key wait for the next free slot (checked
++     * once a minute), so a needed record is still asked for, at most this often.
++     */
++    static final int MAX_REFETCH_PER_KEY_PER_HOUR = 2;
++    private static final long HOUR_MS = 60L * 60 * 1000;
++    /** Per key: when its refetches were set off in the last hour. */
++    private final Map<String, Deque<Long>> refetchTimes = new HashMap<>();
++    /** Per key: a refetch waiting for a free slot, and whether it is critical. */
++    private final Map<String, Boolean> deferredRefetch = new HashMap<>();
++
+     @Override
+     protected void initializePersistenceManager() {
+         persistenceManager.initialize(store, PersistenceManager.Source.NETWORK);
+@@ -96,8 +112,9 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+             seed();
+             PersistableNetworkPayload existing = getMap().get(hash);
+             if (existing != null) return existing;
+-            take = admission.offer(record, System.currentTimeMillis());
+-            refetch = admission.takeRefetchNeeded();
++            long now = System.currentTimeMillis();
++            take = admission.offer(record, now);
++            refetch = refetches(admission.takeRefetches(), now);
+             for (CairnportAdminRecord r : take) getMap().putIfAbsent(new P2PDataStorage.ByteArray(r.getHash()), r);
+         }
+         if (refetch) notifyRefetchNeeded();
+@@ -118,8 +135,9 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+         boolean refetch;
+         synchronized (admission) {
+             seed();
+-            take = admission.recheck(System.currentTimeMillis());
+-            refetch = admission.takeRefetchNeeded();
++            long now = System.currentTimeMillis();
++            take = admission.recheck(now);
++            refetch = refetches(admission.takeRefetches(), now);
+             for (CairnportAdminRecord r : take) getMap().putIfAbsent(new P2PDataStorage.ByteArray(r.getHash()), r);
+         }
+         if (refetch) notifyRefetchNeeded();
+@@ -154,8 +172,8 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+     }
+ 
+     /**
+-     * When a declined record was last found to be needed (review R-4): data received in full before that time may lack
+-     * it, so it does not count as complete for automatic releases.
++     * When a declined record that could change a pause, the tiers or a policy was last found to be needed (review R-4,
++     * R2 H-4): data received in full before that time may lack it, so it does not count as complete for automatic releases.
+      */
+     public long getRefetchNeededAt() {
+         return refetchNeededAt;
+@@ -171,8 +189,36 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+         if (c != null) c.accept(records);
+     }
+ 
++    /**
++     * Applies the per-key limit to the declined records found to be needed (and to refetches deferred earlier). Returns
++     * true if the network's data is to be asked for again now. Review R2 H-4: only a critical record (one that could change
++     * a pause, the tiers or a policy) makes the data count as incomplete until that sync has run; for any other key's
++     * records the sync is asked for, but automatic releases go on once a full sync cycle has completed before.
++     * Called with the admission lock held.
++     */
++    boolean refetches(List<CairnportAdminAdmission.Refetch> found, long now) {
++        for (CairnportAdminAdmission.Refetch f : found) deferredRefetch.merge(f.signer, f.critical, Boolean::logicalOr);
++        boolean resync = false;
++        boolean critical = false;
++        for (java.util.Iterator<Map.Entry<String, Boolean>> it = deferredRefetch.entrySet().iterator(); it.hasNext(); ) {
++            Map.Entry<String, Boolean> e = it.next();
++            Deque<Long> times = refetchTimes.computeIfAbsent(e.getKey(), k -> new ArrayDeque<>());
++            while (!times.isEmpty() && times.peekFirst() <= now - HOUR_MS) times.pollFirst();
++            if (times.size() >= MAX_REFETCH_PER_KEY_PER_HOUR) continue;
++            times.addLast(now);
++            resync = true;
++            critical |= e.getValue();
++            it.remove();
++        }
++        refetchTimes.values().removeIf(times -> {
++            while (!times.isEmpty() && times.peekFirst() <= now - HOUR_MS) times.pollFirst();
++            return times.isEmpty();
++        });
++        if (critical) refetchNeededAt = now;
++        return resync;
++    }
++
+     private void notifyRefetchNeeded() {
+-        refetchNeededAt = System.currentTimeMillis();
+         Runnable r = onRefetchNeeded;
+         if (r != null) r.run();
+     }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 750c8ea50..b1cbc028f 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1980,6 +1980,54 @@ public class CairnportAdminTest {
+         }
+     }
+ 
++    /**
++     * One round of what a stolen key can do (review R2 H-4): two records at the next number are taken, a third is refused,
++     * then a record chains to the refused one, so the node finds it needs it after all. Returns the new chain head.
++     */
++    static CairnportAdminRecord farmRefetch(CairnportAdminRecordStorageService st, Admin a, CairnportAdminRecord head) {
++        List<CairnportAdminRecord> forks = new ArrayList<>();
++        for (int i = 0; i < 3; i++) {
++            forks.add(CairnportAdminRecord.create(a.key, a.cert, head.getSeq() + 1, head.getHash(), head.getCreatedAt() + 1 + i, AdminRecordType.NOTE, note("f" + i)));
++        }
++        for (CairnportAdminRecord f : forks) st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(f.getHash()), f);
++        assertFalse(st.holds(forks.get(2)));
++        CairnportAdminRecord next = CairnportAdminRecord.create(a.key, a.cert, head.getSeq() + 2, forks.get(2).getHash(), head.getCreatedAt() + 10, AdminRecordType.NOTE, note("n"));
++        assertNull(st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(next.getHash()), next));
++        return next;
++    }
++
++    @Test
++    public void h4OneKeyCanSetOffOnlyAFewRefetchesAnHourAndOnlyCriticalOnesHoldReleases() throws Exception {
++        CairnportAdminRecordStorageService st = storage(List.of());
++        int[] resyncs = {0};
++        st.setOnRefetchNeeded(() -> resyncs[0]++);
++        // a moderation key's records cannot change a pause, the tiers or a policy: the data is asked for again, but it
++        // keeps counting as complete
++        Admin mod = new Admin(AdminRole.MODERATION);
++        CairnportAdminRecord head = mod.sign(AdminRecordType.NOTE, note("1"));
++        assertNull(st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(head.getHash()), head));
++        head = farmRefetch(st, mod, head);
++        assertEquals(1, resyncs[0]);
++        assertEquals(0, st.getRefetchNeededAt());
++        // a safety key's: the data counts as incomplete until the next sync, but only twice an hour for one key
++        Admin safety = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord sh = safety.sign(AdminRecordType.NOTE, note("1"));
++        assertNull(st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(sh.getHash()), sh));
++        long before = System.currentTimeMillis();
++        for (int i = 0; i < 5; i++) sh = farmRefetch(st, safety, sh);
++        assertEquals(1 + CairnportAdminRecordStorageService.MAX_REFETCH_PER_KEY_PER_HOUR, resyncs[0]);
++        assertTrue(st.getRefetchNeededAt() >= before);
++        // the deferred ones are coalesced into one refetch when the key's next slot opens (an hour later)
++        long now = System.currentTimeMillis();
++        assertFalse(st.refetches(List.of(), now + 60_000));
++        assertTrue(st.refetches(List.of(), now + 61 * 60_000));
++        assertEquals(now + 61 * 60_000, st.getRefetchNeededAt());
++        assertFalse(st.refetches(List.of(), now + 62 * 60_000));
++        // another key is not held back by the first one's limit
++        assertTrue(st.refetches(List.of(new CairnportAdminAdmission.Refetch("other", false)), now + 62 * 60_000));
++        assertEquals(now + 61 * 60_000, st.getRefetchNeededAt());
++    }
++
+     @Test
+     public void r5StoredRecordsAreCheckedAgainAndRootRecordsHaveTheirOwnBudget() throws Exception {
+         CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
+-- 
+2.43.0
+

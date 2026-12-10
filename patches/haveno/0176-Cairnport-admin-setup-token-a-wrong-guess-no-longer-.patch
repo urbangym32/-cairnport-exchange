@@ -1,0 +1,102 @@
+From a98ca903de9d8d9fa6d72845b1d6067a4604400a Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 07:00:31 +0000
+Subject: [PATCH 176/183] Cairnport: admin setup token: a wrong guess no longer
+ replaces it, wrong guesses are slowed (review R4, L-3)
+
+The one-time setup token for registering the first admin key over the API was
+replaced on every wrong guess. Anyone with the API password could then keep
+invalidating it while the admin copied it from the node's log.
+
+The token now stays valid until it expires (it has 128 random bits, so it cannot be
+guessed); a new one is only written when none is valid. Each wrong guess makes its
+caller wait one second, outside the key lock so the right token is never held up,
+and the node logs how many wrong guesses it saw (at most once a minute).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../admin/CairnportAdminService.java          | 36 ++++++++++++++++++-
+ .../cairnport/admin/CairnportAdminTest.java   |  7 ++--
+ 2 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 1e95af588..e18f4ce93 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -522,6 +522,29 @@ public class CairnportAdminService {
+     @Nullable
+     public String importExternalKeyOverApi(String pubKeyHex, @Nullable char[] apiPassword, @Nullable String signatureBase64,
+                                            @Nullable String token) throws IOException {
++        try {
++            return importExternalKeyOverApiChecked(pubKeyHex, apiPassword, signatureBase64, token);
++        } catch (SecurityException e) {
++            // review R4 (L-3): a wrong guess costs its caller a second (outside the lock, so the right token is never held up)
++            if (token != null && !token.isBlank()) {
++                try {
++                    Thread.sleep(WRONG_TOKEN_DELAY_MS);
++                } catch (InterruptedException ie) {
++                    Thread.currentThread().interrupt();
++                }
++            }
++            throw e;
++        }
++    }
++
++    /** Review R4 (L-3): how long a caller waits after a wrong setup token. */
++    static final long WRONG_TOKEN_DELAY_MS = 1000;
++    private long lastWrongTokenLog;
++    private int wrongTokens;
++
++    @Nullable
++    private String importExternalKeyOverApiChecked(String pubKeyHex, @Nullable char[] apiPassword, @Nullable String signatureBase64,
++                                                   @Nullable String token) throws IOException {
+         synchronized (keyLock) {
+             if (keyStore.hasKey()) return importExternalKey(pubKeyHex, apiPassword, signatureBase64);
+             CairnportAdminKeyStore.checkPublicKey(AdminCrypto.unhex(pubKeyHex.trim())); // before a token is spent
+@@ -531,12 +554,23 @@ public class CairnportAdminService {
+                     token.trim().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+             if (!valid) {
+                 boolean given = token != null && !token.isBlank();
+-                issueSetupToken(now);
++                // review R4 (L-3): a wrong guess no longer replaces the token, so whoever has the API password cannot keep
++                // invalidating it while the admin copies it from the log; it stays valid until it expires (128 bits
++                // cannot be guessed), and a new one is only written when none is valid
++                if (setupToken == null || now >= setupTokenExpiresAt) issueSetupToken(now);
++                else if (given) {
++                    wrongTokens++;
++                    if (now - lastWrongTokenLog > 60_000) {
++                        lastWrongTokenLog = now;
++                        log.warn("Cairnport: {} wrong admin setup token(s) given over the API; the token in the log stays valid until it expires", wrongTokens);
++                    }
++                }
+                 throw new SecurityException((given ? "Wrong or expired setup token. " : "")
+                         + "This node has no admin key yet: registering the first one over the API needs the one-time setup token "
+                         + "now written to this node's log (and console). Pass it as setup_token");
+             }
+             setupToken = null;
++            wrongTokens = 0;
+             log.info("Cairnport: first admin key registered over the API with the one-time setup token");
+             return importExternalKey(pubKeyHex, apiPassword, signatureBase64);
+         }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index f1fb2f933..b30fde337 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1881,9 +1881,12 @@ public class CairnportAdminTest {
+         String token = service.setupTokenForTest();
+         assertNotNull(token);
+         assertFalse(service.isExternalKey());
+-        // a wrong token is refused and spends the token: a new one is written
++        // review R4 (L-3): a wrong token is refused, slowly, but does not replace the token the admin is copying
++        long t0 = System.currentTimeMillis();
+         assertThrows(SecurityException.class, () -> service.importExternalKeyOverApi(pub, null, null, "zz" + token.substring(2)));
+-        assertNotEquals(token, service.setupTokenForTest());
++        assertTrue(System.currentTimeMillis() - t0 >= CairnportAdminService.WRONG_TOKEN_DELAY_MS - 50);
++        assertThrows(SecurityException.class, () -> service.importExternalKeyOverApi(pub, null, null, null));
++        assertEquals(token, service.setupTokenForTest());
+         assertFalse(service.isExternalKey());
+         // a bad key does not use up the token
+         String token2 = service.setupTokenForTest();
+-- 
+2.43.0
+

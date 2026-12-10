@@ -1,0 +1,684 @@
+From 9aaa395639d439dd4a33d51a19d800e1cb059fe3 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:53:39 +0000
+Subject: [PATCH 143/183] Cairnport: payment watcher: watch keys need the
+ seller's signature and wait 24 h; Monero tiers from 20 confirmations,
+ honest-view checks, release caps (second sweep P-5, P-7, N-4, N-5)
+
+Watch-key substitution (P-5). setWatchKey only checked that a key is public, so a seller who
+pasted an attacker's descriptor ("support" message, forum post) had every later payment address
+derived from the attacker's key, and their own node released the VEY when the buyer paid the
+attacker.
+- A Bitcoin key is saved only with a message signature (Electrum/Sparrow, or BIP-137 headers) by
+  the key's first address over a challenge this node makes (payment account, network, random
+  value kept until the key is saved). The signature's key must give that address's script
+  (P2WPKH, P2PKH or P2SH-P2WPKH, from the node's validateaddress).
+- A Monero view-wallet entry is saved only with the address's spend-key signature of the
+  challenge, checked with the watch wallet's verify (a view-key signature is refused).
+- Before saving, the desktop shows the key's first two addresses for the seller to compare with
+  their own wallet, and a warning that support never asks for a watch key change.
+- Every change is logged, and a key is used for new trades only 24 hours after it was set
+  (cairnport.watchKeyCoolingHours; testnet harness may lower it). A key written to the file by
+  another program starts its 24 hours when first seen.
+
+Monero confirmations (P-7, N-5, N-4). Monero had an 18-block reorganisation in September 2025,
+deeper than the 10 and 15 confirmation tiers.
+- Default Monero tiers are 20 up to 6 XMR, 30 up to 9, 40 up to 12, 60 up to 18 and 100 up to
+  30 XMR, so faking them with real-difficulty blocks (about 0.6 XMR each) costs more than twice
+  the payment. Admin tiers, the node minimum and cairnport.xmrReleaseConfirmations start at 20.
+- Above 30 XMR or 15 BTC (what a reorganisation could take back, across trades) nothing is
+  released automatically; the seller confirms by hand.
+- Before a Monero release every watch node must be connected to one of the operator's own nodes
+  (cairnport.xmrOwnPeers, so not only Tor-exit peers that an eclipse can replace), have a tip at
+  most 30 minutes old, and its last 20 blocks must have come no slower than twice the target (a
+  slowly mined private branch). All watch nodes must already agree on the payment's block. A
+  single watch wallet is allowed only on the testnet harness.
+
+Tests (CairnportSecurityPassTest): signature proof for all three script types and refusals, Monero
+verify answers, cooling period, new tiers and caps (every tier costs at least twice the payment),
+block-rate and own-peer checks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/admin/CairnportAdminRules.java  |   2 +-
+ .../cairnport/CairnportPaymentWatcher.java    | 255 +++++++++++++++++-
+ .../cairnport/CairnportSecurityPassTest.java  |  89 +++++-
+ .../cryptoaccounts/CryptoAccountsView.java    |  43 ++-
+ 4 files changed, 358 insertions(+), 31 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index f2ac781ef..adab6edeb 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -168,7 +168,7 @@ public final class CairnportAdminRules {
+ 
+     /** Fewest confirmations allowed for an automatic release, per market (the payments rules: 3 BTC, 10 XMR). */
+     public static int minConfirmations(String market) {
+-        return "XMRM".equals(market) ? 10 : 3;
++        return "XMRM".equals(market) ? 20 : 3; // second sweep P-7: Monero saw an 18-block reorganisation
+     }
+ 
+     /** Highest confirmations one admin may set alone (review A6 P5); more needs a co-signer. BTC 12 (~2 h), XMR 30 (~1 h). */
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 6e639cd15..123c69f9d 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -129,8 +129,25 @@ public final class CairnportPaymentWatcher {
+      * tier covers everything above. Admins can replace these with a signed record (see setConfirmationTierSource).
+      */
+     private static final long[][] DEFAULT_BTC_TIERS = {{5_000_000L, 3}, {50_000_000L, 6}, {Long.MAX_VALUE, 12}};          // up to 0.05 / 0.5 BTC
+-    private static final long[][] DEFAULT_XMR_TIERS = {{5_000_000_000_000L, 10}, {50_000_000_000_000L, 15}, {Long.MAX_VALUE, 20}}; // up to 5 / 50 XMR
++    /**
++     * Second sweep P-7, N-4, N-5: Monero had an 18-block reorganisation (September 2025), so no tier is below 20, and every
++     * tier keeps faking its confirmations (a private branch of real-difficulty blocks, about 0.6 XMR each) at more than
++     * twice the payment: confirmations x 0.6 XMR >= 2 x amount. Up to 6 / 9 / 12 / 18 / 30 XMR.
++     */
++    private static final long[][] DEFAULT_XMR_TIERS = {{6_000_000_000_000L, 20}, {9_000_000_000_000L, 30}, {12_000_000_000_000L, 40},
++            {18_000_000_000_000L, 60}, {Long.MAX_VALUE, 100}};
+     static final int MAX_TIER_CONFIRMATIONS = 100;
++    /** Least confirmations for an automatic Monero release, also for admin tiers (second sweep P-7). */
++    static final int XMR_MIN_RELEASE_CONFIRMATIONS = 20;
++    /**
++     * Second sweep N-4: above these payments (what a reorganisation could take back, across trades) nothing is released
++     * automatically, because even the top tier's confirmations cost a fake-chain attacker less than twice the payment:
++     * 100 x 0.6 XMR / 2 = 30 XMR, and 12 x 3.125 BTC / 2 = 18.75 BTC (15 BTC kept). The seller confirms by hand.
++     */
++    static final long XMR_MAX_AUTO_RELEASE = CairnportSettings.atMost("cairnport.xmrMaxAutoRelease", 30_000_000_000_000L);
++    static final long BTC_MAX_AUTO_RELEASE = CairnportSettings.atMost("cairnport.btcMaxAutoRelease", 1_500_000_000L);
++    /** Returned by {@link #tierConfirmations} for a payment above the automatic release limit. */
++    static final int MANUAL_RELEASE_ONLY = MAX_TIER_CONFIRMATIONS + 1;
+     /** The admin's signed tiers (admin stage 3 SET_CONFIRMATION_TIERS), open-ended tier as Long.MAX_VALUE; null for the defaults. */
+     static final java.util.function.Function<String, List<long[]>> ADMIN_TIERS = market -> {
+         haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
+@@ -176,12 +193,13 @@ public final class CairnportPaymentWatcher {
+      * else the defaults, and never fewer than {@code minimum} (the node's setting, at least 3 BTC / 10 XMR).
+      */
+     static int tierConfirmations(String market, long amount, int minimum) {
++        if (amount > (XMR.equals(market) ? XMR_MAX_AUTO_RELEASE : BTC_MAX_AUTO_RELEASE)) return MANUAL_RELEASE_ONLY;
+         long[][] defaults = XMR.equals(market) ? DEFAULT_XMR_TIERS : DEFAULT_BTC_TIERS;
+         long[][] tiers = defaults;
+         try {
+             List<long[]> admin = tierSource.apply(market);
+             if (admin != null) {
+-                if (validTiers(admin, XMR.equals(market) ? 10 : 3)) {
++                if (validTiers(admin, XMR.equals(market) ? XMR_MIN_RELEASE_CONFIRMATIONS : 3)) {
+                     tiers = admin.toArray(new long[0][]);
+                     lastValidAdminTiers.put(market, tiers);
+                 } else {
+@@ -256,7 +274,7 @@ public final class CairnportPaymentWatcher {
+     @Nullable
+     private String btcReleaseOff;
+     private int xmrPaidConfirmations = 1;
+-    private int xmrReleaseConfirmations = 10;
++    private int xmrReleaseConfirmations = XMR_MIN_RELEASE_CONFIRMATIONS;
+ 
+     CairnportPaymentWatcher(List<CairnportBtcRpc> sources, String buyerWallet, String configError, int paidConfirmations, int releaseConfirmations, File keysFile, File stateFile) {
+         this.sources = sources;
+@@ -333,7 +351,7 @@ public final class CairnportPaymentWatcher {
+         CairnportXmrRpc xmrBuyer = null;
+         CairnportXmrRpc xmrCheck = null;
+         int xmrPaid = 1;
+-        int xmrRelease = 10;
++        int xmrRelease = XMR_MIN_RELEASE_CONFIRMATIONS;
+         try {
+             // review 5 H-1: Monero wallet RPC only on this machine and only with a login
+             String xmrUser = System.getProperty("cairnport.xmrRpcUser", "cairnport");
+@@ -343,7 +361,7 @@ public final class CairnportPaymentWatcher {
+                 requireLoopback(url.trim());
+                 xmrWatch.add(CairnportXmrRpc.fromPasswordFile(url.trim(), xmrUser, xmrPasswordFile));
+             }
+-            if (xmrWatch.size() == 1 && !Boolean.getBoolean("cairnport.xmrAllowSingleWatch"))
++            if (xmrWatch.size() == 1 && !(Boolean.getBoolean("cairnport.xmrAllowSingleWatch") && CairnportSettings.looseningAllowed())) // second sweep N-4: testnet only
+                 throw new IllegalStateException("Monero release needs at least two view-only wallets on different Monero nodes (cairnport.xmrWatchRpc)");
+             // review 6 N-3: Cairnport holds the Monero node of each view wallet itself: one local node per wallet, all different
+             String daemonUser = System.getProperty("cairnport.xmrDaemonUser", "");
+@@ -377,8 +395,9 @@ public final class CairnportPaymentWatcher {
+                 }
+             }
+             xmrPaid = Integer.getInteger("cairnport.xmrPaidConfirmations", 1);
+-            xmrRelease = Integer.getInteger("cairnport.xmrReleaseConfirmations", 10);
+-            if (xmrPaid < 1 || xmrRelease < 10) throw new IllegalStateException("Monero paid confirmations must be at least 1 and release confirmations at least 10");
++            xmrRelease = Integer.getInteger("cairnport.xmrReleaseConfirmations", XMR_MIN_RELEASE_CONFIRMATIONS);
++            if (xmrPaid < 1 || xmrRelease < XMR_MIN_RELEASE_CONFIRMATIONS)
++                throw new IllegalStateException("Monero paid confirmations must be at least 1 and release confirmations at least " + XMR_MIN_RELEASE_CONFIRMATIONS);
+         } catch (RuntimeException e) {
+             xmrError = e.getMessage();
+             xmrWatch.clear(); // review 6 N-7: a Monero setting error switches off Monero watching only
+@@ -398,6 +417,9 @@ public final class CairnportPaymentWatcher {
+         w.xmrCheckDaemon = xmrCheckDaemon;
+         w.xmrPaidConfirmations = xmrPaid;
+         w.xmrReleaseConfirmations = xmrRelease;
++        Set<String> ownPeers = new HashSet<>();
++        for (String peer : System.getProperty("cairnport.xmrOwnPeers", "").split(",")) if (!peer.isBlank()) ownPeers.add(peer.trim().toLowerCase(java.util.Locale.ROOT));
++        w.xmrOwnPeers = Set.copyOf(ownPeers);
+         return w;
+     }
+ 
+@@ -557,6 +579,11 @@ public final class CairnportPaymentWatcher {
+             throw new CairnportTradeSafety.Refused("Cairnport: the seller's payment watch settings cannot be read");
+         }
+         if (descriptor == null) return account;
++        String cooling = w.watchKeyCoolingProblem(account.getId(), descriptor, System.currentTimeMillis()); // second sweep P-5
++        if (cooling != null) {
++            log.warn("Cairnport: trade {} refused: {}", trade.getShortId(), cooling);
++            throw new CairnportTradeSafety.Refused("Cairnport: the seller's payment watch key was changed recently and is not used yet");
++        }
+         boolean xmr = isXmrTrade(trade);
+         if (xmr != descriptor.startsWith(XMR_VIEW_PREFIX))
+             throw new CairnportTradeSafety.Refused("Cairnport: the seller's payment watch key is for the other coin");
+@@ -665,24 +692,144 @@ public final class CairnportPaymentWatcher {
+         return birth;
+     }
+ 
+-    /** Sets (or with a null descriptor removes) the watch key of a Bitcoin payment account. */
++    /** Removes the watch key of a payment account (payments to it are then confirmed by hand). */
++    public void removeWatchKey(String accountId) {
++        putWatchKey(accountId, null);
++    }
++
++    /** Sets (or with a null descriptor removes) the watch key of a Bitcoin payment account. Setting needs {@link #setWatchKey(String, String, String)}. */
+     public void setWatchKey(String accountId, String descriptor) {
+-        String checked = null;
+-        if (descriptor != null && !descriptor.isBlank()) {
+-            requirePublicDescriptor(descriptor.trim());
+-            if (sources.isEmpty()) throw new CairnportTradeSafety.Refused("Cairnport: the Bitcoin watch is not set up on this node (cairnport.btcRpc)");
+-            checked = sources.get(0).checkedDescriptor(descriptor.trim()); // node call outside the keys lock
++        setWatchKey(accountId, descriptor, null);
++    }
++
++    /**
++     * Second sweep P-5: sets the watch key of a Bitcoin payment account only with proof that the seller holds it: a
++     * message signature (Electrum, Sparrow or BIP-137 style) over {@link #watchKeyChallenge(String)} by the key's first
++     * address, index 0. A descriptor pasted from a "support" message or a forum post cannot be saved without the
++     * matching private key. A new key applies to trades only after {@link #WATCH_KEY_COOLING_HOURS}.
++     */
++    public void setWatchKey(String accountId, String descriptor, @Nullable String signature) {
++        if (descriptor == null || descriptor.isBlank()) {
++            putWatchKey(accountId, null);
++            return;
+         }
++        requirePublicDescriptor(descriptor.trim());
++        if (sources.isEmpty()) throw new CairnportTradeSafety.Refused("Cairnport: the Bitcoin watch is not set up on this node (cairnport.btcRpc)");
++        String checked = sources.get(0).checkedDescriptor(descriptor.trim()); // node call outside the keys lock
++        if (signature == null || signature.isBlank())
++            throw new CairnportTradeSafety.Refused("Cairnport: sign the watch key message with the key's first address in your own wallet and give the signature");
++        String first = sources.get(0).deriveAddress(checked, 0);
++        String scriptPubKey = sources.get(0).call("validateaddress", null, first).getAsJsonObject().get("scriptPubKey").getAsString();
++        if (!btcSignatureMatchesScript(watchKeyChallenge(accountId), signature.trim(), scriptPubKey))
++            throw new CairnportTradeSafety.Refused("Cairnport: the signature is not from the watch key's first address " + first
++                    + "; only a key you hold yourself can be used. Cairnport support never asks you to change a watch key");
+         putWatchKey(accountId, checked);
+     }
+ 
++    /** The first {@code count} addresses of a Bitcoin watch key, for the seller to compare with their own wallet before saving it. */
++    public List<String> previewAddresses(String descriptor, int count) {
++        requirePublicDescriptor(descriptor.trim());
++        if (sources.isEmpty()) throw new CairnportTradeSafety.Refused("Cairnport: the Bitcoin watch is not set up on this node (cairnport.btcRpc)");
++        String checked = sources.get(0).checkedDescriptor(descriptor.trim());
++        List<String> out = new ArrayList<>();
++        for (int i = 0; i < count; i++) out.add(sources.get(0).deriveAddress(checked, i));
++        return out;
++    }
++
++    /** Second sweep P-5: a new watch key is used for new trades only after this many hours (testnet harness: may be 0). */
++    static final long WATCH_KEY_COOLING_HOURS = CairnportSettings.atLeast("cairnport.watchKeyCoolingHours", 24);
++    public static final String WATCH_KEY_COOLING_HOURS_TEXT = WATCH_KEY_COOLING_HOURS + " hours";
++
++    /**
++     * The message the seller signs to prove a watch key is theirs: names the payment account and a random value this
++     * node keeps until the key is saved, so a signature cannot be reused for another account or node.
++     */
++    public synchronized String watchKeyChallenge(String accountId) {
++        JsonObject state = readState();
++        if (!state.has("challenges")) state.add("challenges", new JsonObject());
++        JsonObject challenges = state.getAsJsonObject("challenges");
++        if (!challenges.has(accountId)) {
++            byte[] nonce = new byte[16];
++            new java.security.SecureRandom().nextBytes(nonce);
++            challenges.addProperty(accountId, java.util.HexFormat.of().formatHex(nonce));
++            writeState(state);
++        }
++        return "Cairnport watch key for payment account " + accountId + ", " + Config.baseCurrencyNetwork() + ", " + challenges.get(accountId).getAsString();
++    }
++
++    /**
++     * True if {@code signatureBase64} is a Bitcoin message signature over {@code message} by the key of the P2WPKH, P2PKH
++     * or P2SH-P2WPKH output {@code scriptPubKeyHex}. Headers 27-34 (legacy and Electrum segwit) and 35-42 (BIP-137) are read.
++     */
++    static boolean btcSignatureMatchesScript(String message, String signatureBase64, String scriptPubKeyHex) {
++        try {
++            byte[] sig = java.util.Base64.getDecoder().decode(signatureBase64);
++            if (sig.length != 65) return false;
++            int header = sig[0] & 0xff;
++            if (header >= 39 && header <= 42) sig[0] = (byte) (header - 8);
++            else if (header >= 35 && header <= 38) sig[0] = (byte) (header - 4);
++            org.bitcoinj.core.ECKey key = org.bitcoinj.core.ECKey.signedMessageToKey(message, java.util.Base64.getEncoder().encodeToString(sig));
++            java.util.HexFormat hex = java.util.HexFormat.of();
++            String h160 = hex.formatHex(org.bitcoinj.core.Utils.sha256hash160(key.getPubKey()));
++            String wpkh = "0014" + h160;
++            String script = scriptPubKeyHex.toLowerCase(java.util.Locale.ROOT);
++            if (script.equals(wpkh) || script.equals("76a914" + h160 + "88ac")) return true;
++            return script.equals("a914" + hex.formatHex(org.bitcoinj.core.Utils.sha256hash160(hex.parseHex(wpkh))) + "87");
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    /** Records when an account's watch entry was set (the cooling period starts then) and retires its challenge. */
++    private synchronized void recordWatchKeySet(String accountId, @Nullable String entry) {
++        JsonObject state = readState();
++        if (!state.has("watchKeySet")) state.add("watchKeySet", new JsonObject());
++        JsonObject set = state.getAsJsonObject("watchKeySet");
++        if (entry == null) set.remove(accountId);
++        else {
++            JsonObject record = new JsonObject();
++            record.addProperty("entry", entry);
++            record.addProperty("at", System.currentTimeMillis());
++            set.add(accountId, record);
++        }
++        if (state.has("challenges")) state.getAsJsonObject("challenges").remove(accountId);
++        writeState(state);
++    }
++
++    /**
++     * Second sweep P-5: null if the account's watch entry may be used for a new trade, else why not. An entry this node
++     * has no record of (written to the file by hand or by another program) starts its cooling period now.
++     */
++    @Nullable
++    synchronized String watchKeyCoolingProblem(String accountId, String entry, long now) {
++        JsonObject state = readState();
++        if (!state.has("watchKeySet")) state.add("watchKeySet", new JsonObject());
++        JsonObject set = state.getAsJsonObject("watchKeySet");
++        JsonObject record = set.has(accountId) ? set.getAsJsonObject(accountId) : null;
++        if (record == null || !entry.equals(record.get("entry").getAsString())) {
++            log.warn("Cairnport: the watch key of payment account {} changed outside the app; it is used for new trades after {} hours", accountId, WATCH_KEY_COOLING_HOURS);
++            record = new JsonObject();
++            record.addProperty("entry", entry);
++            record.addProperty("at", now);
++            set.add(accountId, record);
++            writeState(state);
++        }
++        long readyAt = record.get("at").getAsLong() + WATCH_KEY_COOLING_HOURS * 3_600_000L;
++        return now >= readyAt ? null : "the watch key of this payment account was set less than " + WATCH_KEY_COOLING_HOURS
++                + " hours ago; it is used for new trades from " + new java.util.Date(readyAt);
++    }
++
+     private void putWatchKey(String accountId, String entry) {
+         synchronized (keysLock) {
+             Map<String, String> keys = readKeys();
++            String previous = keys.get(accountId);
+             if (entry == null) keys.remove(accountId);
+             else keys.put(accountId, entry);
+             writeJson(keysFile, GSON.toJsonTree(keys));
++            if (entry != null && !entry.equals(previous)) log.warn("Cairnport: the watch key of payment account {} was set to {}; it is used for new trades after {} hours",
++                    accountId, entry, WATCH_KEY_COOLING_HOURS);
+         }
++        recordWatchKeySet(accountId, entry);
+     }
+ 
+     /**
+@@ -692,6 +839,15 @@ public final class CairnportPaymentWatcher {
+      * itself is checked against this address when a trade starts.
+      */
+     public void setXmrWatchKey(String accountId, String primaryAddress, int account) {
++        setXmrWatchKey(accountId, primaryAddress, account, null);
++    }
++
++    /**
++     * Second sweep P-5: as {@link #setXmrWatchKey(String, String, int)}, with proof that the seller holds the wallet: a
++     * spend-key signature ("sign" in monero-wallet-cli or the wallet's RPC) over {@link #watchKeyChallenge(String)},
++     * checked with the watch wallet's "verify".
++     */
++    public void setXmrWatchKey(String accountId, String primaryAddress, int account, @Nullable String signature) {
+         if (primaryAddress == null || primaryAddress.isBlank()) {
+             putWatchKey(accountId, null);
+             return;
+@@ -703,9 +859,21 @@ public final class CairnportPaymentWatcher {
+             throw new CairnportTradeSafety.Refused("Cairnport: give the Monero wallet's main (primary) address, not a subaddress, integrated or other-network address");
+         if (account < 1 || account > XMR_MAX_ACCOUNT)
+             throw new CairnportTradeSafety.Refused("Cairnport: the Monero watch account must be 1 to " + XMR_MAX_ACCOUNT + " (not 0, the wallet's everyday account)");
++        if (signature == null || signature.isBlank())
++            throw new CairnportTradeSafety.Refused("Cairnport: sign the watch key message with this wallet's spend key in your own wallet and give the signature");
++        JsonObject verified = xmrWatch.get(0).call("verify", CairnportXmrRpc.params("data", watchKeyChallenge(accountId), "address", address, "signature", signature.trim()));
++        if (!xmrSignatureAccepted(verified))
++            throw new CairnportTradeSafety.Refused("Cairnport: the signature is not this address's spend-key signature of the watch key message; only a wallet "
++                    + "you hold yourself can be used. Cairnport support never asks you to change a watch key");
+         putWatchKey(accountId, XMR_VIEW_PREFIX + address + "#" + account);
+     }
+ 
++    /** A wallet RPC "verify" answer that proves the spend key (a view-key signature proves only the view key, which may be shared). */
++    static boolean xmrSignatureAccepted(JsonObject verify) {
++        if (!verify.has("good") || !verify.get("good").getAsBoolean()) return false;
++        return !verify.has("signature_type") || "spend".equals(verify.get("signature_type").getAsString());
++    }
++
+     /** The stored watch entry of a payment account (a Bitcoin descriptor or "xmr-view:ADDRESS#ACCOUNT"), or null. */
+     public String getWatchKey(String accountId) {
+         return readKeys().get(accountId);
+@@ -844,6 +1012,10 @@ public final class CairnportPaymentWatcher {
+         Seen seen = seen(address, since, Math.max(0, since)); // labelled import so the address is listed; rescans only from its creation
+         long due = trade.getVolume().getValue();
+         int required = requiredConfirmations(tradeManager, trade, BTC, due, seen.largestTransaction(), releaseConfirmations);
++        if (required == MANUAL_RELEASE_ONLY) {
++            statusByTrade.put(trade.getId(), Status.PAUSED.name() + ": above the automatic release limit; check the payment in your own wallet and confirm it by hand");
++            return;
++        }
+         statusByTrade.put(trade.getId(), describe(seen, due, required));
+         if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return; // the protocol needs the buyer's message before release
+@@ -1110,6 +1282,58 @@ public final class CairnportPaymentWatcher {
+     private final Map<Integer, Long> xmrBoundAt = new ConcurrentHashMap<>();
+     static final long XMR_REBIND_MILLIS = 5 * 60_000;
+ 
++    /**
++     * Second sweep N-4: a watch node whose peers are all reached through Tor exits can be eclipsed, then fed a slowly
++     * mined private branch. Releases count confirmations only on nodes connected to at least one of the operator's own
++     * Monero nodes ({@code cairnport.xmrOwnPeers}: host or host:port, comma-separated, reached directly or by onion),
++     * whose chain also advances at the normal rate with a recent tip.
++     */
++    static final boolean XMR_REQUIRE_OWN_PEERS = CairnportSettings.onUnlessTestnet("cairnport.xmrRequireOwnPeers");
++    static final int XMR_RATE_BLOCKS = 20;
++    static final long XMR_TARGET_SECONDS = 120;
++    static final long XMR_MAX_TIP_AGE_SECONDS = 30 * 60;
++    private Set<String> xmrOwnPeers = Set.of();
++
++    /** Null if the node's last blocks (oldest first) came at no more than twice the target interval and its tip is recent. */
++    @Nullable
++    static String xmrChainRateProblem(List<Long> timestamps, long nowSeconds) {
++        if (timestamps.size() < 2) return "too few blocks to check the block rate";
++        long first = timestamps.get(0), last = timestamps.get(timestamps.size() - 1);
++        if (nowSeconds - last > XMR_MAX_TIP_AGE_SECONDS) return "the newest block is " + (nowSeconds - last) / 60 + " minutes old";
++        long average = (last - first) / (timestamps.size() - 1);
++        if (average > 2 * XMR_TARGET_SECONDS)
++            return "the last " + (timestamps.size() - 1) + " blocks came every " + average + " s on average, more than twice the target (a node fed a private branch)";
++        return null;
++    }
++
++    /** Null if the node is connected to at least one of the operator's own nodes. */
++    @Nullable
++    static String xmrPeerProblem(JsonObject connections, Set<String> ownPeers) {
++        if (ownPeers.isEmpty()) return "no own Monero nodes are configured (cairnport.xmrOwnPeers)";
++        if (connections.has("connections")) {
++            for (JsonElement e : connections.getAsJsonArray("connections")) {
++                JsonObject c = e.getAsJsonObject();
++                String host = c.has("host") ? c.get("host").getAsString().toLowerCase(java.util.Locale.ROOT) : "";
++                String port = c.has("port") ? c.get("port").getAsString() : "";
++                if (ownPeers.contains(host) || ownPeers.contains(host + ":" + port)) return null;
++            }
++        }
++        return "not connected to any of the operator's own Monero nodes " + ownPeers;
++    }
++
++    /** Second sweep N-4: refuses to count confirmations on watch node i unless its view of the chain can be trusted. */
++    private void xmrRequireHonestView(int i) {
++        CairnportXmrRpc daemon = xmrWatchDaemons.get(i);
++        long height = xmrNodeInfo(daemon).get("height").getAsLong();
++        JsonObject range = daemon.call("get_block_headers_range", CairnportXmrRpc.params("start_height", Math.max(0, height - 1 - XMR_RATE_BLOCKS), "end_height", height - 1));
++        List<Long> timestamps = new ArrayList<>();
++        for (JsonElement e : range.getAsJsonArray("headers")) timestamps.add(e.getAsJsonObject().get("timestamp").getAsLong());
++        java.util.Collections.sort(timestamps);
++        String problem = xmrChainRateProblem(timestamps, System.currentTimeMillis() / 1000);
++        if (problem == null && XMR_REQUIRE_OWN_PEERS) problem = xmrPeerProblem(daemon.call("get_connections", null), xmrOwnPeers);
++        if (problem != null) throw new IllegalStateException("Monero node " + daemon.getUrl() + " is not trusted for confirmations: " + problem);
++    }
++
+     private static void xmrEnsureAccount(CairnportXmrRpc wallet, int account) {
+         if (account < 1 || account > XMR_MAX_ACCOUNT) throw new IllegalStateException("Monero watch account " + account + " out of range");
+         int accounts = wallet.call("get_accounts", null).getAsJsonArray("subaddress_accounts").size();
+@@ -1302,6 +1526,10 @@ public final class CairnportPaymentWatcher {
+         Seen seen = Seen.all(perWallet);
+         long due = Math.multiplyExact(trade.getVolume().getValue(), PICO_PER_VOLUME_UNIT);
+         int required = requiredConfirmations(tradeManager, trade, XMR, due, 0, xmrReleaseConfirmations);
++        if (required == MANUAL_RELEASE_ONLY) {
++            statusByTrade.put(trade.getId(), Status.PAUSED.name() + ": above the automatic release limit; check the payment in your own wallet and confirm it by hand");
++            return;
++        }
+         statusByTrade.put(trade.getId(), describeXmr(seen, due, required));
+         if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return;
+@@ -1317,6 +1545,7 @@ public final class CairnportPaymentWatcher {
+             for (int i = 0; i < xmrWatch.size(); i++) {
+                 if (!xmrWatch.get(i).isViewOnly()) throw new IllegalStateException("Monero watch wallet " + xmrWatch.get(i).getUrl() + " can spend now");
+                 xmrBindAndCheckSync(i, true);
++                xmrRequireHonestView(i);
+                 releasable = Math.min(releasable, xmrReleasableAmount(i, account, index, fromHeight, txChecked, required));
+             }
+         } catch (RuntimeException e) {
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 5b08de36a..5ed3ff0f3 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -185,6 +185,48 @@ public class CairnportSecurityPassTest {
+         assertNotNull(guard.newTradeRefusal(tipMs + (CairnportChainGuard.MAX_TIP_AGE_MINUTES + 1) * 60_000));
+     }
+ 
++    @Test
++    public void moneroConfirmationsCountOnlyOnNodesWithAnHonestView() { // second sweep N-4
++        long now = 1_800_000_000L;
++        List<Long> normal = new java.util.ArrayList<>(), slow = new java.util.ArrayList<>(), stale = new java.util.ArrayList<>();
++        for (int i = 0; i <= 20; i++) {
++            normal.add(now - 60 - (20 - i) * 120L);
++            slow.add(now - 60 - (20 - i) * 1200L); // a private branch at a tenth of the hashrate
++            stale.add(now - 3600 - (20 - i) * 120L);
++        }
++        assertNull(CairnportPaymentWatcher.xmrChainRateProblem(normal, now));
++        assertNotNull(CairnportPaymentWatcher.xmrChainRateProblem(slow, now));
++        assertNotNull(CairnportPaymentWatcher.xmrChainRateProblem(stale, now));
++        JsonObject connections = JsonParser.parseString("{\"connections\":[{\"host\":\"203.0.113.7\",\"port\":\"18080\"},"
++                + "{\"host\":\"ownnodeabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrs.onion\",\"port\":\"18080\"}]}").getAsJsonObject();
++        assertNull(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of("ownnodeabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrs.onion")));
++        assertNull(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of("203.0.113.7:18080")));
++        assertNotNull(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of("198.51.100.1")));
++        assertNotNull(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of()));
++    }
++
++    @Test
++    public void bitcoinWatchKeyProofMatchesOnlyTheKeysAddress() { // second sweep P-5
++        org.bitcoinj.core.ECKey key = new org.bitcoinj.core.ECKey();
++        java.util.HexFormat hex = java.util.HexFormat.of();
++        String h160 = hex.formatHex(org.bitcoinj.core.Utils.sha256hash160(key.getPubKey()));
++        String wpkh = "0014" + h160;
++        String shWpkh = "a914" + hex.formatHex(org.bitcoinj.core.Utils.sha256hash160(hex.parseHex(wpkh))) + "87";
++        String message = "Cairnport watch key for payment account acc, BTC, 00ff";
++        String sig = key.signMessage(message);
++        assertTrue(CairnportPaymentWatcher.btcSignatureMatchesScript(message, sig, wpkh));
++        assertTrue(CairnportPaymentWatcher.btcSignatureMatchesScript(message, sig, "76a914" + h160 + "88ac"));
++        assertTrue(CairnportPaymentWatcher.btcSignatureMatchesScript(message, sig, shWpkh));
++        // BIP-137 segwit headers
++        byte[] raw = java.util.Base64.getDecoder().decode(sig);
++        raw[0] = (byte) ((raw[0] & 0xff) + 8);
++        assertTrue(CairnportPaymentWatcher.btcSignatureMatchesScript(message, java.util.Base64.getEncoder().encodeToString(raw), wpkh));
++        // another message, another key, or rubbish never match
++        assertFalse(CairnportPaymentWatcher.btcSignatureMatchesScript(message + "x", sig, wpkh));
++        assertFalse(CairnportPaymentWatcher.btcSignatureMatchesScript(message, new org.bitcoinj.core.ECKey().signMessage(message), wpkh));
++        assertFalse(CairnportPaymentWatcher.btcSignatureMatchesScript(message, "not base64", wpkh));
++    }
++
+     @Test
+     public void fcmpWeightMatchesRealPayouts() { // payout fee rule (Dave 2026-12-07)
+         assertEquals(7650, CairnportPayoutFee.fcmpTxWeight(1, 2)); // one-sided refund, test network trade 48
+@@ -374,12 +416,15 @@ public class CairnportSecurityPassTest {
+         assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", primary0, 21)); // no Monero watch set up (review 8 I-1)
+         java.lang.reflect.Field f = CairnportPaymentWatcher.class.getDeclaredField("xmrWatch");
+         f.setAccessible(true);
+-        f.set(w, new java.util.ArrayList<>(List.of(new CairnportXmrRpc("http://127.0.0.1:1", "u", "p"))));
++        f.set(w, new java.util.ArrayList<>(List.of(new CairnportXmrRpc(serve(true, "{\"good\":true,\"signature_type\":\"spend\"}"), "u", "p"))));
+         String primary = "4BJHitCigGy6giuYsJFP26KGkTKiQDJ6HJP1pan2ir2CCV8Twc2WWmo4fu1NVXt8XLGYAkjo5cJ3yH68Lfz9ZXEUJ9MeqPW";
+         String subaddress = "86iQTnEqQ9mXJFvBvbY3KU5do5Jh2NCkpTcZsw3TMZ6oKNJhELvAreZFQ1p8EknRRTKPp2vg9fJvy47Q4ARVChjLMuUAFQJ";
+         String integrated = "4LL9oSLmtpccfufTMvppY6JwXNouMBzSkbLYfpAV5Usx3skxNgYeYTRj5UzqtReoS44qo9mtmXCqY45DJ852K5Jv2bYXZKKQePHES9khPK";
+         assertNull(w.getWatchKey("acc"));
+-        w.setXmrWatchKey("acc", " " + primary + " ", 21);
++        // second sweep P-5: no key without the wallet's signature of this node's challenge
++        assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", primary, 21));
++        assertTrue(w.watchKeyChallenge("acc").contains("acc"));
++        w.setXmrWatchKey("acc", " " + primary + " ", 21, "SigV2good");
+         assertEquals("xmr-view:" + primary + "#21", w.getWatchKey("acc"));
+         assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", subaddress, 21));
+         assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", integrated, 21));
+@@ -387,6 +432,14 @@ public class CairnportSecurityPassTest {
+         assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", primary, 0));
+         assertThrows(CairnportTradeSafety.Refused.class, () -> w.setXmrWatchKey("acc", primary, 50));
+         assertEquals("xmr-view:" + primary + "#21", w.getWatchKey("acc")); // refused calls change nothing
++        // second sweep P-5: a new key waits before trades use it; a key written to the file by hand waits too
++        long now = System.currentTimeMillis();
++        assertNotNull(w.watchKeyCoolingProblem("acc", w.getWatchKey("acc"), now));
++        assertNull(w.watchKeyCoolingProblem("acc", w.getWatchKey("acc"), now + CairnportPaymentWatcher.WATCH_KEY_COOLING_HOURS * 3_600_000L + 1));
++        assertNotNull(w.watchKeyCoolingProblem("acc", "xmr-view:" + primary0 + "#22", now + CairnportPaymentWatcher.WATCH_KEY_COOLING_HOURS * 3_600_000L + 1));
++        assertTrue(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":true}").getAsJsonObject()));
++        assertFalse(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":true,\"signature_type\":\"view\"}").getAsJsonObject()));
++        assertFalse(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":false,\"signature_type\":\"spend\"}").getAsJsonObject()));
+         assertThrows(CairnportTradeSafety.Refused.class, () -> w.setWatchKey("acc2", "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*)")); // no Bitcoin node set up
+         w.setXmrWatchKey("acc", null, 0);
+         assertNull(w.getWatchKey("acc"));
+@@ -475,26 +528,35 @@ public class CairnportSecurityPassTest {
+     @Test
+     public void testCairnportConfirmationTiersAndPause() {
+         try {
+-            // defaults: BTC 3 up to 0.05, 6 up to 0.5, 12 above; XMR 10 up to 5, 15 up to 50, 20 above
++            // defaults: BTC 3 up to 0.05, 6 up to 0.5, 12 above; XMR (second sweep P-7, N-4) 20 up to 6, 30 up to 9, 40 up
++            // to 12, 60 up to 18, 100 up to 30; above 15 BTC or 30 XMR nothing is released automatically
+             assertEquals(3, CairnportPaymentWatcher.tierConfirmations("BTC", 5_000_000L, 3));
+             assertEquals(6, CairnportPaymentWatcher.tierConfirmations("BTC", 5_000_001L, 3));
+-            assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
+-            assertEquals(10, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 10));
+-            assertEquals(15, CairnportPaymentWatcher.tierConfirmations("XMRM", 6_000_000_000_000L, 10));
+-            assertEquals(20, CairnportPaymentWatcher.tierConfirmations("XMRM", Long.MAX_VALUE, 10));
++            assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 1_500_000_000L, 3));
++            assertEquals(CairnportPaymentWatcher.MANUAL_RELEASE_ONLY, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++            assertEquals(20, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 20));
++            assertEquals(20, CairnportPaymentWatcher.tierConfirmations("XMRM", 6_000_000_000_000L, 20));
++            assertEquals(30, CairnportPaymentWatcher.tierConfirmations("XMRM", 6_000_000_000_001L, 20));
++            assertEquals(40, CairnportPaymentWatcher.tierConfirmations("XMRM", 12_000_000_000_000L, 20));
++            assertEquals(60, CairnportPaymentWatcher.tierConfirmations("XMRM", 18_000_000_000_000L, 20));
++            assertEquals(100, CairnportPaymentWatcher.tierConfirmations("XMRM", 30_000_000_000_000L, 20));
++            assertEquals(CairnportPaymentWatcher.MANUAL_RELEASE_ONLY, CairnportPaymentWatcher.tierConfirmations("XMRM", 30_000_000_000_001L, 20));
++            // every default XMR tier costs a fake-chain attacker (0.6 XMR per block) at least twice the payment
++            for (long amount = 1_000_000_000_000L; amount <= 30_000_000_000_000L; amount += 1_000_000_000_000L)
++                assertTrue(CairnportPaymentWatcher.tierConfirmations("XMRM", amount, 20) * 600_000_000_000L >= 2 * amount);
+             assertEquals(8, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 8)); // the node's own minimum wins
+             // admin tiers replace the defaults when valid
+             CairnportPaymentWatcher.setConfirmationTierSource(m -> "BTC".equals(m) ? List.of(new long[] {1_000_000L, 4}, new long[] {Long.MAX_VALUE, 30}) : null);
+             assertEquals(4, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_000L, 3));
+             assertEquals(30, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_001L, 3));
+-            assertEquals(10, CairnportPaymentWatcher.tierConfirmations("XMRM", 1L, 10));
++            assertEquals(20, CairnportPaymentWatcher.tierConfirmations("XMRM", 1L, 20));
+             // invalid admin tiers (below the floor, falling, not open-ended, over 100, failing source) never lower anything:
+             // review B-2: the stricter of the defaults and the last valid admin tiers counts
+             for (List<long[]> bad : List.of(List.of(new long[] {Long.MAX_VALUE, 2}), List.of(new long[] {10L, 9}, new long[] {Long.MAX_VALUE, 5}),
+                     List.of(new long[] {10L, 5}), List.of(new long[] {Long.MAX_VALUE, 101}), List.<long[]>of(),
+                     List.of(new long[] {Long.MAX_VALUE, 25}, new long[] {Long.MAX_VALUE, 26}))) {
+                 CairnportPaymentWatcher.setConfirmationTierSource(m -> bad);
+-                assertEquals(30, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++                assertEquals(30, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_000_000L, 3));
+                 assertEquals(4, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 3));
+             }
+             CairnportPaymentWatcher.setConfirmationTierSource(m -> { throw new IllegalStateException("x"); });
+@@ -502,12 +564,15 @@ public class CairnportSecurityPassTest {
+             // with no valid admin tiers seen, the defaults
+             CairnportPaymentWatcher.setConfirmationTierSource(null);
+             CairnportPaymentWatcher.setConfirmationTierSource(m -> List.<long[]>of());
+-            assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++            assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_000_000L, 3));
++            // second sweep P-7: admin XMR tiers below 20 are invalid and never lower the defaults
++            CairnportPaymentWatcher.setConfirmationTierSource(m -> List.of(new long[] {Long.MAX_VALUE, 15}));
++            assertEquals(20, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 20));
+             // review B-2 (proof TierOverflow): co-signed XMR tiers *:25, then one admin's "raise" whose upTo overflows a long
+             CairnportPaymentWatcher.setConfirmationTierSource(m -> List.of(new long[] {Long.MAX_VALUE, 25}));
+-            assertEquals(25, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 10));
++            assertEquals(25, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 20));
+             CairnportPaymentWatcher.setConfirmationTierSource(m -> List.of(new long[] {Long.MAX_VALUE, 25}, new long[] {Long.MAX_VALUE, 26}));
+-            assertEquals(25, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 10));
++            assertEquals(25, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 20));
+             // pause: answers per market; a failing check counts as paused
+             CairnportPaymentWatcher.setPauseCheck(null);
+             assertTrue(CairnportPaymentWatcher.isPaused("BTC")); // admin rules not loaded: fails closed (review 10 M-1)
+diff --git a/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java b/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java
+index e58d0df8b..d4726d066 100644
+--- a/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java
++++ b/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java
+@@ -265,7 +265,8 @@ public class CryptoAccountsView extends PaymentAccountsView<GridPane, CryptoAcco
+                     + "See the wallet guide to connect your own " + (btc ? "Bitcoin" : "Monero") + " node.");
+         } else {
+             java.util.function.Consumer<String> show = entry -> state.setText(entry == null ? "Not set: payments to this account are confirmed by hand."
+-                    : "Set: " + (entry.startsWith("xmr-view:") ? "Monero view wallet " + entry.substring("xmr-view:".length()) : entry));
++                    : "Set: " + (entry.startsWith("xmr-view:") ? "Monero view wallet " + entry.substring("xmr-view:".length()) : entry)
++                    + ". A new key is used for trades " + haveno.core.trade.cairnport.CairnportPaymentWatcher.WATCH_KEY_COOLING_HOURS_TEXT + " after it is saved.");
+             show.accept(w.getWatchKey(account.getId()));
+             javafx.scene.control.TextField key = new javafx.scene.control.TextField();
+             javafx.scene.control.TextField walletAccount = new javafx.scene.control.TextField("21");
+@@ -282,20 +283,52 @@ public class CryptoAccountsView extends PaymentAccountsView<GridPane, CryptoAcco
+                 walletAccount.setPromptText("Wallet account, 1 to 49");
+                 box.getChildren().addAll(key, walletAccount);
+             }
++            // second sweep P-5: the key is saved only with the seller's own signature of this node's message
++            javafx.scene.control.Label warning = new javafx.scene.control.Label("Cairnport support never asks you to change a watch key. Anyone who "
++                    + "asks you to paste a key, an address or a signature here is trying to steal your sales.");
++            warning.setWrapText(true);
++            warning.getStyleClass().add("error-text");
++            javafx.scene.control.TextArea challenge = new javafx.scene.control.TextArea(w.watchKeyChallenge(account.getId()));
++            challenge.setEditable(false);
++            challenge.setWrapText(true);
++            challenge.setPrefRowCount(2);
++            javafx.scene.control.Label signHelp = new javafx.scene.control.Label(btc
++                    ? "Sign this message in your own wallet with the key's first receive address (index 0), then paste the signature:"
++                    : "Sign this message with the wallet's spend key (monero-wallet-cli: sign, or the wallet's \"Sign/verify\" page), then paste the signature:");
++            signHelp.setWrapText(true);
++            javafx.scene.control.TextField signature = new javafx.scene.control.TextField();
++            signature.setPromptText("Signature");
++            box.getChildren().addAll(warning, signHelp, challenge, signature);
+             javafx.scene.control.Button save = new javafx.scene.control.Button("Save watch key");
+             javafx.scene.control.Button remove = new javafx.scene.control.Button("Remove watch key");
+             save.setOnAction(e -> {
+                 String text = key.getText();
+                 String acct = walletAccount.getText();
++                String sig = signature.getText();
+                 key.clear(); // never leave a pasted key on screen, even if it is refused (review A5 N10)
++                signature.clear();
+                 save.setDisable(true);
+                 Thread t = new Thread(() -> { // the Bitcoin check calls the node: not on the JavaFX thread
+                     String err = null;
+                     try {
+-                        if (btc) w.setWatchKey(account.getId(), text);
+-                        else w.setXmrWatchKey(account.getId(), text, Integer.parseInt(acct.trim()));
++                        if (btc) {
++                            // second sweep P-5: the seller compares the first addresses with their own wallet before saving
++                            java.util.List<String> first = w.previewAddresses(text, 2);
++                            java.util.concurrent.CompletableFuture<Boolean> agreed = new java.util.concurrent.CompletableFuture<>();
++                            javafx.application.Platform.runLater(() -> new haveno.desktop.main.overlays.popups.Popup()
++                                    .confirmation("Your own wallet must show these as the first two receive addresses of this key:\n\n"
++                                            + first.get(0) + "\n" + first.get(1) + "\n\nIf it does not, cancel: the key is not yours, and payments would go to someone else.")
++                                    .actionButtonText("My wallet shows these").onAction(() -> agreed.complete(true))
++                                    .closeButtonText("Cancel").onClose(() -> agreed.complete(false)).show());
++                            if (!agreed.get()) throw new IllegalStateException("Not saved: the addresses were not confirmed");
++                            w.setWatchKey(account.getId(), text, sig);
++                        } else {
++                            w.setXmrWatchKey(account.getId(), text, Integer.parseInt(acct.trim()), sig);
++                        }
+                     } catch (NumberFormatException ex) {
+                         err = "The wallet account must be a number from 1 to 49";
++                    } catch (InterruptedException | java.util.concurrent.ExecutionException ex) {
++                        err = "Not saved";
+                     } catch (RuntimeException ex) {
+                         err = ex.getMessage() == null ? ex.toString() : ex.getMessage().replaceFirst("^Cairnport: ", "");
+                     }
+@@ -304,6 +337,7 @@ public class CryptoAccountsView extends PaymentAccountsView<GridPane, CryptoAcco
+                         save.setDisable(false);
+                         if (shownErr != null) new haveno.desktop.main.overlays.popups.Popup().warning(shownErr).show();
+                         show.accept(w.getWatchKey(account.getId()));
++                        challenge.setText(w.watchKeyChallenge(account.getId()));
+                     });
+                 }, "cairnport-watch-key");
+                 t.setDaemon(true);
+@@ -313,8 +347,7 @@ public class CryptoAccountsView extends PaymentAccountsView<GridPane, CryptoAcco
+                     .confirmation("Remove the watch key? Payments to this account are then confirmed by hand. Trades already running keep their address.")
+                     .actionButtonText("Remove").onAction(() -> {
+                         try {
+-                            if (btc) w.setWatchKey(account.getId(), null);
+-                            else w.setXmrWatchKey(account.getId(), null, 0);
++                            w.removeWatchKey(account.getId());
+                             show.accept(w.getWatchKey(account.getId()));
+                         } catch (RuntimeException ex) {
+                             new haveno.desktop.main.overlays.popups.Popup().warning(ex.getMessage() == null ? ex.toString() : ex.getMessage()).show();
+-- 
+2.43.0
+

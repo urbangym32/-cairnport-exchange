@@ -1,0 +1,200 @@
+From 9f85729b00a94858406070cf7e5be497a5b265d4 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:26:52 +0000
+Subject: [PATCH 64/66] Cairnport: warnings for pasted bridges, no local or
+ private bridge addresses; dropped built-in bridge lines are reported (review
+ L-7, L-8)
+
+- Settings > Tor: when the user picks "Bridge lines I paste", a warning
+  says to take bridge lines only from bridges.torproject.org or the Tor
+  Project's channels, because whoever runs a bridge sees the user's IP
+  address and when the app is used, and anyone who sends bridge lines
+  may run them to watch the user.
+- Pasted bridges at loopback, private (RFC 1918, unique local),
+  link-local, shared (CGNAT), multicast or unspecified addresses are
+  refused outside debug builds.
+- A built-in line from the bundle's pt_config.json that this build's
+  grammar does not accept is no longer dropped silently: it is logged
+  with the reason and kept in PtConfig::dropped. A new ignored test
+  (shipped_pt_config_keeps_every_builtin_bridge, CAIRNPORT_PT_CONFIG)
+  lets the installer workflow check the file it ships: no line dropped,
+  Snowflake and obfs4 present, a program for each transport.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../components/pages/help/SettingsBox.tsx     |  10 ++
+ src-tauri/src/tor_bridges.rs                  | 109 ++++++++++++++++--
+ 2 files changed, 110 insertions(+), 9 deletions(-)
+
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index 28f8242..0cfeb64 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -1048,6 +1048,16 @@ function TorBridgeSettings({ builtin }: { builtin: BuiltinTorStatus | null }) {
+           {builtinChoice("webtunnel", "WebTunnel (built-in)")}
+           <MenuItem value="custom">Bridge lines I paste</MenuItem>
+         </Select>
++        {bridges === "custom" && (
++          <Typography variant="caption" color="warning.main" display="block" sx={{ mt: 1 }}>
++            Only use bridge lines from bridges.torproject.org or the Tor
++            Project&apos;s own channels. A bridge is the first computer your
++            traffic goes to: whoever runs it sees your IP address and when you
++            use the app. Anyone who sends you bridge lines (support, a chat, a
++            forum post) may be running them to watch you. If in doubt, use the
++            built-in bridges above.
++          </Typography>
++        )}
+         {bridges === "custom" && (
+           <TextField
+             multiline
+diff --git a/src-tauri/src/tor_bridges.rs b/src-tauri/src/tor_bridges.rs
+index 8336e8a..d4fe883 100644
+--- a/src-tauri/src/tor_bridges.rs
++++ b/src-tauri/src/tor_bridges.rs
+@@ -197,6 +197,33 @@ pub fn parse_bridge_line(line: &str) -> Result<BridgeLine, String> {
+     })
+ }
+ 
++/// Cairnport (review L-7): a pasted bridge must be a public address. Loopback, private (RFC 1918,
++/// unique local), link-local, shared (CGNAT) and unspecified addresses would let someone on the
++/// local network or the machine pose as the user's first hop; refused outside debug builds.
++fn is_public_bridge_address(addr: &SocketAddr) -> bool {
++    match addr.ip() {
++        std::net::IpAddr::V4(ip) => {
++            let o = ip.octets();
++            !(ip.is_loopback()
++                || ip.is_private()
++                || ip.is_link_local()
++                || ip.is_unspecified()
++                || ip.is_broadcast()
++                || ip.is_multicast()
++                || (o[0] == 100 && (o[1] & 0xc0) == 64))
++        }
++        std::net::IpAddr::V6(ip) => {
++            let s = ip.segments();
++            !(ip.is_loopback()
++                || ip.is_unspecified()
++                || ip.is_multicast()
++                || (s[0] & 0xfe00) == 0xfc00
++                || (s[0] & 0xffc0) == 0xfe80
++                || ip.to_ipv4_mapped().is_some())
++        }
++    }
++}
++
+ /// Parses pasted bridge lines: one per line, blank lines and `#` comments skipped.
+ pub fn parse_bridge_lines(text: &str) -> Result<Vec<BridgeLine>, String> {
+     let mut out = Vec::new();
+@@ -205,7 +232,14 @@ pub fn parse_bridge_lines(text: &str) -> Result<Vec<BridgeLine>, String> {
+         if t.is_empty() || t.starts_with('#') {
+             continue;
+         }
+-        out.push(parse_bridge_line(t).map_err(|e| format!("line {}: {e}", n + 1))?);
++        let bridge = parse_bridge_line(t).map_err(|e| format!("line {}: {e}", n + 1))?;
++        if !cfg!(debug_assertions) && !is_public_bridge_address(&bridge.addr) {
++            return Err(format!(
++                "line {}: a bridge must be at a public internet address, not a local or private one",
++                n + 1
++            ));
++        }
++        out.push(bridge);
+     }
+     if out.is_empty() {
+         return Err("no bridge lines".into());
+@@ -246,6 +280,8 @@ pub struct PtConfig {
+     pub programs: BTreeMap<Transport, String>,
+     /// Transport -> the Tor Project's default bridges.
+     pub builtin: BTreeMap<Transport, Vec<BridgeLine>>,
++    /// Built-in lines that were dropped (review L-8), with why.
++    pub dropped: Vec<(Transport, String)>,
+ }
+ 
+ /// Reads `<tor_dir>/pluggable_transports/pt_config.json` (Tor Browser's format). Only plain
+@@ -289,14 +325,24 @@ fn parse_pt_config(text: &str, exists: impl Fn(&str) -> bool) -> Result<PtConfig
+     if let Some(bridges) = json.get("bridges").and_then(|v| v.as_object()) {
+         for (name, lines) in bridges {
+             let Some(t) = Transport::from_name(name) else { continue };
+-            let lines: Vec<BridgeLine> = lines
+-                .as_array()
+-                .into_iter()
+-                .flatten()
+-                .filter_map(|l| l.as_str())
+-                .filter_map(|l| parse_bridge_line(l).ok())
+-                .filter(|b| b.transport == t)
+-                .collect();
++            // Cairnport (review L-8): a built-in line this build's grammar does not accept is
++            // dropped, and said so: if a Tor Browser update changes the lines, all built-in
++            // bridges of a transport could vanish (CI checks the shipped file too).
++            let mut kept = Vec::new();
++            for line in lines.as_array().into_iter().flatten().filter_map(|l| l.as_str()) {
++                match parse_bridge_line(line) {
++                    Ok(b) if b.transport == t => kept.push(b),
++                    Ok(_) => {
++                        tracing::warn!(transport = t.name(), "Built-in bridge line of another transport dropped");
++                        cfg.dropped.push((t, "line of another transport".into()));
++                    }
++                    Err(e) => {
++                        tracing::warn!(transport = t.name(), error = %e, "Built-in bridge line dropped: it does not match this build's bridge grammar");
++                        cfg.dropped.push((t, e));
++                    }
++                }
++            }
++            let lines = kept;
+             if !lines.is_empty() {
+                 cfg.builtin.insert(t, lines);
+             }
+@@ -440,6 +486,51 @@ mod tests {
+         assert!(torrc_text(&BridgeSetting::BuiltIn(Transport::Obfs4), None).is_err());
+     }
+ 
++    /// Cairnport (review L-7): pasted bridges at local or private addresses are refused in
++    /// release builds.
++    #[test]
++    fn local_and_private_bridge_addresses_are_not_public() {
++        for a in ["127.0.0.1:443", "10.1.2.3:443", "192.168.1.5:443", "172.16.0.1:443", "100.64.0.1:443", "169.254.1.1:443", "0.0.0.0:443", "[::1]:443", "[fd00::1]:443", "[fe80::1]:443", "[::ffff:10.0.0.1]:443"] {
++            assert!(!is_public_bridge_address(&a.parse().unwrap()), "{a}");
++        }
++        for a in ["192.95.36.142:443", "[2001:db8:1::2]:443", "100.128.0.1:443"] {
++            assert!(is_public_bridge_address(&a.parse().unwrap()), "{a}");
++        }
++    }
++
++    /// Cairnport (review L-8): built-in lines that do not parse are reported, not lost silently.
++    #[test]
++    fn dropped_builtin_lines_are_reported() {
++        let text = format!(
++            r#"{{"pluggableTransports":{{"lyrebird":"ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel exec ${{pt_path}}lyrebird${{pt_ext}}"}},"bridges":{{"obfs4":["{OBFS4}","obfs4 192.0.2.9:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=x iat-mode=1 newkey=1"]}}}}"#
++        );
++        let cfg = parse_pt_config(&text, |_| true).unwrap();
++        assert_eq!(cfg.builtin[&Transport::Obfs4].len(), 1);
++        assert_eq!(cfg.dropped.len(), 1);
++        assert_eq!(cfg.dropped[0].0, Transport::Obfs4);
++    }
++
++    /// Cairnport (review L-8): run by the installer workflow against the pt_config.json it
++    /// ships (CAIRNPORT_PT_CONFIG=<path>): every built-in transport keeps all its lines.
++    #[test]
++    #[ignore]
++    fn shipped_pt_config_keeps_every_builtin_bridge() {
++        let path = std::env::var("CAIRNPORT_PT_CONFIG").expect("set CAIRNPORT_PT_CONFIG");
++        let text = std::fs::read_to_string(&path).unwrap();
++        let cfg = parse_pt_config(&text, |_| true).unwrap();
++        assert!(cfg.dropped.is_empty(), "built-in bridge lines dropped: {:?}", cfg.dropped);
++        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
++        for name in json["bridges"].as_object().unwrap().keys() {
++            if let Some(t) = Transport::from_name(name) {
++                assert!(cfg.builtin.get(&t).is_some_and(|l| !l.is_empty()), "no built-in {name} bridges left");
++                assert!(cfg.programs.contains_key(&t), "no program for {name}");
++            }
++        }
++        for t in [Transport::Snowflake, Transport::Obfs4] {
++            assert!(cfg.builtin.contains_key(&t), "the shipped file has no {} bridges", t.name());
++        }
++    }
++
+     #[test]
+     fn saved_setting_values() {
+         assert_eq!(BridgeSetting::from_saved(None, None), BridgeSetting::Off);
+-- 
+2.43.0
+

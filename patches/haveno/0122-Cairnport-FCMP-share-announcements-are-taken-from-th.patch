@@ -1,0 +1,421 @@
+From 341d796613906d10aa963d7e9362d98b23b6ba8a Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 22:52:23 +0000
+Subject: [PATCH 122/123] Cairnport: FCMP++ share announcements are taken from
+ the other trader directly, not from the arbitrator (review A-1)
+
+A trader received the other trader's FCMP++ share announcement only as a copy relayed by the
+arbitrator in DepositResponse, and imported it without any check that it was what the other
+trader sent. The wallet refuses an announcement whose share keys the sender does not hold
+(veylorah-fcmp 0008-0010), so a substituted announcement cannot shift signing authority, but
+the arbitrator still chose the bytes a trader imported and could make a one-sided refund
+unsignable for that trader.
+
+Now each trader exports its announcement once (CairnportFcmpShares.ownShare) and sends the
+same bytes directly to the other trader in its SignContractResponse (signed by that trader's
+key ring, never relayed) and to the arbitrator in its DepositRequest. The receiving trader
+checks and imports the direct copy while processing that response, before it sends its own
+DepositRequest: a missing, malformed or wallet-refused announcement fails the trade before
+any deposit is published. The arbitrator's relayed copy of the other trader's announcement is
+only compared with the direct one and never imported; a different copy (or one without a
+direct copy behind it) is refused and logged with both sha256 values. The arbitrator's own
+announcement is still taken from its DepositResponse, which is authenticated to it.
+
+Compatibility: SignContractResponse gains field 7 (cairnport_fcmp_share_hex). A peer on an
+older build does not send it, so the trade fails at contract signing, before any deposit,
+with "did not send its share announcement (older Cairnport build?)". No capability flag:
+FCMP++ trading is not live and both traders must run this build.
+
+Tests: CairnportFcmpTest (honest flow, forged/swapped relayed share refused, missing or
+malformed direct share fails before deposit, second different direct share refused, wallet
+refusal fails the trade, own share exported once).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../trade/cairnport/CairnportFcmpShares.java  |  85 +++++++++++++-
+ .../trade/messages/SignContractResponse.java  |  10 +-
+ .../tasks/ProcessDepositResponse.java         |  15 ++-
+ .../tasks/ProcessSignContractRequest.java     |   7 +-
+ .../protocol/tasks/SendDepositRequest.java    |   8 +-
+ .../trade/cairnport/CairnportFcmpTest.java    | 111 +++++++++++++++++-
+ proto/src/main/proto/pb.proto                 |   1 +
+ 7 files changed, 227 insertions(+), 10 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java
+index c0ec9156e..b786a64ac 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmpShares.java
+@@ -18,10 +18,18 @@ import lombok.extern.slf4j.Slf4j;
+  * refund ("multisig info (with FCMP++ share keys) missing from 1 signer(s)").
+  *
+  * <p>So, on FCMP++ only: each trader exports once into its DepositRequest; the arbitrator imports both and relays the
+- * maker's, the taker's and its own export in the DepositResponse; each trader imports the other two. The wallet checks
+- * every announcement against the escrow's group key before it accepts it, so a relayed announcement cannot be forged by
+- * the arbitrator. These exports are kept apart from the {@code updatedMultisigHex} fields (which must stay the post-deposit
+- * exports Haveno's payout flow relies on).
++ * maker's, the taker's and its own export in the DepositResponse; each trader imports the arbitrator's. These exports are
++ * kept apart from the {@code updatedMultisigHex} fields (which must stay the post-deposit exports Haveno's payout flow
++ * relies on).
++ *
++ * <p>Security fix (review A-1): a trader does not take the other trader's announcement from the arbitrator. Each trader
++ * exports its announcement once ({@link #ownShare}) and sends the same bytes directly to the other trader in its
++ * SignContractResponse (signed by that trader's key ring, never relayed) and to the arbitrator in its DepositRequest. The
++ * receiving trader imports the direct copy before it sends its own DepositRequest ({@link #acceptDirectPeerShare}), so the
++ * wallet checks it against this signer's key shares before any deposit is published, and a missing or refused announcement
++ * fails the trade while no funds are committed. The arbitrator's relayed copy of the other trader's announcement is only
++ * compared with the direct one ({@link #checkRelayedPeerShare}) and never imported; a different copy is logged and
++ * refused. The wallet's own checks (veylorah-fcmp 0008-0010) stay the second line of defence.
+  *
+  * <p>The exports are persisted on each {@link TradePeer} (cairnportFcmpShareHex), imported one at a time (a bad one
+  * does not discard a good one), and imported again from the trade's multisig import path while that peer has sent no
+@@ -43,6 +51,75 @@ public final class CairnportFcmpShares {
+         return hex;
+     }
+ 
++    /** Largest share announcement export accepted from the other trader, in hex characters (an honest one is a few KB). */
++    public static final int MAX_SHARE_HEX_LENGTH = 256 * 1024;
++
++    /** Outcome of comparing the arbitrator's relayed copy of the other trader's announcement with the direct one. */
++    public enum Relayed {
++        /** the arbitrator relayed nothing for the other trader */
++        ABSENT,
++        /** the relayed copy is byte-for-byte the announcement the other trader sent directly */
++        MATCHES,
++        /** the relayed copy differs from the direct one: refused, the direct one is kept */
++        MISMATCH,
++        /** no direct copy is held (peer on an older build or trade started before this fix): refused */
++        UNCOMMITTED
++    }
++
++    /**
++     * This trader's own share announcement: exported once and kept on {@code trade.getSelf()}, so the copy sent directly to
++     * the other trader and the copy in the DepositRequest are the same bytes.
++     */
++    public static String ownShare(Trade trade) {
++        if (!CairnportFcmp.ENABLED) return null;
++        TradePeer self = trade.getSelf();
++        if (self.getCairnportFcmpShareHex() == null) {
++            self.setCairnportFcmpShareHex(export(trade));
++            trade.requestPersistence();
++        }
++        return self.getCairnportFcmpShareHex();
++    }
++
++    /** sha256 of a share announcement export (lower-case hex), for logs and comparison. */
++    public static String hash(String hex) {
++        return hex == null ? null : haveno.common.util.Utilities.bytesAsHexString(haveno.common.crypto.Hash.getSha256Hash(hex.toLowerCase(java.util.Locale.ROOT)));
++    }
++
++    /** Throws unless {@code hex} looks like a share announcement export: non-empty hex of bounded size. */
++    public static void checkShareHex(String hex, String who) {
++        if (hex == null || hex.isEmpty()) throw new IllegalArgumentException("FCMP++ escrow: the " + who + " did not send its share announcement (older Cairnport build?)");
++        if (hex.length() > MAX_SHARE_HEX_LENGTH || hex.length() % 2 != 0) throw new IllegalArgumentException("FCMP++ escrow: the " + who + "'s share announcement has an invalid length");
++        for (int i = 0; i < hex.length(); i++) {
++            if (Character.digit(hex.charAt(i), 16) < 0) throw new IllegalArgumentException("FCMP++ escrow: the " + who + "'s share announcement is not hex");
++        }
++    }
++
++    /**
++     * Records the other trader's announcement from its SignContractResponse (authenticated by that trader's key ring, not
++     * relayed by the arbitrator) and imports it, so the wallet checks it against this signer's key shares. Called before this
++     * trader sends its DepositRequest; throws (failing the trade before any deposit) if it is missing, malformed, different
++     * from one already received from that trader, or refused by the wallet.
++     */
++    public static void acceptDirectPeerShare(Trade trade, TradePeer peer, String hex) {
++        if (!CairnportFcmp.ENABLED) return;
++        if (peer == null || peer == trade.getArbitrator() || peer == trade.getSelf()) throw new IllegalArgumentException("FCMP++ escrow: a direct share announcement is only taken from the other trader");
++        String who = peer == trade.getMaker() ? "maker" : "taker";
++        checkShareHex(hex, who);
++        String held = peer.getCairnportFcmpShareHex();
++        if (held != null && !held.equalsIgnoreCase(hex)) throw new IllegalArgumentException("FCMP++ escrow: the " + who + " sent a different share announcement than before");
++        peer.setCairnportFcmpShareHex(hex);
++        trade.requestPersistence();
++        importOne(trade, hex);
++        log.info("Cairnport FCMP++: accepted the {}'s share announcement (sha256 {}) directly from it for {} {}", who, hash(hex), trade.getClass().getSimpleName(), trade.getShortId());
++    }
++
++    /** Compares the arbitrator's relayed copy of the other trader's announcement with the one received directly. */
++    public static Relayed checkRelayedPeerShare(String direct, String relayed) {
++        if (relayed == null || relayed.isEmpty()) return Relayed.ABSENT;
++        if (direct == null || direct.isEmpty()) return Relayed.UNCOMMITTED;
++        return direct.equalsIgnoreCase(relayed) ? Relayed.MATCHES : Relayed.MISMATCH;
++    }
++
+     /** Import one share announcement (verified by the wallet against the group key); throws if the wallet refuses it. */
+     public static void importOne(Trade trade, String hex) {
+         if (!CairnportFcmp.ENABLED || hex == null || hex.isEmpty()) return;
+diff --git a/core/src/main/java/haveno/core/trade/messages/SignContractResponse.java b/core/src/main/java/haveno/core/trade/messages/SignContractResponse.java
+index ec85dacd4..65002a0f7 100644
+--- a/core/src/main/java/haveno/core/trade/messages/SignContractResponse.java
++++ b/core/src/main/java/haveno/core/trade/messages/SignContractResponse.java
+@@ -35,6 +35,8 @@ public final class SignContractResponse extends TradeMessage implements DirectMe
+     private final String contractAsJson;
+     private final byte[] contractSignature;
+     private final byte[] encryptedPaymentAccountPayload;
++    @Nullable
++    private final String cairnportFcmpShareHex; // Cairnport FCMP++: sender's own share announcement (CairnportFcmpShares)
+ 
+     public SignContractResponse(String tradeId,
+                                      String uid,
+@@ -42,12 +44,14 @@ public final class SignContractResponse extends TradeMessage implements DirectMe
+                                      long currentDate,
+                                      String contractAsJson,
+                                      byte[] contractSignature,
+-                                     @Nullable byte[] encryptedPaymentAccountPayload) {
++                                     @Nullable byte[] encryptedPaymentAccountPayload,
++                                     @Nullable String cairnportFcmpShareHex) {
+         super(messageVersion, tradeId, uid);
+         this.currentDate = currentDate;
+         this.contractAsJson = contractAsJson;
+         this.contractSignature = contractSignature;
+         this.encryptedPaymentAccountPayload = encryptedPaymentAccountPayload;
++        this.cairnportFcmpShareHex = cairnportFcmpShareHex;
+     }
+ 
+ 
+@@ -64,6 +68,7 @@ public final class SignContractResponse extends TradeMessage implements DirectMe
+         Optional.ofNullable(contractAsJson).ifPresent(e -> builder.setContractAsJson(contractAsJson));
+         Optional.ofNullable(contractSignature).ifPresent(e -> builder.setContractSignature(ByteString.copyFrom(e)));
+         Optional.ofNullable(encryptedPaymentAccountPayload).ifPresent(e -> builder.setEncryptedPaymentAccountPayload(ByteString.copyFrom(e)));
++        Optional.ofNullable(cairnportFcmpShareHex).ifPresent(builder::setCairnportFcmpShareHex);
+ 
+         builder.setCurrentDate(currentDate);
+ 
+@@ -79,7 +84,8 @@ public final class SignContractResponse extends TradeMessage implements DirectMe
+                 proto.getCurrentDate(),
+                 ProtoUtil.stringOrNullFromProto(proto.getContractAsJson()),
+                 ProtoUtil.byteArrayOrNullFromProto(proto.getContractSignature()),
+-                proto.getEncryptedPaymentAccountPayload().toByteArray());
++                proto.getEncryptedPaymentAccountPayload().toByteArray(),
++                ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpShareHex()));
+     }
+ 
+     @Override
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+index 3fc8f1caf..ba1c0cc9b 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+@@ -73,7 +73,20 @@ public class ProcessDepositResponse extends TradeTask {
+               boolean isMaker = trade instanceof haveno.core.trade.MakerTrade;
+               String peerShare = isMaker ? message.getCairnportFcmpTakerShareHex() : message.getCairnportFcmpMakerShareHex();
+               haveno.core.trade.protocol.TradePeer peer = isMaker ? trade.getTaker() : trade.getMaker();
+-              if (peerShare != null && peer.getCairnportFcmpShareHex() == null) peer.setCairnportFcmpShareHex(peerShare);
++              String peerRole = isMaker ? "taker" : "maker";
++              // security fix A-1: the other trader's announcement was taken directly from that trader (SendDepositRequest);
++              // the arbitrator's relayed copy is only compared with it and never imported
++              switch (haveno.core.trade.cairnport.CairnportFcmpShares.checkRelayedPeerShare(peer.getCairnportFcmpShareHex(), peerShare)) {
++                  case MISMATCH:
++                      log.error("Cairnport FCMP++: the arbitrator relayed a {} share announcement (sha256 {}) that differs from the one the {} sent directly (sha256 {}) for {} {}; refused, the direct one is kept",
++                              peerRole, haveno.core.trade.cairnport.CairnportFcmpShares.hash(peerShare), peerRole, haveno.core.trade.cairnport.CairnportFcmpShares.hash(peer.getCairnportFcmpShareHex()), trade.getClass().getSimpleName(), trade.getShortId());
++                      break;
++                  case UNCOMMITTED:
++                      log.error("Cairnport FCMP++: refusing the {} share announcement relayed by the arbitrator for {} {}: none was received directly from the {}", peerRole, trade.getClass().getSimpleName(), trade.getShortId(), peerRole);
++                      break;
++                  default:
++                      break;
++              }
+               String arbShare = message.getCairnportFcmpArbitratorShareHex();
+               if (arbShare != null && trade.getArbitrator().getCairnportFcmpShareHex() == null) trade.getArbitrator().setCairnportFcmpShareHex(arbShare);
+               processModel.getTradeManager().requestPersistence();
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessSignContractRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessSignContractRequest.java
+index 2129bd0bf..ed1d2113c 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessSignContractRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessSignContractRequest.java
+@@ -112,6 +112,10 @@ public class ProcessSignContractRequest extends TradeTask {
+               encryptedPaymentAccountPayload = Encryption.encrypt(unencrypted, sk);
+           }
+ 
++          // Cairnport FCMP++ (security fix A-1): traders send their own share announcement directly to the other trader,
++          // so it does not depend on the arbitrator's relayed copy (CairnportFcmpShares)
++          String cairnportFcmpShareHex = trade.isArbitrator() ? null : haveno.core.trade.cairnport.CairnportFcmpShares.ownShare(trade);
++
+           // create response with contract signature
+           SignContractResponse response = new SignContractResponse(
+                   trade.getOffer().getId(),
+@@ -120,7 +124,8 @@ public class ProcessSignContractRequest extends TradeTask {
+                   new Date().getTime(),
+                   contractAsJson,
+                   signature,
+-                  encryptedPaymentAccountPayload);
++                  encryptedPaymentAccountPayload,
++                  cairnportFcmpShareHex);
+ 
+           // get response recipients. only arbitrator sends response to both peers
+           NodeAddress recipient1 = trade instanceof ArbitratorTrade ? trade.getMaker().getNodeAddress() : trade.getTradePeer().getNodeAddress();
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+index d16e31da9..e38eeee80 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/SendDepositRequest.java
+@@ -69,6 +69,12 @@ public class SendDepositRequest extends TradeTask {
+             byte[] signature = response.getContractSignature();
+             if (!HavenoUtils.isSignatureValid(peerPubKeyRing, contractAsJson, signature)) throw new RuntimeException("Peer's contract signature is invalid");
+ 
++            // Cairnport FCMP++ (security fix A-1): take the other trader's share announcement from its own signed message and
++            // have the wallet check it now, before this trader's deposit is sent; a missing or refused one fails the trade
++            if (haveno.core.trade.cairnport.CairnportFcmp.ENABLED && peer != trade.getArbitrator()) {
++                haveno.core.trade.cairnport.CairnportFcmpShares.acceptDirectPeerShare(trade, peer, response.getCairnportFcmpShareHex());
++            }
++
+             // set peer's signature
+             peer.setContractSignature(signature);
+ 
+@@ -85,7 +91,7 @@ public class SendDepositRequest extends TradeTask {
+                         trade.getSelf().getDepositTxHex(),
+                         trade.getSelf().getDepositTxKey(),
+                         trade.getSelf().getPaymentAccountKey(),
+-                        haveno.core.trade.cairnport.CairnportFcmpShares.export(trade)); // Cairnport FCMP++ (pilot trade 48)
++                        haveno.core.trade.cairnport.CairnportFcmpShares.ownShare(trade)); // Cairnport FCMP++ (pilot trade 48; same bytes as sent to the other trader, A-1)
+ 
+                 // update trade state
+                 trade.setState(Trade.State.SENT_PUBLISH_DEPOSIT_TX_REQUEST);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+index 292679d65..5f238465d 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -1,16 +1,27 @@
+ package haveno.core.trade.cairnport;
+ 
++import haveno.core.trade.Trade;
++import haveno.core.trade.protocol.TradePeer;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.nio.charset.StandardCharsets;
+ import java.util.HexFormat;
++import java.util.List;
++import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.doThrow;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
+ 
+-/** Cairnport phase 5: FCMP++ multisig set detection, proposal binding and wallet error classification. */
++/** Cairnport phase 5: FCMP++ multisig set detection, proposal binding, wallet error classification and share announcement binding. */
+ public class CairnportFcmpTest {
+ 
+     private static final String SET = HexFormat.of().formatHex("Veylorah FCMP++ multisig tx set\u0001".getBytes(StandardCharsets.US_ASCII)) + "00ff";
+@@ -55,4 +66,102 @@ public class CairnportFcmpTest {
+     public void selfCausedExceptionDoesNotLoop() {
+         assertFalse(CairnportFcmp.isMisbehaviour(new RuntimeException((String) null)));
+     }
++
++    // security fix A-1: the other trader's share announcement is taken directly from that trader (its signed
++    // SignContractResponse) and checked by the wallet before any deposit; the arbitrator's relayed copy is only compared
++
++    private static final String MAKER_SHARE = "4d756c7469736967" + "aa".repeat(200);
++    private static final String FORGED_SHARE = "4d756c7469736967" + "bb".repeat(200);
++
++    /** a taker's trade with fresh peers (this node is the taker) */
++    private static Trade takerTrade() {
++        assertTrue(CairnportFcmp.ENABLED, "FCMP++ is on by default");
++        Trade trade = mock(Trade.class);
++        TradePeer taker = new TradePeer();
++        String id = UUID.randomUUID().toString();
++        when(trade.getId()).thenReturn(id);
++        when(trade.getShortId()).thenReturn(id.substring(0, 8));
++        when(trade.getMaker()).thenReturn(new TradePeer());
++        when(trade.getTaker()).thenReturn(taker);
++        when(trade.getArbitrator()).thenReturn(new TradePeer());
++        when(trade.getSelf()).thenReturn(taker);
++        return trade;
++    }
++
++    @Test
++    public void honestShareFlowPasses() {
++        Trade trade = takerTrade();
++        TradePeer maker = trade.getMaker();
++        CairnportFcmpShares.acceptDirectPeerShare(trade, maker, MAKER_SHARE);
++        assertEquals(MAKER_SHARE, maker.getCairnportFcmpShareHex());
++        verify(trade).importCairnportShareHexes(List.of(MAKER_SHARE)); // the wallet checked it before the deposit
++        assertEquals(CairnportFcmpShares.Relayed.MATCHES, CairnportFcmpShares.checkRelayedPeerShare(maker.getCairnportFcmpShareHex(), MAKER_SHARE));
++        assertEquals(CairnportFcmpShares.Relayed.MATCHES, CairnportFcmpShares.checkRelayedPeerShare(maker.getCairnportFcmpShareHex(), MAKER_SHARE.toUpperCase()));
++        // the same direct message again is harmless and not imported twice
++        CairnportFcmpShares.acceptDirectPeerShare(trade, maker, MAKER_SHARE);
++        verify(trade).importCairnportShareHexes(List.of(MAKER_SHARE));
++    }
++
++    @Test
++    public void relayedForgedOrSwappedShareIsRefused() {
++        Trade trade = takerTrade();
++        TradePeer maker = trade.getMaker();
++        CairnportFcmpShares.acceptDirectPeerShare(trade, maker, MAKER_SHARE);
++        // the arbitrator substitutes a share of its choosing, or swaps in another signer's share
++        assertEquals(CairnportFcmpShares.Relayed.MISMATCH, CairnportFcmpShares.checkRelayedPeerShare(maker.getCairnportFcmpShareHex(), FORGED_SHARE));
++        assertEquals(CairnportFcmpShares.Relayed.MISMATCH, CairnportFcmpShares.checkRelayedPeerShare(maker.getCairnportFcmpShareHex(), "4d756c7469736967" + "cc".repeat(200)));
++        // a relayed share with no direct one behind it is refused too
++        assertEquals(CairnportFcmpShares.Relayed.UNCOMMITTED, CairnportFcmpShares.checkRelayedPeerShare(null, FORGED_SHARE));
++        assertEquals(CairnportFcmpShares.Relayed.ABSENT, CairnportFcmpShares.checkRelayedPeerShare(MAKER_SHARE, null));
++        assertEquals(MAKER_SHARE, maker.getCairnportFcmpShareHex());
++        verify(trade, never()).importCairnportShareHexes(List.of(FORGED_SHARE));
++    }
++
++    @Test
++    public void missingOrMalformedDirectShareFailsBeforeDeposit() {
++        Trade trade = takerTrade();
++        TradePeer maker = trade.getMaker();
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, maker, null));
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, maker, ""));
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, maker, "abc"));
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, maker, "zz"));
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, maker, "00".repeat(CairnportFcmpShares.MAX_SHARE_HEX_LENGTH)));
++        verify(trade, never()).importCairnportShareHexes(any());
++    }
++
++    @Test
++    public void secondDifferentDirectShareIsRefused() {
++        Trade trade = takerTrade();
++        TradePeer maker = trade.getMaker();
++        CairnportFcmpShares.acceptDirectPeerShare(trade, maker, MAKER_SHARE);
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, maker, FORGED_SHARE));
++        assertEquals(MAKER_SHARE, maker.getCairnportFcmpShareHex());
++    }
++
++    @Test
++    public void directShareOnlyFromTheOtherTrader() {
++        Trade trade = takerTrade();
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, trade.getArbitrator(), MAKER_SHARE));
++        assertThrows(IllegalArgumentException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, trade.getTaker(), MAKER_SHARE));
++        verify(trade, never()).importCairnportShareHexes(any());
++    }
++
++    @Test
++    public void walletRefusalOfDirectShareFailsTheTrade() {
++        Trade trade = takerTrade();
++        doThrow(new RuntimeException("Multisig info is for a different account: FCMP++ share announcement: share announcement does not match the share keys held with this signer"))
++                .when(trade).importCairnportShareHexes(List.of(FORGED_SHARE));
++        assertThrows(RuntimeException.class, () -> CairnportFcmpShares.acceptDirectPeerShare(trade, trade.getMaker(), FORGED_SHARE));
++    }
++
++    @Test
++    public void ownShareIsExportedOnceAndReused() {
++        Trade trade = takerTrade();
++        when(trade.exportCairnportShareHex()).thenReturn(MAKER_SHARE, FORGED_SHARE);
++        assertEquals(MAKER_SHARE, CairnportFcmpShares.ownShare(trade));
++        assertEquals(MAKER_SHARE, CairnportFcmpShares.ownShare(trade)); // same bytes to the other trader and the arbitrator
++        verify(trade).exportCairnportShareHex();
++        assertEquals(64, CairnportFcmpShares.hash(MAKER_SHARE).length());
++        assertEquals(CairnportFcmpShares.hash(MAKER_SHARE), CairnportFcmpShares.hash(MAKER_SHARE.toUpperCase()));
++    }
+ }
+diff --git a/proto/src/main/proto/pb.proto b/proto/src/main/proto/pb.proto
+index 8dac0975f..7ff00cf4f 100644
+--- a/proto/src/main/proto/pb.proto
++++ b/proto/src/main/proto/pb.proto
+@@ -286,6 +286,7 @@ message SignContractResponse {
+     string contract_as_json = 4;
+     bytes contract_signature = 5;
+     bytes encrypted_payment_account_payload = 6;
++    string cairnport_fcmp_share_hex = 7; // Cairnport FCMP++: the trader's own share announcement, sent directly to the other trader
+ }
+ 
+ message DepositRequest {
+-- 
+2.43.0
+

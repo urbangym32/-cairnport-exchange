@@ -41,7 +41,7 @@ start() { # name kind port apiport walletport
   fi
   mkdir -p "$DATA/$name"
   echo "$(date -u +%FT%TZ) starting $name" >> "$DATA/stack.log"
-  nohup java -Xmx1g $WITNESS_OPTS ${CAIRNPORT_EXTRA_OPTS--Dcairnport.paymentSentNudgeMinutes=2} ${CAIRNPORT_JAVA_OPTS:-} -cp "$jar" $main "${args[@]}" >> "$DATA/$name.out" 2>&1 &
+  nohup java -Xmx1g -XX:-UseBASE64Intrinsics $WITNESS_OPTS ${CAIRNPORT_EXTRA_OPTS--Dcairnport.paymentSentNudgeMinutes=2} ${CAIRNPORT_JAVA_OPTS:-} -cp "$jar" $main "${args[@]}" >> "$DATA/$name.out" 2>&1 &
   echo $! > "$DATA/$name.pid"
 }
 spec() { case $1 in seed) echo "seed seed 2002";; arbitrator) echo "arbitrator daemon 4444 9998 38190";; alice) echo "alice daemon 5555 9999 38191";; bob) echo "bob daemon 6666 10000 38192";; esac; }

@@ -1,0 +1,463 @@
+From 12ae9ca84abda294c8a29b7947a501585aa7a896 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:45:35 +0000
+Subject: [PATCH 39/43] Cairnport: one libp2p identity per swap, fresh identity
+ per session (review R-10)
+
+Each swap now gets its own libp2p identity, stored under
+libp2p-swap-identities and used again when the swap is resumed. Every
+app session starts with a fresh identity for quotes and browsing. The
+old shared session identity file is moved to the swaps that used it and
+then removed, so makers can no longer link a user's swaps by peer id.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap/src/cli/api.rs         | 338 +++++++++++++++++++++++++++++-------
+ swap/src/cli/api/request.rs |   6 +-
+ 2 files changed, 278 insertions(+), 66 deletions(-)
+
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index c81f633..983b3a9 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -243,11 +243,17 @@ mod context {
+         pub handle: EventLoopHandle,
+         #[allow(dead_code)]
+         pub task: JoinHandle<()>,
++        /// The libp2p identities of swaps (review R-10). Not set in test harnesses.
++        pub swap_identities: Option<Arc<super::wallet::SwapIdentities>>,
+     }
+ 
+     impl EventLoopState {
+         pub fn new(handle: EventLoopHandle, task: JoinHandle<()>) -> Self {
+-            Self { handle, task }
++            Self {
++                handle,
++                task,
++                swap_identities: None,
++            }
+         }
+     }
+ 
+@@ -364,6 +370,36 @@ mod context {
+                 .context("Event loop not initialized")
+         }
+ 
++        /// Review R-10: remembers this session's libp2p identity as the one of swap `swap_id`.
++        /// Call it before the swap setup starts.
++        pub async fn remember_swap_identity(&self, swap_id: Uuid) -> Result<()> {
++            let identities = self
++                .event_loop_state
++                .read()
++                .await
++                .as_ref()
++                .and_then(|state| state.swap_identities.clone());
++            match identities {
++                Some(identities) => identities.remember(swap_id).await,
++                None => Ok(()),
++            }
++        }
++
++        /// The event loop to resume swap `swap_id` with: the seller knows the buyer by the
++        /// libp2p identity the swap started with, so a swap from another session gets an
++        /// event loop of its own with that identity (review R-10).
++        pub async fn event_loop_handle_for_swap(&self, swap_id: Uuid) -> Result<EventLoopHandle> {
++            let (handle, identities) = {
++                let state = self.event_loop_state.read().await;
++                let state = state.as_ref().context("Event loop not initialized")?;
++                (state.handle.clone(), state.swap_identities.clone())
++            };
++            match identities {
++                Some(identities) => identities.handle_for_swap(swap_id, handle).await,
++                None => Ok(handle),
++            }
++        }
++
+         pub async fn for_harness(
+             seed: Seed,
+             env_config: EnvConfig,
+@@ -961,6 +997,62 @@ mod builder {
+                 let db_for_identity: Arc<dyn Database + Send + Sync> = db.clone();
+                 let identity =
+                     wallet::session_libp2p_identity(&data_dir, &seed, &db_for_identity).await?;
++
++                // Review R-10: an event loop with the identity of a swap from another session.
++                let spawn_for_identity: wallet::SpawnForIdentity = {
++                    let wallet = wallet.clone();
++                    let tor_client = unbootstrapped_tor_client.clone();
++                    let db = db.clone();
++                    let tauri_handle = self.tauri_handle.clone();
++                    let allow_onion_dials = self.allow_onion_dials;
++                    Arc::new(move |identity: libp2p::identity::Keypair| {
++                        let wallet = wallet.clone();
++                        let tor_client = tor_client.clone();
++                        let db = db.clone();
++                        let tauri_handle = tauri_handle.clone();
++                        Box::pin(async move {
++                            let (mut swarm, tor_priority_tracker) = crate::network::swarm::cli(
++                                identity.clone(),
++                                tor_client,
++                                allow_onion_dials,
++                                |relay, tor_priority_tracker| {
++                                    crate::cli::Behaviour::new(
++                                        env_config,
++                                        wallet.clone(),
++                                        identity,
++                                        relay,
++                                        namespace,
++                                        Vec::new(),
++                                        db.clone(),
++                                        tor_priority_tracker,
++                                    )
++                                },
++                            )
++                            .await?;
++                            for (peer_id, addrs) in db.get_all_peer_addresses().await? {
++                                for addr in addrs {
++                                    swarm.add_peer_address(peer_id, addr);
++                                }
++                            }
++                            let (event_loop, handle) = crate::cli::EventLoop::new(
++                                swarm,
++                                db.clone(),
++                                tauri_handle,
++                                tor_priority_tracker,
++                            )
++                            .await?;
++                            tokio::spawn(event_loop.run());
++                            Ok(handle)
++                        })
++                    })
++                };
++                let swap_identities = Arc::new(wallet::SwapIdentities::new(
++                    data_dir.clone(),
++                    seed.derive_libp2p_identity(),
++                    identity.clone(),
++                    spawn_for_identity,
++                ));
++
+                 let (mut swarm, tor_priority_tracker) = crate::network::swarm::cli(
+                     identity.clone(),
+                     tor_client_for_swarm,
+@@ -1016,8 +1108,9 @@ mod builder {
+                 let event_loop_task = tokio::spawn(event_loop.run());
+ 
+                 // TODO: We need to emit this to the frontend so that certain button can be disabled if the event loop is not yet running
+-                *context.event_loop_state.write().await =
+-                    Some(EventLoopState::new(event_loop_handle, event_loop_task));
++                let mut state = EventLoopState::new(event_loop_handle, event_loop_task);
++                state.swap_identities = Some(swap_identities);
++                *context.event_loop_state.write().await = Some(state);
+             }
+ 
+             // Wait for Tor client to fully bootstrap
+@@ -1033,55 +1126,156 @@ pub use builder::ContextBuilder;
+ mod wallet {
+     use super::*;
+ 
+-    /// File with the buyer's libp2p identity of the current app session.
++    /// File with the buyer's libp2p identity of an app session, as kept by the previous
++    /// scheme while a swap was in progress. Read once, for the swaps it was used for.
+     const SESSION_IDENTITY_FILE: &str = "libp2p-session-identity";
++    /// Directory with the libp2p identity of each buyer swap, one file per swap id (review R-10).
++    const SWAP_IDENTITY_DIR: &str = "libp2p-swap-identities";
++
++    /// Starts an event loop with the given identity and returns its handle.
++    pub(crate) type SpawnForIdentity = Arc<
++        dyn Fn(
++                libp2p::identity::Keypair,
++            ) -> std::pin::Pin<Box<dyn Future<Output = Result<crate::cli::EventLoopHandle>> + Send>>
++            + Send
++            + Sync,
++    >;
++
++    fn swap_identity_path(data_dir: &Path, swap_id: Uuid) -> PathBuf {
++        data_dir.join(SWAP_IDENTITY_DIR).join(swap_id.to_string())
++    }
++
++    async fn store_identity(path: &Path, identity: &libp2p::identity::Keypair) -> Result<()> {
++        if let Some(parent) = path.parent() {
++            tokio::fs::create_dir_all(parent)
++                .await
++                .context("Failed to create the libp2p identity directory")?;
++        }
++        let bytes = identity
++            .to_protobuf_encoding()
++            .context("Failed to encode a libp2p identity")?;
++        write_private_file(path, &bytes)
++            .await
++            .context("Failed to store a libp2p identity")
++    }
++
++    /// The libp2p identity swap `swap_id` started with. A swap without a stored identity
++    /// started before identities were kept per swap and session: it used the seed's.
++    pub(crate) async fn swap_libp2p_identity(
++        data_dir: &Path,
++        swap_id: Uuid,
++        seed_identity: &libp2p::identity::Keypair,
++    ) -> Result<libp2p::identity::Keypair> {
++        match tokio::fs::read(swap_identity_path(data_dir, swap_id)).await {
++            Ok(bytes) => libp2p::identity::Keypair::from_protobuf_encoding(&bytes)
++                .context("Failed to read the libp2p identity of a swap"),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(seed_identity.clone()),
++            Err(e) => Err(e).context("Failed to read the libp2p identity of a swap"),
++        }
++    }
+ 
+-    /// The buyer's libp2p identity (review M-16).
++    /// The buyer's libp2p identity for this app session (review M-16, R-10).
+     ///
+     /// A seed-derived identity never changes, so sellers (and anyone watching the
+-    /// rendezvous points) could link all swaps of a wallet. Instead every app session
+-    /// starts with a fresh random identity, unless a swap is in progress: the seller
+-    /// knows the buyer by its peer id for the whole swap (transfer proof, encrypted
+-    /// signature, cooperative redeem), so the identity the swap started with is kept
+-    /// until no swap is in progress. Swaps started before this change used the
+-    /// seed-derived identity, which is kept for them in the same way.
++    /// rendezvous points) could link all swaps of a wallet. Every app session starts with
++    /// a fresh random identity for quotes and new swaps. Each swap keeps the identity it
++    /// started with (stored per swap), because the seller knows the buyer by its peer id
++    /// for the whole swap (transfer proof, encrypted signature, cooperative redeem); a
++    /// swap is resumed with its own identity (see [`SwapIdentities`]).
++    ///
++    /// The previous scheme kept one session identity while any swap was in progress. On
++    /// the first start, the swaps without a stored identity get that one if it exists,
++    /// and the file is removed. Swaps from before both schemes used the seed's identity.
+     pub(super) async fn session_libp2p_identity(
+         data_dir: &Path,
+-        seed: &Seed,
++        _seed: &Seed,
+         db: &Arc<dyn Database + Send + Sync>,
+     ) -> Result<libp2p::identity::Keypair> {
+-        let path = data_dir.join(SESSION_IDENTITY_FILE);
+-        let swap_in_progress = db
+-            .all()
+-            .await
+-            .context("Failed to read the swaps from the database")?
+-            .into_iter()
+-            .any(|(_, _, state)| {
+-                matches!(state, crate::protocol::State::Bob(_)) && !state.swap_finished()
+-            });
+-
+-        if swap_in_progress {
+-            return match tokio::fs::read(&path).await {
+-                Ok(bytes) => libp2p::identity::Keypair::from_protobuf_encoding(&bytes)
+-                    .context("Failed to read the libp2p session identity"),
+-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+-                    Ok(seed.derive_libp2p_identity())
++        let legacy_path = data_dir.join(SESSION_IDENTITY_FILE);
++        match tokio::fs::read(&legacy_path).await {
++            Ok(bytes) => {
++                let legacy = libp2p::identity::Keypair::from_protobuf_encoding(&bytes)
++                    .context("Failed to read the libp2p session identity")?;
++                for (_, swap_id, state) in db
++                    .all()
++                    .await
++                    .context("Failed to read the swaps from the database")?
++                {
++                    if !matches!(state, crate::protocol::State::Bob(_)) {
++                        continue;
++                    }
++                    let path = swap_identity_path(data_dir, swap_id);
++                    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
++                        store_identity(&path, &legacy).await?;
++                    }
+                 }
+-                Err(e) => Err(e).context("Failed to read the libp2p session identity"),
+-            };
++                tokio::fs::remove_file(&legacy_path)
++                    .await
++                    .context("Failed to remove the old libp2p session identity")?;
++            }
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++            Err(e) => return Err(e).context("Failed to read the libp2p session identity"),
+         }
+ 
+         let identity = libp2p::identity::Keypair::generate_ed25519();
+-        let bytes = identity
+-            .to_protobuf_encoding()
+-            .context("Failed to encode the libp2p session identity")?;
+-        write_private_file(&path, &bytes)
+-            .await
+-            .context("Failed to store the libp2p session identity")?;
+         tracing::debug!(peer_id = %identity.public().to_peer_id(), "Fresh libp2p identity for this session");
+         Ok(identity)
+     }
+ 
++    /// The libp2p identities of the buyer's swaps, and the event loops for swaps that
++    /// started in another session (review R-10).
++    pub(crate) struct SwapIdentities {
++        data_dir: PathBuf,
++        seed_identity: libp2p::identity::Keypair,
++        session: libp2p::identity::Keypair,
++        spawn: SpawnForIdentity,
++        loops: TokioMutex<std::collections::HashMap<PeerId, crate::cli::EventLoopHandle>>,
++    }
++
++    impl SwapIdentities {
++        pub(crate) fn new(
++            data_dir: PathBuf,
++            seed_identity: libp2p::identity::Keypair,
++            session: libp2p::identity::Keypair,
++            spawn: SpawnForIdentity,
++        ) -> Self {
++            Self {
++                data_dir,
++                seed_identity,
++                session,
++                spawn,
++                loops: TokioMutex::new(std::collections::HashMap::new()),
++            }
++        }
++
++        /// Stores this session's identity as the one of swap `swap_id`.
++        pub(crate) async fn remember(&self, swap_id: Uuid) -> Result<()> {
++            store_identity(&swap_identity_path(&self.data_dir, swap_id), &self.session).await
++        }
++
++        /// The event loop for swap `swap_id`: this session's (`session_handle`) if the swap
++        /// started in it, otherwise one with the swap's identity (started once, then reused).
++        pub(crate) async fn handle_for_swap(
++            &self,
++            swap_id: Uuid,
++            session_handle: crate::cli::EventLoopHandle,
++        ) -> Result<crate::cli::EventLoopHandle> {
++            let identity = swap_libp2p_identity(&self.data_dir, swap_id, &self.seed_identity).await?;
++            let peer_id = identity.public().to_peer_id();
++            if peer_id == self.session.public().to_peer_id() {
++                return Ok(session_handle);
++            }
++            let mut loops = self.loops.lock().await;
++            if let Some(handle) = loops.get(&peer_id) {
++                return Ok(handle.clone());
++            }
++            tracing::info!(%swap_id, %peer_id, "Resuming the swap with the libp2p identity it started with");
++            let handle = (self.spawn)(identity).await?;
++            loops.insert(peer_id, handle.clone());
++            Ok(handle)
++        }
++    }
++
+     async fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+         let tmp = path.with_extension("tmp");
+         let mut options = tokio::fs::OpenOptions::new();
+@@ -1109,23 +1303,13 @@ mod wallet {
+         }
+ 
+         #[tokio::test]
+-        async fn fresh_identity_per_session_but_kept_while_a_swap_runs() {
++        async fn fresh_identity_per_session_and_one_per_swap() {
+             let dir = tempfile::tempdir().unwrap();
+             let db = test_db(dir.path()).await;
+             let seed = Seed::random().unwrap();
++            let seed_identity = seed.derive_libp2p_identity();
+             let peer = |k: &libp2p::identity::Keypair| k.public().to_peer_id();
+-
+-            // No swap: every session gets a new identity, never the seed's.
+-            let first = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
+-            let second = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
+-            assert_ne!(peer(&first), peer(&second));
+-            assert_ne!(peer(&first), peer(&seed.derive_libp2p_identity()));
+-
+-            // A swap in progress keeps the identity of the session it started in.
+-            let swap_id = Uuid::new_v4();
+-            db.insert_peer_id(swap_id, PeerId::random()).await.unwrap();
+-            db.insert_latest_state(
+-                swap_id,
++            let started = || {
+                 State::Bob(BobState::Started {
+                     btc_amount: bitcoin::Amount::from_sat(100_000),
+                     tx_lock_fee: bitcoin::Amount::from_sat(1_000),
+@@ -1135,25 +1319,49 @@ mod wallet {
+                         .unwrap()
+                         .assume_checked(),
+                     accepted_quote_terms: None,
+-                }),
++                })
++            };
++
++            // A swap from the previous scheme: it used the stored session identity.
++            let old_swap = Uuid::new_v4();
++            db.insert_peer_id(old_swap, PeerId::random()).await.unwrap();
++            db.insert_latest_state(old_swap, started()).await.unwrap();
++            let old_session = libp2p::identity::Keypair::generate_ed25519();
++            std::fs::write(
++                dir.path().join(SESSION_IDENTITY_FILE),
++                old_session.to_protobuf_encoding().unwrap(),
+             )
+-            .await
+             .unwrap();
+-            let resumed = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
+-            assert_eq!(peer(&resumed), peer(&second));
+-
+-            // Swaps from before this change keep the seed's identity.
+-            std::fs::remove_file(dir.path().join(SESSION_IDENTITY_FILE)).unwrap();
+-            let legacy = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
+-            assert_eq!(peer(&legacy), peer(&seed.derive_libp2p_identity()));
+ 
+-            // Once the swap is finished, the next session is fresh again.
+-            db.insert_latest_state(swap_id, State::Bob(BobState::SafelyAborted))
+-                .await
+-                .unwrap();
+-            let after = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
+-            assert_ne!(peer(&after), peer(&seed.derive_libp2p_identity()));
+-            assert_ne!(peer(&after), peer(&second));
++            // Every session is fresh, never the seed's, even with a swap in progress.
++            let first = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
++            let second = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
++            assert_ne!(peer(&first), peer(&second));
++            assert_ne!(peer(&first), peer(&seed_identity));
++            assert_ne!(peer(&first), peer(&old_session));
++            assert!(!dir.path().join(SESSION_IDENTITY_FILE).exists());
++
++            // The old swap keeps the old session identity.
++            let old = swap_libp2p_identity(dir.path(), old_swap, &seed_identity).await.unwrap();
++            assert_eq!(peer(&old), peer(&old_session));
++
++            // A swap without any stored identity is from before both schemes: the seed's.
++            let ancient = swap_libp2p_identity(dir.path(), Uuid::new_v4(), &seed_identity).await.unwrap();
++            assert_eq!(peer(&ancient), peer(&seed_identity));
++
++            // A new swap keeps the identity of the session it started in.
++            let spawn: SpawnForIdentity = Arc::new(|_| Box::pin(async { anyhow::bail!("not in this test") }));
++            let identities = SwapIdentities::new(dir.path().to_path_buf(), seed_identity.clone(), second.clone(), spawn);
++            let new_swap = Uuid::new_v4();
++            identities.remember(new_swap).await.unwrap();
++            let stored = swap_libp2p_identity(dir.path(), new_swap, &seed_identity).await.unwrap();
++            assert_eq!(peer(&stored), peer(&second));
++            #[cfg(unix)]
++            {
++                use std::os::unix::fs::PermissionsExt;
++                let mode = std::fs::metadata(swap_identity_path(dir.path(), new_swap)).unwrap().permissions().mode();
++                assert_eq!(mode & 0o077, 0);
++            }
+         }
+     }
+ 
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 15044e8..91fdd90 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1261,6 +1261,9 @@ pub async fn buy_xmr(
+         false => None,
+     };
+ 
++    // The seller knows us by this session's identity for the whole swap (review R-10).
++    context.remember_swap_identity(swap_id).await?;
++
+     // Insert the peer_id into the database
+     db.insert_peer_id(swap_id, seller_peer_id).await?;
+ 
+@@ -1372,7 +1375,8 @@ pub async fn resume_swap(
+     let seller_peer_id = db.get_peer_id(swap_id).await?;
+     let seller_addresses = db.get_addresses(seller_peer_id).await?;
+ 
+-    let mut event_loop_handle = context.try_get_event_loop_handle().await?;
++    // With the libp2p identity the swap started with (review R-10).
++    let mut event_loop_handle = context.event_loop_handle_for_swap(swap_id).await?;
+ 
+     for seller_address in seller_addresses {
+         event_loop_handle
+-- 
+2.43.0
+

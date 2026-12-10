@@ -1,0 +1,190 @@
+From c7ec139f63d38d4555bca8cc40acb4d51484d0f8 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:46:22 +0000
+Subject: [PATCH 131/133] Cairnport: admin records: ask again for a record
+ dropped while it waited for its approval (review R2 H-3)
+
+A record that waited in the pool for its certificate's approvals and was
+pushed out when the pool was full was declined. Only a later record that
+chains to it, or a revocation that names it, took it off the declined list,
+so a new admin's first and only record (for example a PAUSE) stayed listed
+as "known" in every data request and was never fetched for the session,
+while the node's data still counted as complete.
+
+The admission now remembers, per certificate, the records it dropped while
+that certificate lacked approvals. When an approval makes the certificate
+approved, those records are taken off the declined list and the network's
+data is asked for again; like any other refetch, the data does not count as
+complete until that sync has run. The index is cleaned with the declined
+list, so it stays within the same bound.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../admin/CairnportAdminAdmission.java        | 61 ++++++++++++++++---
+ .../cairnport/admin/CairnportAdminTest.java   | 33 ++++++++++
+ 2 files changed, 85 insertions(+), 9 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index 825056f9c..5adaa7b3b 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -112,10 +112,19 @@ final class CairnportAdminAdmission {
+     private long waitingBytes;
+     /** Refused or dropped records (hex), oldest first. */
+     private final LinkedHashSet<String> declined = new LinkedHashSet<>();
++    /**
++     * Review R2 H-3: declined records that were dropped from the pool while their certificate lacked approvals, by
++     * certificate hash, and that certificate; they are asked for again once the certificate is approved.
++     */
++    private final Map<String, Set<String>> droppedByCert = new HashMap<>();
++    private final Map<String, CairnportAdminCert> droppedCerts = new HashMap<>();
++    private final Map<String, String> droppedCertOf = new HashMap<>();
+     private boolean refetchNeeded;
+     private int total;
+     /** {@link #MAX_TOTAL}, smaller in tests. */
+     int maxTotal = MAX_TOTAL;
++    /** {@link #MAX_WAITING}, smaller in tests. */
++    int maxWaiting = MAX_WAITING;
+ 
+     /**
+      * Review R-5: re-checks the records already in the store (read from disk, possibly from an older build that let a
+@@ -195,7 +204,7 @@ final class CairnportAdminAdmission {
+             CairnportAdminRecord r = work.poll();
+             if (held.contains(r.getHashHex())) continue;
+             unwait(r.getHashHex());
+-            declined.remove(r.getHashHex());
++            forget(r.getHashHex());
+             index(r);
+             out.add(r);
+             // what this record makes placeable
+@@ -216,6 +225,14 @@ final class CairnportAdminAdmission {
+                             : w.getCert().getCertHashHex().equals(r.getBody().get("certHash").toLowerCase());
+                     if (concerned && judge(w, now) == Verdict.TAKE) work.add(w);
+                 }
++                if (r.getRecordType() == AdminRecordType.ROOT_APPROVE_CERT) {
++                    // review R2 H-3: records pushed out of the pool while they waited for this approval are asked for again
++                    String certHash = r.getBody().get("certHash").toLowerCase();
++                    CairnportAdminCert cert = droppedCerts.get(certHash);
++                    if (cert != null && isApproved(cert)) {
++                        for (String h : new ArrayList<>(droppedByCert.getOrDefault(certHash, Set.of()))) undecline(h);
++                    }
++                }
+             }
+         }
+     }
+@@ -294,15 +311,31 @@ final class CairnportAdminAdmission {
+         if (held.contains(hashHex)) return;
+         declined.remove(hashHex);
+         declined.add(hashHex);
+-        while (declined.size() > MAX_DECLINED) {
+-            String oldest = declined.iterator().next();
+-            declined.remove(oldest);
+-        }
++        while (declined.size() > MAX_DECLINED) forget(declined.iterator().next());
+     }
+ 
+-    /** A held record names a record this node declined: ask the network for it again (review R-4). */
++    /**
++     * A held record names a record this node declined, or the approval it waited for arrived: ask the network for it
++     * again (review R-4, R2 H-3).
++     */
+     private void undecline(String hashHex) {
+-        if (declined.remove(hashHex)) refetchNeeded = true;
++        if (forget(hashHex)) refetchNeeded = true;
++    }
++
++    /** Takes a hash off the declined list (and the dropped-for-approval index); true if it was there. */
++    private boolean forget(String hashHex) {
++        String certHash = droppedCertOf.remove(hashHex);
++        if (certHash != null) {
++            Set<String> set = droppedByCert.get(certHash);
++            if (set != null) {
++                set.remove(hashHex);
++                if (set.isEmpty()) {
++                    droppedByCert.remove(certHash);
++                    droppedCerts.remove(certHash);
++                }
++            }
++        }
++        return declined.remove(hashHex);
+     }
+ 
+     private void wait(CairnportAdminRecord r) {
+@@ -321,7 +354,7 @@ final class CairnportAdminAdmission {
+             drop(own.iterator().next());
+             own = waitingBySigner.get(signer);
+         }
+-        while (waiting.size() > MAX_WAITING || waitingBytes > MAX_WAITING_BYTES) {
++        while (waiting.size() > maxWaiting || waitingBytes > MAX_WAITING_BYTES) {
+             String victim = largestSigner();
+             if (victim == null) break;
+             drop(waitingBySigner.get(victim).iterator().next());
+@@ -351,10 +384,20 @@ final class CairnportAdminAdmission {
+         return best;
+     }
+ 
+-    /** Drops a waiting record from the pool; it is declined (a held record that names it later asks for it again). */
++    /**
++     * Drops a waiting record from the pool; it is declined (a held record that names it later asks for it again, and so
++     * does the approval it waited for, review R2 H-3).
++     */
+     private void drop(String hashHex) {
++        CairnportAdminRecord r = waiting.get(hashHex);
+         unwait(hashHex);
+         decline(hashHex);
++        if (r != null && !r.isRootRecord() && declined.contains(hashHex) && !isApproved(r.getCert())) {
++            String certHash = r.getCert().getCertHashHex();
++            droppedByCert.computeIfAbsent(certHash, k -> new HashSet<>()).add(hashHex);
++            droppedCerts.putIfAbsent(certHash, r.getCert());
++            droppedCertOf.put(hashHex, certHash);
++        }
+     }
+ 
+     private void unwait(String hashHex) {
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 71052a12b..750c8ea50 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1947,6 +1947,39 @@ public class CairnportAdminTest {
+         assertEquals(List.of(honest2), adm.offer(honest2, a.time + 100)); // named now: the honest branch comes in
+     }
+ 
++    @Test
++    public void h3ARecordPushedOutWhileWaitingForItsApprovalIsAskedForAgainWhenItArrives() {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            CairnportAdminAdmission adm = new CairnportAdminAdmission();
++            adm.maxWaiting = 2;
++            // three new admins, none approved by the second root key yet, each with one record (no successor)
++            List<Admin> admins = List.of(new Admin(AdminRole.SAFETY), new Admin(AdminRole.SAFETY), new Admin(AdminRole.SAFETY));
++            Map<String, CairnportAdminRecord> pauses = new HashMap<>();
++            for (Admin a : admins) {
++                CairnportAdminRecord p = a.sign(AdminRecordType.PAUSE, Map.of("scope", "ALL", "minutes", "60", "reason", "x"));
++                pauses.put(a.key.getPublicKeyAsHex(), p);
++                assertTrue(adm.offer(p, a.time).isEmpty());
++            }
++            assertEquals(2, adm.waitingCount());
++            assertFalse(adm.takeRefetchNeeded());
++            // a tie (one record each) is broken by key, the same on every node: the lowest key loses its record
++            Admin evicted = admins.stream().min((x, y) -> x.key.getPublicKeyAsHex().compareTo(y.key.getPublicKeyAsHex())).get();
++            CairnportAdminRecord dropped = pauses.get(evicted.key.getPublicKeyAsHex());
++            assertTrue(adm.isDeclined(dropped.getHashHex()));
++            // its approval arrives: the dropped record is no longer listed as known and the network's data is asked again
++            CairnportAdminRecord approval = CairnportAdminRecord.create(otherRoot, null, 1, null, evicted.time,
++                    AdminRecordType.ROOT_APPROVE_CERT, Map.of("adminPubKey", evicted.key.getPublicKeyAsHex(), "certHash", evicted.cert.getCertHashHex()));
++            assertEquals(List.of(approval), adm.offer(approval, evicted.time));
++            assertFalse(adm.isDeclined(dropped.getHashHex()));
++            assertFalse(adm.declinedKeys().contains(dropped.getHashHex()));
++            assertTrue(adm.takeRefetchNeeded());
++            assertEquals(List.of(dropped), adm.offer(dropped, evicted.time));
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++    }
++
+     @Test
+     public void r5StoredRecordsAreCheckedAgainAndRootRecordsHaveTheirOwnBudget() throws Exception {
+         CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
+-- 
+2.43.0
+

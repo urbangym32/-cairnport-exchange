@@ -1,0 +1,463 @@
+From 37d4244c812a55f1c7747624aacb83a48ae74182 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:00:48 +0000
+Subject: [PATCH 119/123] Cairnport: hardware admin keys sign a readable
+ action; API password for prepare/submit (review B-6)
+
+A hardware admin key signed "Cairnport admin v1 <sha256>", so the device
+showed only a hash, and PrepareAdminAction / SubmitSignedAdminAction needed
+no admin password: malware on the admin's computer, or anyone with the API
+password, could get any action signed while a harmless one was shown.
+
+- Records now carry a v2 text for hardware signatures:
+  "Cairnport admin v2 | <TYPE> key=value ... | admin <label> | seq N |
+  <UTC time> | <sha256>". The summary is canonical (sorted fields, free
+  text such as reason/note left out, non-ASCII escaped as \uXXXX), so
+  the device screen shows the action and nodes check that the signed text
+  matches the record exactly. Records dated from 16 Dec 2026 UTC
+  (AdminCrypto.HARDWARE_V2_FROM) must use v2; older records keep
+  verifying with v1. Certificates are unchanged (v1).
+- The node prepares the v2 text (PrepareAdminActionReply.summary carries
+  the readable part); CairnportAdminTool prints the action and the v2 text
+  for hardware root keys, and the action it signed for software root keys.
+- A hardware key gets an API password (ImportHardwareAdminKey.password,
+  scrypt hash in the key file; registering the same public key again sets
+  it once). PrepareAdminAction, SubmitSignedAdminAction and ImportAdminCert
+  require it in admin_password, with the API wrong-password throttle.
+
+All nodes must run this before a hardware admin key signs a v2 record:
+older nodes refuse v2 signatures.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminCrypto.java     | 38 +++++++++++++--
+ .../admin/CairnportAdminKeyStore.java         | 46 +++++++++++++++++--
+ .../cairnport/admin/CairnportAdminRecord.java | 40 +++++++++++++++-
+ .../admin/CairnportAdminService.java          | 32 +++++++++++--
+ .../cairnport/admin/CairnportAdminTool.java   | 15 ++++--
+ .../cairnport/admin/CairnportAdminTest.java   | 35 ++++++++++++++
+ .../grpc/GrpcCairnportAdminService.java       | 13 ++++--
+ proto/src/main/proto/grpc.proto               |  4 ++
+ 8 files changed, 202 insertions(+), 21 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+index 3868ee17a..94a693743 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+@@ -104,6 +104,18 @@ public final class AdminCrypto {
+         return "Cairnport admin v1 " + hex(sha256(message));
+     }
+ 
++    /**
++     * Review B-6: records dated from this time on (16 Dec 2026, UTC) that a hardware key signs must use the v2 text
++     * ({@link #hardwareMessageV2}), which shows the action itself on the device; the hash-only v1 text let a compromised
++     * computer get any action signed blind. Older records keep verifying with v1.
++     */
++    public static final long HARDWARE_V2_FROM = 1_797_379_200_000L;
++
++    /** The v2 text a hardware wallet signs for an admin record: a readable summary of the action, then the hash. */
++    public static String hardwareMessageV2(String summary, byte[] message) {
++        return "Cairnport admin v2 | " + summary + " | " + hex(sha256(message));
++    }
++
+     /**
+      * The signature as it goes into a hash: a hardware signature's header byte is normalised (wallets mark the address
+      * type in it, 31-42), so two encodings of one signature never give two hashes (no forks from re-encoding).
+@@ -119,11 +131,16 @@ public final class AdminCrypto {
+ 
+     /** Signs like a hardware wallet does (tests and the offline tool's software keys). */
+     public static byte[] signAsHardware(ECKey key, byte[] message) {
+-        return java.util.Base64.getDecoder().decode(key.signMessage(hardwareMessage(message)));
++        return signTextAsHardware(key, hardwareMessage(message));
++    }
++
++    /** Signs a given text like a hardware wallet's "Sign message" (tests). */
++    public static byte[] signTextAsHardware(ECKey key, String text) {
++        return java.util.Base64.getDecoder().decode(key.signMessage(text));
+     }
+ 
+-    /** Verifies a hardware-wallet signature over {@link #hardwareMessage}: low-S, compressed key, recovers {@code pubKey}. */
+-    static boolean verifyHardware(byte[] pubKey, byte[] message, byte[] sig) {
++    /** Verifies a hardware-wallet signature over the text: low-S, compressed key, recovers {@code pubKey}. */
++    static boolean verifyHardware(byte[] pubKey, String text, byte[] sig) {
+         int h = sig[0] & 0xFF;
+         if (h < 31 || h > 42) return false; // 27-30 would mean an uncompressed key; admin keys are compressed
+         BigInteger r = new BigInteger(1, java.util.Arrays.copyOfRange(sig, 1, 33));
+@@ -131,7 +148,7 @@ public final class AdminCrypto {
+         if (r.signum() == 0 || s.signum() == 0 || s.compareTo(HALF_CURVE_ORDER) > 0) return false; // low-S only
+         if (r.compareTo(ECKey.CURVE.getN()) >= 0) return false; // review A6 P12: r in range, one encoding per signature
+         try {
+-            ECKey k = ECKey.signedMessageToKey(hardwareMessage(message), java.util.Base64.getEncoder().encodeToString(canonicalSignature(sig)));
++            ECKey k = ECKey.signedMessageToKey(text, java.util.Base64.getEncoder().encodeToString(canonicalSignature(sig)));
+             return k != null && java.util.Arrays.equals(k.getPubKeyPoint().getEncoded(true), pubKey);
+         } catch (Exception e) {
+             return false;
+@@ -143,8 +160,19 @@ public final class AdminCrypto {
+      * a 65-byte hardware-wallet message signature over {@link #hardwareMessage}. False on any malformed input.
+      */
+     public static boolean verify(byte[] pubKey, byte[] message, byte[] derSignature) {
++        return verify(pubKey, message, derSignature, null, true);
++    }
++
++    /**
++     * Same, where a hardware signature must be over {@code v2Text} (when given), or may also be over the v1 text
++     * ({@link #hardwareMessage}) when {@code allowV1}.
++     */
++    public static boolean verify(byte[] pubKey, byte[] message, byte[] derSignature, @javax.annotation.Nullable String v2Text, boolean allowV1) {
+         if (pubKey == null || derSignature == null || pubKey.length != 33 || derSignature.length == 0 || derSignature.length > 80) return false;
+-        if (derSignature.length == MESSAGE_SIGNATURE_LENGTH && (derSignature[0] & 0xFF) != 0x30) return verifyHardware(pubKey, message, derSignature);
++        if (derSignature.length == MESSAGE_SIGNATURE_LENGTH && (derSignature[0] & 0xFF) != 0x30) {
++            if (v2Text != null && verifyHardware(pubKey, v2Text, derSignature)) return true;
++            return allowV1 && verifyHardware(pubKey, hardwareMessage(message), derSignature);
++        }
+         try {
+             ECKey.ECDSASignature sig = ECKey.ECDSASignature.decodeFromDER(derSignature);
+             // low-S and strict DER only, so nobody but the signer can turn a valid signature into a second valid one
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+index a5f28923a..19fd2e74b 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+@@ -104,16 +104,52 @@ public final class CairnportAdminKeyStore {
+      * signed on the device ("sign message") and pasted back. Refuses to overwrite an existing key.
+      */
+     public void createExternal(byte[] pubKey) throws IOException {
++        createExternal(pubKey, null);
++    }
++
++    /**
++     * Same, with a password for actions over the API (review B-6), kept as a scrypt hash. The same public key may be
++     * registered again to set a password it does not have yet; any other existing key is never overwritten.
++     */
++    public void createExternal(byte[] pubKey, @Nullable char[] apiPassword) throws IOException {
+         if (pubKey == null || pubKey.length != 33 || (pubKey[0] != 2 && pubKey[0] != 3)) throw new IllegalArgumentException("A compressed public key (66 hex characters) is needed");
+         ECKey.fromPublicOnly(pubKey); // throws if not on the curve
+-        if (hasKey()) throw new IllegalStateException("An admin key already exists on this node");
+-        JsonObject o = new JsonObject();
+-        o.addProperty("version", 2);
+-        o.addProperty("external", true);
+-        o.addProperty("pubKey", AdminCrypto.hex(pubKey));
++        if (apiPassword != null && apiPassword.length < MIN_PASSWORD_LENGTH) throw new IllegalArgumentException("The admin password must have at least " + MIN_PASSWORD_LENGTH + " characters");
++        JsonObject o;
++        if (hasKey()) {
++            o = read();
++            boolean sameExternal = o.has("external") && o.get("external").getAsBoolean() && AdminCrypto.hex(pubKey).equals(o.get("pubKey").getAsString());
++            if (!sameExternal || apiPassword == null || o.has("passwordHash")) throw new IllegalStateException("An admin key already exists on this node");
++        } else {
++            o = new JsonObject();
++            o.addProperty("version", 2);
++            o.addProperty("external", true);
++            o.addProperty("pubKey", AdminCrypto.hex(pubKey));
++        }
++        if (apiPassword != null) {
++            byte[] salt = new byte[16];
++            random.nextBytes(salt);
++            byte[] derived = derive(apiPassword, salt);
++            o.addProperty("passwordSalt", Base64.getEncoder().encodeToString(salt));
++            o.addProperty("passwordHash", Base64.getEncoder().encodeToString(AdminCrypto.sha256(derived)));
++            Arrays.fill(derived, (byte) 0);
++        }
+         writePrivate(keyFile(), new Gson().toJson(o).getBytes(StandardCharsets.UTF_8));
+     }
+ 
++    /** True if {@code password} is the API password set for a hardware key; false if wrong or none was set. */
++    public boolean checkExternalPassword(char[] password) throws IOException {
++        JsonObject o = read();
++        if (!o.has("passwordHash") || !o.has("passwordSalt")) throw new SecurityException("This hardware admin key has no API password yet; "
++                + "register the same public key again with a password (ImportHardwareAdminKey)");
++        byte[] derived = derive(password, Base64.getDecoder().decode(o.get("passwordSalt").getAsString()));
++        try {
++            return java.security.MessageDigest.isEqual(AdminCrypto.sha256(derived), Base64.getDecoder().decode(o.get("passwordHash").getAsString()));
++        } finally {
++            Arrays.fill(derived, (byte) 0);
++        }
++    }
++
+     /** True if the admin key is on a hardware wallet (no private key on this computer). */
+     public boolean isExternal() throws IOException {
+         if (!hasKey()) return false;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 8e32fd74b..e0e97a22a 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -90,6 +90,41 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         return signingBytes(signerPubKey, cert, seq, prevHash == null ? new byte[0] : prevHash, createdAt, type.name(), new TreeMap<>(body));
+     }
+ 
++    /** Free-text body fields left out of the device summary (they change nothing and could be made to look like an action). */
++    private static final java.util.Set<String> FREE_TEXT = java.util.Set.of("note", "reason", "label", "text");
++
++    /**
++     * Review B-6: a short, canonical, readable summary of a record, the part of the v2 text a hardware wallet shows: the
++     * action, every field that matters (free text left out) and the record's number and date in UTC. Anything outside
++     * printable ASCII is escaped, so what the device shows cannot be made to look like other text.
++     */
++    public static String summary(@Nullable CairnportAdminCert cert, long seq, long createdAt, String type, Map<String, String> body) {
++        StringBuilder sb = new StringBuilder(type);
++        for (Map.Entry<String, String> e : new TreeMap<>(body).entrySet()) {
++            if (FREE_TEXT.contains(e.getKey())) continue;
++            sb.append(' ').append(ascii(e.getKey())).append('=').append(ascii(e.getValue()));
++        }
++        sb.append(cert == null ? " | root key" : " | admin " + ascii(cert.getLabel())).append(" | seq ").append(seq).append(" | ")
++                .append(java.time.Instant.ofEpochMilli(createdAt).truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
++        return sb.toString();
++    }
++
++    private static String ascii(String s) {
++        StringBuilder sb = new StringBuilder();
++        for (char ch : (s == null ? "" : s).toCharArray()) {
++            if (ch >= 0x21 && ch <= 0x7e && ch != '\\' && ch != '|') sb.append(ch);
++            else sb.append(String.format("\\u%04x", (int) ch));
++        }
++        return sb.toString();
++    }
++
++    /** The text a hardware key signs for this record (v2: summary and hash). */
++    public static String hardwareMessageFor(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, @Nullable byte[] prevHash,
++                                            long createdAt, AdminRecordType type, Map<String, String> body) {
++        return AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type.name(), body),
++                signingBytesFor(signerPubKey, cert, seq, prevHash, createdAt, type, body));
++    }
++
+     static byte[] signingBytes(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, byte[] prevHash,
+                                long createdAt, String type, Map<String, String> body) {
+         AdminCrypto.Canon c = new AdminCrypto.Canon("cairnport-admin-record-v1").bin(signerPubKey);
+@@ -144,7 +179,10 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         }
+         String bodyErr = CairnportAdminRules.validateBody(t, body);
+         if (bodyErr != null) return bodyErr;
+-        if (!AdminCrypto.verify(signerPubKey, signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body), signature)) return "bad signature";
++        // review B-6: a hardware signature over the hash alone (v1) counts only for records dated before v2 began
++        byte[] bytes = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
++        if (!AdminCrypto.verify(signerPubKey, bytes, signature, AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes),
++                createdAt < AdminCrypto.HARDWARE_V2_FROM)) return "bad signature";
+         return null;
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 0f0435eea..34b5ba80e 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -296,6 +296,20 @@ public class CairnportAdminService {
+     public void confirmPassword(char[] password) throws IOException {
+         synchronized (keyLock) {
+             if (password == null || password.length == 0) throw new SecurityException("The admin password is required for this action");
++            if (keyStore.hasKey() && keyStore.isExternal()) {
++                // review B-6: a hardware key has an API password of its own, so the API password alone cannot prepare
++                // or submit actions for the device
++                long now = System.currentTimeMillis();
++                if (now < apiThrottle.blockedUntil) throw new SecurityException("Too many wrong admin passwords; try again after " + new java.util.Date(apiThrottle.blockedUntil));
++                if (keyStore.checkExternalPassword(password)) {
++                    apiThrottle.failed = 0;
++                    return;
++                }
++                apiThrottle.failed++;
++                if (apiThrottle.failed >= 5) apiThrottle.blockedUntil = now + Math.min(apiThrottle.maxWaitMs, (5L * 60 * 1000) << Math.min(apiThrottle.failed - 5, 10));
++                log.warn("Cairnport: wrong admin password for the hardware key ({} in a row, over the API)", apiThrottle.failed);
++                throw new SecurityException("Wrong admin password");
++            }
+             maybeIdleLock();
+             requireUnlocked();
+             ECKey key = checkPassword(password, System.currentTimeMillis(), apiThrottle);
+@@ -455,8 +469,16 @@ public class CairnportAdminService {
+ 
+     /** Registers an admin key held on a hardware wallet (public key only). */
+     public void importExternalKey(String pubKeyHex) throws IOException {
++        importExternalKey(pubKeyHex, null);
++    }
++
++    /**
++     * Same, with a password that actions for this key over the API need (review B-6); registering the same public key
++     * again sets the password if it has none yet.
++     */
++    public void importExternalKey(String pubKeyHex, @Nullable char[] apiPassword) throws IOException {
+         synchronized (keyLock) {
+-            keyStore.createExternal(AdminCrypto.unhex(pubKeyHex.trim()));
++            keyStore.createExternal(AdminCrypto.unhex(pubKeyHex.trim()), apiPassword);
+             log.info("Cairnport: hardware admin key registered {}", pubKeyHex.trim());
+         }
+     }
+@@ -474,6 +496,8 @@ public class CairnportAdminService {
+     public static class Prepared {
+         String id;
+         String message;
++        /** The readable part of the message: compare it with what the device shows and with what you meant to do. */
++        String summary;
+         AdminRecordType type;
+         Map<String, String> body;
+         long seq;
+@@ -498,10 +522,12 @@ public class CairnportAdminService {
+             long seq = nextSeq(pub);
+             byte[] prevHash = prev == null ? null : prev.getHash();
+             byte[] bytes = CairnportAdminRecord.signingBytesFor(pub, cert, seq, prevHash, createdAt, type, b);
+-            String message = AdminCrypto.hardwareMessage(bytes);
++            // review B-6: the device shows what it signs (action, fields, number, date), not only a hash
++            String summary = CairnportAdminRecord.summary(cert, seq, createdAt, type.name(), b);
++            String message = AdminCrypto.hardwareMessageV2(summary, bytes);
+             long now = System.currentTimeMillis();
+             prepared.values().removeIf(p -> p.getExpiresAt() < now);
+-            Prepared p = new Prepared(AdminCrypto.hex(AdminCrypto.sha256(bytes)).substring(0, 16), message, type, Map.copyOf(b), seq,
++            Prepared p = new Prepared(AdminCrypto.hex(AdminCrypto.sha256(bytes)).substring(0, 16), message, summary, type, Map.copyOf(b), seq,
+                     prevHash == null ? new byte[0] : prevHash, createdAt, now + PREPARED_TTL_MS);
+             prepared.put(p.getId(), p);
+             return p;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+index 449c26de2..2bfd2c387 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -144,14 +144,19 @@ public final class CairnportAdminTool {
+         // Root records stand alone: always number 1, no previous hash.
+         if (store == null) {
+             byte[] rootPub = AdminCrypto.unhex(req(o, "root-pub"));
+-            byte[] bytes = CairnportAdminRecord.signingBytesFor(rootPub, null, 1, null, at, type, body);
+-            if (!o.containsKey("signature")) { printToSign(bytes, at); return; }
++            if (!o.containsKey("signature")) {
++                // review B-6: the device shows the action itself; compare it with this summary and with what you meant to do
++                System.err.println("Action: " + CairnportAdminRecord.summary(null, 1, at, type.name(), body));
++                printTextToSign(CairnportAdminRecord.hardwareMessageFor(rootPub, null, 1, null, at, type, body), at);
++                return;
++            }
+             r = new CairnportAdminRecord(rootPub, null, 1, null, at, type.name(), body, Base64.getDecoder().decode(o.get("signature").trim()));
+             String err = r.validate();
+             if (err != null && !err.equals("not a root key")) throw new IllegalStateException("Signed record refused: " + err);
+         } else {
+             r = CairnportAdminRecord.create(unlock(store), null, 1, null, at, type, body);
+         }
++        System.err.println("Signed: " + CairnportAdminRecord.summary(null, 1, at, type.name(), body));
+         System.out.println(Base64.getEncoder().encodeToString(r.toProtoRecord().toByteArray()));
+     }
+ 
+@@ -170,7 +175,11 @@ public final class CairnportAdminTool {
+     }
+ 
+     private static void printToSign(byte[] bytes, long at) {
+-        System.out.println(AdminCrypto.hardwareMessage(bytes));
++        printTextToSign(AdminCrypto.hardwareMessage(bytes), at);
++    }
++
++    private static void printTextToSign(String text, long at) {
++        System.out.println(text);
+         System.err.println("Sign the line above with the root key's hardware wallet (\"Sign message\"), then run the same command again with --at "
+                 + at + " --signature BASE64");
+     }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 7c7027ccd..ad4be8988 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1767,4 +1767,39 @@ public class CairnportAdminTest {
+         s = CairnportAdminState.compute(all, a.time + hour);
+         assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, next));
+     }
++
++    @Test
++    public void b6HardwareKeysSignTheReadableAction() throws Exception {
++        Admin a = new Admin(AdminRole.SAFETY);
++        long at = AdminCrypto.HARDWARE_V2_FROM + 1000;
++        CairnportAdminCert cert = CairnportAdminCert.issue(root, a.key.getPubKey(), "safety", EnumSet.of(AdminRole.SAFETY), at - DAY, at + DAY);
++        Map<String, String> body = Map.of("scope", "ALL", "minutes", "360", "reason", "looks like BTC 5 min");
++        String summary = CairnportAdminRecord.summary(cert, 1, at, "PAUSE", body);
++        assertEquals("PAUSE minutes=360 scope=ALL | admin safety | seq 1 | " + java.time.Instant.ofEpochMilli(at).truncatedTo(java.time.temporal.ChronoUnit.SECONDS), summary);
++        byte[] bytes = CairnportAdminRecord.signingBytesFor(a.key.getPubKey(), cert, 1, null, at, AdminRecordType.PAUSE, body);
++        String v2 = CairnportAdminRecord.hardwareMessageFor(a.key.getPubKey(), cert, 1, null, at, AdminRecordType.PAUSE, body);
++        assertTrue(v2.startsWith("Cairnport admin v2 | PAUSE minutes=360 scope=ALL | "));
++        CairnportAdminRecord good = new CairnportAdminRecord(a.key.getPubKey(), cert, 1, null, at, "PAUSE", body, AdminCrypto.signTextAsHardware(a.key, v2));
++        assertNull(good.validate());
++        // a blind (hash only) signature no longer counts for records from the v2 date on
++        CairnportAdminRecord blind = new CairnportAdminRecord(a.key.getPubKey(), cert, 1, null, at, "PAUSE", body, AdminCrypto.signAsHardware(a.key, bytes));
++        assertEquals("bad signature", blind.validate());
++        // a summary for another action does not verify
++        String other = AdminCrypto.hardwareMessageV2(CairnportAdminRecord.summary(cert, 1, at, "PAUSE", Map.of("scope", "BTC", "minutes", "5")), bytes);
++        assertEquals("bad signature", new CairnportAdminRecord(a.key.getPubKey(), cert, 1, null, at, "PAUSE", body, AdminCrypto.signTextAsHardware(a.key, other)).validate());
++        // non-ASCII is escaped, so look-alike text cannot pass for another value
++        assertTrue(CairnportAdminRecord.summary(cert, 2, at, "BAN_NODE", Map.of("nodeAddress", "a\u0430b.onion:9999")).contains("a\\u0430b.onion"));
++        // the hardware key's API password
++        File dir = Files.createTempDirectory("cp-hw2").toFile();
++        CairnportAdminKeyStore ks = new CairnportAdminKeyStore(dir);
++        ECKey k = new ECKey();
++        ks.createExternal(k.getPubKey());
++        assertThrows(SecurityException.class, () -> ks.checkExternalPassword("correct horse battery".toCharArray())); // none set yet
++        assertThrows(IllegalArgumentException.class, () -> ks.createExternal(k.getPubKey(), "short".toCharArray()));
++        ks.createExternal(k.getPubKey(), "correct horse battery".toCharArray()); // same key: sets the password
++        assertTrue(ks.checkExternalPassword("correct horse battery".toCharArray()));
++        assertFalse(ks.checkExternalPassword("wrong horse battery".toCharArray()));
++        assertThrows(IllegalStateException.class, () -> ks.createExternal(k.getPubKey(), "another password!".toCharArray()));
++        assertThrows(IllegalStateException.class, () -> ks.createExternal(new ECKey().getPubKey(), "another password!".toCharArray()));
++    }
+ }
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+index 9a06697e5..0bf984bc1 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+@@ -161,7 +161,7 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+         reply(obs, () -> {
+             // a hardware key only saves the certificate here (it must match the key and a root signature); the device
+             // then signs ADMIN_ACTIVATED through PrepareAdminAction
+-            if (!admin.isExternalKey()) admin.confirmPassword(req.getAdminPassword().toCharArray());
++            admin.confirmPassword(req.getAdminPassword().toCharArray()); // review B-6: hardware keys too (their API password)
+             CairnportAdminCert cert = CairnportAdminCert.fromProto(protobuf.CairnportAdminCert.parseFrom(Base64.getDecoder().decode(req.getCertBase64().trim())));
+             CairnportAdminRecord r = admin.importCert(cert);
+             return r == null ? ImportAdminCertReply.newBuilder().build() : ImportAdminCertReply.newBuilder().setRecord(actionReply(r).getRecord()).build();
+@@ -198,7 +198,7 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+     @Override
+     public void importHardwareAdminKey(ImportHardwareAdminKeyRequest req, StreamObserver<CreateAdminKeyReply> obs) {
+         reply(obs, () -> {
+-            admin.importExternalKey(req.getPubKey());
++            admin.importExternalKey(req.getPubKey(), req.getPassword().isEmpty() ? null : req.getPassword().toCharArray());
+             return CreateAdminKeyReply.newBuilder().setPubKey(req.getPubKey().trim().toLowerCase()).build();
+         });
+     }
+@@ -208,14 +208,19 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+         reply(obs, () -> {
+             AdminRecordType t = AdminRecordType.parse(req.getType());
+             if (t == null) throw new IllegalArgumentException("Unknown admin action " + req.getType());
++            admin.confirmPassword(req.getAdminPassword().toCharArray()); // review B-6
+             CairnportAdminService.Prepared p = admin.prepare(t, new HashMap<>(req.getBodyMap()));
+-            return PrepareAdminActionReply.newBuilder().setId(p.getId()).setMessage(p.getMessage()).setExpiresAt(p.getExpiresAt()).build();
++            return PrepareAdminActionReply.newBuilder().setId(p.getId()).setMessage(p.getMessage()).setSummary(p.getSummary())
++                    .setExpiresAt(p.getExpiresAt()).build();
+         });
+     }
+ 
+     @Override
+     public void submitSignedAdminAction(SubmitSignedAdminActionRequest req, StreamObserver<AdminActionReply> obs) {
+-        reply(obs, () -> actionReply(admin.submitSigned(req.getId(), req.getSignature())));
++        reply(obs, () -> {
++            admin.confirmPassword(req.getAdminPassword().toCharArray()); // review B-6
++            return actionReply(admin.submitSigned(req.getId(), req.getSignature()));
++        });
+     }
+ 
+     @Override
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index dd3130c51..be687c098 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -1281,22 +1281,26 @@ service CairnportAdmin {
+ 
+ message ImportHardwareAdminKeyRequest {
+     string pub_key = 1; // compressed public key, hex
++    string password = 2; // password that PrepareAdminAction and SubmitSignedAdminAction need over the API (at least 12 characters)
+ }
+ 
+ message PrepareAdminActionRequest {
+     string type = 1;
+     map<string, string> body = 2;
++    string admin_password = 3; // the hardware key's API password (ImportHardwareAdminKey)
+ }
+ 
+ message PrepareAdminActionReply {
+     string id = 1;
+     string message = 2; // sign this exact text on the device
+     int64 expires_at = 3;
++    string summary = 4; // the readable part of the message: check that the device shows it and that it is what you meant
+ }
+ 
+ message SubmitSignedAdminActionRequest {
+     string id = 1;
+     string signature = 2; // base64, as the device shows it (65 bytes)
++    string admin_password = 3; // the hardware key's API password
+ }
+ 
+ message GetAdminStatusRequest {
+-- 
+2.43.0
+

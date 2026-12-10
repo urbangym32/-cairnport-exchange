@@ -1,0 +1,130 @@
+From 896313921ebbb9e5ca2bc5567d24adf3083b53b9 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:16:31 +0000
+Subject: [PATCH 17/17] Cairnport: an onion Monero node counts as own only
+ after the user confirms it (review R-8)
+
+An onion address protects the connection but says nothing about who
+runs the node. A swap now accepts an onion Monero node only after the
+user confirms it is a node they run: the command-line flag
+--my-onion-monero-node-is-my-own or
+CAIRNPORT_MY_ONION_MONERO_NODE_IS_MY_OWN=1. A node on this machine
+still passes without it. (The XMR variant builds no GUI, so there is no
+settings tick here.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cairnport-net/src/lib.rs | 53 ++++++++++++++++++++++++++++++++++------
+ swap/src/cli/command.rs  |  9 +++++++
+ 2 files changed, 54 insertions(+), 8 deletions(-)
+
+diff --git a/cairnport-net/src/lib.rs b/cairnport-net/src/lib.rs
+index 7565382..1a3bd88 100644
+--- a/cairnport-net/src/lib.rs
++++ b/cairnport-net/src/lib.rs
+@@ -261,22 +261,55 @@ fn check_independent_electrum_servers_in(
+ /// address (the same as the command-line flag `--i-trust-a-remote-clearnet-monero-node`).
+ pub const ALLOW_REMOTE_CLEARNET_MONERO_NODE_ENV: &str = "CAIRNPORT_I_TRUST_A_REMOTE_CLEARNET_MONERO_NODE";
+ 
+-/// The Monero node a swap reads the seller's lock and its confirmations from must be the user's own: on
+-/// this machine or an onion address (review M-9). The lock content is checked against its hash, but
+-/// whether it exists and how deep it is comes from this node alone; a node run by someone else, or the
+-/// public node pool, can lie about that. `allow_remote` (the loud override) lets any node through.
++/// Environment variable that confirms an onion Monero node is the user's own (the same as the
++/// command-line flag `--my-onion-monero-node-is-my-own` or the GUI setting).
++pub const ONION_NODE_IS_OWN_ENV: &str = "CAIRNPORT_MY_ONION_MONERO_NODE_IS_MY_OWN";
++
++static ONION_NODE_IS_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Records whether the user confirmed that the onion Monero node they set is their own (review R-8).
++pub fn set_onion_node_is_own(own: bool) {
++    ONION_NODE_IS_OWN.store(own, std::sync::atomic::Ordering::SeqCst);
++}
++
++/// True if the user confirmed that their onion Monero node is their own (setting, flag or env).
++pub fn onion_node_is_own() -> bool {
++    ONION_NODE_IS_OWN.load(std::sync::atomic::Ordering::SeqCst) || std::env::var(ONION_NODE_IS_OWN_ENV).as_deref() == Ok("1")
++}
++
++/// The Monero node a swap reads the seller's lock and its confirmations from must be the user's own
++/// (review M-9, R-8). The lock content is checked against its hash, but whether it exists and how deep
++/// it is comes from this node alone; a node run by someone else, or the public node pool, can lie about
++/// that.
++///
++/// A node on this machine passes. An onion address only protects the connection, it says nothing
++/// about who runs the node: it passes only once the user confirmed it is their own node
++/// ([`set_onion_node_is_own`], `--my-onion-monero-node-is-my-own` or [`ONION_NODE_IS_OWN_ENV`]).
++/// `allow_remote` (the loud override) lets any node through.
+ pub fn check_swap_monero_node(host: &str, allow_remote: bool) -> Result<(), String> {
+-    if is_loopback_host(host) || is_onion_host(host) {
++    check_swap_monero_node_with(host, allow_remote, onion_node_is_own())
++}
++
++fn check_swap_monero_node_with(host: &str, allow_remote: bool, onion_is_own: bool) -> Result<(), String> {
++    if is_loopback_host(host) || (is_onion_host(host) && onion_is_own) {
+         return Ok(());
+     }
+     if allow_remote || std::env::var(ALLOW_REMOTE_CLEARNET_MONERO_NODE_ENV).as_deref() == Ok("1") {
+         return Ok(());
+     }
++    if is_onion_host(host) {
++        return Err(format!(
++            "the Monero node {host} is an onion address. Onion only protects the connection; a swap reads the \
++             seller's XMR lock from this node, so it must be a node you run yourself. If it is, confirm it: tick \
++             \"This onion node is my own\" in the settings, pass --my-onion-monero-node-is-my-own or set \
++             {ONION_NODE_IS_OWN_ENV}=1. Do not confirm it for a public or a seller's onion node."
++        ));
++    }
+     Err(format!(
+         "the Monero node {host} is neither on this machine nor an onion address. A swap reads the seller's \
+          XMR lock and its confirmations from this node, so it must be your own node: run it on this machine \
+-         (http://127.0.0.1:<port>) or reach it as an onion service. To use a remote node anyway, pass \
+-         --i-trust-a-remote-clearnet-monero-node or set {ALLOW_REMOTE_CLEARNET_MONERO_NODE_ENV}=1"
++         (http://127.0.0.1:<port>) or reach your own node as an onion service. To use a remote node anyway, \
++         pass --i-trust-a-remote-clearnet-monero-node or set {ALLOW_REMOTE_CLEARNET_MONERO_NODE_ENV}=1"
+     ))
+ }
+ 
+@@ -518,7 +551,11 @@ mod electrum_operator_tests {
+     #[test]
+     fn swap_monero_node_must_be_own() {
+         assert!(check_swap_monero_node("127.0.0.1", false).is_ok());
+-        assert!(check_swap_monero_node("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion", false).is_ok());
++        let onion = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion";
++        assert!(check_swap_monero_node_with(onion, false, false).is_err());
++        assert!(check_swap_monero_node_with(onion, false, true).is_ok());
++        assert!(check_swap_monero_node_with(onion, true, false).is_ok());
++        assert!(check_swap_monero_node_with("node.moneroworld.com", false, true).is_err());
+         assert!(check_swap_monero_node("node.moneroworld.com", false).is_err());
+         assert!(check_swap_monero_node("node.moneroworld.com", true).is_ok());
+     }
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 1d70cc9..0573ec7 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -432,6 +432,12 @@ pub struct Monero {
+         help = "Let a swap use a Monero node that is neither on this machine nor an onion address. That node decides whether the seller's XMR lock exists and how deep it is."
+     )]
+     pub allow_remote_clearnet_monero_node: bool,
++
++    #[structopt(
++        long = "my-onion-monero-node-is-my-own",
++        help = "Confirm that the onion Monero node given with --monero-node-address is a node you run yourself. Onion only protects the connection; do not use this for a public or a seller's onion node."
++    )]
++    pub onion_node_is_own: bool,
+ }
+ 
+ /// Cairnport XMR (review M-9): buying and resuming need `--monero-node-address`, your own Monero node
+@@ -446,6 +452,9 @@ fn require_own_monero_node(monero: &Monero) -> Result<()> {
+     let host = url
+         .host_str()
+         .ok_or_else(|| anyhow::anyhow!("--monero-node-address has no host"))?;
++    if monero.onion_node_is_own {
++        cairnport_net::set_onion_node_is_own(true);
++    }
+     cairnport_net::check_swap_monero_node(host, monero.allow_remote_clearnet_monero_node)
+         .map_err(|e| anyhow::anyhow!("--monero-node-address: {e}"))?;
+     if monero.allow_remote_clearnet_monero_node
+-- 
+2.43.0
+

@@ -16,6 +16,22 @@ The late deposit is now an ordinary unspent output of the 2-of-3 escrow (buyer, 
 arbitrator). Any two of them can pay it out. The trader whose deposit it is and the arbitrator sign
 a transaction that pays it back to that trader, minus the network fee.
 
+## Status: the payout-address check is not active yet
+
+The tool pays a late deposit only to the address that the arbitrator's **own** node names for that
+deposit (`recovery_destinations` in `Trades.GetCairnportStatus`, step 3 below). The node does not
+report `recovery_destinations` yet: no patch in this repository produces it. Until one does:
+
+- `sign-submit` and `cosign` stop with "has no recovery_destinations ... cannot be paid out safely",
+  and sign nothing. The file must also be the node's real answer (it has `settlement_status`).
+- Do **not** add `recovery_destinations` to the file by hand. A hand-written address is the
+  requester's word again, which is exactly the impersonation this check exists to stop.
+- A trapped deposit stays in the escrow until a release whose node reports the field. It is not
+  lost: the escrow wallets of one-sided trades are kept (next section).
+
+The testnet drill (`tests/phase5/drill_trapped.py`) writes the file itself because its escrow is
+not a real trade; that is a test of the tool, not a way to run a recovery.
+
 ## What Haveno 0030 keeps for this
 
 - The escrow wallet (`xmr_trade_<shortId>_<uid>` and `.keys` in each node's wallet directory) of a
@@ -24,15 +40,27 @@ a transaction that pays it back to that trader, minus the network fee.
   Haveno deletes it some blocks after the payout.
 - Haveno itself does not move these funds; nothing is automatic.
 
+## Beware of fake recovery help
+
+- The tool is part of the signed Cairnport release. Use only that copy, and check it against the release's checksum
+  file. An arbitrator or "support" never sends scripts, programs or files to run, and never asks for a wallet file,
+  seed, key or password.
+- Nobody needs your wallet to recover a deposit: you run your own commands on your own machine.
+- Anyone who contacts you first about a stuck deposit, in a chat, forum or e-mail, is not Cairnport.
+
 ## Who decides
 
-1. The trader asks the arbitrator, giving the trade id, the late deposit's transaction hash and the
-   address to pay to.
-2. The arbitrator checks on chain that the deposit is mined into that trade's escrow address after
-   the payout, and that it is the trader's deposit (its hash is in the trade record as that trader's
-   deposit). The arbitrator decides; the tool refuses to sign if the deposit is not on chain or if any
-   destination is not the stated address.
-3. The network fee is paid out of the late deposit. No other fee is charged.
+1. The trader asks the arbitrator in the trade's dispute chat, giving the late deposit's transaction hash.
+2. The arbitrator checks on chain that the deposit is mined into that trade's escrow address after the payout.
+3. The payout address is not the requester's word. The arbitrator saves its **own** node's
+   `Trades.GetCairnportStatus` answer for the trade (second sweep P-6). Its `recovery_destinations` maps each
+   trader's deposit hash to that trader's payout address in the signed contract. The tool takes this file
+   (`--binding`) and signs only a payout of the deposit to its own trader's contract address. So the other trader
+   of the escrow, who holds the third key and knows the trade id, cannot claim the deposit by asking with its own
+   address, and neither can anyone impersonating the trader.
+4. The contract payout address belongs to the trader's main wallet, so a trader who lost that wallet restores it
+   from its seed. There is no way to pay a late deposit to any other address.
+5. The network fee is paid out of the late deposit. No other fee is charged.
 
 ## Steps (tools/recover_trapped.py)
 
@@ -46,10 +74,12 @@ deposit has 10 confirmations (unlocked).
     arbitrator$ recover_trapped.py export --wallet <arbitrator escrow wallet> --workdir A --out arb.info
     # trader: build the payout of the whole escrow balance to its own address
     trader$     recover_trapped.py create --wallet <...> --workdir T --import arb.info --to <trader address> --out recovery.txset
+    # arbitrator: save its own node's status for the trade (never a file from a trader)
+    #   (the gRPC call Trades.GetCairnportStatus on its own daemon, e.g. with grpcurl, saved as status.json, mode 0600)
     # arbitrator: check and co-sign, then submit
     arbitrator$ recover_trapped.py sign-submit --wallet <...> --workdir A --import trader.info --txset recovery.txset \
-                    --expect-to <trader address> --expect-deposit <late deposit hash> \
-                    --max-fee <atomic units, at most 50000000000> --min-amount <atomic units>
+                    --expect-to <trader's contract payout address> --expect-deposit <late deposit hash> \
+                    --max-fee <atomic units, at most 50000000000> --min-amount <atomic units> --binding status.json
 
 ### After the FCMP++ fork (rule set 18): three messages
 
@@ -64,8 +94,9 @@ So the trader's `create` keeps running until the arbitrator's file arrives:
                     --out recovery.txset --cosigned recovery.cosigned --max-fee <atomic units>
     # arbitrator: the same checks as sign-submit, then co-sign without submitting
     arbitrator$ recover_trapped.py cosign --wallet <...> --workdir A --import trader.info --txset recovery.txset \
-                    --expect-to <trader address> --expect-deposit <late deposit hash> \
-                    --max-fee <atomic units, at most 50000000000> --min-amount <atomic units> --out recovery.cosigned
+                    --expect-to <trader's contract payout address> --expect-deposit <late deposit hash> \
+                    --max-fee <atomic units, at most 50000000000> --min-amount <atomic units> --binding status.json \
+                    --out recovery.cosigned
     # hand recovery.cosigned to the trader (copy it into place in one step); the trader's create then checks the set
     # still pays only the trader's address, with no change and a fee within --max-fee, signs and submits
 
@@ -79,7 +110,8 @@ and the arbitrator co-signs the new set (the operator drill of 7 Dec 2026 did ex
 On FCMP++ the description reports ring size 0 (no ring members), and the inputs are checked by their one-time
 addresses against the deposit's `carrot_v1` output keys. Drill: `tests/phase5/drill_trapped.py`.
 
-`sign-submit` (and `cosign`) refuses to sign unless: the late deposit has 10+ confirmations and is an incoming transfer of this
+`sign-submit` (and `cosign`) refuses to sign unless: `--binding` (a file of the user's own that nobody else can
+write) maps `--expect-deposit` to `--expect-to`; the late deposit has 10+ confirmations and is an incoming transfer of this
 escrow; the set is one transaction paying only `--expect-to`, with positive amounts, no unlock time and no change;
 the fee is at most `--max-fee`; the amount is at least `--min-amount`, which must not be below the deposit minus
 `--max-fee`; and amount plus fee equal the whole unlocked escrow balance, which equals the deposit. Since the review
@@ -139,7 +171,9 @@ check, which compared the whole 64-byte ctkey instead of its first 32 bytes; FAI
   tool would pay both to one address; it would need per-output selection. Not tested.
 - If the other trader's late deposit is not the only thing in the escrow (for example a partly
   failed payout), check the balance printed by `export` before creating the payout.
-- Operator procedure; no user interface.
+- Operator procedure; no user interface. The request is made in the trade's dispute chat, which binds it to the
+  trade's peer, and the payout address comes from the arbitrator's own node; the multisig files are still passed by
+  hand (an in-app flow for the three FCMP++ messages is not built).
 - As a normal user the identity of the listener is shown by uid, not by process (see above); run the tool as a
   dedicated operator account (not root and not the Haveno user) to get the process check. Not done: a challenge proving the server holds the per-run login
   on the same connection, or a pinned TLS certificate (agent review F1).

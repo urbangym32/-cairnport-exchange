@@ -1,0 +1,157 @@
+From c3d3e30b891b3ad219a259bdf42bfd486636307d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:48:03 +0000
+Subject: [PATCH 171/183] Cairnport: a waiting price or mode change holds its
+ market for its whole life (review R4, P-4)
+
+The hold of a price or mode change waiting for its co-signature ended after
+6 hours while the record stayed co-signable for 72, so the change could be
+front-run from hour 6 to hour 72. A SET_MARKET_POLICY record now can only
+be co-signed within PRICE_HOLD_MS (6 hours), the length of its hold; after
+that it is refused and must be signed again. One admin may put at most one
+such change up for co-signature a day (a second is refused rather than
+left to wait without a hold), so a stolen key holds a market for at most
+6 hours a day.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/admin/CairnportAdminState.java  | 38 ++++++++++++++-----
+ .../cairnport/admin/CairnportAdminTest.java   | 17 ++++++---
+ 2 files changed, 41 insertions(+), 14 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 47560fdd6..6cdf9cea2 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -204,6 +204,8 @@ public final class CairnportAdminState {
+     /** Second sweep P-1: approved alerts (the approving records' bodies). */
+     private final List<Map<String, String>> approvedAlerts = new ArrayList<>();
+     private final transient Map<String, Long> lastPauseBySigner = new HashMap<>();
++    /** Review R4 (P-4): when each admin last put a price or mode change up for co-signature (it holds its market). */
++    private final transient Map<String, Long> lastPriceHoldBySigner = new HashMap<>();
+     /** Review R4 (P-1): arbitrators removed by one admin alone, and still removed, to that admin's key. */
+     private final transient Map<String, String> singleRemovals = new HashMap<>();
+     private final transient Map<String, CairnportAdminRecord> pendingRecords = new HashMap<>();
+@@ -351,6 +353,18 @@ public final class CairnportAdminState {
+                 String step = s.checkPriceStep(r.getBody().get("market"), new BigDecimal(r.getBody().get("usdPrice")), r.getCreatedAt());
+                 if (step != null) { status.put(r, Status.REFUSED); detail.put(r, step); continue; }
+             }
++            if (risk != null && r.getRecordType() == AdminRecordType.SET_MARKET_POLICY) {
++                // review R4 (P-4): every waiting price or mode change holds its market for its whole (short) life, so one
++                // admin may have at most one such change waiting a day; a second could only wait without a hold
++                Long last = s.lastPriceHoldBySigner.get(r.getSignerHex());
++                if (last != null && r.getCreatedAt() - last < CairnportAdminRules.PAUSE_COOLDOWN_MS) {
++                    status.put(r, Status.REFUSED);
++                    detail.put(r, "this admin already put a price or mode change up for co-signature in the last 24 hours; "
++                            + "let another admin sign this one first");
++                    continue;
++                }
++                s.lastPriceHoldBySigner.put(r.getSignerHex(), r.getCreatedAt());
++            }
+             if (risk != null) {
+                 s.pendingRecords.put(r.getHashHex(), r);
+                 s.pendingSigners.put(r.getHashHex(), new ArrayList<>(List.of(r.getSignerHex())));
+@@ -363,20 +377,17 @@ public final class CairnportAdminState {
+             status.put(r, isPolicyChange(r.getRecordType()) ? Status.APPLIED : Status.LOGGED);
+         }
+         for (CairnportAdminRecord r : s.pendingRecords.values()) {
+-            long expires = r.getCreatedAt() + CairnportAdminRules.COSIGN_WINDOW_MS;
+-            if (now > expires) { status.put(r, Status.REFUSED); detail.put(r, "not co-signed within 72 hours"); continue; }
++            long expires = r.getCreatedAt() + cosignWindowMs(r);
++            if (now > expires) { status.put(r, Status.REFUSED); detail.put(r, "not co-signed within " + cosignWindowMs(r) / 3_600_000L + " hours"); continue; }
+             s.pending.put(r.getHashHex(), new PendingRecord(r, List.copyOf(s.pendingSigners.get(r.getHashHex())), expires));
+         }
+         // second sweep P-4: a price or mode change waiting for its co-signature is public, so new offers and takes on its
+-        // market stop until it applies, for at most PRICE_HOLD_MS, and one admin starts such a hold at most once a day
++        // market stop until it applies. Review R4 (P-4): such a record can only be co-signed within PRICE_HOLD_MS, the
++        // length of its hold, so it never waits unheld (no front-running window); one admin has at most one a day
+         List<CairnportAdminRecord> waiting = new ArrayList<>(s.pendingRecords.values());
+         waiting.sort(APPLY_ORDER);
+-        Map<String, Long> lastHold = new HashMap<>();
+         for (CairnportAdminRecord r : waiting) {
+             if (r.getRecordType() != AdminRecordType.SET_MARKET_POLICY || status.get(r) != Status.PENDING) continue;
+-            Long last = lastHold.get(r.getSignerHex());
+-            if (last != null && r.getCreatedAt() - last < CairnportAdminRules.PAUSE_COOLDOWN_MS) continue;
+-            lastHold.put(r.getSignerHex(), r.getCreatedAt());
+             s.priceHolds.add(new Pause(r.getBody().get("market"), "a price or mode change is waiting for its co-signature",
+                     r.getCreatedAt(), r.getCreatedAt() + PRICE_HOLD_MS, List.of(r.getSignerHex()), r.getHashHex(), false));
+         }
+@@ -678,6 +689,15 @@ public final class CairnportAdminState {
+         }
+     }
+ 
++    /**
++     * Review R4 (P-4): how long a record may wait for its co-signature: a price or mode change only as long as it holds
++     * its market ({@link #PRICE_HOLD_MS}), so it must be signed again rather than wait unheld; others
++     * {@link CairnportAdminRules#COSIGN_WINDOW_MS}.
++     */
++    static long cosignWindowMs(CairnportAdminRecord r) {
++        return r.getRecordType() == AdminRecordType.SET_MARKET_POLICY ? PRICE_HOLD_MS : CairnportAdminRules.COSIGN_WINDOW_MS;
++    }
++
+     /** Handles a co-signature: when the target has enough signatures it takes effect now. */
+     private void cosign(CairnportAdminRecord c, Map<CairnportAdminRecord, Status> status, Map<CairnportAdminRecord, String> detail) {
+         String target = c.getBody().get("target").toLowerCase();
+@@ -686,8 +706,8 @@ public final class CairnportAdminState {
+         String shown = c.getBody().get("targetSummary");
+         if (t == null) refused = "the target is not waiting for a co-signature";
+         else if (shown != null && !shown.equals(t.summary())) refused = "the co-signature shows another action than its target (review R-8)";
+-        else if (c.getCreatedAt() <= t.getCreatedAt() || c.getCreatedAt() > t.getCreatedAt() + CairnportAdminRules.COSIGN_WINDOW_MS)
+-            refused = "co-signature not within 72 hours after the record";
++        else if (c.getCreatedAt() <= t.getCreatedAt() || c.getCreatedAt() > t.getCreatedAt() + cosignWindowMs(t))
++            refused = "co-signature not within " + cosignWindowMs(t) / 3_600_000L + " hours after the record";
+         else if (pendingSigners.get(target).contains(c.getSignerHex())) refused = "this admin already signed it";
+         else if (!c.getCert().getRoleSet().contains(t.getRecordType().requiredRole)) refused = "co-signer lacks the " + t.getRecordType().requiredRole + " role";
+         else if (t.getRecordType().isGovernance() && !AdminCrypto.isMessageSignature(c.getSignature())
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index c93e89033..f1fb2f933 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -365,14 +365,16 @@ public class CairnportAdminTest {
+         CairnportAdminRecord b1 = b.sign(AdminRecordType.SET_MARKET_POLICY, price("XMRM", "10"));
+         b.time += CairnportAdminState.PRICE_STEP_WINDOW_MS;
+         CairnportAdminRecord b2 = b.sign(AdminRecordType.SET_MARKET_POLICY, price("XMRM", "100"));
+-        b.time += CairnportAdminState.PRICE_STEP_WINDOW_MS + 1000;
++        // review R4 (P-4): the first price waited for a co-signer (holding the market), so this admin's next waiting
++        // change comes a day later
++        b.time = b1.getCreatedAt() + CairnportAdminRules.PAUSE_COOLDOWN_MS;
+         CairnportAdminRecord b3 = b.sign(AdminRecordType.SET_MARKET_POLICY, price("XMRM", "1000"));
+-        s = CairnportAdminState.compute(List.of(b1, b2, b3), T0 + DAY);
++        s = CairnportAdminState.compute(List.of(b1, b2, b3), b3.getCreatedAt() + 1000);
+         // review B-7: the hour rule alone allows it, but one admin may not move 100x from the first price on their own
+         assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, b3));
+         Admin c = new Admin(AdminRole.PRICING);
+         c.time = b.time;
+-        s = CairnportAdminState.compute(List.of(b1, b2, b3, cosign(c, b3)), T0 + DAY);
++        s = CairnportAdminState.compute(List.of(b1, b2, b3, cosign(c, b3)), b3.getCreatedAt() + 60_000);
+         assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, b3));
+     }
+ 
+@@ -2438,9 +2440,14 @@ public class CairnportAdminTest {
+         assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, sw));
+         assertNotNull(s.getPriceHold("BTC", sw.getCreatedAt() + 1000));
+         assertNull(s.getPriceHold("XMRM", sw.getCreatedAt() + 1000));
+-        // the hold ends by itself after PRICE_HOLD_MS, though the record may still be co-signed later
++        // the hold ends by itself after PRICE_HOLD_MS, and so does the record (review R4, P-4): it never waits unheld
+         long late = sw.getCreatedAt() + CairnportAdminState.PRICE_HOLD_MS + 1000;
+         assertNull(CairnportAdminState.compute(List.of(sw), late).getPriceHold("BTC", late));
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(CairnportAdminState.compute(List.of(sw), late), sw));
++        Admin lateSigner = new Admin(AdminRole.PRICING);
++        lateSigner.time = sw.getCreatedAt() + CairnportAdminState.PRICE_HOLD_MS;
++        CairnportAdminRecord tooLate = lateSigner.sign(AdminRecordType.COSIGN, Map.of("target", sw.getHashHex(), "reason", "ok"));
++        assertNotEquals(CairnportAdminState.Status.APPLIED, statusOf(CairnportAdminState.compute(List.of(sw, tooLate), tooLate.getCreatedAt() + 1000), sw));
+         // and it ends when the change applies
+         p2.time = sw.getCreatedAt();
+         CairnportAdminRecord co = p2.sign(AdminRecordType.COSIGN, Map.of("target", sw.getHashHex(), "reason", "ok"));
+@@ -2453,7 +2460,7 @@ public class CairnportAdminTest {
+         p3.time += CairnportAdminState.PRICE_HOLD_MS + 1000;
+         CairnportAdminRecord h2 = p3.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "XMRM", "mode", "MARKET"));
+         s = CairnportAdminState.compute(List.of(h1, h2), h2.getCreatedAt() + 1000);
+-        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, h2));
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, h2)); // review R4 (P-4): it would wait unheld
+         assertNull(s.getPriceHold("XMRM", h2.getCreatedAt() + 1000));
+         // a price record dated more than a minute ahead is not taken in early, nor does it count yet
+         Admin p4 = new Admin(AdminRole.PRICING);
+-- 
+2.43.0
+

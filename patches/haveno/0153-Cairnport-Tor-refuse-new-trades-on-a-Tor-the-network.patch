@@ -1,0 +1,243 @@
+From ed871a78444e981c2b39e51f2f065ae5ef74f390 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:59:35 +0000
+Subject: [PATCH 153/183] Cairnport: Tor: refuse new trades on a Tor the
+ network no longer recommends (second sweep TOR-3)
+
+The app asks Tor at start and every ten minutes for GETINFO
+status/version/current, and warns the user on "old", "unrecommended" and
+"obsolete". On the last two, new offers, takes and swaps are refused in
+Tor mode until the app (and its Tor) is updated, since such a Tor may have
+known flaws that deanonymise users.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../common/cairnport/TorVersionStatus.java    | 77 +++++++++++++++++++
+ .../common/cairnport/CairnportNetTest.java    | 28 +++++++
+ .../haveno/core/api/XmrConnectionService.java |  4 +
+ .../swaps/CairnportSwapUserService.java       |  1 +
+ .../trade/cairnport/CairnportTradeSafety.java |  5 ++
+ .../p2p/network/TorNetworkNodeNetlayer.java   | 25 ++++++
+ 6 files changed, 140 insertions(+)
+ create mode 100644 common/src/main/java/haveno/common/cairnport/TorVersionStatus.java
+
+diff --git a/common/src/main/java/haveno/common/cairnport/TorVersionStatus.java b/common/src/main/java/haveno/common/cairnport/TorVersionStatus.java
+new file mode 100644
+index 000000000..5956804f1
+--- /dev/null
++++ b/common/src/main/java/haveno/common/cairnport/TorVersionStatus.java
+@@ -0,0 +1,77 @@
++package haveno.common.cairnport;
++
++import java.util.List;
++import java.util.Locale;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.function.Consumer;
++
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * What the Tor network consensus says about this app's Tor version (second sweep TOR-3), as Tor reports it in
++ * {@code GETINFO status/version/current}: recommended, new, new in series, old, unrecommended, obsolete or unknown.
++ * Tor security releases reach users only with a new app release, so a Tor the network no longer recommends is told to
++ * the user, and while it is {@code unrecommended} or {@code obsolete} no new trade, offer or swap starts.
++ */
++@Slf4j
++public final class TorVersionStatus {
++
++    private static volatile String status = "unknown";
++    private static volatile String version = "";
++    private static final List<Consumer<String>> listeners = new CopyOnWriteArrayList<>();
++
++    private TorVersionStatus() {}
++
++    /** Records the status Tor reported; listeners hear about each change. */
++    public static void update(String torVersion, String reported) {
++        String s = reported == null ? "unknown" : reported.trim().toLowerCase(Locale.ROOT);
++        version = torVersion == null ? "" : torVersion.trim();
++        if (s.equals(status)) return;
++        status = s;
++        String warning = warning();
++        if (warning != null) log.warn(warning);
++        else log.info("Tor {} status in the network consensus: {}", version, s);
++        for (Consumer<String> l : listeners) {
++            try {
++                l.accept(warning);
++            } catch (RuntimeException e) {
++                log.warn("Tor version status listener failed: {}", e.toString());
++            }
++        }
++    }
++
++    public static String status() {
++        return status;
++    }
++
++    /** Called with the warning text (null when the version is fine again) each time the status changes. */
++    public static void addListener(Consumer<String> listener) {
++        listeners.add(listener);
++    }
++
++    static boolean refused(String s) {
++        return "obsolete".equals(s) || "unrecommended".equals(s);
++    }
++
++    /** Null while the version is fine, else a message for the user. */
++    public static String warning() {
++        String s = status;
++        if (refused(s)) return "The Tor network no longer accepts this app's Tor " + version + " (" + s + "): it may have known security "
++                + "problems. Update the app; until then no new trade, offer or swap can start.";
++        if ("old".equals(s)) return "This app's Tor " + version + " is older than the versions the Tor network recommends. Update the app soon.";
++        return null;
++    }
++
++    /** Throws if a new trade, offer or swap must not start because of the Tor version (Tor mode only). */
++    public static void checkTradingAllowed(String action) {
++        if (CairnportNet.torMode() && refused(status))
++            throw new IllegalStateException("Cairnport: " + warning() + " Refusing to " + action + ".");
++    }
++
++    /** Tests only. */
++    static void reset() {
++        status = "unknown";
++        version = "";
++        listeners.clear();
++    }
++}
+diff --git a/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+index 9edeea072..80a696d91 100644
+--- a/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
++++ b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+@@ -46,6 +46,7 @@ public class CairnportNetTest {
+         CairnportNet.setMode(CairnportNet.Mode.TOR);
+         CairnportNet.setSocksSupplier(null);
+         TorSocksGuard.reset();
++        TorVersionStatus.reset();
+     }
+ 
+     @Test
+@@ -207,4 +208,31 @@ public class CairnportNetTest {
+         assertTrue(TorSocksGuard.isLost());
+         assertFalse(ran.get());
+     }
++
++    @Test
++    public void torVersionNotRecommendedStopsNewTrades() {
++        // second sweep TOR-3
++        java.util.List<String> warnings = new java.util.ArrayList<>();
++        TorVersionStatus.addListener(warnings::add);
++        TorVersionStatus.update("0.4.9.17", "recommended");
++        TorVersionStatus.checkTradingAllowed("offer");
++        TorVersionStatus.update("0.4.9.17", "old");
++        TorVersionStatus.checkTradingAllowed("offer"); // old: a warning only
++        assertNotNull(TorVersionStatus.warning());
++        for (String refused : new String[] { "unrecommended", "obsolete" }) {
++            TorVersionStatus.update("0.4.9.11", refused);
++            IllegalStateException e = assertThrows(IllegalStateException.class, () -> TorVersionStatus.checkTradingAllowed("offer"));
++            assertTrue(e.getMessage().contains(refused), e.getMessage());
++            CairnportNet.setMode(CairnportNet.Mode.CLEARNET);
++            TorVersionStatus.checkTradingAllowed("offer"); // the app's Tor is not used in clearnet mode
++            CairnportNet.setMode(CairnportNet.Mode.TOR);
++        }
++        TorVersionStatus.update("0.4.9.18", "new");
++        TorVersionStatus.checkTradingAllowed("offer");
++        assertNull(TorVersionStatus.warning());
++        assertEquals(5, warnings.size());
++        assertNull(warnings.get(0));
++        assertNotNull(warnings.get(2));
++        assertNull(warnings.get(4));
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/api/XmrConnectionService.java b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+index 86188a520..4bb4833b4 100644
+--- a/core/src/main/java/haveno/core/api/XmrConnectionService.java
++++ b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+@@ -203,6 +203,10 @@ public final class XmrConnectionService {
+             return p == null || p.getInetAddress() == null ? null : new java.net.InetSocketAddress(p.getInetAddress(), p.getPort());
+         });
+         MoneroRpcConnection.setDirectRequestGuard(haveno.common.cairnport.CairnportNet::allowsDirect);
++        // second sweep TOR-3: tell the user when the Tor network no longer recommends the app's Tor
++        haveno.common.cairnport.TorVersionStatus.addListener(warning -> {
++            if (warning != null) UserThread.execute(() -> HavenoUtils.setTopError(warning));
++        });
+ 
+         // set static references in HavenoUtils // TODO: better way?
+         HavenoUtils.xmrConnectionService = this;
+diff --git a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+index 94d6f329b..3fc529684 100644
+--- a/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
++++ b/core/src/main/java/haveno/core/cairnport/swaps/CairnportSwapUserService.java
+@@ -714,6 +714,7 @@ public class CairnportSwapUserService {
+ 
+     private Job newJob(String kind, String seller, String receiveAddress, @Nullable String changeAddress, BigDecimal maxPrice) throws IOException {
+         if (!available()) throw new IllegalStateException("Swaps are not installed in this build");
++        haveno.common.cairnport.TorVersionStatus.checkTradingAllowed("start a swap"); // second sweep TOR-3
+         if (seller == null || !MULTIADDR.matcher(seller.trim()).matches()) throw new IllegalArgumentException("The seller address must be a full peer address ending in /p2p/<peer id>");
+         if (receiveAddress == null || !receiveAddress.trim().matches("[1-9A-HJ-NP-Za-km-z]{60,120}")) throw new IllegalArgumentException("No receiving address");
+         if (changeAddress != null && !changeAddress.isBlank() && !BTC_ADDRESS.matcher(changeAddress.trim()).matches()) throw new IllegalArgumentException("The refund address is not a Bitcoin address");
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index ca1beb7c5..bee343829 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -1117,6 +1117,11 @@ public final class CairnportTradeSafety {
+      */
+     public static void checkOfferWithinCap(BigInteger amount, BigInteger maxBuyerDeposit, BigInteger maxSellerDeposit) {
+         checkWitnessPolicy("offer or take a trade"); // 0035 (AppSec M2): node policy, checked before any trade starts
++        try {
++            haveno.common.cairnport.TorVersionStatus.checkTradingAllowed("offer or take a trade"); // second sweep TOR-3
++        } catch (IllegalStateException e) {
++            throw new Refused(e.getMessage().replaceFirst("^Cairnport: ", ""));
++        }
+         BigInteger escrow = amount.add(maxBuyerDeposit == null ? BigInteger.ZERO : maxBuyerDeposit).add(maxSellerDeposit == null ? BigInteger.ZERO : maxSellerDeposit);
+         BigInteger reward;
+         try {
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+index f40a88ac9..b68cac899 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+@@ -156,6 +156,7 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+                     if (hiddenServiceSocket != null && !hiddenServiceSocket.isClosed()) hiddenServiceSocket.close();
+                 } finally {
+                     haveno.common.cairnport.TorSocksGuard.expectStop(); // second sweep TOR-6: a planned stop
++                    if (versionStatusPoller != null) versionStatusPoller.shutdownNow();
+                     for (String name : new java.util.ArrayList<>(separateTors.keySet())) unpublishSeparateTor(name);
+                     if (currentTor != null) {
+                         if (Tor.getDefault() == currentTor) Tor.setDefault(null);
+@@ -408,10 +409,34 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+                 throw new IllegalStateException("Shut down started while starting tor");
+             }
+             watchSocksPort(started);
++            watchVersionStatus();
+         }
+         return tor;
+     }
+ 
++    private static final long VERSION_STATUS_POLL_MIN = 10;
++    private volatile java.util.concurrent.ScheduledExecutorService versionStatusPoller;
++
++    /**
++     * Second sweep TOR-3: asks Tor, now and every ten minutes, what the network consensus says about its version
++     * ({@code GETINFO status/version/current}); an unrecommended or obsolete Tor stops new trades, offers and swaps.
++     */
++    private void watchVersionStatus() {
++        if (versionStatusPoller != null) return;
++        java.util.concurrent.ScheduledExecutorService poller = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
++            Thread t = new Thread(r, "TorVersionStatus");
++            t.setDaemon(true);
++            return t;
++        });
++        versionStatusPoller = poller;
++        poller.scheduleWithFixedDelay(() -> {
++            Tor t = tor;
++            if (t == null || isShutDownStarted) return;
++            String status = org.berndpruenster.netlayer.tor.CairnportTorInfo.getInfo(t, "status/version/current");
++            if (status != null) haveno.common.cairnport.TorVersionStatus.update(org.berndpruenster.netlayer.tor.CairnportTorInfo.getInfo(t, "version"), status);
++        }, 1, VERSION_STATUS_POLL_MIN * 60, TimeUnit.SECONDS);
++    }
++
+     /**
+      * Second sweep TOR-6: watch the Tor process behind the SOCKS port that wallet-rpc and the swap programs are given.
+      * If it goes away, the port is held (for the app's own bundled Tor) and those processes are stopped.
+-- 
+2.43.0
+

@@ -1,0 +1,448 @@
+From 7094f70af18bf42949a7799688539253830196d5 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:52:53 +0000
+Subject: [PATCH 136/183] Cairnport: co-sign an arbitrator's ruling only on a
+ dispute this node saw opened, and never from screenshots (second sweep P-2,
+ P-11)
+
+P-2: a trader's node registered a dispute from any DisputeClosedMessage signed by the
+trade's arbitrator and co-signed its payout, so a malicious or compromised
+arbitrator could redistribute the escrow of any running trade, with nobody having
+opened a dispute. On Cairnport networks:
+- the opener signs its dispute request with its trade key (extra data of the
+  dispute, which the arbitrator relays unchanged), so the other trader's node can
+  tell a real request from one the arbitrator made up;
+- a ruling is refused when this node has no dispute for the trade (the upstream
+  "register missing dispute from the ruling" path is off), or when the dispute was
+  not opened by this node and carries no valid request signed by the other trader;
+- a ruling is co-signed only after a minimum wait (12 hours, testnet harness may
+  shorten it) since the dispute was opened and taken in on this node (own clock);
+  an early ruling stays pending and is processed when the wait is over;
+- a ruling is refused when it contradicts this node's own payment watcher: one that
+  keeps the trade amount from the buyer after the watcher confirmed the buyer's full
+  payment, or (seller's node) one that gives the buyer the trade amount when the
+  watcher, still watching after the trade period, saw no payment at all;
+- each refusal is logged as an error, shown to the user and nacked; nothing is signed.
+
+P-11: an arbitrator without its own chain nodes had only screenshots. On Cairnport
+networks an arbitrator cannot register without its own Bitcoin node
+(cairnport.btcRpc) and Monero wallet and node (cairnport.xmrCheckRpc,
+cairnport.xmrCheckDaemon), and the dispute view shows "NO CHAIN CHECK: do not decide
+from screenshots" when a check is missing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/api/CoreDisputeAgentsService.java    |   5 +
+ .../core/support/dispute/DisputeManager.java  |  15 ++
+ .../arbitration/ArbitrationManager.java       |  46 +++++
+ .../cairnport/CairnportDisputeGuard.java      | 161 ++++++++++++++++++
+ .../cairnport/CairnportPaymentWatcher.java    |  13 ++
+ .../cairnport/CairnportSecurityPassTest.java  |  54 ++++++
+ 6 files changed, 294 insertions(+)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java
+
+diff --git a/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java b/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java
+index 246827659..a5dc1ea61 100644
+--- a/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java
++++ b/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java
+@@ -98,6 +98,11 @@ class CoreDisputeAgentsService {
+             if (registrationKey != null && !registrationKey.isEmpty())
+                 throw new IllegalArgumentException("never send a private key to a node: on this network an arbitrator registers without a key and is admitted by co-signed admin records");
+             if (supportType.get() != SupportType.ARBITRATION) throw new IllegalArgumentException("only arbitrators register on this network");
++            // second sweep P-11: an arbitrator needs its own Bitcoin and Monero nodes, so it never rules from screenshots
++            String gap = haveno.core.trade.cairnport.CairnportPaymentWatcher.arbitratorChainCheckGap(true);
++            if (gap == null) gap = haveno.core.trade.cairnport.CairnportPaymentWatcher.arbitratorChainCheckGap(false);
++            if (gap != null && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
++                throw new IllegalStateException("an arbitrator needs its own chain nodes to check payments: " + gap);
+             if (user.getRegisteredArbitrator() != null) {
+                 log.warn("ignoring request to re-register as arbitrator");
+                 resultHandler.handleResult();
+diff --git a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+index ed6308c1e..42570570d 100644
+--- a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+@@ -446,6 +446,9 @@ public abstract class DisputeManager<T extends DisputeList<Dispute>> extends Sup
+             return;
+         }
+ 
++        // second sweep P-2: the opener signs its request, so the other trader's node can tell it from one the arbitrator made up
++        haveno.core.trade.cairnport.CairnportDisputeGuard.signOpening(dispute, keyRing);
++
+         // update dispute state
+         trade.setDisputeState(Trade.DisputeState.DISPUTE_PREPARING);
+ 
+@@ -755,6 +758,16 @@ public abstract class DisputeManager<T extends DisputeList<Dispute>> extends Sup
+                         }
+                     }
+ 
++                    // second sweep P-11: an arbitrator without its own chain nodes is told plainly not to decide from screenshots
++                    if (trade.isArbitrator() && (haveno.core.trade.cairnport.CairnportPaymentWatcher.isBtcTrade(trade) || haveno.core.trade.cairnport.CairnportPaymentWatcher.isXmrTrade(trade))) {
++                        String gap = haveno.core.trade.cairnport.CairnportPaymentWatcher.arbitratorChainCheckGap(haveno.core.trade.cairnport.CairnportPaymentWatcher.isBtcTrade(trade));
++                        if (gap != null) {
++                            log.error("Dispute for trade {}: NO CHAIN CHECK on this arbitrator node: {}", trade.getShortId(), gap);
++                            trade.prependErrorMessage("NO CHAIN CHECK: this arbitrator node has " + gap + ". Do not decide from screenshots, "
++                                    + "explorer links or chat claims; set up the node and check the payment before ruling.");
++                        }
++                    }
++
+                     // cairnport: the arbitrator adds what its own Bitcoin node(s) see at the seller's payment address
+                     if (trade.isArbitrator() && dispute.getSellerPaymentAccountPayload() instanceof haveno.core.payment.payload.AssetAccountPayload
+                             && haveno.core.trade.cairnport.CairnportPaymentWatcher.isBtcTrade(trade) && haveno.core.trade.cairnport.CairnportPaymentWatcher.get() != null) {
+@@ -1198,6 +1211,8 @@ public abstract class DisputeManager<T extends DisputeList<Dispute>> extends Sup
+     // insertion is queued to the user thread, so re-check for a stored dispute at insertion time
+     // and merge into it, since a concurrent open with a different message uid can land in between
+     private void addDisputeIfNew(T disputeList, Dispute dispute) {
++        // second sweep P-2: a trader's node notes when it took in the dispute, for the minimum wait before a ruling
++        if (!isAgent(dispute)) haveno.core.trade.cairnport.CairnportDisputeGuard.markSeen(dispute, System.currentTimeMillis());
+         UserThread.execute(() -> {
+             synchronized (disputeList.getList()) {
+                 Optional<Dispute> storedDisputeOptional = findDispute(dispute);
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+index 18e94d580..b417fe858 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+@@ -49,6 +49,7 @@ import haveno.core.api.CoreNotificationService;
+ import haveno.core.locale.Res;
+ import haveno.core.offer.OpenOfferManager;
+ import haveno.core.provider.price.PriceFeedService;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.support.SupportType;
+ import haveno.core.support.dispute.Dispute;
+ import haveno.core.support.dispute.DisputeManager;
+@@ -62,6 +63,8 @@ import haveno.core.trade.ClosedTradableManager;
+ import haveno.core.trade.HavenoUtils;
+ import haveno.core.trade.SellerTrade;
+ import haveno.core.trade.Trade;
++import haveno.core.trade.cairnport.CairnportDisputeGuard;
++import haveno.core.trade.cairnport.CairnportPaymentWatcher;
+ import haveno.core.trade.TradeManager;
+ import haveno.core.trade.Trade.DisputeState;
+ import haveno.core.trade.protocol.TradePeer;
+@@ -76,6 +79,7 @@ import haveno.network.p2p.P2PService;
+ import lombok.extern.slf4j.Slf4j;
+ 
+ import java.util.Date;
++import javax.annotation.Nullable;
+ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
+@@ -368,6 +372,13 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+                                     return;
+                                 }
+ 
++                                // second sweep P-2: on a Cairnport network a ruling for a trade nobody disputed here is never
++                                // co-signed (upstream registered the dispute from the ruling itself)
++                                if (CairnportGovernance.isCairnportNetwork()) {
++                                    refuseCairnportRuling(trade, disputeClosedMessage, chatMessage, null, "no dispute was opened for this trade on this node; a ruling without a dispute is never co-signed");
++                                    return;
++                                }
++
+                                 // register missing dispute from verified message, e.g. when the DisputeOpenedMessage was never processed
+                                 log.warn("We got a dispute closed msg and still don't have a matching dispute after a delay, " +
+                                         "so we register the dispute from the verified message. TradeId = " + tradeId);
+@@ -399,6 +410,27 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+                                 return;
+                             }
+ 
++                            // second sweep P-2: co-sign only a ruling on a dispute this node saw opened (by itself, or signed by the
++                            // other trader), after the minimum wait, and not against this node's own payment watcher
++                            if (CairnportGovernance.isCairnportNetwork()) {
++                                CairnportPaymentWatcher watcher = CairnportPaymentWatcher.get();
++                                CairnportDisputeGuard.Verdict verdict = CairnportDisputeGuard.check(dispute,
++                                        trade.getTradePeer() == null ? null : trade.getTradePeer().getPubKeyRing(),
++                                        trade instanceof SellerTrade, trade.getAmount(), disputeResult.getBuyerPayoutAmountBeforeCost(),
++                                        watcher == null ? null : watcher.getStatus(trade.getId()),
++                                        new Date().after(trade.getMaxTradePeriodDate()), System.currentTimeMillis());
++                                if (verdict.getRefusal() != null) {
++                                    refuseCairnportRuling(trade, disputeClosedMessage, chatMessage, dispute, verdict.getRefusal());
++                                    return;
++                                }
++                                if (verdict.getWaitMs() > 0) {
++                                    log.warn("Cairnport: ruling for trade {} arrived {} min after the dispute was opened; it is checked again when the minimum wait is over",
++                                            tradeId, (CairnportDisputeGuard.minRulingWaitMs() - verdict.getWaitMs()) / 60_000);
++                                    UserThread.runAfter(() -> maybeReprocessDisputeClosedMessage(trade, true), verdict.getWaitMs() / 1000 + 1);
++                                    return; // the message stays pending (and is reprocessed at startup too)
++                                }
++                            }
++
+                             // reject a stale ruling before mutating state; freshness is the signed closeDate,
+                             // and a re-opened dispute (ruling recorded, not closed) requires a strictly newer one
+                             cleanupRetryMap(uid);
+@@ -563,6 +595,20 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+         }, trade.getProtocol().getInitId()); // TODO: getInitId() should be private. ideally this function is moved to TradeProtocol, but logic above depends on SupportManager internals
+     }
+ 
++    /** Second sweep P-2: logs, shows and nacks a ruling this node will not co-sign; the message is not processed again. */
++    private void refuseCairnportRuling(Trade trade, DisputeClosedMessage msg, ChatMessage chatMessage, @Nullable Dispute dispute, String reason) {
++        String warning = "Cairnport: this node refused to co-sign the arbitrator's ruling for trade " + trade.getShortId() + ": " + reason
++                + ". Nothing was signed. If you did open a dispute, contact the other admins through the official channels.";
++        log.error(warning);
++        clearPendingDisputeClosedMessage(trade, msg);
++        cleanupRetryMap(msg.getUid());
++        trade.prependErrorMessage(warning);
++        if (HavenoUtils.havenoSetup != null) HavenoUtils.havenoSetup.getTopErrorMsg().set(warning);
++        PubKeyRing agent = dispute != null ? dispute.getAgentPubKeyRing() : trade.getArbitrator().getPubKeyRing();
++        if (agent != null) sendAckMessage(chatMessage, agent, false, reason);
++        requestPersistence(trade);
++    }
++
+     // clear the pending dispute closed message unless a newer one has been installed since
+     private static void clearPendingDisputeClosedMessage(Trade trade, DisputeClosedMessage processedMsg) {
+         synchronized (trade.getArbitrator()) {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java
+new file mode 100644
+index 000000000..988899d34
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java
+@@ -0,0 +1,161 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.trade.cairnport;
++
++import haveno.common.crypto.CryptoException;
++import haveno.common.crypto.KeyRing;
++import haveno.common.crypto.PubKeyRing;
++import haveno.common.crypto.Sig;
++import haveno.core.cairnport.admin.CairnportGovernance;
++import haveno.core.support.dispute.Dispute;
++import java.math.BigInteger;
++import java.nio.charset.StandardCharsets;
++import java.util.Base64;
++import javax.annotation.Nullable;
++import lombok.Value;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Second sweep P-2: limits what an arbitrator's ruling can do on its own. A trader's node co-signs a dispute payout only
++ * <ul>
++ *   <li>for a dispute it saw opened: opened by this node, or opened by the other trader, who signs the request with its
++ *       trade key (the arbitrator only relays it, so it cannot make one up). A ruling on a trade nobody disputed is
++ *       refused, where upstream registered the dispute from the ruling itself;</li>
++ *   <li>after {@link #minRulingWaitMs()} since the dispute was opened (and seen here), so both traders can answer;</li>
++ *   <li>if the ruling does not contradict this node's own payment watcher: no ruling that keeps the trade amount from the
++ *       buyer once the watcher confirmed the buyer's full payment, and (on the seller's node) no ruling that gives the
++ *       buyer the trade amount when the watcher, still watching after the trade period, saw no payment at all.</li>
++ * </ul>
++ * A refusal is logged and shown to the user; the other trader's node may still co-sign an honest ruling.
++ */
++@Slf4j
++public final class CairnportDisputeGuard {
++
++    private CairnportDisputeGuard() {}
++
++    public static final String KEY_OPENER_SIG = "cairnportOpenerSig";
++    public static final String KEY_OPENED_AT = "cairnportOpenedAt";
++    public static final String KEY_SEEN_AT = "cairnportSeenAt";
++    static final long DEFAULT_MIN_RULING_WAIT_MINUTES = 12 * 60;
++
++    /** Shortest time between a dispute being opened (and seen on this node) and a ruling this node co-signs. */
++    public static long minRulingWaitMs() {
++        return CairnportSettings.atLeast("cairnport.minRulingWaitMinutes", DEFAULT_MIN_RULING_WAIT_MINUTES) * 60_000L;
++    }
++
++    static String openingPayload(String tradeId, long openedAt) {
++        return "Cairnport dispute open v1|" + tradeId + "|" + openedAt;
++    }
++
++    /** The opener signs its dispute request with its trade key; the arbitrator relays the signature to the other trader. */
++    public static void signOpening(Dispute dispute, KeyRing keyRing) {
++        if (!CairnportGovernance.isCairnportNetwork()) return;
++        try {
++            long at = dispute.getOpeningDate().getTime();
++            byte[] sig = Sig.sign(keyRing.getSignatureKeyPair().getPrivate(), openingPayload(dispute.getTradeId(), at).getBytes(StandardCharsets.UTF_8));
++            put(dispute, KEY_OPENED_AT, Long.toString(at));
++            put(dispute, KEY_OPENER_SIG, Base64.getEncoder().encodeToString(sig));
++        } catch (CryptoException e) {
++            log.error("Cairnport: could not sign the dispute request for trade {}", dispute.getTradeId(), e);
++        }
++    }
++
++    /**
++     * Records when this trader's node took in a new dispute (its own clock, overwriting whatever the relayed copy carried,
++     * so neither the arbitrator nor the opener chooses it).
++     */
++    public static void markSeen(Dispute dispute, long now) {
++        if (!CairnportGovernance.isCairnportNetwork()) return;
++        put(dispute, KEY_SEEN_AT, Long.toString(now));
++    }
++
++    private static void put(Dispute dispute, String key, String value) {
++        java.util.Map<String, String> m = dispute.getExtraDataMap() == null ? new java.util.HashMap<>() : new java.util.HashMap<>(dispute.getExtraDataMap());
++        m.put(key, value);
++        dispute.setExtraDataMap(m);
++    }
++
++    /** True if the dispute carries a valid request signed by {@code opener}'s trade key. */
++    public static boolean hasValidOpenerSignature(Dispute dispute, @Nullable PubKeyRing opener) {
++        if (opener == null || dispute.getExtraDataMap() == null) return false;
++        String sig = dispute.getExtraDataMap().get(KEY_OPENER_SIG);
++        String at = dispute.getExtraDataMap().get(KEY_OPENED_AT);
++        if (sig == null || at == null) return false;
++        try {
++            return Sig.verify(opener.getSignaturePubKey(), openingPayload(dispute.getTradeId(), Long.parseLong(at)).getBytes(StandardCharsets.UTF_8),
++                    Base64.getDecoder().decode(sig));
++        } catch (CryptoException | RuntimeException e) {
++            return false;
++        }
++    }
++
++    static long openedAt(Dispute dispute) {
++        long at = dispute.getOpeningDate().getTime();
++        if (dispute.getExtraDataMap() != null) {
++            for (String k : new String[]{KEY_OPENED_AT, KEY_SEEN_AT}) {
++                try {
++                    String v = dispute.getExtraDataMap().get(k);
++                    if (v != null) at = Math.max(at, Long.parseLong(v));
++                } catch (NumberFormatException e) {
++                    // ignore a malformed value: the other dates still count
++                }
++            }
++        }
++        return at;
++    }
++
++    /** What to do with a ruling: co-sign it, wait {@code waitMs}, or refuse it for {@code refusal}. */
++    @Value
++    public static class Verdict {
++        @Nullable String refusal;
++        long waitMs;
++
++        public boolean isOk() {
++            return refusal == null && waitMs <= 0;
++        }
++    }
++
++    /**
++     * Checks a ruling on a trader's node.
++     *
++     * @param dispute this node's dispute for the trade, or null if it has none
++     * @param otherTrader the other trader's key ring (the only possible opener besides this node)
++     * @param isSeller whether this node is the trade's seller
++     * @param tradeAmount the trade amount (atomic units)
++     * @param buyerPayout what the ruling pays the buyer
++     * @param watcherStatus this node's payment watcher status for the trade (CairnportPaymentWatcher.Status name), or null
++     * @param tradePeriodOver whether the trade's maximum period has passed
++     */
++    public static Verdict check(@Nullable Dispute dispute, @Nullable PubKeyRing otherTrader, boolean isSeller, BigInteger tradeAmount,
++                                BigInteger buyerPayout, @Nullable String watcherStatus, boolean tradePeriodOver, long now) {
++        if (dispute == null)
++            return new Verdict("no dispute was opened for this trade on this node; a ruling without a dispute is never co-signed", 0);
++        if (!dispute.isOpener() && !hasValidOpenerSignature(dispute, otherTrader))
++            return new Verdict("the dispute carries no request signed by the other trader; the arbitrator alone cannot open one", 0);
++        String status = watcherStatus == null ? "" : watcherStatus;
++        boolean paidConfirmed = status.startsWith(CairnportPaymentWatcher.Status.CONFIRMED.name()) || status.startsWith(CairnportPaymentWatcher.Status.RELEASED.name());
++        if (paidConfirmed && buyerPayout.compareTo(tradeAmount) < 0)
++            return new Verdict("this node's payment watcher confirmed the buyer's full payment, but the ruling keeps the trade amount from the buyer", 0);
++        if (isSeller && tradePeriodOver && status.equals(CairnportPaymentWatcher.Status.AWAITING_PAYMENT.name()) && buyerPayout.compareTo(tradeAmount) >= 0)
++            return new Verdict("this node's payment watcher saw no payment at all by the end of the trade period, but the ruling gives the buyer the trade amount", 0);
++        long wait = openedAt(dispute) + minRulingWaitMs() - now;
++        return new Verdict(null, Math.max(0, wait));
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index b5af6c3b5..6e639cd15 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -875,6 +875,19 @@ public final class CairnportPaymentWatcher {
+      * For the arbitrator: what this node's Bitcoin node(s) see at the trade's payment address, run off the trade
+      * thread (review 3 low). Every payment is listed with its time, so no clock setting can hide one (review 3 M-2).
+      */
++    /**
++     * Second sweep P-11: why this node cannot check a dispute's payment on its own chain nodes (null if it can). Without
++     * its own Bitcoin node (cairnport.btcRpc), or its own Monero wallet and node (cairnport.xmrCheckRpc and
++     * cairnport.xmrCheckDaemon), an arbitrator would have only screenshots, which can be forged.
++     */
++    @Nullable
++    public static String arbitratorChainCheckGap(boolean btc) {
++        CairnportPaymentWatcher w = get();
++        if (btc) return w != null && !w.sources.isEmpty() ? null : "no own Bitcoin node (cairnport.btcRpc)";
++        return w != null && w.xmrCheck != null && w.xmrCheckDaemon != null ? null
++                : "no own Monero wallet and node (cairnport.xmrCheckRpc, cairnport.xmrCheckDaemon)";
++    }
++
+     public void addDisputeChainCheck(Trade trade, String address) {
+         ScheduledExecutorService ex = executor;
+         if (ex == null || sources.isEmpty()) return;
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index eb85781c0..6b200218d 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -740,4 +740,58 @@ public class CairnportSecurityPassTest {
+         assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", Math.max(1_000_000L, all.largestTransaction()), 3));
+         assertEquals(3, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_000L, 3));
+     }
++
++    // second sweep P-2: a trader's node co-signs only a ruling on a dispute it saw opened, after a wait, not against its watcher
++
++    static haveno.core.support.dispute.Dispute dispute(boolean isOpener, long openedAt, haveno.common.crypto.PubKeyRing trader) {
++        return new haveno.core.support.dispute.Dispute(openedAt, "trade-p2", 1, isOpener, true, true, trader, openedAt - 3_600_000L,
++                openedAt + 3_600_000L, null, null, null, null, "{}", null, null, null, null, trader, false,
++                haveno.core.support.SupportType.ARBITRATION);
++    }
++
++    @Test
++    public void p2RulingNeedsADisputeThisNodeSawOpened() throws Exception {
++        java.security.KeyPair opener = haveno.common.crypto.Sig.generateKeyPair();
++        java.security.KeyPair stranger = haveno.common.crypto.Sig.generateKeyPair();
++        haveno.common.crypto.PubKeyRing openerRing = new haveno.common.crypto.PubKeyRing(opener.getPublic(), haveno.common.crypto.Encryption.generateKeyPair().getPublic());
++        BigInteger amount = BigInteger.valueOf(1_000_000_000_000L);
++        long now = 1_796_000_000_000L;
++        long day = 24L * 60 * 60 * 1000;
++        // no dispute at all (the arbitrator's ruling would have created one): refused
++        assertNotNull(CairnportDisputeGuard.check(null, openerRing, true, amount, amount, null, false, now).getRefusal());
++        // a dispute relayed by the arbitrator without the other trader's signed request: refused
++        haveno.core.support.dispute.Dispute relayed = dispute(false, now - day, openerRing);
++        assertNotNull(CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).getRefusal());
++        // a request signed by someone else (the arbitrator's own key) does not count either
++        String payload = CairnportDisputeGuard.openingPayload("trade-p2", now - day);
++        java.util.Map<String, String> forged = new java.util.HashMap<>();
++        forged.put(CairnportDisputeGuard.KEY_OPENED_AT, Long.toString(now - day));
++        forged.put(CairnportDisputeGuard.KEY_OPENER_SIG, java.util.Base64.getEncoder().encodeToString(
++                haveno.common.crypto.Sig.sign(stranger.getPrivate(), payload.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
++        relayed.setExtraDataMap(forged);
++        assertNotNull(CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).getRefusal());
++        // the other trader's signed request: accepted once the minimum wait is over
++        java.util.Map<String, String> signed = new java.util.HashMap<>(forged);
++        signed.put(CairnportDisputeGuard.KEY_OPENER_SIG, java.util.Base64.getEncoder().encodeToString(
++                haveno.common.crypto.Sig.sign(opener.getPrivate(), payload.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
++        relayed.setExtraDataMap(signed);
++        assertTrue(CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).isOk());
++        // seen on this node only an hour ago: the ruling waits (a back-dated request or relay does not shorten it)
++        java.util.Map<String, String> seen = new java.util.HashMap<>(signed);
++        seen.put(CairnportDisputeGuard.KEY_SEEN_AT, Long.toString(now - 3_600_000L));
++        relayed.setExtraDataMap(seen);
++        CairnportDisputeGuard.Verdict early = CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now);
++        assertNull(early.getRefusal());
++        assertEquals(CairnportDisputeGuard.minRulingWaitMs() - 3_600_000L, early.getWaitMs());
++        // this node's own dispute: no signature needed, the wait still applies
++        haveno.core.support.dispute.Dispute own = dispute(true, now - day, openerRing);
++        assertTrue(CairnportDisputeGuard.check(own, null, false, amount, amount, null, false, now).isOk());
++        // evidence: the watcher confirmed the buyer's full payment, the ruling keeps the amount from the buyer: refused
++        assertNotNull(CairnportDisputeGuard.check(own, null, false, amount, BigInteger.ZERO, "CONFIRMED", false, now).getRefusal());
++        // the seller's watcher saw nothing by the end of the trade period, the ruling gives the buyer the amount: refused
++        assertNotNull(CairnportDisputeGuard.check(own, null, true, amount, amount, "AWAITING_PAYMENT", true, now).getRefusal());
++        // the same before the trade period ended, or on the buyer's node, is not evidence
++        assertTrue(CairnportDisputeGuard.check(own, null, true, amount, amount, "AWAITING_PAYMENT", false, now).isOk());
++        assertTrue(CairnportDisputeGuard.check(own, null, false, amount, amount, "AWAITING_PAYMENT", true, now).isOk());
++    }
+ }
+-- 
+2.43.0
+

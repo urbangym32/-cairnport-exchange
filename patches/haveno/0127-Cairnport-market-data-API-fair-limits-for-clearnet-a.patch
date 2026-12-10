@@ -1,0 +1,722 @@
+From 5aa435a19097a430816b93a5deb47bd3edeb3608 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:18:54 +0000
+Subject: [PATCH 127/129] Cairnport: market-data API: fair limits for clearnet
+ and onion visitors, statistics judged by their own day (review R-6, R-7)
+
+R-6, HTTP listener (CairnportApiHttp, patch 0120):
+- Counter bug: a connection refused by the total cap released a per-address count it had never
+  taken (the "||" short-circuited), so an address could later hold more than 8 slots. A slot now
+  records which counters it took and releases only those.
+- One IPv6 allocation could fill all 256 slots with one connection per /64. Besides the /64
+  (IPv4: the address, 8 connections) the wider prefix is limited too (IPv6 /48, IPv4 /24: 32
+  connections), and one address may open at most 120 connections a minute.
+- A failing accept() (for example out of file descriptors) no longer spins: 100 ms back-off.
+- Onion visitors all arrive from 127.0.0.1, so they shared the operator's local slots and one
+  60/min rate bucket that a single onion client could empty for everybody. The onion service now
+  forwards to a listener of its own on a free loopback port, with its own cap of 128 connections;
+  local tools and clearnet clients keep their slots. Onion requests are not rate-limited per
+  bucket any more; they are served in arrival order, four at a time (a fair semaphore, 2 s wait,
+  then 503). Tor limits each client circuit: the service is added with MaxStreams=8 and
+  MaxStreamsCloseCircuit, and PoWDefensesEnabled=1 (Tor 0.4.9.2 and later; the bundled Tor is
+  0.4.9.17; an older external Tor that refuses the option gets the service without it).
+  Per-circuit rate limits in HTTP are not possible here: HiddenServiceExportCircuitID is a torrc
+  option and ADD_ONION, which netlayer uses, cannot export the circuit.
+  TorNetworkNodeNetlayer.publishHiddenService takes ADD_ONION flags and options.
+
+R-7, trade statistics filter (CairnportMarketDataApi.withoutOutliers):
+- Each trade is compared with a reference from its own UTC day instead of today's book. A day's
+  reference is the median of its hourly medians (one vote per hour), but may move at most 3x from
+  the next newer day's reference, starting from the open offers' median price (now only with at
+  least 3 offers; a thinner book is no reference) or else from the median of all hourly votes.
+  An honest market that moved 10x over the window is kept; forged statistics have to outvote the
+  honest ones in every hour of a day and still stay inside the band of the day after.
+- Back-dated statistics: TradeStatisticsManager notes statistics that reach the node, once its
+  data is complete and 30 minutes have passed, more than 7 days after their date (honest ones are
+  dated up to 48 h before the trade by fuzzing and published up to 24 h after it), and the API
+  leaves them out. Spreading one forged statistic over each empty past hour therefore does not
+  work against a running API node.
+- Residual, documented in the code: statistics forged inside the 3x band still count, and a
+  node that starts afresh takes the network's statistics as they come.
+
+Tests: CairnportSecurityPassTest marketApiCountersAndOnionListener,
+tradeStatisticsAreJudgedByTheirOwnDayAndBackDatedArrivalsAreLeftOut, and the existing B-3/B-4
+tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../trade/cairnport/CairnportApiHttp.java     | 168 ++++++++++++++++--
+ .../cairnport/CairnportMarketDataApi.java     | 132 +++++++++++---
+ .../statistics/TradeStatisticsManager.java    |  33 ++++
+ .../cairnport/CairnportSecurityPassTest.java  | 101 +++++++++++
+ .../p2p/network/TorNetworkNodeNetlayer.java   |  12 +-
+ 5 files changed, 407 insertions(+), 39 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
+index 20e79891c..5cb06339c 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
+@@ -51,6 +51,14 @@ import lombok.extern.slf4j.Slf4j;
+  * read) and a connection is closed after {@link #LIFETIME_MS} whatever it does; at most {@link #MAX_CONNECTIONS}
+  * connections are open, and at most {@link #MAX_PER_ADDRESS} from one address (an IPv6 /64), checked when the connection
+  * is accepted. Onion visitors all come from 127.0.0.1, so loopback is not limited per address, only in total.
++ *
++ * <p>Review R-6: a connection refused by the total cap no longer lowers its address's count; besides the /64 (IPv4: the
++ * address) a wider prefix (/48, IPv4 /24) is limited to {@link #MAX_PER_WIDE}, and each address may open at most
++ * {@link #MAX_ACCEPTS_PER_MINUTE} connections a minute, so one IPv6 allocation cannot take all slots cheaply. Onion
++ * visitors come in on a listener of their own ({@link #startOnion}) with its own cap ({@link #MAX_ONION_CONNECTIONS}), so
++ * they can never take the slots of local tools or clearnet clients; Tor limits streams per circuit and asks for proof of
++ * work under load (see CairnportMarketDataApi), and their requests are served first come, first served through a small
++ * fair gate instead of one shared rate bucket that one onion client could empty for all.
+  */
+ @Slf4j
+ final class CairnportApiHttp {
+@@ -60,6 +68,12 @@ final class CairnportApiHttp {
+     static final long HEAD_TIMEOUT_MS = 3000;
+     static final long LIFETIME_MS = 10_000;
+     static final int MAX_HEAD_BYTES = 8192;
++    static final int MAX_PER_WIDE = 32;
++    static final int MAX_ACCEPTS_PER_MINUTE = 120;
++    static final int MAX_ONION_CONNECTIONS = 128;
++    /** Onion requests handled at once; the rest wait in arrival order (fair) up to {@link #ONION_WAIT_MS}. */
++    static final int ONION_CONCURRENCY = 4;
++    static final long ONION_WAIT_MS = 2000;
+ 
+     /** A response: status, JSON body and extra headers. */
+     static final class Response {
+@@ -86,7 +100,14 @@ final class CairnportApiHttp {
+     private final Function<InetAddress, String> bucket;
+     private final Predicate<InetAddress> limitPerAddress;
+     private final AtomicInteger open = new AtomicInteger();
++    private final AtomicInteger openOnion = new AtomicInteger();
+     private final Map<String, AtomicInteger> perAddress = new ConcurrentHashMap<>();
++    /** Accepts per address in the current minute: [window start, count]. */
++    private final Map<String, long[]> accepts = new ConcurrentHashMap<>();
++    private final java.util.concurrent.Semaphore onionGate = new java.util.concurrent.Semaphore(ONION_CONCURRENCY, true);
++    @javax.annotation.Nullable
++    private volatile Handler onionHandler;
++    private volatile ServerSocket onionSocket;
+     private final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor(r -> {
+         Thread t = new Thread(r, "CairnportMarketApiReaper");
+         t.setDaemon(true);
+@@ -119,11 +140,30 @@ final class CairnportApiHttp {
+         return serverSocket.getLocalPort();
+     }
+ 
++    /**
++     * Review R-6: opens the listener for onion visitors on a free loopback port (the onion service forwards to it) and
++     * returns that port. Its connections count against {@link #MAX_ONION_CONNECTIONS} only, and {@code handler} serves them.
++     */
++    int startOnion(Handler handler) throws IOException {
++        ServerSocket ss = new ServerSocket();
++        ss.setReuseAddress(true);
++        ss.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 64);
++        onionHandler = handler;
++        onionSocket = ss;
++        Thread acceptor = new Thread(() -> acceptLoop(true), "CairnportMarketApiOnionAccept");
++        acceptor.setDaemon(true);
++        acceptor.start();
++        return ss.getLocalPort();
++    }
++
+     void stop() {
+         ServerSocket ss = serverSocket;
+         serverSocket = null;
++        ServerSocket os = onionSocket;
++        onionSocket = null;
+         try {
+             if (ss != null) ss.close();
++            if (os != null) os.close();
+         } catch (IOException ignored) {
+             // closing anyway
+         }
+@@ -131,54 +171,161 @@ final class CairnportApiHttp {
+     }
+ 
+     private void acceptLoop() {
++        acceptLoop(false);
++    }
++
++    private void acceptLoop(boolean onion) {
+         ServerSocket ss;
+-        while ((ss = serverSocket) != null) {
++        while ((ss = onion ? onionSocket : serverSocket) != null) {
+             Socket s;
+             try {
+                 s = ss.accept();
+             } catch (IOException e) {
+-                if (serverSocket != null) log.warn("Cairnport market-data API accept failed: {}", e.toString());
++                if ((onion ? onionSocket : serverSocket) == null) return;
++                log.warn("Cairnport market-data API accept failed: {}", e.toString());
++                // review R-6: no busy loop when accept keeps failing (for example out of file descriptors)
++                try {
++                    Thread.sleep(100);
++                } catch (InterruptedException ie) {
++                    return;
++                }
+                 continue;
+             }
+             InetAddress remote = s.getInetAddress();
+-            String key = limitPerAddress.test(remote) ? bucket.apply(remote) : null;
+-            if (open.incrementAndGet() > MAX_CONNECTIONS || (key != null && perAddress.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > MAX_PER_ADDRESS)) {
+-                release(key);
++            Slot slot = onion ? admitOnion() : admit(remote);
++            if (slot == null) {
+                 closeQuietly(s);
+                 continue;
+             }
+             ScheduledFuture<?> deadline = reaper.schedule(() -> closeQuietly(s), LIFETIME_MS, TimeUnit.MILLISECONDS);
+             Thread.ofVirtual().name("CairnportMarketApi").start(() -> {
+                 try {
+-                    serve(s, remote);
++                    serve(s, remote, onion);
+                 } catch (IOException | RuntimeException e) {
+                     log.debug("Cairnport market-data API connection ended: {}", e.toString());
+                 } finally {
+                     deadline.cancel(false);
+                     closeQuietly(s);
+-                    release(key);
++                    release(slot);
+                 }
+             });
+         }
+     }
+ 
+-    private void release(String key) {
++    /** The counters a connection holds; only what was incremented is released (review R-6). */
++    static final class Slot {
++        final boolean onion;
++        final String key;
++        final String wideKey;
++
++        Slot(boolean onion, String key, String wideKey) {
++            this.onion = onion;
++            this.key = key;
++            this.wideKey = wideKey;
++        }
++    }
++
++    /** Takes a slot for a connection on the main listener, or null (and nothing held) if a limit is reached. */
++    Slot admit(InetAddress remote) {
++        String key = limitPerAddress.test(remote) ? bucket.apply(remote) : null;
++        String wideKey = key == null ? null : "w:" + wideBucket(remote);
++        if (key != null && !acceptAllowed(key)) return null;
++        if (open.incrementAndGet() > MAX_CONNECTIONS) {
++            open.decrementAndGet();
++            return null;
++        }
++        if (key == null) return new Slot(false, null, null);
++        if (perAddress.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > MAX_PER_ADDRESS) {
++            decrement(key);
++            open.decrementAndGet();
++            return null;
++        }
++        if (perAddress.computeIfAbsent(wideKey, k -> new AtomicInteger()).incrementAndGet() > MAX_PER_WIDE) {
++            decrement(wideKey);
++            decrement(key);
++            open.decrementAndGet();
++            return null;
++        }
++        return new Slot(false, key, wideKey);
++    }
++
++    private Slot admitOnion() {
++        if (openOnion.incrementAndGet() > MAX_ONION_CONNECTIONS) {
++            openOnion.decrementAndGet();
++            return null;
++        }
++        return new Slot(true, null, null);
++    }
++
++    void release(Slot slot) {
++        if (slot.onion) {
++            openOnion.decrementAndGet();
++            return;
++        }
+         open.decrementAndGet();
+-        if (key == null) return;
++        if (slot.key != null) decrement(slot.key);
++        if (slot.wideKey != null) decrement(slot.wideKey);
++    }
++
++    private void decrement(String key) {
+         perAddress.computeIfPresent(key, (k, v) -> v.decrementAndGet() <= 0 ? null : v);
+     }
+ 
+-    private void serve(Socket s, InetAddress remote) throws IOException {
++    int openCount() {
++        return open.get();
++    }
++
++    int perAddressCount(String key) {
++        AtomicInteger v = perAddress.get(key);
++        return v == null ? 0 : v.get();
++    }
++
++    /** At most {@link #MAX_ACCEPTS_PER_MINUTE} new connections per address and minute (review R-6). */
++    private boolean acceptAllowed(String key) {
++        long now = System.currentTimeMillis();
++        if (accepts.size() > 50_000) accepts.entrySet().removeIf(e -> now - e.getValue()[0] > 60_000);
++        if (accepts.size() > 50_000 && !accepts.containsKey(key)) return false;
++        long[] w = accepts.compute(key, (k, v) -> v == null || now - v[0] > 60_000 ? new long[] {now, 1} : new long[] {v[0], v[1] + 1});
++        return w[1] <= MAX_ACCEPTS_PER_MINUTE;
++    }
++
++    /** The wider network an address belongs to: IPv6 /48, IPv4 /24. */
++    static String wideBucket(InetAddress address) {
++        byte[] b = address.getAddress();
++        int n = b.length == 16 ? 6 : 3;
++        StringBuilder sb = new StringBuilder(b.length == 16 ? "v6:" : "v4:");
++        for (int k = 0; k < n; k++) sb.append(String.format("%02x", b[k]));
++        return sb.toString();
++    }
++
++    private void serve(Socket s, InetAddress remote, boolean onion) throws IOException {
+         String head = readHead(s);
+         if (head == null) return; // too slow, too long or closed: no answer
+         String requestLine = head.substring(0, head.indexOf("\r\n"));
+         String[] parts = requestLine.split(" ", -1);
+         Response r;
+         if (parts.length != 3 || !parts[2].startsWith("HTTP/1.")) r = new Response(400, "{\"error\":\"bad request\"}");
++        else if (onion) r = serveOnion(parts[0], parts[1], remote);
+         else r = handler.handle(parts[0], parts[1], remote);
+         write(s.getOutputStream(), r);
+     }
+ 
++    /** Onion requests: first come, first served, a few at a time (review R-6). */
++    private Response serveOnion(String method, String target, InetAddress remote) {
++        boolean acquired = false;
++        try {
++            acquired = onionGate.tryAcquire(ONION_WAIT_MS, TimeUnit.MILLISECONDS);
++            if (!acquired) return new Response(503, "{\"error\":\"busy, try again\"}").header("Retry-After", "5");
++            Handler h = onionHandler;
++            return h == null ? new Response(404, "{\"error\":\"not found\"}") : h.handle(method, target, remote);
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            return new Response(503, "{\"error\":\"busy, try again\"}");
++        } finally {
++            if (acquired) onionGate.release();
++        }
++    }
++
+     /** The request line and headers, or null if they do not arrive in full within the time and size limits. */
+     static String readHead(Socket s) throws IOException {
+         long deadline = System.currentTimeMillis() + HEAD_TIMEOUT_MS;
+@@ -221,6 +368,7 @@ final class CairnportApiHttp {
+             case 405: return "Method Not Allowed";
+             case 414: return "URI Too Long";
+             case 429: return "Too Many Requests";
++            case 503: return "Service Unavailable";
+             default: return "Error";
+         }
+     }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index 340fc5ee1..10e0a65af 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -87,6 +87,8 @@ public class CairnportMarketDataApi {
+     static final int CACHE_ENTRIES = 64;
+     /** Review 10 M-3: trades priced outside median / 3 .. median * 3 of the last 100 are left out. */
+     static final int OUTLIER_FACTOR = 3;
++    /** Open offers needed before their median price is the reference for trade statistics (review R-7). */
++    static final int MIN_BOOK_OFFERS = 3;
+     /** Review B-4: trade statistics dated more than this ahead of the clock are left out. */
+     static final long STATS_FUTURE_SKEW_MS = 2 * 60 * 1000L;
+     /** Review B-4: how many hours (with trades, newest first) vote for the reference price when there are no offers. */
+@@ -130,7 +132,7 @@ public class CairnportMarketDataApi {
+             started = this;
+             log.info("Cairnport market-data API on {}:{} ({})", pub ? "all interfaces" : "127.0.0.1", port, pub ? "public" : "loopback only");
+             if (Boolean.parseBoolean(System.getProperty("cairnport.marketApiOnion", "false")))
+-                publishOnion(port);
++                publishOnion(server.startOnion(this::handleOnion));
+         } catch (IOException e) {
+             throw new IllegalStateException("Cairnport market-data API could not start on port " + port + ": " + e.getMessage(), e);
+         }
+@@ -144,10 +146,17 @@ public class CairnportMarketDataApi {
+         return api == null ? null : api.onionAddress;
+     }
+ 
++    /** Review R-6: streams one onion client circuit may have open at once; Tor closes the circuit beyond that. */
++    static final int ONION_MAX_STREAMS = 8;
++
+     /**
+-     * Publishes the loopback API as an onion service (port 80 -> 127.0.0.1:port) on the app's Tor, once Tor is up.
+-     * Opt-in (-Dcairnport.marketApiOnion=true, review T1-4). Every onion visitor arrives from 127.0.0.1, so they share one
+-     * rate-limit bucket with local tools on this machine; a busy onion can slow the operator's own local reads.
++     * Publishes the API as an onion service (port 80 -> the API's onion listener on 127.0.0.1) on the app's Tor, once Tor
++     * is up. Opt-in (-Dcairnport.marketApiOnion=true, review T1-4). Review R-6: onion visitors have a listener of their own
++     * (they all arrive from 127.0.0.1, so they cannot be told apart from local tools or from each other by address); Tor
++     * limits each client circuit to {@link #ONION_MAX_STREAMS} streams and closes circuits that ask for more
++     * (MaxStreams, MaxStreamsCloseCircuit) and, from Tor 0.4.9.2 on, asks clients for proof of work when the service is
++     * under load (PoWDefensesEnabled). Tor cannot hand the circuit to an ADD_ONION service (HiddenServiceExportCircuitID is a
++     * torrc-only option), so there is no per-visitor rate limit: onion requests are served in arrival order a few at a time.
+      */
+     private void publishOnion(int port) {
+         Thread t = new Thread(() -> {
+@@ -155,7 +164,15 @@ public class CairnportMarketDataApi {
+                 try {
+                     haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
+                     if (node != null) {
+-                        onionAddress = node.publishHiddenService("cairnport-market-api", 80, port).get(5, java.util.concurrent.TimeUnit.MINUTES);
++                        try {
++                            onionAddress = node.publishHiddenService("cairnport-market-api", 80, port, List.of("MaxStreamsCloseCircuit"),
++                                    List.of("MaxStreams=" + ONION_MAX_STREAMS, "PoWDefensesEnabled=1")).get(5, java.util.concurrent.TimeUnit.MINUTES);
++                        } catch (java.util.concurrent.ExecutionException e) {
++                            // an external Tor older than 0.4.9.2 does not know the proof-of-work option
++                            log.warn("Cairnport market-data API onion service without proof-of-work defence: {}", e.getMessage());
++                            onionAddress = node.publishHiddenService("cairnport-market-api", 80, port, List.of("MaxStreamsCloseCircuit"),
++                                    List.of("MaxStreams=" + ONION_MAX_STREAMS)).get(5, java.util.concurrent.TimeUnit.MINUTES);
++                        }
+                         log.info("Cairnport market-data API onion service: http://{}/api/v1/", onionAddress);
+                         return;
+                     }
+@@ -195,9 +212,18 @@ public class CairnportMarketDataApi {
+     }
+ 
+     CairnportApiHttp.Response handle(String method, String target, InetAddress remote) {
++        return handle(method, target, remote, false);
++    }
++
++    /** Onion visitors: no shared per-address bucket (review R-6); fairness comes from Tor and the listener's gate. */
++    CairnportApiHttp.Response handleOnion(String method, String target, InetAddress remote) {
++        return handle(method, target, remote, true);
++    }
++
++    private CairnportApiHttp.Response handle(String method, String target, InetAddress remote, boolean onion) {
+         try {
+             if (!"GET".equals(method)) return response(405, error("only GET"));
+-            if (!allow(remote == null ? "?" : bucket(remote))) return response(429, error("too many requests")).header("Retry-After", "60");
++            if (!onion && !allow(remote == null ? "?" : bucket(remote))) return response(429, error("too many requests")).header("Retry-After", "60");
+             if (target.length() > 300) return response(414, error("request too long"));
+             URI uri;
+             try {
+@@ -381,10 +407,13 @@ public class CairnportMarketDataApi {
+         List<TradeStatistics3> out = new ArrayList<>();
+         for (TradeStatistics3 t : tradeStatisticsManager.getTradeStatisticsListCopy())
+             // review B-4: statistics dated ahead (the network takes them up to a day ahead) would count as the newest
+-            if (market.equals(t.getCurrency()) && t.isValid() && t.getTradePrice().getValue() > 0 && t.getDateAsLong() <= now + STATS_FUTURE_SKEW_MS) out.add(t);
++            // review R-7: and statistics that reached this node long after their date while it was synced (back-dated)
++            if (market.equals(t.getCurrency()) && t.isValid() && t.getTradePrice().getValue() > 0 && t.getDateAsLong() <= now + STATS_FUTURE_SKEW_MS
++                    && !tradeStatisticsManager.isLateArrival(t)) out.add(t);
+         out.sort(Comparator.comparingLong(TradeStatistics3::getDateAsLong).reversed());
+         long[] book = offers(market).stream().mapToLong(o -> o.price).sorted().toArray();
+-        out = withoutOutliers(out, now, book.length == 0 ? null : book[book.length / 2]);
++        // review R-7: a thin book (one or two offers) is not a reference
++        out = withoutOutliers(out, now, book.length < MIN_BOOK_OFFERS ? null : book[book.length / 2]);
+         statsMemo.put(market, new Object[] {now, out});
+         return out;
+     }
+@@ -395,36 +424,78 @@ public class CairnportMarketDataApi {
+     }
+ 
+     /**
+-     * Review B-4: trade statistics are unsigned and free to publish, so the reference is not the median of the newest
+-     * 100 (51 forged ones took it over). It is the median price of the open offers ({@code bookMedian}; an offer needs a
+-     * deposit and an arbitrator's signature), or without offers the median over hours: each hour with trades (the
+-     * newest {@link #STATS_REFERENCE_HOURS}) gives one vote, its own median, so a burst of forged statistics, whatever
+-     * their number, is one vote.
++     * Review R-7: each trade is compared with a reference from its own day, not with today's book. A day's reference is the
++     * median of its hourly medians (one vote per hour, so many statistics in one hour count once), but it may move at most
++     * OUTLIER_FACTOR from the next newer day's reference, starting from the median price of the open offers when there are
++     * at least MIN_BOOK_OFFERS (else from the median of all hourly votes). An honest market that moves gradually is followed back in time; forged
++     * statistics have to outvote the honest ones in every hour of a day and still stay within the band of the day after.
++     * Statistics dated ahead are left out.
++     *
++     * <p>Review B-4: trade statistics are unsigned and free to publish, so the reference is never the median of the newest
++     * statistics; the open offers need a deposit and an arbitrator's signature. Residual (documented): statistics forged
++     * within the band (up to OUTLIER_FACTOR from the reference) still count, and a node that starts afresh takes the
++     * network's statistics as they come (only a node that is synced can tell back-dated arrivals,
++     * TradeStatisticsManager#isLateArrival).
+      */
+     static List<TradeStatistics3> withoutOutliers(List<TradeStatistics3> newestFirst, long now, @Nullable Long bookMedian) {
+         if (newestFirst.isEmpty() || (bookMedian == null && newestFirst.size() < 3)) return newestFirst;
+-        long reference;
+-        if (bookMedian != null) {
+-            reference = bookMedian;
+-        } else {
+-            java.util.TreeMap<Long, List<Long>> byHour = new java.util.TreeMap<>(Comparator.reverseOrder());
+-            for (TradeStatistics3 t : newestFirst) {
+-                if (t.getDateAsLong() > now + STATS_FUTURE_SKEW_MS) continue;
+-                byHour.computeIfAbsent(Math.floorDiv(t.getDateAsLong(), 3_600_000L), k -> new ArrayList<>()).add(t.getTradePrice().getValue());
+-            }
+-            if (byHour.isEmpty()) return new ArrayList<>();
+-            long[] votes = byHour.values().stream().limit(STATS_REFERENCE_HOURS)
+-                    .mapToLong(l -> l.stream().mapToLong(Long::longValue).sorted().toArray()[l.size() / 2]).sorted().toArray();
+-            reference = votes[votes.length / 2];
++        java.util.TreeMap<Long, List<Long>> byHour = new java.util.TreeMap<>(Comparator.reverseOrder());
++        for (TradeStatistics3 t : newestFirst) {
++            if (t.getDateAsLong() > now + STATS_FUTURE_SKEW_MS) continue;
++            byHour.computeIfAbsent(Math.floorDiv(t.getDateAsLong(), HOUR_MS), k -> new ArrayList<>()).add(t.getTradePrice().getValue());
++        }
++        if (byHour.isEmpty()) return new ArrayList<>();
++        // hourly medians by day, newest day first (the newest STATS_REFERENCE_HOURS hours with trades vote)
++        java.util.TreeMap<Long, List<Long>> votesByDay = new java.util.TreeMap<>(Comparator.reverseOrder());
++        byHour.entrySet().stream().limit(STATS_REFERENCE_HOURS).forEach(e -> votesByDay
++                .computeIfAbsent(Math.floorDiv(e.getKey(), 24L), k -> new ArrayList<>()).add(median(e.getValue())));
++        Map<Long, Long> referenceByDay = new HashMap<>();
++        // the start: the open offers, else the median of every hour's vote (a burst of forged statistics is one vote)
++        Long anchor = bookMedian != null ? bookMedian
++                : Long.valueOf(median(votesByDay.values().stream().flatMap(List::stream).collect(java.util.stream.Collectors.toList())));
++        for (Map.Entry<Long, List<Long>> day : votesByDay.entrySet()) {
++            long m = median(day.getValue());
++            long ref = within(m, anchor) ? m : anchor;
++            referenceByDay.put(day.getKey(), ref);
++            anchor = ref;
+         }
+         List<TradeStatistics3> out = new ArrayList<>();
+         for (TradeStatistics3 t : newestFirst) {
+-            long p = t.getTradePrice().getValue();
+-            if (t.getDateAsLong() <= now + STATS_FUTURE_SKEW_MS && p <= reference * (double) OUTLIER_FACTOR && p * (double) OUTLIER_FACTOR >= reference) out.add(t);
++            if (t.getDateAsLong() > now + STATS_FUTURE_SKEW_MS) continue;
++            long day = Math.floorDiv(Math.floorDiv(t.getDateAsLong(), HOUR_MS), 24L);
++            Long ref = referenceByDay.get(day);
++            if (ref == null) ref = nearestOlderOrNewer(referenceByDay, day);
++            if (ref != null && within(t.getTradePrice().getValue(), ref)) out.add(t);
+         }
+         return out;
+     }
+ 
++    private static final long HOUR_MS = 3_600_000L;
++
++    private static long median(List<Long> values) {
++        long[] v = values.stream().mapToLong(Long::longValue).sorted().toArray();
++        return v[v.length / 2];
++    }
++
++    private static boolean within(long price, long reference) {
++        return price <= reference * (double) OUTLIER_FACTOR && price * (double) OUTLIER_FACTOR >= reference;
++    }
++
++    /** Reference of the closest day that has one (days older than the voting window use the oldest voting day's). */
++    @Nullable
++    private static Long nearestOlderOrNewer(Map<Long, Long> referenceByDay, long day) {
++        Long best = null;
++        long bestDistance = Long.MAX_VALUE;
++        for (Map.Entry<Long, Long> e : referenceByDay.entrySet()) {
++            long d = Math.abs(e.getKey() - day);
++            if (d < bestDistance) {
++                bestDistance = d;
++                best = e.getValue();
++            }
++        }
++        return best;
++    }
++
+     private JsonArray trades(String market, int limit) {
+         JsonArray a = new JsonArray();
+         statistics(market).stream().limit(limit).forEach(t -> {
+@@ -504,6 +575,11 @@ public class CairnportMarketDataApi {
+         return sb.toString();
+     }
+ 
++    /** Tests: one request's worth of the per-address limit for {@code address}. */
++    boolean allowForTest(InetAddress address) {
++        return allow(bucket(address));
++    }
++
+     /** Fixed one-minute window per bucket. Package-private for tests. */
+     boolean allow(String address) {
+         long now = System.currentTimeMillis();
+diff --git a/core/src/main/java/haveno/core/trade/statistics/TradeStatisticsManager.java b/core/src/main/java/haveno/core/trade/statistics/TradeStatisticsManager.java
+index 7d779f0fc..95e2ed9ff 100644
+--- a/core/src/main/java/haveno/core/trade/statistics/TradeStatisticsManager.java
++++ b/core/src/main/java/haveno/core/trade/statistics/TradeStatisticsManager.java
+@@ -83,6 +83,18 @@ public class TradeStatisticsManager {
+     private volatile boolean shutDownRequested;
+     // Trades whose statistics are scheduled or awaiting broadcast confirmation, so repeated calls do not publish twice.
+     private final Set<String> scheduledTradeIds = ConcurrentHashMap.newKeySet();
++    // Cairnport review R-7: statistics that first reached this node long after their date while it was synced
++    private final Set<P2PDataStorage.ByteArray> lateArrivals = ConcurrentHashMap.newKeySet();
++    private volatile long syncedSince;
++    /**
++     * A statistic first seen this long after its date, once the node is synced, counts as back-dated (review R-7). Honest
++     * statistics carry a date up to 48 hours before the trade was taken (fuzzing) and are published up to 24 hours after it
++     * completed, so the bound leaves room for that and for slow trades.
++     */
++    public static final long LATE_ARRIVAL_MS = TimeUnit.DAYS.toMillis(7);
++    /** Arrivals in this time after the node's data first was complete still count as the initial sync. */
++    static final long SYNC_GRACE_MS = TimeUnit.MINUTES.toMillis(30);
++    private static final int MAX_LATE_ARRIVALS = 100_000;
+     private static final int PUBLISH_STATS_RANDOM_DELAY_HOURS = 24;
+     private static final int PUBLISH_STATS_RETRY_MIN = 60;
+     private static final int DUMP_STATISTICS_DELAY_SEC = 60;
+@@ -132,6 +144,7 @@ public class TradeStatisticsManager {
+                 if (!tradeStatistics.isValid()) {
+                     return;
+                 }
++                noteArrival(tradeStatistics, System.currentTimeMillis());
+                 synchronized (pendingTradeStatistics) {
+                     pendingTradeStatistics.add(tradeStatistics); // add to batch which is flushed on intervals
+                 }
+@@ -150,6 +163,26 @@ public class TradeStatisticsManager {
+         maybeDumpStatistics();
+     }
+ 
++    /**
++     * Cairnport review R-7: trade statistics are unsigned and may carry any past date, so a node that is synced and online
++     * marks the ones that reach it more than {@link #LATE_ARRIVAL_MS} after their date as back-dated. The market-data API leaves them out. Statistics in
++     * the store at start-up and those that arrive in the first sync of a session are taken as they are.
++     */
++    public void noteArrival(TradeStatistics3 tradeStatistics, long now) {
++        if (syncedSince == 0) {
++            if (!p2PService.isDataComplete()) return;
++            syncedSince = now;
++        }
++        if (now - syncedSince < SYNC_GRACE_MS || now - tradeStatistics.getDateAsLong() <= LATE_ARRIVAL_MS) return;
++        if (lateArrivals.size() >= MAX_LATE_ARRIVALS) return;
++        lateArrivals.add(new P2PDataStorage.ByteArray(tradeStatistics.getHash()));
++    }
++
++    /** True if the statistic reached this node long after its date while the node was synced (review R-7). */
++    public boolean isLateArrival(TradeStatistics3 tradeStatistics) {
++        return !lateArrivals.isEmpty() && lateArrivals.contains(new P2PDataStorage.ByteArray(tradeStatistics.getHash()));
++    }
++
+     // flush statistics in intervals to bound CPU and memory during rapid sync
+     private void maybeFlushPendingTradeStatistics() {
+         if (!flushPendingScheduled.compareAndSet(false, true)) {
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index e0d284605..fd5406efc 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -557,6 +557,107 @@ public class CairnportSecurityPassTest {
+         }
+     }
+ 
++    @Test
++    public void marketApiCountersAndOnionListener() throws Exception { // review R-6
++        java.net.InetAddress a = java.net.InetAddress.getByName("2001:db8:1:1::5");
++        java.net.InetAddress loop = java.net.InetAddress.getLoopbackAddress();
++        CairnportApiHttp http = new CairnportApiHttp((m, t, x) -> new CairnportApiHttp.Response(200, "{}"), CairnportMarketDataApi::bucket);
++        // a connection refused by the total cap does not lower its address's count
++        List<CairnportApiHttp.Slot> slots = new java.util.ArrayList<>();
++        slots.add(http.admit(a));
++        String key = CairnportMarketDataApi.bucket(a);
++        while (http.openCount() < CairnportApiHttp.MAX_CONNECTIONS) slots.add(http.admit(loop));
++        for (int i = 0; i < 20; i++) assertEquals(null, http.admit(a));
++        assertEquals(1, http.perAddressCount(key));
++        for (CairnportApiHttp.Slot slot : slots) http.release(slot);
++        assertEquals(0, http.openCount());
++        assertEquals(0, http.perAddressCount(key));
++        // many /64s of one /48 get at most MAX_PER_WIDE slots together
++        slots.clear();
++        int taken = 0;
++        for (int i = 0; i < CairnportApiHttp.MAX_PER_WIDE + 10; i++) {
++            CairnportApiHttp.Slot slot = http.admit(java.net.InetAddress.getByName("2001:db8:1:" + Integer.toHexString(i + 2) + "::1"));
++            if (slot != null) {
++                taken++;
++                slots.add(slot);
++            }
++        }
++        assertEquals(CairnportApiHttp.MAX_PER_WIDE, taken);
++        for (CairnportApiHttp.Slot slot : slots) http.release(slot);
++        // one address opens at most MAX_ACCEPTS_PER_MINUTE connections a minute
++        java.net.InetAddress b = java.net.InetAddress.getByName("192.0.2.9");
++        int accepted = 0;
++        for (int i = 0; i < CairnportApiHttp.MAX_ACCEPTS_PER_MINUTE + 5; i++) {
++            CairnportApiHttp.Slot slot = http.admit(b);
++            if (slot != null) {
++                accepted++;
++                http.release(slot);
++            }
++        }
++        assertEquals(CairnportApiHttp.MAX_ACCEPTS_PER_MINUTE, accepted);
++        // onion visitors have their own listener: they do not use the main listener's slots, and their own handler serves them
++        http.start(new java.net.InetSocketAddress(loop, 0));
++        int onionPort = http.startOnion((m, t, x) -> new CairnportApiHttp.Response(200, "{\"onion\":true}"));
++        try {
++            List<java.net.Socket> held = new java.util.ArrayList<>();
++            for (int i = 0; i < 50; i++) held.add(halfRequest(onionPort));
++            Thread.sleep(300);
++            assertEquals(0, http.openCount());
++            assertEquals(200, get(onionPort, 3000));
++            assertEquals(200, get(http.getPort(), 3000));
++            for (java.net.Socket c : held) c.close();
++        } finally {
++            http.stop();
++        }
++        // and no shared per-address bucket: one busy onion client does not get everybody a 429
++        CairnportMarketDataApi api = new CairnportMarketDataApi(null, null);
++        for (int i = 0; i < 100; i++) assertEquals(true, api.allowForTest(loop) || i >= 60);
++        assertEquals(429, api.handle("GET", "/api/v1/nothing", loop).status);
++        org.junit.jupiter.api.Assertions.assertNotEquals(429, api.handleOnion("GET", "/api/v1/nothing", loop).status);
++    }
++
++    @Test
++    public void tradeStatisticsAreJudgedByTheirOwnDayAndBackDatedArrivalsAreLeftOut() { // review R-7
++        long now = 1_796_900_000_000L, hour = 3_600_000L, day = 24 * hour;
++        // an honest market that rose tenfold over 30 days: old trades are far from today's book but are kept
++        List<haveno.core.trade.statistics.TradeStatistics3> honest = new java.util.ArrayList<>();
++        for (int i = 0; i < 30 * 24; i += 2) honest.add(stat(Math.round(10_000 * Math.pow(10, -i / (30.0 * 24))), now - i * hour));
++        List<haveno.core.trade.statistics.TradeStatistics3> kept = CairnportMarketDataApi.withoutOutliers(honest, now, 10_000L);
++        assertEquals(honest.size(), kept.size());
++        // forged at 10x across two whole days of the past: each day stays within the band of the day after
++        List<haveno.core.trade.statistics.TradeStatistics3> all = new java.util.ArrayList<>(honest);
++        List<haveno.core.trade.statistics.TradeStatistics3> forged = new java.util.ArrayList<>();
++        for (int i = 0; i < 48 * 3; i++) forged.add(stat(1_000_000, now - 5 * day - i * hour / 3));
++        all.addAll(forged);
++        all.sort(java.util.Comparator.comparingLong(haveno.core.trade.statistics.TradeStatistics3::getDateAsLong).reversed());
++        kept = CairnportMarketDataApi.withoutOutliers(all, now, 10_000L);
++        assertTrue(kept.containsAll(honest.stream().filter(t -> t.getDateAsLong() < now - 8 * day || t.getDateAsLong() > now - 4 * day).collect(java.util.stream.Collectors.toList())));
++        for (haveno.core.trade.statistics.TradeStatistics3 f : forged) assertFalse(kept.contains(f));
++        // a node that is synced marks statistics that reach it long after their date (one per empty past hour) as back-dated
++        haveno.network.p2p.P2PService p2p = org.mockito.Mockito.mock(haveno.network.p2p.P2PService.class);
++        org.mockito.Mockito.when(p2p.isDataComplete()).thenReturn(true);
++        haveno.core.trade.statistics.TradeStatisticsManager tsm = new haveno.core.trade.statistics.TradeStatisticsManager(p2p, null,
++                org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatistics3StorageService.class),
++                org.mockito.Mockito.mock(haveno.network.p2p.storage.persistence.AppendOnlyDataStoreService.class), new java.io.File("."), false);
++        long t = System.currentTimeMillis();
++        haveno.core.trade.statistics.TradeStatistics3 early = stat2(10_000, t - 20 * day, 1);
++        tsm.noteArrival(early, t); // the first sync of the session: taken as it is
++        assertFalse(tsm.isLateArrival(early));
++        long later = t + haveno.core.trade.statistics.TradeStatisticsManager.LATE_ARRIVAL_MS;
++        haveno.core.trade.statistics.TradeStatistics3 backDated = stat2(100_000, later - 20 * day, 2);
++        haveno.core.trade.statistics.TradeStatistics3 fresh = stat2(10_000, later - day, 3);
++        tsm.noteArrival(backDated, later);
++        tsm.noteArrival(fresh, later);
++        assertTrue(tsm.isLateArrival(backDated));
++        assertFalse(tsm.isLateArrival(fresh)); // published a day after the (fuzzed) trade date: honest
++    }
++
++    private static haveno.core.trade.statistics.TradeStatistics3 stat2(long price, long date, int id) {
++        haveno.core.trade.statistics.TradeStatistics3 t = stat(price, date);
++        org.mockito.Mockito.when(t.getHash()).thenReturn(new byte[] {(byte) id, 1, 2, 3});
++        return t;
++    }
++
+     private static haveno.core.trade.statistics.TradeStatistics3 stat(long price, long date) {
+         haveno.core.trade.statistics.TradeStatistics3 t = org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatistics3.class);
+         org.mockito.Mockito.when(t.getTradePrice()).thenReturn(haveno.core.monetary.Price.valueOf("BTC", price));
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+index dbbf8a4ba..4fae2a058 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+@@ -262,6 +262,14 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+     private final Map<String, String> extraServices = new java.util.concurrent.ConcurrentHashMap<>();
+ 
+     public CompletableFuture<String> publishHiddenService(String name, int onionPort, int localPort) {
++        return publishHiddenService(name, onionPort, localPort, java.util.List.of(), java.util.List.of());
++    }
++
++    /**
++     * Same, with ADD_ONION flags (e.g. MaxStreamsCloseCircuit) and options (e.g. MaxStreams=8, PoWDefensesEnabled=1), so
++     * Tor limits what one client circuit can open (Cairnport review R-6).
++     */
++    public CompletableFuture<String> publishHiddenService(String name, int onionPort, int localPort, java.util.List<String> flags, java.util.List<String> options) {
+         unpublishHiddenService(name); // review T2-1: re-publishing the same key would collide with the old service
+         CompletableFuture<String> result = new CompletableFuture<>();
+         try {
+@@ -271,7 +279,9 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+                     HsContainer hs;
+                     synchronized (torLock) { // exclude shut down while the service is added
+                         if (isShutDownStarted) throw new IllegalStateException("Shut down started while publishing hidden service");
+-                        hs = tor.publishHiddenService(torMode.getHiddenServiceDirectory(name), onionPort, localPort);
++                        hs = flags.isEmpty() && options.isEmpty()
++                                ? tor.publishHiddenService(torMode.getHiddenServiceDirectory(name), onionPort, localPort)
++                                : tor.publishHiddenService(torMode.getHiddenServiceDirectory(name), onionPort, localPort, flags, options);
+                     }
+                     hs.getHandler().attachHSReadyListener(hs.getHostname(), () -> {
+                         log.info("Hidden service {}:{} published", hs.getHostname(), onionPort);
+-- 
+2.43.0
+

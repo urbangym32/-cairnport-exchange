@@ -1,0 +1,174 @@
+From 446cb4fef8187fa2659d393a76f0a52c06128859 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:22:26 +0000
+Subject: [PATCH 128/129] Cairnport: BTC watcher: onion node only when declared
+ own, minimum chain work (review R-12)
+
+An onion address no longer counts as the operator's own Bitcoin node by
+itself: it must be listed in cairnport.btcOwnOnion, otherwise it is a
+remote node (cairnport.btcAllowRemoteNode, no automatic releases).
+
+Releases also wait while a node's best chain has less work than the
+known minimum for its network (Bitcoin Core 30.0 nMinimumChainWork;
+mainnet block 912683, about 2025-09-01), or when the node reports no
+chain work. cairnport.btcMinChainWork.<network> sets a newer floor; a
+network without a known floor needs that setting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/CairnportPaymentWatcher.java    | 61 ++++++++++++++++---
+ .../cairnport/CairnportSecurityPassTest.java  | 36 ++++++++---
+ 2 files changed, 82 insertions(+), 15 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index c448fbdca..b5af6c3b5 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -305,10 +305,13 @@ public final class CairnportPaymentWatcher {
+                     requireSafeTransport(url.trim());
+                     // review B-5: a remote https node decides releases on its own word; it is allowed only when the
+                     // operator says so, and then nothing is released automatically
+-                    if (!isLocalOrOnion(url.trim())) {
++                    // review R-12: an onion address alone does not make a node the operator's own; it counts only when the
++                    // operator lists it in cairnport.btcOwnOnion
++                    if (!isOwnNode(url.trim(), System.getProperty("cairnport.btcOwnOnion", ""))) {
+                         if (!Boolean.getBoolean("cairnport.btcAllowRemoteNode"))
+-                            throw new IllegalStateException("Bitcoin node " + url.trim() + " is not on this machine or an onion address: automatic releases need "
+-                                    + "your own node (set cairnport.btcAllowRemoteNode=true to watch through it without automatic releases)");
++                            throw new IllegalStateException("Bitcoin node " + url.trim() + " is not on this machine or an onion address listed in "
++                                    + "cairnport.btcOwnOnion: automatic releases need your own node (set cairnport.btcAllowRemoteNode=true to "
++                                    + "watch through it without automatic releases)");
+                         remoteNode = url.trim();
+                     }
+                     sources.add(CairnportBtcRpc.fromPasswordFile(url.trim(), user, passwordFile));
+@@ -413,12 +416,40 @@ public final class CairnportPaymentWatcher {
+             throw new IllegalStateException("payment node " + url + " must use https, or http on 127.0.0.1 or an onion address only");
+     }
+ 
+-    /** True for a node on this machine (loopback) or behind an onion address (review B-5). */
+-    static boolean isLocalOrOnion(String url) {
++    /**
++     * True for a node on this machine (loopback), or behind an onion address the operator declared as their own in
++     * {@code ownOnions}, a comma-separated list of onion host names (review B-5, R-12). Any other onion is somebody
++     * else's node as far as this build can tell.
++     */
++    static boolean isOwnNode(String url, String ownOnions) {
+         String host = URI.create(url).getHost();
+         if (host == null) return false;
+-        return host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1") || host.equals("[::1]")
+-                || haveno.common.cairnport.CairnportNet.isOnionHost(host);
++        if (host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1") || host.equals("[::1]")) return true;
++        if (!haveno.common.cairnport.CairnportNet.isOnionHost(host)) return false;
++        for (String own : ownOnions.split(","))
++            if (!own.isBlank() && own.trim().equalsIgnoreCase(host)) return true;
++        return false;
++    }
++
++    /**
++     * Review R-12: the least total work a Bitcoin node's best chain must have before releases rely on it, by the
++     * network name getblockchaininfo reports. A node fed a short private chain (an eclipsed node, or a made-up chain
++     * behind an onion) stays below this. The values are Bitcoin Core 30.0's nMinimumChainWork; mainnet's is the work
++     * at block 912683, mined around 2025-09-01. An operator may set a newer value with cairnport.btcMinChainWork.<network>
++     * (hex). A network without a value here needs that setting.
++     */
++    static final Map<String, String> BTC_MIN_CHAIN_WORK = Map.of(
++            "main", "0000000000000000000000000000000000000000dee8e2a309ad8a9820433c68", // block 912683, ~2025-09-01
++            "testnet4", "00000000000000000000000000000000000000000000034a4690fe592dc49c7c", // block 91000
++            "signet", "000000000000000000000000000000000000000000000000000002b517f3d1a1",
++            "regtest", "00");
++
++    @Nullable
++    static java.math.BigInteger btcMinChainWork(String chain) {
++        String value = System.getProperty("cairnport.btcMinChainWork." + chain, BTC_MIN_CHAIN_WORK.get(chain));
++        if (value == null || value.isBlank()) return null;
++        String hex = value.trim().startsWith("0x") ? value.trim().substring(2) : value.trim();
++        return new java.math.BigInteger(hex, 16);
+     }
+ 
+     /** Review B-5: the most a Bitcoin node's tip may lag behind this clock before releases wait. */
+@@ -426,7 +457,8 @@ public final class CairnportPaymentWatcher {
+ 
+     /**
+      * Null if one Bitcoin node's view is fit to release on: done with the initial download, every known header has its
+-     * block, and the tip at most {@link #BTC_MAX_TIP_AGE_SECONDS} old; else what is wrong (review B-5).
++     * block, the tip at most {@link #BTC_MAX_TIP_AGE_SECONDS} old, and the chain at least the minimum work for its
++     * network ({@link #btcMinChainWork(String)}); else what is wrong (review B-5, R-12).
+      */
+     @Nullable
+     static String btcNodeProblem(JsonObject chainInfo, long tipTime, long nowSeconds) {
+@@ -435,6 +467,19 @@ public final class CairnportPaymentWatcher {
+         long blocks = chainInfo.get("blocks").getAsLong(), headers = chainInfo.get("headers").getAsLong();
+         if (blocks != headers) return "not synced (" + blocks + " of " + headers + " blocks)";
+         if (nowSeconds - tipTime > BTC_MAX_TIP_AGE_SECONDS) return "its newest block is " + (nowSeconds - tipTime) / 60 + " minutes old";
++        // review R-12: the chain must carry at least the known minimum work for its network
++        if (!chainInfo.has("chain") || !chainInfo.has("chainwork")) return "no chain work information";
++        String chain = chainInfo.get("chain").getAsString();
++        java.math.BigInteger min;
++        java.math.BigInteger work;
++        try {
++            min = btcMinChainWork(chain);
++            work = new java.math.BigInteger(chainInfo.get("chainwork").getAsString(), 16);
++        } catch (NumberFormatException e) {
++            return "chain work could not be read";
++        }
++        if (min == null) return "network " + chain + " has no minimum chain work (set cairnport.btcMinChainWork." + chain + ")";
++        if (work.compareTo(min) < 0) return "its chain has less work than the known minimum for " + chain;
+         return null;
+     }
+ 
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index fd5406efc..f4202963e 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -692,19 +692,41 @@ public class CairnportSecurityPassTest {
+     }
+ 
+     @Test
+-    public void bitcoinReleasesNeedASyncedLocalNode() { // review B-5
+-        assertTrue(CairnportPaymentWatcher.isLocalOrOnion("http://127.0.0.1:8332"));
+-        assertTrue(CairnportPaymentWatcher.isLocalOrOnion("http://[::1]:8332"));
+-        assertFalse(CairnportPaymentWatcher.isLocalOrOnion("https://btc.example.com:8332"));
++    public void bitcoinReleasesNeedASyncedLocalNode() { // review B-5, R-12
++        assertTrue(CairnportPaymentWatcher.isOwnNode("http://127.0.0.1:8332", ""));
++        assertTrue(CairnportPaymentWatcher.isOwnNode("http://[::1]:8332", ""));
++        assertFalse(CairnportPaymentWatcher.isOwnNode("https://btc.example.com:8332", ""));
++        String onion = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion";
++        assertFalse(CairnportPaymentWatcher.isOwnNode("http://" + onion + ":8332", "")); // an onion is not own by itself
++        assertFalse(CairnportPaymentWatcher.isOwnNode("http://" + onion + ":8332", "other.onion"));
++        assertTrue(CairnportPaymentWatcher.isOwnNode("http://" + onion + ":8332", "x.onion, " + onion.toUpperCase()));
+         long now = 1_800_000_000L;
+-        JsonObject ok = JsonParser.parseString("{\"blocks\":900000,\"headers\":900000,\"initialblockdownload\":false}").getAsJsonObject();
++        String mainWork = "\"chain\":\"main\",\"chainwork\":\"0000000000000000000000000000000000000000f0000000000000000000000000\"";
++        JsonObject ok = JsonParser.parseString("{\"blocks\":900000,\"headers\":900000,\"initialblockdownload\":false," + mainWork + "}").getAsJsonObject();
+         assertNull(CairnportPaymentWatcher.btcNodeProblem(ok, now - 600, now));
+         assertNotNull(CairnportPaymentWatcher.btcNodeProblem(ok, now - 3 * 60 * 60, now)); // stale tip
+-        JsonObject ibd = JsonParser.parseString("{\"blocks\":900000,\"headers\":900000,\"initialblockdownload\":true}").getAsJsonObject();
++        JsonObject ibd = JsonParser.parseString("{\"blocks\":900000,\"headers\":900000,\"initialblockdownload\":true," + mainWork + "}").getAsJsonObject();
+         assertNotNull(CairnportPaymentWatcher.btcNodeProblem(ibd, now, now));
+-        JsonObject behind = JsonParser.parseString("{\"blocks\":899990,\"headers\":900000,\"initialblockdownload\":false}").getAsJsonObject();
++        JsonObject behind = JsonParser.parseString("{\"blocks\":899990,\"headers\":900000,\"initialblockdownload\":false," + mainWork + "}").getAsJsonObject();
+         assertNotNull(CairnportPaymentWatcher.btcNodeProblem(behind, now, now));
+         assertNotNull(CairnportPaymentWatcher.btcNodeProblem(new JsonObject(), now, now));
++        // a synced-looking node on a short chain, or one that says nothing about its work, is not trusted
++        String base = "{\"blocks\":900000,\"headers\":900000,\"initialblockdownload\":false";
++        assertNotNull(CairnportPaymentWatcher.btcNodeProblem(JsonParser.parseString(base + "}").getAsJsonObject(), now - 600, now));
++        JsonObject weak = JsonParser.parseString(base + ",\"chain\":\"main\",\"chainwork\":\"00000000000000000000000000000000000000000000000000000000ffffffff\"}").getAsJsonObject();
++        assertNotNull(CairnportPaymentWatcher.btcNodeProblem(weak, now - 600, now));
++        JsonObject unknown = JsonParser.parseString(base + ",\"chain\":\"test\",\"chainwork\":\"ff\"}").getAsJsonObject();
++        assertNotNull(CairnportPaymentWatcher.btcNodeProblem(unknown, now - 600, now)); // no known floor: needs a setting
++        JsonObject regtest = JsonParser.parseString(base + ",\"chain\":\"regtest\",\"chainwork\":\"02\"}").getAsJsonObject();
++        assertNull(CairnportPaymentWatcher.btcNodeProblem(regtest, now - 600, now));
++        // the operator can raise the floor per network
++        System.setProperty("cairnport.btcMinChainWork.main", "0x1000000000000000000000000000000");
++        try {
++            assertNotNull(CairnportPaymentWatcher.btcNodeProblem(ok, now - 600, now));
++        } finally {
++            System.clearProperty("cairnport.btcMinChainWork.main");
++        }
++        assertNull(CairnportPaymentWatcher.btcNodeProblem(ok, now - 600, now));
+     }
+ 
+     @Test
+-- 
+2.43.0
+

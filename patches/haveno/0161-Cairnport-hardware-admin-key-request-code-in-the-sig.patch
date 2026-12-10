@@ -1,0 +1,282 @@
+From 450554a48b2c408fc3cf49467f2dcf7dea21b479 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:59:44 +0000
+Subject: [PATCH 161/183] Cairnport: hardware admin key: request code in the
+ signed password text, setup token for the first key over the API (review L-3)
+
+- The text a hardware admin key signs to set its API password showed only
+  hashes, so a compromised computer (or another API caller) could swap in
+  its own password and the person could not tell on the device. The text
+  now starts with a short code for the request ("code ABCD-EFGH", from the
+  request's random salt). The node also writes it to its log; the person
+  signs only if the device shows the same code.
+- ImportHardwareAdminKey over gRPC registered the first admin key on a
+  node for any caller with the API password (first come). Now, on a node
+  with no admin key yet, it needs a one-time setup token that the node
+  writes to its own log and console when asked (new field setup_token):
+  valid 30 minutes, for one key, and replaced after a wrong guess. The
+  desktop app registers the key locally and needs no token.
+- The public key check now decodes the point: ECKey.fromPublicOnly decodes
+  lazily, so a key that is not on the curve got through.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../admin/CairnportAdminKeyStore.java         | 42 +++++++++++--
+ .../admin/CairnportAdminService.java          | 55 +++++++++++++++++
+ .../cairnport/admin/CairnportAdminTest.java   | 59 ++++++++++++++++++-
+ .../grpc/GrpcCairnportAdminService.java       |  7 ++-
+ proto/src/main/proto/grpc.proto               |  1 +
+ 5 files changed, 156 insertions(+), 8 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+index 7f3e0c633..b689a570c 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+@@ -112,8 +112,7 @@ public final class CairnportAdminKeyStore {
+      * of a hardware key is never set here, only with the device's signature ({@link #setExternalPassword}).
+      */
+     public void createExternal(byte[] pubKey, @Nullable char[] apiPassword) throws IOException {
+-        if (pubKey == null || pubKey.length != 33 || (pubKey[0] != 2 && pubKey[0] != 3)) throw new IllegalArgumentException("A compressed public key (66 hex characters) is needed");
+-        ECKey.fromPublicOnly(pubKey); // throws if not on the curve
++        checkPublicKey(pubKey);
+         if (apiPassword != null) throw new IllegalArgumentException("The hardware key's API password is set with the device's signature (setExternalPassword)");
+         if (hasKey()) throw new IllegalStateException("An admin key already exists on this node");
+         JsonObject o = new JsonObject();
+@@ -123,9 +122,44 @@ public final class CairnportAdminKeyStore {
+         writePrivate(keyFile(), new Gson().toJson(o).getBytes(StandardCharsets.UTF_8));
+     }
+ 
++    /**
++     * A compressed secp256k1 public key that is on the curve. Review L-3: decoded here, since ECKey.fromPublicOnly only
++     * decodes the point when it is first used, so it let a key that is not on the curve through.
++     */
++    static void checkPublicKey(byte[] pubKey) {
++        if (pubKey == null || pubKey.length != 33 || (pubKey[0] != 2 && pubKey[0] != 3)) throw new IllegalArgumentException("A compressed public key (66 hex characters) is needed");
++        try {
++            if (!ECKey.CURVE.getCurve().decodePoint(pubKey).isValid()) throw new IllegalArgumentException("not on the curve");
++        } catch (RuntimeException e) {
++            throw new IllegalArgumentException("The public key is not a valid secp256k1 key");
++        }
++    }
++
++    /**
++     * Review L-3: a short code for one password request, from its random salt (8 characters, A-Z and 2-7, as XXXX-XXXX).
++     * It is shown on this computer and is part of the text the device signs, so the person can see on the device that it
++     * signs the request they made, not one a compromised computer or another API caller swapped in.
++     */
++    public static String passwordCode(byte[] salt) {
++        byte[] h = AdminCrypto.sha256(concat("Cairnport admin password code".getBytes(StandardCharsets.UTF_8), salt));
++        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
++        StringBuilder sb = new StringBuilder();
++        long bits = 0;
++        for (int k = 0; k < 5; k++) bits = (bits << 8) | (h[k] & 0xff);
++        for (int k = 7; k >= 0; k--) sb.append(alphabet.charAt((int) ((bits >>> (5 * k)) & 31)));
++        return sb.substring(0, 4) + "-" + sb.substring(4);
++    }
++
++    private static byte[] concat(byte[] a, byte[] b) {
++        byte[] c = Arrays.copyOf(a, a.length + b.length);
++        System.arraycopy(b, 0, c, a.length, b.length);
++        return c;
++    }
++
+     /**
+      * Review R-10: the text the hardware key signs to set (or replace) its API password: the key, the password's salted
+-     * hash and the hash it replaces, so neither the gRPC API password nor an old signed text can set it.
++     * hash and the hash it replaces, so neither the gRPC API password nor an old signed text can set it. Review L-3: it
++     * starts with the request's code ({@link #passwordCode}), which the person matches with the code shown on screen.
+      */
+     public String externalPasswordText(char[] password, byte[] salt) throws IOException {
+         JsonObject o = read();
+@@ -134,7 +168,7 @@ public final class CairnportAdminKeyStore {
+         byte[] derived = derive(password, salt);
+         try {
+             String replaces = o.has("passwordHash") ? AdminCrypto.hex(AdminCrypto.sha256(Base64.getDecoder().decode(o.get("passwordHash").getAsString()))).substring(0, 16) : "none";
+-            return "Cairnport admin API password | key " + o.get("pubKey").getAsString().substring(0, 16) + " | set "
++            return "Cairnport admin API password | code " + passwordCode(salt) + " | key " + o.get("pubKey").getAsString().substring(0, 16) + " | set "
+                     + AdminCrypto.hex(AdminCrypto.sha256(AdminCrypto.sha256(derived))).substring(0, 32) + " | replaces " + replaces;
+         } finally {
+             Arrays.fill(derived, (byte) 0);
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 5315a164c..1e95af588 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -506,6 +506,59 @@ public class CairnportAdminService {
+     /** Pending API password changes for the hardware key: salt by the text to sign (review R-10). */
+     private final Map<String, byte[]> passwordSalts = new HashMap<>();
+ 
++    /** Review L-3: how long a setup token for the first admin key over the API is valid. */
++    public static final long SETUP_TOKEN_TTL_MS = 30 * 60 * 1000L;
++    @Nullable
++    private String setupToken;
++    private long setupTokenExpiresAt;
++
++    /**
++     * Review L-3: {@link #importExternalKey(String, char[], String)} for a caller over the API. On a node with no admin key
++     * yet, the first key may only be registered with the one-time setup token this node writes to its own log (and
++     * console) when asked for one: whoever only has the gRPC API password cannot make their key this node's admin key.
++     * Without a token, or with a wrong or expired one, a new token is written to the log and the call is refused; a token
++     * is used up when the key is registered. The desktop app registers the key locally and needs no token.
++     */
++    @Nullable
++    public String importExternalKeyOverApi(String pubKeyHex, @Nullable char[] apiPassword, @Nullable String signatureBase64,
++                                           @Nullable String token) throws IOException {
++        synchronized (keyLock) {
++            if (keyStore.hasKey()) return importExternalKey(pubKeyHex, apiPassword, signatureBase64);
++            CairnportAdminKeyStore.checkPublicKey(AdminCrypto.unhex(pubKeyHex.trim())); // before a token is spent
++            long now = System.currentTimeMillis();
++            boolean valid = setupToken != null && now < setupTokenExpiresAt && token != null
++                    && java.security.MessageDigest.isEqual(setupToken.getBytes(java.nio.charset.StandardCharsets.US_ASCII),
++                    token.trim().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
++            if (!valid) {
++                boolean given = token != null && !token.isBlank();
++                issueSetupToken(now);
++                throw new SecurityException((given ? "Wrong or expired setup token. " : "")
++                        + "This node has no admin key yet: registering the first one over the API needs the one-time setup token "
++                        + "now written to this node's log (and console). Pass it as setup_token");
++            }
++            setupToken = null;
++            log.info("Cairnport: first admin key registered over the API with the one-time setup token");
++            return importExternalKey(pubKeyHex, apiPassword, signatureBase64);
++        }
++    }
++
++    private void issueSetupToken(long now) {
++        byte[] b = new byte[16];
++        new java.security.SecureRandom().nextBytes(b);
++        setupToken = AdminCrypto.hex(b);
++        setupTokenExpiresAt = now + SETUP_TOKEN_TTL_MS;
++        log.warn("Cairnport: one-time admin setup token (valid 30 minutes, for registering this node's first admin key over the API "
++                + "only; do not pass it on): {}", setupToken);
++    }
++
++    /** Tests: the current setup token, as the log shows it. */
++    @Nullable
++    String setupTokenForTest() {
++        synchronized (keyLock) {
++            return setupToken;
++        }
++    }
++
+     /**
+      * Registers a hardware admin key, and (review R-10) sets the password that actions for it over the API need: without
+      * {@code signatureBase64} it returns the text the device must sign for that password; with the device's signature of
+@@ -529,6 +582,8 @@ public class CairnportAdminService {
+                 String text = keyStore.externalPasswordText(apiPassword, salt);
+                 passwordSalts.clear();
+                 passwordSalts.put(text, salt);
++                // review L-3: the code in the text, shown here too, so the person can match it on the device
++                log.info("Cairnport: hardware admin key API password requested; the device must show code {}", CairnportAdminKeyStore.passwordCode(salt));
+                 return text;
+             }
+             byte[] sig;
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index e4753f296..918217bf2 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1828,7 +1828,8 @@ public class CairnportAdminTest {
+         byte[] salt = new byte[16];
+         assertThrows(IllegalArgumentException.class, () -> ks.externalPasswordText("short".toCharArray(), salt));
+         String text = ks.externalPasswordText("correct horse battery".toCharArray(), salt);
+-        assertTrue(text.startsWith("Cairnport admin API password | key " + k.getPublicKeyAsHex().substring(0, 16) + " | set "), text);
++        assertTrue(text.startsWith("Cairnport admin API password | code " + CairnportAdminKeyStore.passwordCode(salt) + " | key "
++                + k.getPublicKeyAsHex().substring(0, 16) + " | set "), text);
+         assertTrue(text.endsWith(" | replaces none"), text);
+         // someone with only the API password (no device) cannot set it
+         assertThrows(SecurityException.class, () -> ks.setExternalPassword("correct horse battery".toCharArray(), salt, AdminCrypto.signTextAsHardware(new ECKey(), text)));
+@@ -1846,6 +1847,62 @@ public class CairnportAdminTest {
+         assertThrows(IllegalStateException.class, () -> ks.createExternal(new ECKey().getPubKey()));
+     }
+ 
++    @Test
++    public void l3HardwarePasswordTextCarriesTheRequestCodeAndTheFirstKeyOverTheApiNeedsTheSetupToken() throws Exception { // review L-3
++        // the code: from the request's random salt, readable, different per request, and in the signed text
++        byte[] s1 = new byte[16];
++        byte[] s2 = new byte[16];
++        s2[15] = 1;
++        String c1 = CairnportAdminKeyStore.passwordCode(s1);
++        assertTrue(c1.matches("[A-Z2-7]{4}-[A-Z2-7]{4}"), c1);
++        assertEquals(c1, CairnportAdminKeyStore.passwordCode(s1.clone()));
++        assertNotEquals(c1, CairnportAdminKeyStore.passwordCode(s2));
++
++        File dir = Files.createTempDirectory("cp-l3").toFile();
++        haveno.common.config.Config config = new haveno.common.config.Config("--appDataDir=" + dir.getAbsolutePath());
++        haveno.network.p2p.P2PService p2p = org.mockito.Mockito.mock(haveno.network.p2p.P2PService.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
++        java.lang.reflect.Field instance = CairnportAdminService.class.getDeclaredField("instance");
++        instance.setAccessible(true);
++        Object before = instance.get(null);
++        CairnportAdminService service = new CairnportAdminService(p2p, org.mockito.Mockito.mock(haveno.network.p2p.storage.persistence.AppendOnlyDataStoreService.class),
++                storage(List.of()), config);
++        instance.set(null, before); // other tests must not see this node's admin service
++        ECKey device = new ECKey();
++        String pub = device.getPublicKeyAsHex();
++        // no admin key yet: over the API the first key needs the token the node writes to its log
++        assertNull(service.setupTokenForTest());
++        SecurityException e = assertThrows(SecurityException.class, () -> service.importExternalKeyOverApi(pub, null, null, null));
++        assertTrue(e.getMessage().contains("setup token"), e.getMessage());
++        String token = service.setupTokenForTest();
++        assertNotNull(token);
++        assertFalse(service.isExternalKey());
++        // a wrong token is refused and spends the token: a new one is written
++        assertThrows(SecurityException.class, () -> service.importExternalKeyOverApi(pub, null, null, "zz" + token.substring(2)));
++        assertNotEquals(token, service.setupTokenForTest());
++        assertFalse(service.isExternalKey());
++        // a bad key does not use up the token
++        String token2 = service.setupTokenForTest();
++        assertThrows(IllegalArgumentException.class, () -> service.importExternalKeyOverApi("02" + "ff".repeat(32), null, null, token2));
++        assertEquals(token2, service.setupTokenForTest());
++        // the right token registers the key, once
++        assertNull(service.importExternalKeyOverApi(pub, null, null, " " + token2 + " "));
++        assertTrue(service.isExternalKey());
++        assertNull(service.setupTokenForTest());
++        // with the key in place, setting its API password needs no token; the text the device signs starts with the code
++        String text = service.importExternalKeyOverApi(pub, "correct horse battery".toCharArray(), null, null);
++        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^Cairnport admin API password \\| code ([A-Z2-7]{4}-[A-Z2-7]{4}) \\| key ").matcher(text);
++        assertTrue(m.find(), text);
++        // a second request gets another code, and only the latest text can be signed
++        String text2 = service.importExternalKeyOverApi(pub, "correct horse battery".toCharArray(), null, null);
++        assertNotEquals(text, text2);
++        assertThrows(SecurityException.class, () -> service.importExternalKeyOverApi(pub, "correct horse battery".toCharArray(),
++                java.util.Base64.getEncoder().encodeToString(AdminCrypto.signTextAsHardware(device, text)), null));
++        assertNull(service.importExternalKeyOverApi(pub, "correct horse battery".toCharArray(),
++                java.util.Base64.getEncoder().encodeToString(AdminCrypto.signTextAsHardware(device, text2)), null));
++        // another key can never replace it, token or not
++        assertThrows(IllegalStateException.class, () -> service.importExternalKeyOverApi(new ECKey().getPublicKeyAsHex(), null, null, token2));
++    }
++
+     // ---- review R-1 .. R-9: admission, relay, device text ----
+ 
+     static Map<String, String> fee(String maker) {
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+index f0f3a0d73..b633777e4 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+@@ -198,9 +198,10 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+     @Override
+     public void importHardwareAdminKey(ImportHardwareAdminKeyRequest req, StreamObserver<CreateAdminKeyReply> obs) {
+         reply(obs, () -> {
+-            // review R-10: the hardware key's API password is set only with the device's signature
+-            String text = admin.importExternalKey(req.getPubKey(), req.getPassword().isEmpty() ? null : req.getPassword().toCharArray(),
+-                    req.getSignature().isEmpty() ? null : req.getSignature());
++            // review R-10: the hardware key's API password is set only with the device's signature; review L-3: the first
++            // admin key over the API needs the one-time setup token from this node's log
++            String text = admin.importExternalKeyOverApi(req.getPubKey(), req.getPassword().isEmpty() ? null : req.getPassword().toCharArray(),
++                    req.getSignature().isEmpty() ? null : req.getSignature(), req.getSetupToken().isEmpty() ? null : req.getSetupToken());
+             return CreateAdminKeyReply.newBuilder().setPubKey(req.getPubKey().trim().toLowerCase()).setTextToSign(text == null ? "" : text).build();
+         });
+     }
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index df82b21a1..2285dd6fb 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -1283,6 +1283,7 @@ message ImportHardwareAdminKeyRequest {
+     string pub_key = 1; // compressed public key, hex
+     string password = 2; // password that PrepareAdminAction and SubmitSignedAdminAction need over the API (at least 12 characters)
+     string signature = 3; // the device's signature (base64) of the text_to_sign returned for this password; sets the password
++    string setup_token = 4; // on a node with no admin key yet: the one-time token the node writes to its log when asked (review L-3)
+ }
+ 
+ message PrepareAdminActionRequest {
+-- 
+2.43.0
+

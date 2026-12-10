@@ -1,0 +1,410 @@
+From 01b871f812d9b18b88f35cf6da2a8afc6e374ccb Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:14:41 +0000
+Subject: [PATCH 26/34] Cairnport: buyer never gives up the refund on one
+ server's word (review C-1/H-1)
+
+The buyer concluded BtcPunished as soon as some Electrum server returned
+the punish transaction. The seller can build that transaction (it holds the
+buyer's pre-signed part) and hand it to a server without publishing it, so
+the buyer stopped refunding and the seller punished for real later.
+Similar single-server conclusions could stop the cancel.
+
+- BtcCancelled: BtcPunished only once TxPunish is in a block with a Merkle
+  proof against the checked chain, at least 3 deep (or the finality setting,
+  if higher). Until then the buyer keeps trying to refund; a refund after a
+  real punish just cannot be published.
+- CancelTimelockExpired: the early refund must be confirmed (proven) to stop
+  the cancel. A copy on a server, or a mempool entry, no longer does; if it
+  is really in the mempool, our cancel conflicts with it and is retried.
+- BtcCancelPublished re-publishes TxCancel until it confirms, so a server
+  that only pretends to have TxCancel cannot hold the swap there.
+- TxRedeem detection tries every copy the servers sent: a copy with a
+  garbage witness from a lying server no longer hides the real one (the
+  signature in the real one is checked against the adaptor signature).
+- Manual cancel/refund: a punish timelock that has expired no longer
+  records BtcPunished unless TxPunish is proven; refund is attempted.
+
+The seller side (C-2/H-2) needs no change here: it waits for the buyer's
+lock with wait_until_final, which now counts only Merkle-proven
+confirmations against the proof-of-work checked chain.
+
+Test: swap-machine builds real swap states and checks, against a wallet
+that hands out copies but proves nothing, that TxPunish (copy, mempool,
+2 deep) and TxEarlyRefund (mempool) do not count, and that a garbage
+TxRedeem copy first does not hide the real one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/lib.rs         |   3 +-
+ swap-machine/src/bob/mod.rs       |  85 +++++++++++++++++++-----
+ swap-machine/src/lib.rs           | 107 ++++++++++++++++++++++++++++++
+ swap/src/cli/cancel_and_refund.rs |  17 ++++-
+ swap/src/protocol/bob/swap.rs     |  23 +++++--
+ 5 files changed, 209 insertions(+), 26 deletions(-)
+
+diff --git a/bitcoin-wallet/src/lib.rs b/bitcoin-wallet/src/lib.rs
+index 0e31286..45492bb 100644
+--- a/bitcoin-wallet/src/lib.rs
++++ b/bitcoin-wallet/src/lib.rs
+@@ -10,7 +10,8 @@ pub mod primitives;
+ 
+ pub use crate::primitives::{ScriptStatus, Subscription, Watchable};
+ use anyhow::Result;
+-use bdk_wallet::{Balance, export::FullyNodedExport};
++/// Types in the [`BitcoinWallet`] trait, also for implementations in other crates (tests).
++pub use bdk_wallet::{Balance, export::FullyNodedExport};
+ pub use bitcoin::{Address, Amount, Network, Psbt, Txid, Weight};
+ 
+ #[derive(Debug, thiserror::Error)]
+diff --git a/swap-machine/src/bob/mod.rs b/swap-machine/src/bob/mod.rs
+index a31982e..aef8604 100644
+--- a/swap-machine/src/bob/mod.rs
++++ b/swap-machine/src/bob/mod.rs
+@@ -2,7 +2,7 @@
+ 
+ use crate::common::{CROSS_CURVE_PROOF_SYSTEM, Message0, Message1, Message2, Message3, Message4};
+ use anyhow::{Context, Result, anyhow, bail};
+-use bitcoin_wallet::primitives::Subscription;
++use bitcoin_wallet::primitives::{ScriptStatus, Subscription};
+ use ecdsa_fun::Signature;
+ use ecdsa_fun::adaptor::{Adaptor, HashTranscript};
+ use ecdsa_fun::nonce::Deterministic;
+@@ -453,6 +453,9 @@ pub fn is_swap_complete(state: &BobState) -> bool {
+     )
+ }
+ 
++/// Confirmations of `TxPunish` (with Merkle proof) before the buyer stops trying to refund.
++pub const MIN_PUNISH_PROOF_CONFIRMATIONS: u32 = 3;
++
+ #[allow(non_snake_case)]
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct State0 {
+@@ -1216,12 +1219,20 @@ impl State4 {
+             bitcoin::TxRedeem::new(&self.tx_lock, &self.redeem_address, self.tx_redeem_fee);
+         let tx_redeem_encsig = self.b.encsign(self.S_a_bitcoin, tx_redeem.digest());
+ 
+-        let tx_redeem_candidate = bitcoin_wallet.get_raw_transaction(tx_redeem.txid()).await?;
+-
+-        if let Some(tx_redeem_candidate) = tx_redeem_candidate {
+-            let tx_redeem_sig =
+-                tx_redeem.extract_signature_by_key(tx_redeem_candidate, self.b.public())?;
+-            let s_a = bitcoin::recover(self.S_a_bitcoin, tx_redeem_sig, tx_redeem_encsig)?;
++        // A lying server can send TxRedeem with a garbage witness; try every copy.
++        let candidates = bitcoin_wallet
++            .get_raw_transaction_copies(tx_redeem.txid())
++            .await?;
++        // A copy without a valid signature counts as not found.
++        let s_a = candidates.into_iter().find_map(|candidate| {
++            tx_redeem
++                .extract_signature_by_key(candidate, self.b.public())
++                .and_then(|sig| bitcoin::recover(self.S_a_bitcoin, sig, tx_redeem_encsig.clone()))
++                .inspect_err(|error| tracing::warn!(?error, "Skipping a TxRedeem candidate"))
++                .ok()
++        });
++
++        if let Some(s_a) = s_a {
+             let s_a = monero_oxide_ext::PrivateKey::from_scalar(
+                 monero::private_key_from_secp256k1_scalar(s_a.into()).into_monero_oxide(),
+             );
+@@ -1486,15 +1497,15 @@ impl State6 {
+ 
+         let tx_redeem = bitcoin::TxRedeem::new(&self.tx_lock, redeem_address, tx_redeem_fee);
+ 
+-        let Some(tx_redeem_candidate) = bitcoin_wallet
+-            .get_raw_transaction(tx_redeem.txid())
++        // A lying server can send TxRedeem with a garbage witness; try every copy.
++        let candidates = bitcoin_wallet
++            .get_raw_transaction_copies(tx_redeem.txid())
+             .await
+-            .context("Failed to check for existence of tx_redeem")?
+-        else {
+-            return Ok(None);
+-        };
++            .context("Failed to check for existence of tx_redeem")?;
+ 
+-        Ok(self.s_a_from_redeem_candidate(tx_redeem_candidate))
++        Ok(candidates
++            .into_iter()
++            .find_map(|candidate| self.s_a_from_redeem_candidate(candidate)))
+     }
+ 
+     fn s_a_from_redeem_candidate(
+@@ -1650,14 +1661,52 @@ impl State6 {
+         Ok(tx)
+     }
+ 
++    /// `TxCancel` signed by both parties, ready to publish.
++    pub fn signed_tx_cancel(&self) -> Result<Transaction> {
++        self.construct_tx_cancel()?
++            .complete_as_bob(self.A, self.b.clone(), self.tx_cancel_sig_a.clone())
++            .context("Failed to complete Bitcoin cancel transaction")
++    }
++
++    /// Whether `TxPunish` is in a block at least [`MIN_PUNISH_PROOF_CONFIRMATIONS`]
++    /// (or the finality setting, if higher) deep.
++    ///
++    /// Only a Merkle proof against the proof-of-work checked chain counts (see
++    /// `bitcoin_wallet::Client::status_of_script`). A server that merely has a copy
++    /// of `TxPunish` proves nothing: Alice can build it and hand it to a server
++    /// without publishing it, to make us give up the refund.
++    pub async fn is_tx_punish_proven(
++        &self,
++        bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
++    ) -> Result<bool> {
++        let min_confirmations = bitcoin_wallet
++            .finality_confirmations()
++            .max(MIN_PUNISH_PROOF_CONFIRMATIONS);
++        let tx_punish = self.construct_tx_punish()?;
++        let status = bitcoin_wallet
++            .status_of_script(&tx_punish)
++            .await
++            .context("Failed to check the status of tx_punish")?;
++        Ok(matches!(status, ScriptStatus::Confirmed(confirmed) if confirmed.meets_target(min_confirmations)))
++    }
++
++    /// Whether `TxEarlyRefund` is in a block (Merkle proof against the checked chain).
++    pub async fn is_tx_early_refund_confirmed(
++        &self,
++        bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
++    ) -> Result<bool> {
++        let status = bitcoin_wallet
++            .status_of_script(&self.construct_tx_early_refund())
++            .await
++            .context("Failed to check the status of tx_early_refund")?;
++        Ok(matches!(status, ScriptStatus::Confirmed(_)))
++    }
++
+     pub async fn submit_tx_cancel(
+         &self,
+         bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
+     ) -> Result<(Txid, Subscription)> {
+-        let transaction = self
+-            .construct_tx_cancel()?
+-            .complete_as_bob(self.A, self.b.clone(), self.tx_cancel_sig_a.clone())
+-            .context("Failed to complete Bitcoin cancel transaction")?;
++        let transaction = self.signed_tx_cancel()?;
+ 
+         let (tx_id, subscription) = bitcoin_wallet
+             .ensure_broadcasted(transaction, "cancel")
+diff --git a/swap-machine/src/lib.rs b/swap-machine/src/lib.rs
+index 8fbae22..b896a4a 100644
+--- a/swap-machine/src/lib.rs
++++ b/swap-machine/src/lib.rs
+@@ -287,6 +287,8 @@ mod tests {
+             .unwrap();
+         let refund_transaction = bob_state6.construct_best_bitcoin_refund_tx().unwrap().0;
+ 
++        lying_server::check(&bob_state6, &punish_transaction, &redeem_transaction).await;
++
+         // A `State6` created from `State3` recovers the Monero lock keys from Alice's `TxRedeem`.
+         let s_a = bob_state6_from_state3
+             .recover_s_a(std::sync::Arc::new(redeem_transaction.clone()))
+@@ -577,3 +579,108 @@ mod tests {
+         )
+     }
+ }
++
++#[cfg(test)]
++mod lying_server {
++    //! What one lying Electrum server can make the buyer conclude (review C-1/H-1).
++    use crate::bob;
++    use ::bitcoin::{Address, Amount, Network, Psbt, Transaction, Txid, Weight};
++    use anyhow::Result;
++    use bitcoin_wallet::primitives::Confirmed;
++    use bitcoin_wallet::{
++        ApolloOutputShape, Balance, BitcoinWallet, FullyNodedExport, ScriptStatus, Subscription,
++        Watchable,
++    };
++    use std::collections::HashMap;
++    use std::sync::Arc;
++    use utxo_ownership_proof::{Challenge, OwnershipProof};
++
++    /// Copies a server hands out (`get_raw_transaction`) and the statuses with a
++    /// valid Merkle proof (`status_of_script`).
++    #[derive(Default)]
++    struct Chain {
++        copies: HashMap<Txid, Vec<Arc<Transaction>>>,
++        statuses: HashMap<Txid, ScriptStatus>,
++    }
++
++    #[async_trait::async_trait]
++    impl BitcoinWallet for Chain {
++        async fn status_of_script(&self, tx: &dyn Watchable) -> Result<ScriptStatus> {
++            Ok(self.statuses.get(&tx.id()).copied().unwrap_or(ScriptStatus::Unseen))
++        }
++        async fn get_raw_transaction(&self, txid: Txid) -> Result<Option<Arc<Transaction>>> {
++            Ok(self.copies.get(&txid).and_then(|c| c.first().cloned()))
++        }
++        async fn get_raw_transaction_copies(&self, txid: Txid) -> Result<Vec<Arc<Transaction>>> {
++            Ok(self.copies.get(&txid).cloned().unwrap_or_default())
++        }
++        fn finality_confirmations(&self) -> u32 {
++            1
++        }
++        async fn balance(&self) -> Result<Amount> { unimplemented!() }
++        async fn balance_info(&self) -> Result<Balance> { unimplemented!() }
++        async fn new_address(&self) -> Result<Address> { unimplemented!() }
++        async fn send_to_address(&self, _: Address, _: Amount, _: Amount, _: Option<Address>, _: Option<usize>) -> Result<Psbt> { unimplemented!() }
++        async fn send_to_address_dynamic_fee(&self, _: Address, _: Amount, _: Option<Address>, _: Option<usize>) -> Result<Psbt> { unimplemented!() }
++        async fn send_to_address_with_apollo_output(&self, _: Address, _: Amount, _: Address, _: Amount, _: Amount, _: Option<Address>, _: Option<usize>) -> Result<Psbt> { unimplemented!() }
++        async fn is_transaction_conflicted(&self, _: Txid, _: u32) -> Result<bool> { unimplemented!() }
++        fn reserve_outpoints(&self, _: Vec<::bitcoin::OutPoint>) { unimplemented!() }
++        fn release_outpoint(&self, _: &::bitcoin::OutPoint) { unimplemented!() }
++        async fn wallet_spending_transactions(&self) -> Vec<Arc<Transaction>> { unimplemented!() }
++        async fn sweep_balance_to_address_dynamic_fee(&self, _: Address) -> Result<Psbt> { unimplemented!() }
++        async fn sign_and_finalize(&self, _: Psbt) -> Result<Transaction> { unimplemented!() }
++        fn prove_utxo_ownership(&self, _: &Psbt, _: Challenge) -> Result<Vec<OwnershipProof>> { unimplemented!() }
++        async fn ensure_broadcasted(&self, _: Transaction, _: &str) -> Result<(Txid, Subscription)> { unimplemented!() }
++        async fn broadcast(&self, _: Transaction, _: &str) -> Result<(Txid, Subscription)> { unimplemented!() }
++        async fn broadcast_without_subscription(&self, _: Transaction, _: &str) -> Result<Txid> { unimplemented!() }
++        async fn sync(&self) -> Result<()> { unimplemented!() }
++        async fn health_check(&self) -> Result<()> { unimplemented!() }
++        async fn subscribe_to(&self, _: Box<dyn Watchable>) -> Subscription { unimplemented!() }
++        async fn max_giveable_with_optional_apollo(&self, _: usize, _: Option<usize>, _: Option<ApolloOutputShape>) -> Result<(Amount, Amount)> { unimplemented!() }
++        async fn estimate_fee(&self, _: Weight, _: Option<Amount>) -> Result<Amount> { unimplemented!() }
++        async fn estimate_fee_for_target(&self, _: Weight, _: u32) -> Result<Amount> { unimplemented!() }
++        async fn swap_fee_rate(&self) -> Result<::bitcoin::FeeRate> { unimplemented!() }
++        fn network(&self) -> Network { unimplemented!() }
++        async fn wallet_export(&self, _: &str) -> Result<FullyNodedExport> { unimplemented!() }
++    }
++
++    fn confirmed(confirmations: u32) -> ScriptStatus {
++        ScriptStatus::Confirmed(Confirmed::new(confirmations - 1))
++    }
++
++    pub(crate) async fn check(state6: &bob::State6, punish: &Transaction, redeem: &Transaction) {
++        let punish_txid = punish.compute_txid();
++        assert_eq!(punish_txid, state6.construct_tx_punish().unwrap().txid());
++
++        // A server hands out the punish transaction, but it is in no proven block.
++        let mut chain = Chain::default();
++        chain.copies.insert(punish_txid, vec![Arc::new(punish.clone())]);
++        assert!(!state6.is_tx_punish_proven(&chain).await.unwrap());
++        chain.statuses.insert(punish_txid, ScriptStatus::InMempool);
++        assert!(!state6.is_tx_punish_proven(&chain).await.unwrap());
++        // Proven, but not deep enough yet.
++        chain.statuses.insert(punish_txid, confirmed(bob::MIN_PUNISH_PROOF_CONFIRMATIONS - 1));
++        assert!(!state6.is_tx_punish_proven(&chain).await.unwrap());
++        chain.statuses.insert(punish_txid, confirmed(bob::MIN_PUNISH_PROOF_CONFIRMATIONS));
++        assert!(state6.is_tx_punish_proven(&chain).await.unwrap());
++
++        // A server hands out the early refund: only a proven confirmation counts.
++        let early_refund = state6.construct_tx_early_refund().txid();
++        let mut chain = Chain::default();
++        chain.statuses.insert(early_refund, ScriptStatus::InMempool);
++        assert!(!state6.is_tx_early_refund_confirmed(&chain).await.unwrap());
++        chain.statuses.insert(early_refund, confirmed(1));
++        assert!(state6.is_tx_early_refund_confirmed(&chain).await.unwrap());
++
++        // A copy of TxRedeem with a garbage witness first does not hide the real one.
++        let mut garbage = redeem.clone();
++        garbage.input[0].witness = ::bitcoin::Witness::from_slice(&[vec![1u8; 71], vec![2u8; 71], vec![3u8; 10]]);
++        let redeem_txid = redeem.compute_txid();
++        assert_eq!(garbage.compute_txid(), redeem_txid);
++        let mut chain = Chain::default();
++        chain.copies.insert(redeem_txid, vec![Arc::new(garbage.clone())]);
++        assert!(state6.check_for_tx_redeem(&chain).await.unwrap().is_none());
++        chain.copies.insert(redeem_txid, vec![Arc::new(garbage), Arc::new(redeem.clone())]);
++        assert!(state6.check_for_tx_redeem(&chain).await.unwrap().is_some());
++    }
++}
+diff --git a/swap/src/cli/cancel_and_refund.rs b/swap/src/cli/cancel_and_refund.rs
+index 62f6803..0cedb48 100644
+--- a/swap/src/cli/cancel_and_refund.rs
++++ b/swap/src/cli/cancel_and_refund.rs
+@@ -223,7 +223,15 @@ pub async fn cancel(
+             // The cancel transaction has not been published yet and we failed to publish it ourselves
+             // Here we try to figure out why
+             match state6.expired_timelock(bitcoin_wallet.as_ref()).await {
+-                // We cannot cancel because Alice has already cancelled and punished afterwards
++                // Alice may have cancelled and punished afterwards. Only a confirmed punish
++                // transaction (Merkle proof) settles that; otherwise the refund may still work.
++                Ok(ExpiredTimelocks::Punish { .. })
++                    if !state6.is_tx_punish_proven(bitcoin_wallet.as_ref()).await? =>
++                {
++                    bail!(err.context(
++                        "Cannot cancel swap: the punish timelock has expired, but the punish transaction is not confirmed. Try to refund now."
++                    ));
++                }
+                 Ok(ExpiredTimelocks::Punish { .. }) => {
+                     let state = BobState::BtcPunished {
+                         state: state6.clone(),
+@@ -480,6 +488,13 @@ async fn publish_refund(
+         ExpiredTimelocks::Cancel { .. } => {
+             // Refund possible
+         }
++        ExpiredTimelocks::Punish { .. }
++            if !state6.is_tx_punish_proven(bitcoin_wallet.as_ref()).await? =>
++        {
++            // The punish timelock has expired, but Alice has not punished (no confirmed
++            // TxPunish). The refund is valid until she does, so we try it.
++            tracing::warn!("The punish timelock has expired, trying to refund before Alice punishes");
++        }
+         ExpiredTimelocks::Punish { .. } => {
+             // We have been punished -> can't refund Bitcoin.
+             // Only option left is cooperative redeem which is out of scope for this function
+diff --git a/swap/src/protocol/bob/swap.rs b/swap/src/protocol/bob/swap.rs
+index cc36b63..03cc9a4 100644
+--- a/swap/src/protocol/bob/swap.rs
++++ b/swap/src/protocol/bob/swap.rs
+@@ -1229,12 +1229,16 @@ async fn advance_state(
+ 
+                     // TODO: Do these in parallel to speed up
+ 
+-                    // Check if tx_early_refund is present on the chain, if it is then there 
+-                    if state6.check_for_tx_early_refund(&*bitcoin_wallet).await.context("Failed to check for existence of tx_early_refund before cancelling").map_err(backoff::Error::transient)?.is_some() {
++                    // Check if tx_early_refund is confirmed. A copy of it on some server is not enough:
++                    // Alice can hand one to a server without publishing it, and we would never cancel.
++                    // If it is only in the mempool, our cancel conflicts with it and fails, and we retry.
++                    if state6.is_tx_early_refund_confirmed(&*bitcoin_wallet).await.context("Failed to check the status of tx_early_refund before cancelling").map_err(backoff::Error::transient)? {
+                         return Ok(BobState::BtcEarlyRefundPublished(state6.clone()));
+                     }
+ 
+-                    // Then we check if tx_cancel is present on the chain
++                    // Then we check if tx_cancel is present on the chain.
++                    // BtcCancelPublished keeps re-publishing it, so a server that only pretends
++                    // to have it cannot stop the cancel.
+                     if state6.check_for_tx_cancel(&*bitcoin_wallet).await.context("Failed to check for existence of tx_cancel before cancelling").map_err(backoff::Error::transient)?.is_some() {
+                         return Ok(BobState::BtcCancelPublished(state6.clone()));
+                     }
+@@ -1294,6 +1298,7 @@ async fn advance_state(
+             );
+ 
+             let tx_cancel_for_sub = state.construct_tx_cancel()?;
++            let signed_tx_cancel = state.signed_tx_cancel()?;
+             let (tx_cancel_sub, tx_early_refund_sub): (
+                 bitcoin_wallet::Subscription,
+                 bitcoin_wallet::Subscription,
+@@ -1337,6 +1342,9 @@ async fn advance_state(
+                 state5 = wait_for_tx_redeem_and_xmr_lock(&state, &*bitcoin_wallet, &monero_wallet) => {
+                     BobState::BtcRedeemed(state5)
+                 },
++                // We may be here because a server claimed tx_cancel exists. Keep it published
++                // until it is confirmed (re-publishing a known transaction is harmless).
++                infallible = keep_bitcoin_tx_published(&*bitcoin_wallet, swap_id, "cancel", signed_tx_cancel, BTC_REFUND_REPUBLISH_INTERVAL) => match infallible {},
+             }
+         }
+         BobState::BtcCancelled(state) => {
+@@ -1366,12 +1374,15 @@ async fn advance_state(
+                                 let tx_punish = state.construct_tx_punish().map_err(backoff::Error::transient)?;
+                                 let punish_txid = tx_punish.id();
+ 
+-                                if bitcoin_wallet.get_raw_transaction(punish_txid).await.map_err(backoff::Error::transient)?.is_some() {
+-                                    tracing::info!(%punish_txid, "Punish timelock expired and punish transaction has been found on the chain");
++                                // Only a punish transaction proven deep in the checked chain ends the refund
++                                // attempts. A copy on some server proves nothing, and trying to refund
++                                // after a real punish is harmless (the refund just cannot be published).
++                                if state.is_tx_punish_proven(&*bitcoin_wallet).await.map_err(backoff::Error::transient)? {
++                                    tracing::info!(%punish_txid, "Punish timelock expired and the punish transaction is confirmed");
+                                     return Ok(BobState::BtcPunished { tx_lock_id: state.tx_lock_id(), state });
+                                 }
+ 
+-                                tracing::debug!("Punish timelock expired but punish tx not found, attempting refund");
++                                tracing::debug!(%punish_txid, "Punish timelock expired but the punish transaction is not proven confirmed, attempting refund");
+                             }
+                             ExpiredTimelocks::Cancel { .. } => {
+                                 tracing::debug!("Cancel timelock expired, attempting refund");
+-- 
+2.43.0
+

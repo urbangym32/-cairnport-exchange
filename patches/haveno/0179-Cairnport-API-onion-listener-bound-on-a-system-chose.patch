@@ -1,0 +1,126 @@
+From 0339842e72d037d0e2fe37b7be8d85585f97aa88 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 07:08:01 +0000
+Subject: [PATCH 179/183] Cairnport: API onion listener bound on a
+ system-chosen port and read back (review R4, TOR-8)
+
+The API onion's own loopback listener used a port found free and closed again
+before gRPC bound it. Another local account could bind that port in between.
+The node then failed to start its API, or, if binding order differed, onion calls
+(with the API password) could reach the other account.
+
+The listener is now added with port 0 and the port is read from the server's
+bound sockets after the start. The onion is published only to that port, and not
+at all if it cannot be told apart from the main API listener.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../java/haveno/daemon/grpc/GrpcServer.java   | 38 ++++++++++++++-----
+ .../GrpcServiceRateMeteringConfigTest.java    |  6 +++
+ 2 files changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java
+index b20ee0c43..8fe7fc885 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcServer.java
+@@ -35,7 +35,6 @@ import java.io.IOException;
+ import java.io.UncheckedIOException;
+ import java.net.InetAddress;
+ import java.net.InetSocketAddress;
+-import java.net.ServerSocket;
+ import java.util.List;
+ import java.util.concurrent.TimeUnit;
+ import io.grpc.Metadata;
+@@ -58,7 +57,8 @@ public class GrpcServer {
+     private final NetworkNode networkNode;
+     private final Server server;
+     /** Loopback port that only the API onion forwards to, so its callers are told apart from local ones (TOR-8). */
+-    private final int onionLocalPort;
++    private volatile int onionLocalPort = -1;
++    private final PasswordAuthInterceptor passwordAuthInterceptor;
+     private volatile boolean isShutDownStarted;
+ 
+     @Inject
+@@ -94,9 +94,11 @@ public class GrpcServer {
+         NettyServerBuilder builder = NettyServerBuilder.forAddress(new InetSocketAddress(config.apiBindAddress, config.apiPort));
+         // second sweep TOR-8: the API onion forwards to a listener of its own on 127.0.0.1, so password failures that
+         // arrive over the onion never lock out the owner's local tools (and the other way round)
+-        this.onionLocalPort = config.apiHiddenService ? freeLoopbackPort() : -1;
+-        if (onionLocalPort > 0) builder.addListenAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), onionLocalPort));
+-        passwordAuthInterceptor.setOnionLocalPort(onionLocalPort);
++        // review R4 (TOR-8): the listener is bound on a port the system picks and read back after the start, never a port
++        // found free and closed first, which another local account could bind in between and so receive the onion's calls
++        if (config.apiHiddenService) builder.addListenAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
++        this.passwordAuthInterceptor = passwordAuthInterceptor;
++        passwordAuthInterceptor.setOnionLocalPort(-1);
+         this.server = builder
+                 .addService(shutdownService)
+                 .intercept(passwordAuthInterceptor)
+@@ -121,12 +123,20 @@ public class GrpcServer {
+         coreContext.setApiUser(true);
+     }
+ 
+-    private static int freeLoopbackPort() {
+-        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+-            return s.getLocalPort();
+-        } catch (IOException e) {
+-            throw new UncheckedIOException(e);
++    /**
++     * Review R4 (TOR-8): the port of the onion's own loopback listener, as this server bound it: the loopback listener
++     * that is not the main API listener ({@code apiPort}). -1 if there is none.
++     */
++    public static int onionListenerPort(List<? extends java.net.SocketAddress> listening, int apiPort) {
++        int found = -1;
++        for (java.net.SocketAddress a : listening) {
++            if (!(a instanceof InetSocketAddress)) continue;
++            InetSocketAddress i = (InetSocketAddress) a;
++            if (i.getPort() <= 0 || i.getPort() == apiPort || !i.getAddress().isLoopbackAddress()) continue;
++            if (found > 0 && found != i.getPort()) return -1; // ambiguous: publish nothing
++            found = i.getPort();
+         }
++        return found;
+     }
+ 
+     private ServerInterceptor[] interceptors() {
+@@ -155,6 +165,10 @@ public class GrpcServer {
+         try {
+             server.start();
+             log.info("listening on port {}", server.getPort());
++            if (config.apiHiddenService) {
++                onionLocalPort = onionListenerPort(server.getListenSockets(), config.apiPort);
++                passwordAuthInterceptor.setOnionLocalPort(onionLocalPort);
++            }
+         } catch (IOException ex) {
+             throw new UncheckedIOException(ex);
+         }
+@@ -186,6 +200,10 @@ public class GrpcServer {
+     private void publishHiddenServiceWithRetry() {
+         if (isShutDownStarted || networkNode.isShutDownStarted()) return;
+         int port = config.apiHiddenServicePort;
++        if (onionLocalPort <= 0) {
++            log.error("The API onion's own loopback listener is not bound; the API onion is not published");
++            return;
++        }
+         // second sweep TOR-8: only clients holding the API onion's client key reach it (Tor client authorization), each
+         // client circuit may open a few streams only, and Tor asks for proof of work when the onion is flooded
+         File apiDir = TorMode.getApiHiddenServiceDir(config.torDir);
+diff --git a/daemon/src/test/java/haveno/daemon/grpc/interceptor/GrpcServiceRateMeteringConfigTest.java b/daemon/src/test/java/haveno/daemon/grpc/interceptor/GrpcServiceRateMeteringConfigTest.java
+index 1b8719c46..52abcb4b9 100644
+--- a/daemon/src/test/java/haveno/daemon/grpc/interceptor/GrpcServiceRateMeteringConfigTest.java
++++ b/daemon/src/test/java/haveno/daemon/grpc/interceptor/GrpcServiceRateMeteringConfigTest.java
+@@ -206,6 +206,12 @@ public class GrpcServiceRateMeteringConfigTest {
+                     java.nio.file.Files.getPosixFilePermissions(new File(dir, ApiOnionClientAuth.PRIVATE_KEY_FILE).toPath())));
+         }
+         assertTrue(GrpcServer.API_ONION_FLAGS.contains("V3Auth"));
++        // review R4 (TOR-8): the onion's loopback port is read from what the server bound, never picked beforehand
++        java.net.InetAddress lo = java.net.InetAddress.getLoopbackAddress();
++        assertEquals(41234, GrpcServer.onionListenerPort(List.of(new java.net.InetSocketAddress(lo, 9998), new java.net.InetSocketAddress(lo, 41234)), 9998));
++        assertEquals(41234, GrpcServer.onionListenerPort(List.of(new java.net.InetSocketAddress("0.0.0.0", 9998), new java.net.InetSocketAddress(lo, 41234)), 9998));
++        assertEquals(-1, GrpcServer.onionListenerPort(List.of(new java.net.InetSocketAddress(lo, 9998)), 9998));
++        assertEquals(-1, GrpcServer.onionListenerPort(List.of(new java.net.InetSocketAddress(lo, 41234), new java.net.InetSocketAddress(lo, 41235)), 9998));
+         assertTrue(GrpcServer.API_ONION_FLAGS.contains("MaxStreamsCloseCircuit"));
+         List<String> options = GrpcServer.apiOnionOptions(auth);
+         assertTrue(options.contains("PoWDefensesEnabled=1"));
+-- 
+2.43.0
+

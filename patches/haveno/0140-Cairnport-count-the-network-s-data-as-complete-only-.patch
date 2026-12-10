@@ -1,0 +1,127 @@
+From e658bc34714d755ebcdf094ddf6d256fefd09849 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:51:42 +0000
+Subject: [PATCH 140/183] Cairnport: count the network's data as complete only
+ after two seeds answered in full (second sweep N-7)
+
+RequestDataManager.isDataComplete() became true when any one peer answered a sync
+cycle without truncation, and Cairnport gates offers and automatic releases on it.
+A malicious or compromised seed could answer in full, quickly, without the latest
+PAUSE, tier increase or BAN_NODE record (signed records cannot be forged, only
+withheld), and the node acted on old policy while the honest seeds were unreachable.
+
+Data now counts as complete only once two different seed nodes have answered in full
+(every seed when the network has fewer than two besides this node), and the time it
+counts as complete from is the second-latest such answer, so a refetch needed after
+it again waits for two seeds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/CairnportSecurityPassTest.java  | 13 ++++++
+ .../p2p/peers/getdata/RequestDataManager.java | 40 +++++++++++++++++--
+ 2 files changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 645cc23e9..f6471adcb 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -897,6 +897,19 @@ public class CairnportSecurityPassTest {
+         assertTrue(CairnportPriceQuorum.providers(List.of("http://evil.onion/")).stream().noneMatch(u -> u.contains("evil")));
+     }
+ 
++    @Test
++    public void n7DataCompleteNeedsTwoSeeds() {
++        // two different seeds must have answered in full; one fast seed withholding the newest PAUSE is not enough
++        assertEquals(2, haveno.network.p2p.peers.getdata.RequestDataManager.requiredFullSeedAnswers(5));
++        assertEquals(2, haveno.network.p2p.peers.getdata.RequestDataManager.requiredFullSeedAnswers(2));
++        assertEquals(1, haveno.network.p2p.peers.getdata.RequestDataManager.requiredFullSeedAnswers(1)); // a one-seed network
++        assertEquals(1, haveno.network.p2p.peers.getdata.RequestDataManager.requiredFullSeedAnswers(0));
++        assertEquals(0L, haveno.network.p2p.peers.getdata.RequestDataManager.seedQuorumTime(List.of(500L), 2));
++        // complete as of the second-latest full answer, so a refetch needed after it waits for a second seed again
++        assertEquals(300L, haveno.network.p2p.peers.getdata.RequestDataManager.seedQuorumTime(List.of(100L, 500L, 300L), 2));
++        assertEquals(500L, haveno.network.p2p.peers.getdata.RequestDataManager.seedQuorumTime(List.of(100L, 500L, 300L), 1));
++    }
++
+     private static java.util.Map<String, haveno.core.provider.price.MarketPrice> prices(double usd, double btc, long at) {
+         return java.util.Map.of("USD", new haveno.core.provider.price.MarketPrice("USD", usd, at, true),
+                 "BTC", new haveno.core.provider.price.MarketPrice("BTC", btc, at, true));
+diff --git a/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java b/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
+index 4aaad86a4..b82beece0 100644
+--- a/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
++++ b/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
+@@ -133,6 +133,10 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+     /** When a peer last answered a data request of the current sync cycle in full (0 = never). */
+     private volatile long dataCompleteAt;
+     private final Set<NodeAddress> truncatedNodes = ConcurrentHashMap.newKeySet();
++    // second sweep N-7: when each seed node last answered a data request in full; data counts as complete only once
++    // two different seeds have (one seed could withhold the newest admin records)
++    private final Map<NodeAddress, Long> fullAnswerAtBySeed = new ConcurrentHashMap<>();
++    private final SeedNodeRepository seedNodeRepository;
+ 
+     ///////////////////////////////////////////////////////////////////////////////////////////
+     // Constructor
+@@ -146,6 +150,7 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+         this.networkNode = networkNode;
+         this.dataStorage = dataStorage;
+         this.peerManager = peerManager;
++        this.seedNodeRepository = seedNodeRepository;
+ 
+         this.networkNode.addMessageListener(this);
+         this.networkNode.addConnectionListener(this);
+@@ -273,14 +278,42 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+     /**
+      * True once some peer answered a data request of a sync cycle in full (not truncated). A node that gave up paging
+      * through truncated answers has called onDataReceived but may still lack data (Cairnport: the admin's pause).
++     * Second sweep N-7: and only once {@link #requiredFullSeedAnswers} different seed nodes have answered in full, so one
++     * seed answering quickly without the newest admin records does not count.
+      */
+     public boolean isDataComplete() {
+-        return completedSyncCycle >= 0;
++        return completedSyncCycle >= 0 && getDataCompleteAt() > 0;
+     }
+ 
+-    /** When some peer last answered a data request in full (0 = never); see {@link #isDataComplete()}. */
++    /**
++     * When the data last counted as complete (0 = never): the time by which {@link #requiredFullSeedAnswers} different
++     * seed nodes had answered in full (second sweep N-7); see {@link #isDataComplete()}.
++     */
+     public long getDataCompleteAt() {
+-        return dataCompleteAt;
++        if (dataCompleteAt == 0) return 0;
++        return seedQuorumTime(fullAnswerAtBySeed.values(), requiredFullSeedAnswers());
++    }
++
++    /** Second sweep N-7: two different seeds must answer in full, or every seed when the network has fewer. */
++    int requiredFullSeedAnswers() {
++        NodeAddress me = networkNode.getNodeAddress();
++        long others = seedNodeRepository.getSeedNodeAddresses().stream().filter(a -> !a.equals(me)).count();
++        return requiredFullSeedAnswers(others);
++    }
++
++    public static int requiredFullSeedAnswers(long otherSeeds) {
++        return (int) Math.max(1, Math.min(2, otherSeeds));
++    }
++
++    /**
++     * The time by which {@code required} different seeds had answered in full: the {@code required}-th latest of their
++     * last full answers, or 0 if fewer have.
++     */
++    public static long seedQuorumTime(Collection<Long> lastFullAnswerTimes, int required) {
++        if (lastFullAnswerTimes.size() < required) return 0;
++        List<Long> times = new ArrayList<>(lastFullAnswerTimes);
++        times.sort(Collections.reverseOrder());
++        return times.get(required - 1);
+     }
+ 
+     /**
+@@ -435,6 +468,7 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+                                     truncatedNodes.add(nodeAddress);
+                                 } else {
+                                     truncatedNodes.remove(nodeAddress);
++                                    if (seedNodeRepository.isSeedNode(nodeAddress)) fullAnswerAtBySeed.put(nodeAddress, System.currentTimeMillis());
+                                     if (requestSyncCycle == syncCycle) {
+                                         completedSyncCycle = requestSyncCycle;
+                                         dataCompleteAt = System.currentTimeMillis();
+-- 
+2.43.0
+

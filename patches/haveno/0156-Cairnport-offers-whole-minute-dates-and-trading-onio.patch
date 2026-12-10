@@ -1,0 +1,354 @@
+From a47212e5a23df12745386d4eb35aa41c95d9db76 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:59:37 +0000
+Subject: [PATCH 156/183] Cairnport: offers: whole-minute dates, and trading
+ onion rotation (second sweep TOR-7)
+
+- Offer creation dates are rounded down to the minute, so peers cannot read
+  the maker's clock to the millisecond. A cloned offer still gets a later
+  date than its source.
+- The trading onion is rotated by default every 30 days
+  (-Dcairnport.tradingOnionRotationDays, 0 turns it off). Rotation is asked
+  for at shutdown and happens at the next start. It only happens when it is
+  safe: no open offers, trades or disputes, no trade or dispute in the last
+  7 days, and never for dispute agents or seed nodes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/app/CairnportOnionRotation.java      | 109 ++++++++++++++++++
+ .../haveno/core/app/HavenoExecutable.java     |   3 +
+ .../haveno/core/offer/CreateOfferService.java |  16 ++-
+ .../cairnport/CairnportSecurityPassTest.java  |  33 ++++++
+ .../haveno/network/p2p/network/TorMode.java   |  41 +++++++
+ .../p2p/network/TorNetworkNodeNetlayer.java   |   1 +
+ .../p2p/network/NewTorPlaceholderTest.java    |  25 ++++
+ 7 files changed, 226 insertions(+), 2 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/app/CairnportOnionRotation.java
+
+diff --git a/core/src/main/java/haveno/core/app/CairnportOnionRotation.java b/core/src/main/java/haveno/core/app/CairnportOnionRotation.java
+new file mode 100644
+index 000000000..d007ab0b8
+--- /dev/null
++++ b/core/src/main/java/haveno/core/app/CairnportOnionRotation.java
+@@ -0,0 +1,109 @@
++package haveno.core.app;
++
++import com.google.inject.Injector;
++import haveno.common.config.Config;
++import haveno.core.offer.OpenOfferManager;
++import haveno.core.support.dispute.Dispute;
++import haveno.core.support.dispute.arbitration.ArbitrationManager;
++import haveno.core.support.dispute.mediation.MediationManager;
++import haveno.core.support.dispute.refund.RefundManager;
++import haveno.core.trade.ClosedTradableManager;
++import haveno.core.trade.Trade;
++import haveno.core.trade.TradeManager;
++import haveno.core.trade.failed.FailedTradesManager;
++import haveno.core.user.User;
++import haveno.network.p2p.NodeAddress;
++import haveno.network.p2p.P2PService;
++import haveno.network.p2p.network.TorMode;
++import haveno.network.p2p.seed.SeedNodeRepository;
++
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.List;
++import java.util.concurrent.TimeUnit;
++
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Second sweep TOR-7: the trader's onion is published in every offer and gossiped by every node, so a long-lived
++ * onion lets anyone profile when a trader is online for months. By default a trader gets a new onion address once the
++ * current one is older than {@value #DEFAULT_DAYS} days, but only when nothing can still need the old address: no open
++ * offer, no open trade, no open dispute, and no trade or dispute activity in the last {@value #QUIET_DAYS} days (late
++ * mailbox messages). Dispute agents and seed nodes never rotate (their addresses are registered or listed).
++ * {@code -Dcairnport.tradingOnionRotationDays=N} changes the age; 0 turns rotation off. The new address is made at the
++ * next start, before Tor publishes the trading onion.
++ */
++@Slf4j
++public final class CairnportOnionRotation {
++
++    public static final long DEFAULT_DAYS = 30;
++    static final long QUIET_DAYS = 7;
++    static final String DAYS_PROPERTY = "cairnport.tradingOnionRotationDays";
++
++    private CairnportOnionRotation() {}
++
++    static long rotationDays() {
++        try {
++            return Math.max(0, Long.parseLong(System.getProperty(DAYS_PROPERTY, String.valueOf(DEFAULT_DAYS)).trim()));
++        } catch (NumberFormatException e) {
++            return DEFAULT_DAYS;
++        }
++    }
++
++    /** Null if the trading onion should be rotated now, else why not. */
++    public static String reasonNotToRotate(long now, long onionCreated, long rotationDays, boolean disputeAgent, boolean seedNode,
++                                    int openOffers, int openTrades, int openDisputes, long lastActivity) {
++        if (rotationDays <= 0) return "rotation is off";
++        if (disputeAgent) return "this node is a registered dispute agent";
++        if (seedNode) return "this node is a seed node";
++        if (onionCreated <= 0) return "no trading onion yet";
++        if (now - onionCreated < TimeUnit.DAYS.toMillis(rotationDays)) return "the trading onion is younger than " + rotationDays + " days";
++        if (openOffers > 0) return "there are open offers";
++        if (openTrades > 0) return "there are open trades";
++        if (openDisputes > 0) return "there are open disputes";
++        if (now - lastActivity < TimeUnit.DAYS.toMillis(QUIET_DAYS)) return "a trade or dispute was active in the last " + QUIET_DAYS + " days";
++        return null;
++    }
++
++    /** At shutdown, while every service still holds its data: asks for a new trading onion at the next start if due. */
++    public static void maybeRequest(Injector injector) {
++        try {
++            Config config = injector.getInstance(Config.class);
++            long now = System.currentTimeMillis();
++            long rotationDays = rotationDays();
++            if (rotationDays <= 0) return;
++            P2PService p2p = injector.getInstance(P2PService.class);
++            NodeAddress me = p2p.getAddress();
++            boolean seedNode = me != null && injector.getInstance(SeedNodeRepository.class).isSeedNode(me);
++            User user = injector.getInstance(User.class);
++            boolean disputeAgent = user.getRegisteredArbitrator() != null || user.getRegisteredMediator() != null || user.getRegisteredRefundAgent() != null;
++            List<Dispute> disputes = new ArrayList<>();
++            disputes.addAll(injector.getInstance(ArbitrationManager.class).getDisputesAsObservableList());
++            disputes.addAll(injector.getInstance(MediationManager.class).getDisputesAsObservableList());
++            disputes.addAll(injector.getInstance(RefundManager.class).getDisputesAsObservableList());
++            List<Trade> pastTrades = new ArrayList<>(injector.getInstance(ClosedTradableManager.class).getClosedTrades());
++            pastTrades.addAll(injector.getInstance(FailedTradesManager.class).getObservableList());
++            long lastActivity = Math.max(lastTradeDate(pastTrades), disputes.stream().mapToLong(d -> d.getOpeningDate().getTime()).max().orElse(0));
++            String reason = reasonNotToRotate(now, TorMode.tradingOnionCreated(config.torDir), rotationDays, disputeAgent, seedNode,
++                    injector.getInstance(OpenOfferManager.class).getOpenOffers().size(),
++                    injector.getInstance(TradeManager.class).getOpenTrades().size(),
++                    (int) disputes.stream().filter(d -> !d.isClosed()).count(), lastActivity);
++            if (reason != null) {
++                log.debug("Trading onion kept: {}", reason);
++                return;
++            }
++            TorMode.requestTradingOnionRotation(config.torDir);
++            log.info("The trading onion is older than {} days and nothing needs it; a new one is made at the next start", rotationDays);
++        } catch (Throwable t) {
++            log.warn("Could not check the trading onion's age: {}", t.toString());
++        }
++    }
++
++    private static long lastTradeDate(Collection<Trade> trades) {
++        long last = 0;
++        for (Trade t : trades) {
++            if (t.getDate() != null) last = Math.max(last, t.getDate().getTime());
++        }
++        return last;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/app/HavenoExecutable.java b/core/src/main/java/haveno/core/app/HavenoExecutable.java
+index b1d3f0811..acf565d73 100644
+--- a/core/src/main/java/haveno/core/app/HavenoExecutable.java
++++ b/core/src/main/java/haveno/core/app/HavenoExecutable.java
+@@ -459,6 +459,9 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
+ 
+         try {
+ 
++            // Cairnport (second sweep TOR-7): a new trading onion at the next start once the old one is due and unused
++            CairnportOnionRotation.maybeRequest(injector);
++
+             // notify trade protocols and wallets to prepare for shut down before shutting down
+             injector.getInstance(CoreAccountService.class).onShutDownStarted();
+             Set<Runnable> tasks = new HashSet<Runnable>();
+diff --git a/core/src/main/java/haveno/core/offer/CreateOfferService.java b/core/src/main/java/haveno/core/offer/CreateOfferService.java
+index 3cc3a36d9..79fa7c12d 100644
+--- a/core/src/main/java/haveno/core/offer/CreateOfferService.java
++++ b/core/src/main/java/haveno/core/offer/CreateOfferService.java
+@@ -43,6 +43,7 @@ import java.util.Date;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.UUID;
++import java.util.concurrent.TimeUnit;
+ import lombok.extern.slf4j.Slf4j;
+ 
+ @Slf4j
+@@ -200,7 +201,7 @@ public class CreateOfferService {
+             challengeHash = HavenoUtils.getChallengeHash(challenge);
+         }
+ 
+-        long creationTime = new Date().getTime();
++        long creationTime = offerTimestamp(new Date().getTime(), 0);
+         NodeAddress makerAddress = p2PService.getAddress();
+         long priceAsLong = fixedPrice != null ? fixedPrice.getValue() : 0L;
+         double marketPriceMarginParam = useMarketBasedPriceValue ? marketPriceMarginPct : 0;
+@@ -331,7 +332,7 @@ public class CreateOfferService {
+         }
+         
+         OfferPayload editedOfferPayload = editedOffer.getOfferPayload();
+-        long date = new Date().getTime();
++        long date = offerTimestamp(new Date().getTime(), sourceOfferPayload.getDate());
+         OfferPayload clonedOfferPayload = new OfferPayload(newOfferId,
+                 date,
+                 sourceOfferPayload.getOwnerNodeAddress(),
+@@ -398,4 +399,15 @@ public class CreateOfferService {
+         haveno.core.cairnport.admin.CairnportAdminState.MarketPolicy p = admin.getState().getMarketPolicy(currencyCode);
+         return p != null && p.getMode() == haveno.core.cairnport.admin.CairnportAdminState.Mode.FIXED ? p : null;
+     }
++
++    /**
++     * Cairnport (second sweep TOR-7): offer dates are whole minutes, so peers cannot read the maker's clock to the
++     * millisecond and use its offset to link onions or accounts of one machine. A clone is still dated after the offer
++     * it was made from (the newer of two conflicting offers wins), at most one minute ahead.
++     */
++    public static long offerTimestamp(long now, long sourceDate) {
++        long minute = TimeUnit.MINUTES.toMillis(1);
++        long rounded = now - Math.floorMod(now, minute);
++        return sourceDate > 0 && rounded <= sourceDate ? sourceDate - Math.floorMod(sourceDate, minute) + minute : rounded;
++    }
+ }
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index a64ccc8e8..7c2525885 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -4,6 +4,8 @@ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ import com.sun.net.httpserver.HttpServer;
+ import haveno.core.api.XmrConnectionService;
++import haveno.core.app.CairnportOnionRotation;
++import haveno.core.offer.CreateOfferService;
+ import haveno.core.offer.Offer;
+ import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.Test;
+@@ -55,6 +57,37 @@ public class CairnportSecurityPassTest {
+         assertNotEquals(trade, XmrConnectionService.proxyUri("127.0.0.1:9050", "trade_abc", otherRun));
+     }
+ 
++    @Test
++    public void offerDatesAreWholeMinutes() { // second sweep TOR-7
++        long now = 1_765_000_123_456L;
++        long date = CreateOfferService.offerTimestamp(now, 0);
++        assertEquals(0, date % 60_000);
++        assertTrue(date <= now && now - date < 60_000);
++        // a clone made in the same minute as its source is still the newer offer, by one minute
++        assertEquals(date + 60_000, CreateOfferService.offerTimestamp(now + 1_000, date));
++        assertEquals(date + 60_000, CreateOfferService.offerTimestamp(now, date + 7));
++        assertEquals(CreateOfferService.offerTimestamp(now + 600_000, 0), CreateOfferService.offerTimestamp(now + 600_000, date));
++    }
++
++    @Test
++    public void tradingOnionRotatesOnlyWhenNothingNeedsIt() { // second sweep TOR-7
++        long day = 86_400_000L;
++        long now = 100 * day;
++        long old = now - 31 * day;
++        long quiet = now - 8 * day;
++        assertNull(CairnportOnionRotation.reasonNotToRotate(now, old, 30, false, false, 0, 0, 0, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, old, 0, false, false, 0, 0, 0, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, now - 29 * day, 30, false, false, 0, 0, 0, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, old, 30, true, false, 0, 0, 0, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, old, 30, false, true, 0, 0, 0, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, old, 30, false, false, 1, 0, 0, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, old, 30, false, false, 0, 1, 0, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, old, 30, false, false, 0, 0, 1, quiet));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, old, 30, false, false, 0, 0, 0, now - 2 * day));
++        assertNotNull(CairnportOnionRotation.reasonNotToRotate(now, -1, 30, false, false, 0, 0, 0, quiet));
++        assertEquals(30, CairnportOnionRotation.DEFAULT_DAYS);
++    }
++
+     @Test
+     public void witnessOffLoopbackNeedsHttps() { // SEC-A3 L4
+         assertNull(CairnportTradeSafety.witnessUrlProblem("https://witness.example:48100"));
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorMode.java b/p2p/src/main/java/haveno/network/p2p/network/TorMode.java
+index 450f20d5e..c520d595a 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorMode.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorMode.java
+@@ -91,6 +91,47 @@ public abstract class TorMode {
+         return new File(new File(torDir, HIDDEN_SERVICE_DIRECTORY), API_HIDDEN_SERVICE_NAME);
+     }
+ 
++    /** Marker asking for a new trading onion at the next start (second sweep TOR-7). */
++    public static final String ROTATE_TRADING_ONION_MARKER = "rotate-trading-onion";
++
++    /** When the trading onion's key was created (its hostname file is written once, with the key), or -1. */
++    public static long tradingOnionCreated(File torDir) {
++        File hostname = new File(new File(torDir, HIDDEN_SERVICE_DIRECTORY), "hostname");
++        return hostname.isFile() ? hostname.lastModified() : -1;
++    }
++
++    /** Asks for a new trading onion address at the next start (second sweep TOR-7). */
++    public static void requestTradingOnionRotation(File torDir) throws java.io.IOException {
++        java.nio.file.Files.writeString(new File(torDir, ROTATE_TRADING_ONION_MARKER).toPath(), "");
++    }
++
++    /**
++     * Second sweep TOR-7: if asked to, removes the trading onion's key, address and their backups before Tor starts,
++     * so Tor creates a new trading onion. Other onions (API, market data) are kept. Returns true if it rotated.
++     */
++    public boolean rotateTradingOnionIfRequested() {
++        File marker = new File(torDir, ROTATE_TRADING_ONION_MARKER);
++        if (!marker.isFile()) return false;
++        File hsDir = new File(torDir, HIDDEN_SERVICE_DIRECTORY);
++        boolean ok = deleteIfExists(new File(hsDir, "private_key")) & deleteIfExists(new File(hsDir, "hostname"));
++        File backups = new File(new File(hsDir, "backup"), "backups_private_key");
++        File[] old = backups.listFiles();
++        if (old != null) for (File f : old) ok &= deleteIfExists(f);
++        ok &= deleteIfExists(backups);
++        if (!ok) return false; // the marker stays; the next start tries again
++        deleteIfExists(marker);
++        return true;
++    }
++
++    private static boolean deleteIfExists(File f) {
++        try {
++            java.nio.file.Files.deleteIfExists(f.toPath());
++            return true;
++        } catch (java.io.IOException e) {
++            return false;
++        }
++    }
++
+     /**
+      * Do a rolling backup of the "private_key" file.
+      */
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+index b68cac899..7305923cc 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+@@ -94,6 +94,7 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+ 
+     @Override
+     public void start(@Nullable SetupListener setupListener) {
++        if (torMode.rotateTradingOnionIfRequested()) log.info("Created a new trading onion address as requested (second sweep TOR-7)");
+         torMode.doRollingBackup();
+         super.start(setupListener);
+     }
+diff --git a/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java b/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java
+index 090083f8e..93d90cee0 100644
+--- a/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java
++++ b/p2p/src/test/java/haveno/network/p2p/network/NewTorPlaceholderTest.java
+@@ -81,4 +81,29 @@ class NewTorPlaceholderTest {
+         assertFalse(torrc.contains("9050"), torrc);
+         assertTrue(torrc.contains("NumCPUs 2"), torrc);
+     }
++
++    @Test
++    void tradingOnionRotationRemovesOnlyTheTradingKey(@TempDir Path dir) throws Exception {
++        // second sweep TOR-7: a requested rotation deletes the trading onion key, its address and its backups only
++        java.io.File torDir = dir.toFile();
++        Path hs = dir.resolve("hiddenservice");
++        Files.createDirectories(hs.resolve("backup").resolve("backups_private_key"));
++        Files.createDirectories(hs.resolve("api"));
++        Files.writeString(hs.resolve("private_key"), "key");
++        Files.writeString(hs.resolve("hostname"), "x.onion");
++        Files.writeString(hs.resolve("backup").resolve("backups_private_key").resolve("1_private_key"), "key");
++        Files.writeString(hs.resolve("api").resolve("private_key"), "api key");
++        NewTor tor = new NewTor(torDir, null, "", () -> null);
++        assertTrue(TorMode.tradingOnionCreated(torDir) > 0);
++        assertFalse(tor.rotateTradingOnionIfRequested(), "nothing happens unless asked");
++        assertTrue(Files.exists(hs.resolve("private_key")));
++        TorMode.requestTradingOnionRotation(torDir);
++        assertTrue(tor.rotateTradingOnionIfRequested());
++        assertFalse(Files.exists(hs.resolve("private_key")));
++        assertFalse(Files.exists(hs.resolve("hostname")));
++        assertFalse(Files.exists(hs.resolve("backup").resolve("backups_private_key")));
++        assertTrue(Files.exists(hs.resolve("api").resolve("private_key")));
++        assertFalse(Files.exists(dir.resolve(TorMode.ROTATE_TRADING_ONION_MARKER)));
++        assertEquals(-1, TorMode.tradingOnionCreated(torDir));
++    }
+ }
+-- 
+2.43.0
+

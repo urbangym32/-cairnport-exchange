@@ -1,0 +1,329 @@
+From 6b880a78f38c20826c979be55b83c4839b97c527 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:26:36 +0000
+Subject: [PATCH 27/28] Cairnport XMR: a seller counts its swaps in flight
+ against what its buyers' lock depth covers, and tells buyers (review M-5)
+
+The Monero lock depth a buyer waits for grows with its own swap (second
+sweep N-2), but one deep reorganisation reverses every swap a seller has
+in flight at once, so the gain is the sum of them.
+
+- The seller adds up the XMR of its swaps that have reached the lock
+  stage and are not yet redeemed (swap_machine::alice::open_lock_monero)
+  and quotes no more than the room left under the largest amount the
+  lock depth that fits before the cancel timelock covers; nothing when
+  the swaps in flight use it up.
+- Quotes carry that sum (open_lock_amount, optional, so older peers
+  ignore it), and buyers count it together with their own amount against
+  the same cap.
+
+What this does not do (docs/swaps): the figure is self-reported, so it
+holds honest sellers to the limit but a dishonest one can leave it out;
+and the cost model prices rented hash at 20 % over mining income, which
+gives no bound against hash the attacker owns (on Monero the reward is
+the tail emission, so the cap is about 7 XMR per seller in flight).
+
+Tests: seller quote limited by the open swaps (and zero when full), buyer
+cap lowered by the advertised sum.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap-machine/src/alice/mod.rs      |  18 +++++
+ swap-p2p/src/protocols/quote.rs    |   9 +++
+ swap/src/asb/event_loop.rs         | 126 ++++++++++++++++++++++++++---
+ swap/src/bin/cairnport-xmr-swap.rs |   1 +
+ swap/src/cli/api/request.rs        |  16 ++++
+ 5 files changed, 161 insertions(+), 9 deletions(-)
+
+diff --git a/swap-machine/src/alice/mod.rs b/swap-machine/src/alice/mod.rs
+index 3d33cf1..579f391 100644
+--- a/swap-machine/src/alice/mod.rs
++++ b/swap-machine/src/alice/mod.rs
+@@ -1314,6 +1314,24 @@ impl State3 {
+     }
+ }
+ 
++/// Cairnport (review M-5): XMR this swap holds or is about to lock until the seller has
++/// redeemed the BTC. One deep reorganisation reverses every such swap at once, so the seller
++/// counts their sum against what its buyers' lock depth covers.
++pub fn open_lock_monero(state: &AliceState) -> monero::Amount {
++    match state {
++        AliceState::BtcLockTransactionSeen { state3 }
++        | AliceState::BtcLocked { state3 }
++        | AliceState::XmrReadyToLock { state3, .. }
++        | AliceState::XmrLockTransactionConstructed { state3, .. }
++        | AliceState::XmrLockTransactionSent { state3, .. }
++        | AliceState::XmrLocked { state3, .. }
++        | AliceState::XmrLockTransferProofSent { state3, .. }
++        | AliceState::EncSigLearned { state3, .. }
++        | AliceState::BtcRedeemTransactionPublished { state3, .. } => state3.xmr,
++        _ => monero::Amount::ZERO,
++    }
++}
++
+ pub trait ReservesMonero {
+     fn reserved_monero(&self) -> monero::Amount;
+ }
+diff --git a/swap-p2p/src/protocols/quote.rs b/swap-p2p/src/protocols/quote.rs
+index 813d627..a366525 100644
+--- a/swap-p2p/src/protocols/quote.rs
++++ b/swap-p2p/src/protocols/quote.rs
+@@ -87,6 +87,14 @@ pub struct BidQuote {
+     /// The message used when signing the proof is the peer ID of the peer that generated the quote.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub reserve_proof: Option<ReserveProofWithAddress>,
++    /// Cairnport (review M-5): XMR (atomic units) the seller holds for its swaps in flight.
++    /// One deep reorganisation reverses all of them at once, so a buyer counts this together
++    /// with its own amount against the largest amount its lock depth covers. Self-reported:
++    /// a dishonest seller can leave it out, so it only helps against honest sellers that take
++    /// on too much (see docs/swaps). Absent in quotes from older sellers.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    #[typeshare(serialized_as = "Option<number>")]
++    pub open_lock_amount: Option<u64>,
+ }
+ 
+ impl BidQuote {
+@@ -97,6 +105,7 @@ impl BidQuote {
+         max_quantity: bitcoin::Amount::ZERO,
+         refund_policy: RefundPolicyWire::FullRefund,
+         reserve_proof: None,
++        open_lock_amount: None,
+     };
+ }
+ 
+diff --git a/swap/src/asb/event_loop.rs b/swap/src/asb/event_loop.rs
+index 900ddb2..756f91e 100644
+--- a/swap/src/asb/event_loop.rs
++++ b/swap/src/asb/event_loop.rs
+@@ -1,6 +1,7 @@
+ use self::quote::{
+-    QUOTE_CACHE_TTL, QuoteCacheKey, bitcoin_health_check_with_retry, make_quote,
+-    reserve_proof_with_timeout, unlocked_monero_balance_with_timeout,
++    OpenExposure, QUOTE_CACHE_TTL, QuoteCacheKey, bitcoin_health_check_with_retry,
++    limit_quote_to_open_exposure, make_quote, reserve_proof_with_timeout,
++    unlocked_monero_balance_with_timeout,
+ };
+ use crate::asb::{Behaviour, OutEvent};
+ use crate::monero;
+@@ -928,6 +929,9 @@ where
+         let btc_swap_fee_rate_multiplier = self.btc_swap_fee_rate_multiplier;
+         let btc_redeem_base_fee_multiplier = self.btc_redeem_base_fee_multiplier;
+         let bitcoin_network = self.env_config.bitcoin_network;
++        let env_config = self.env_config;
++        let db_for_exposure = self.db.clone();
++        let monero_wallet_for_exposure = self.monero_wallet.clone();
+ 
+         async move {
+             // We use the min and max buy amounts to create a unique key for the cache
+@@ -986,12 +990,40 @@ where
+                 .await
+                 .context("Failed to get the swap fee rate")?;
+ 
+-                Ok::<_, anyhow::Error>(swap_machine::common::minimum_swap_amount(
+-                    min_buy..=max_buy,
+-                    anti_spam_deposit_ratio,
+-                    fee_rate,
+-                    btc_redeem_base_fee_multiplier,
+-                    bitcoin_network,
++                // Cairnport (review M-5): what the swaps in flight hold, against what the
++                // buyers' lock depth covers in total.
++                let height = monero_wallet_for_exposure
++                    .direct_rpc_block_height()
++                    .await
++                    .context("Failed to read the Monero height for the open swap limit")?;
++                let cap = crate::monero::Amount::from_pico(env_config.monero_max_lock_amount(
++                    height,
++                    env_config.bitcoin_cancel_timelock,
++                    None,
++                ));
++                let open_locked = db_for_exposure
++                    .all()
++                    .await
++                    .context("Failed to read the swaps in flight")?
++                    .into_iter()
++                    .filter_map(|(_, _, state)| match state {
++                        State::Alice(state) => {
++                            Some(swap_machine::alice::open_lock_monero(&state))
++                        }
++                        _ => None,
++                    })
++                    .fold(crate::monero::Amount::ZERO, |acc, amount| acc + amount);
++                let exposure = OpenExposure { open_locked, cap };
++
++                Ok::<_, anyhow::Error>((
++                    swap_machine::common::minimum_swap_amount(
++                        min_buy..=max_buy,
++                        anti_spam_deposit_ratio,
++                        fee_rate,
++                        btc_redeem_base_fee_multiplier,
++                        bitcoin_network,
++                    ),
++                    exposure,
+                 ))
+             };
+ 
+@@ -1000,7 +1032,7 @@ where
+             // answered and never retried). Give up after 45 s; the next request computes anew.
+             let result = match tokio::time::timeout(std::time::Duration::from_secs(45), async {
+             match prepare.await {
+-                Ok(minimum_swap_amount) => {
++                Ok((minimum_swap_amount, exposure)) => {
+                     make_quote(
+                         min_buy,
+                         max_buy,
+@@ -1013,6 +1045,7 @@ where
+                         minimum_swap_amount,
+                     )
+                     .await
++                    .map(|quote| Arc::new(limit_quote_to_open_exposure(&quote, exposure)))
+                 }
+                 Err(err) => Err(Arc::new(err)),
+             }
+@@ -2117,6 +2150,7 @@ mod quote {
+                 max_quantity: bitcoin::Amount::ZERO,
+                 refund_policy,
+                 reserve_proof,
++                open_lock_amount: None,
+             }));
+         };
+ 
+@@ -2134,9 +2168,55 @@ mod quote {
+             max_quantity,
+             refund_policy,
+             reserve_proof,
++            open_lock_amount: None,
+         }))
+     }
+ 
++    /// Cairnport (review M-5): what the seller holds for swaps in flight, and the most its
++    /// buyers' lock depth covers in total.
++    #[derive(Debug, Clone, Copy)]
++    pub struct OpenExposure {
++        /// XMR reserved or locked for swaps that are not finished.
++        pub open_locked: Amount,
++        /// The largest amount the lock depth that fits before the cancel timelock covers.
++        pub cap: Amount,
++    }
++
++    /// Cairnport (review M-5): one deep reorganisation reverses every swap the seller has in
++    /// flight, so the buyers' lock depth (sized per swap) must cover their sum. A seller
++    /// therefore quotes no more than the room left under the cap once its open swaps are
++    /// counted, and nothing at all when they already use it up. It also tells buyers what it
++    /// holds, so they can count it too.
++    pub fn limit_quote_to_open_exposure(quote: &BidQuote, exposure: OpenExposure) -> BidQuote {
++        let room = Amount::from_pico(
++            exposure
++                .cap
++                .as_pico()
++                .saturating_sub(exposure.open_locked.as_pico()),
++        );
++        // `None` only when the price times the room overflows; quote nothing then.
++        let room_btc = room
++            .max_bitcoin_for_price(quote.price)
++            .unwrap_or(bitcoin::Amount::ZERO);
++        let mut limited = BidQuote {
++            open_lock_amount: Some(exposure.open_locked.as_pico()),
++            ..quote.clone()
++        };
++        if limited.max_quantity > room_btc {
++            tracing::info!(
++                open_locked = %exposure.open_locked,
++                cap = %exposure.cap,
++                "Quoting less: the swaps in flight use up most of what the lock depth covers"
++            );
++            limited.max_quantity = room_btc;
++        }
++        if limited.min_quantity > limited.max_quantity {
++            limited.min_quantity = bitcoin::Amount::ZERO;
++            limited.max_quantity = bitcoin::Amount::ZERO;
++        }
++        limited
++    }
++
+     /// Calculates the unreserved Monero balance by subtracting reserved amounts from unlocked balance
+     pub fn unreserved_monero_balance(
+         unlocked_balance: Amount,
+@@ -2303,6 +2383,34 @@ mod tests {
+ 
+     use crate::monero::{Amount, AmountExt};
+ 
++    /// Cairnport (review M-5): a seller quotes only the room its swaps in flight leave under
++    /// the cap, nothing when they use it up, and says what it holds.
++    #[test]
++    fn quotes_leave_room_for_the_swaps_in_flight() {
++        use crate::asb::event_loop::quote::{OpenExposure, limit_quote_to_open_exposure};
++        let quote = BidQuote {
++            price: bitcoin::Amount::from_sat(100_000), // 0.001 BTC per XMR
++            min_quantity: bitcoin::Amount::from_sat(10_000),
++            max_quantity: bitcoin::Amount::from_sat(50_000_000),
++            ..BidQuote::ZERO
++        };
++        let cap = Amount::parse_monero("100").unwrap();
++        let none_open = limit_quote_to_open_exposure(
++            &quote,
++            OpenExposure { open_locked: Amount::ZERO, cap },
++        );
++        assert_eq!(none_open.open_lock_amount, Some(0));
++        let open = Amount::parse_monero("90").unwrap();
++        let limited = limit_quote_to_open_exposure(&quote, OpenExposure { open_locked: open, cap });
++        assert_eq!(limited.open_lock_amount, Some(open.as_pico()));
++        assert!(limited.max_quantity < none_open.max_quantity);
++        assert!(limited.max_quantity <= bitcoin::Amount::from_sat(1_000_000));
++        assert!(limited.max_quantity > bitcoin::Amount::ZERO);
++        let full = limit_quote_to_open_exposure(&quote, OpenExposure { open_locked: cap, cap });
++        assert_eq!(full.max_quantity, bitcoin::Amount::ZERO);
++        assert_eq!(full.min_quantity, bitcoin::Amount::ZERO);
++    }
++
+     #[test]
+     fn deposit_policy_does_not_disable_or_raise_a_small_deposit() {
+         let amount = bitcoin::Amount::from_sat(1000);
+diff --git a/swap/src/bin/cairnport-xmr-swap.rs b/swap/src/bin/cairnport-xmr-swap.rs
+index e2ff486..a12dce3 100644
+--- a/swap/src/bin/cairnport-xmr-swap.rs
++++ b/swap/src/bin/cairnport-xmr-swap.rs
+@@ -468,6 +468,7 @@ mod tests {
+                 min_quantity,
+                 refund_policy: RefundPolicyWire::FullRefund,
+                 reserve_proof: None,
++                open_lock_amount: None,
+             },
+             version: Some("1.0.0".parse().unwrap()),
+         }]);
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 09ad9c6..ccae7bf 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1684,6 +1684,9 @@ where
+ /// price, less 1 % for price movement until setup. `None` when even the minimum is above it
+ /// (second sweep N-2).
+ pub fn cap_quote_to_lock_finality(quote: &BidQuote, max_xmr_pico: u64) -> Option<BidQuote> {
++    // Cairnport (review M-5): one reorganisation reverses all of a seller's swaps in flight, so
++    // what the seller says it holds for them counts against the cap together with this swap.
++    let max_xmr_pico = max_xmr_pico.saturating_sub(quote.open_lock_amount.unwrap_or(0));
+     let cap = u128::from(max_xmr_pico) * u128::from(quote.price.to_sat()) * 99
+         / (100 * 1_000_000_000_000u128);
+     let cap = bitcoin::Amount::from_sat(u64::try_from(cap).unwrap_or(u64::MAX));
+@@ -2182,6 +2185,19 @@ mod cairnport_finality_cap_tests {
+         }
+     }
+ 
++    /// Cairnport (review M-5): the seller's swaps in flight count against the cap.
++    #[test]
++    fn the_sellers_open_swaps_count_against_the_cap() {
++        let max_xmr = 100 * 1_000_000_000_000u64;
++        let mut q = quote(100_000, 10_000, 50_000_000);
++        q.open_lock_amount = Some(60 * 1_000_000_000_000);
++        let capped = cap_quote_to_lock_finality(&q, max_xmr).unwrap();
++        // 40 XMR left: 0.04 BTC less 1 %.
++        assert_eq!(capped.max_quantity, bitcoin::Amount::from_sat(3_960_000));
++        q.open_lock_amount = Some(max_xmr);
++        assert!(cap_quote_to_lock_finality(&q, max_xmr).is_none());
++    }
++
+     #[test]
+     fn quotes_are_capped_at_the_supported_swap_size() {
+         // 0.001 BTC per XMR, at most 100 XMR: cap = 0.1 BTC less 1 %.
+-- 
+2.43.0
+

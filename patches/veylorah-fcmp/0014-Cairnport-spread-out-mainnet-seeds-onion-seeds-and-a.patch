@@ -1,0 +1,550 @@
+From 58f5e6e937fcc4657b1525ad9e25ca6d696b4da2 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:37:54 +0000
+Subject: [PATCH 14/15] Cairnport: spread-out mainnet seeds, onion seeds and a
+ release gate (second sweep N-6, N-12)
+
+VEY mainnet bootstraps from two IPv4 seeds in one /24 and has no DNS,
+onion or I2P seeds. Whoever controls those hosts, their provider, or a
+BGP route to 85.190.118.0/24 can eclipse every fresh node. A node run with
+--tx-proxy tor had no onion peers to start from.
+
+The two frozen seeds stay as they are (they are part of the launch
+manifest and so of the genesis block). Beside them,
+src/cairnport_vey_network.h now holds Cairnport-maintained slots for:
+- extra IPv4 seeds (other providers and networks);
+- DNS seed names, resolved together with the IP seeds (on mainnet the IP
+  seeds are always used too, so one DNS provider cannot pick all seeds);
+- onion and I2P seeds for the anonymity zones. Monero's onion and I2P
+  seeds, which belong to another network, are removed.
+
+The slots ship empty. A mainnet production build
+(mainnet/build-linux.sh --production) now runs
+mainnet/check-network-inputs.py before compiling, and compiles with
+CAIRNPORT_VEY_MAINNET_RELEASE so that empty slots fail the build. The
+gate requires at least 4 IPv4 seeds over at least 3 /24 and 3 /16
+networks with no /24 holding more than half, 2 DNS seed names on 2
+domains, 2 v3 onion seeds, all three checkpoint signer keys as valid
+Ed25519 points with a threshold of at least 2, and the deep-reorg limit
+on. Development builds are unchanged.
+
+Tests: mainnet/test_network_inputs.py (new, 9 tests) and the existing
+build-mode tests, which now cover the new gate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mainnet/build-linux.sh          |   6 +-
+ mainnet/check-network-inputs.py | 124 ++++++++++++++++++++++++++++++++
+ mainnet/test_build_modes.py     |  18 ++++-
+ mainnet/test_network_inputs.py  | 115 +++++++++++++++++++++++++++++
+ src/cairnport_vey_network.h     |  47 ++++++++++--
+ src/p2p/net_node.h              |   9 +--
+ src/p2p/net_node.inl            |  35 ++++-----
+ 7 files changed, 320 insertions(+), 34 deletions(-)
+ create mode 100644 mainnet/check-network-inputs.py
+ create mode 100644 mainnet/test_network_inputs.py
+
+diff --git a/mainnet/build-linux.sh b/mainnet/build-linux.sh
+index 24d7923..fe1551b 100644
+--- a/mainnet/build-linux.sh
++++ b/mainnet/build-linux.sh
+@@ -17,10 +17,14 @@ fi
+ # A failed/reconfigured build must not retain an earlier production checksum file.
+ mkdir -p build/release/bin
+ rm -f build/release/bin/SHA256SUMS build/release/bin/SHA256SUMS.tmp build/release/bin/SHA256SUMS.development build/release/bin/SHA256SUMS.development.tmp build/release/bin/BUILD-MODE.txt
++release_inputs=OFF
+ if [[ $mode == production ]]; then
+   python3 mainnet/verify-release.py --source-only
++  # Cairnport (second sweep N-1/N-6/N-12): seeds spread out, onion seeds, checkpoint keys.
++  python3 mainnet/check-network-inputs.py
++  release_inputs=ON
+ fi
+-cmake -S . -B build/release -DARCH=default -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_GUI_DEPS=OFF
++cmake -S . -B build/release -DARCH=default -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_GUI_DEPS=OFF -DCAIRNPORT_VEY_MAINNET_RELEASE="$release_inputs"
+ cmake --build build/release --target daemon simplewallet wallet_rpc_server veylorah_release_check -j "${BUILD_JOBS:-2}"
+ if [[ $mode == production ]]; then
+   python3 mainnet/verify-release.py --binary build/release/bin/veylorah_release_check
+diff --git a/mainnet/check-network-inputs.py b/mainnet/check-network-inputs.py
+new file mode 100644
+index 0000000..31881fa
+--- /dev/null
++++ b/mainnet/check-network-inputs.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python3
++"""Fail-closed gate for Cairnport's mainnet network inputs (src/cairnport_vey_network.h).
++
++Second sweep N-1/N-6/N-12: a mainnet production build must not ship with only the two frozen
++seeds (one /24), without onion seeds, or without checkpoint signer keys. This checks the values
++themselves; the compiler (CAIRNPORT_VEY_MAINNET_RELEASE) checks only that the slots are filled.
++No DNS lookups or network calls.
++"""
++import argparse
++import ipaddress
++import re
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import configure  # noqa: E402
++
++def string_array(source, name):
++    m = re.search(r'constexpr\s+std::array<const char\*,\s*(\d+)>\s+' + re.escape(name) + r'\{\{(.*?)\}\};', source, re.S)
++    if not m:
++        raise ValueError('missing array ' + name)
++    values = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(2))
++    if len(values) != int(m.group(1)):
++        raise ValueError(name + ': every slot must be a string literal')
++    return [v for v in values if v]
++
++def number(source, name):
++    m = re.search(r'constexpr\s+(?:[\w:]+\s+)+' + re.escape(name) + r'\s*=\s*(\d+)\s*;', source)
++    if not m:
++        raise ValueError('missing constant ' + name)
++    return int(m.group(1))
++
++def frozen_seeds(source):
++    m = re.search(r'seeds\{\{(.*?)\}\};', source, re.S)
++    if not m:
++        raise ValueError('frozen seeds not found')
++    return re.findall(r'"([^"]*)"', m.group(1))
++
++def check_ip_seeds(seeds):
++    hosts = []
++    for seed in seeds:
++        canonical = configure.validate_seed(seed)
++        host = canonical.rsplit(':', 1)[0]
++        try:
++            hosts.append(ipaddress.IPv4Address(host))
++        except ipaddress.AddressValueError:
++            raise ValueError('IP seed slots take IPv4 addresses; put names in mainnet_dns_seeds: ' + seed)
++    if len(set(hosts)) != len(hosts):
++        raise ValueError('duplicate IP seed')
++    if len(hosts) < 4:
++        raise ValueError('at least 4 IP seeds needed (frozen + extra), found %d' % len(hosts))
++    nets24 = {ipaddress.IPv4Network(str(h) + '/24', strict=False) for h in hosts}
++    nets16 = {ipaddress.IPv4Network(str(h) + '/16', strict=False) for h in hosts}
++    if len(nets24) < 3 or len(nets16) < 3:
++        raise ValueError('IP seeds must be spread over at least 3 different /24 and 3 different /16 networks')
++    for net in nets24:
++        if sum(1 for h in hosts if h in net) * 2 > len(hosts):
++            raise ValueError('more than half of the IP seeds are in ' + str(net))
++
++def check_dns_name(name):
++    configure.validate_seed(name + ':58080')
++    return name.lower()
++
++def registrable(name):
++    return '.'.join(name.split('.')[-2:])
++
++def check_dns_seeds(names):
++    names = [check_dns_name(n) for n in names]
++    if len(names) < 2 or len(set(names)) != len(names):
++        raise ValueError('at least 2 different DNS seed names needed')
++    if len({registrable(n) for n in names}) < 2:
++        raise ValueError('DNS seed names must use at least 2 different domains')
++
++ONION = re.compile(r'[a-z2-7]{56}\.onion:([1-9][0-9]{0,4})')
++I2P = re.compile(r'[a-z2-7]{52}\.b32\.i2p(:[1-9][0-9]{0,4})?')
++
++def check_anonymous_seeds(tor, i2p):
++    if len(tor) < 2 or len(set(tor)) != len(tor):
++        raise ValueError('at least 2 different onion seeds needed')
++    for seed in tor:
++        m = ONION.fullmatch(seed)
++        if not m or int(m.group(1)) > 65535:
++            raise ValueError('onion seed must be a v3 address with a port: ' + seed)
++    for seed in i2p:
++        if not I2P.fullmatch(seed):
++            raise ValueError('bad I2P seed: ' + seed)
++
++def check_keys(keys, slots, threshold):
++    if len(keys) != slots:
++        raise ValueError('every mainnet checkpoint key slot must be set')
++    if len(set(keys)) != len(keys):
++        raise ValueError('duplicate checkpoint key')
++    for key in keys:
++        if not re.fullmatch(r'[0-9a-f]{64}', key) or not configure.valid_point(bytes.fromhex(key)):
++            raise ValueError('checkpoint key is not a valid Ed25519 public key: ' + key)
++    if threshold < 2 or threshold > len(keys):
++        raise ValueError('checkpoint threshold must be at least 2 and at most the number of keys')
++
++def check(root):
++    root = Path(root)
++    network = (root / 'src/cairnport_vey_network.h').read_text()
++    frozen = (root / 'src/veylorah_mainnet_config.h').read_text()
++    check_ip_seeds(frozen_seeds(frozen) + string_array(network, 'extra_mainnet_seeds'))
++    check_dns_seeds(string_array(network, 'mainnet_dns_seeds'))
++    check_anonymous_seeds(string_array(network, 'mainnet_tor_seeds'), string_array(network, 'mainnet_i2p_seeds'))
++    dns_checkpoints = [check_dns_name(n) for n in string_array(network, 'mainnet_dns_checkpoint_domains')]
++    if len(dns_checkpoints) == 1:
++        raise ValueError('set no DNS checkpoint domain or at least 2')
++    slots = int(re.search(r'std::array<const char\*,\s*(\d+)>\s+mainnet_checkpoint_keys', network).group(1))
++    check_keys(string_array(network, 'mainnet_checkpoint_keys'), slots, number(network, 'mainnet_checkpoint_threshold'))
++    if number(network, 'default_max_reorg_depth') < 1:
++        raise ValueError('the deep-reorg limit must be on for mainnet')
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.parse_args()
++    try:
++        check(Path(__file__).resolve().parents[1])
++    except (OSError, ValueError, AttributeError) as exc:
++        parser.exit(1, 'NETWORK INPUTS NOT READY FOR MAINNET: ' + str(exc) + '\n')
++    print('Mainnet network inputs pass the release rules (seeds spread out, onion seeds, checkpoint keys).')
++
++if __name__ == '__main__':
++    main()
+diff --git a/mainnet/test_build_modes.py b/mainnet/test_build_modes.py
+index ce7e3db..7304232 100644
+--- a/mainnet/test_build_modes.py
++++ b/mainnet/test_build_modes.py
+@@ -13,6 +13,7 @@ import tempfile
+ import unittest
+ import configure
+ from test_configure import address
++from test_network_inputs import GOOD, fill
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ 
+@@ -23,9 +24,9 @@ class BuildModeTests(unittest.TestCase):
+         self.root = Path(self.temp.name)
+         for part in ('src', 'mainnet', 'tools', 'build/release/bin'):
+             (self.root/part).mkdir(parents=True)
+-        for name in ('build-linux.sh', 'verify-release.py', 'configure.py'):
++        for name in ('build-linux.sh', 'verify-release.py', 'configure.py', 'check-network-inputs.py'):
+             shutil.copyfile(ROOT/'mainnet'/name, self.root/'mainnet'/name)
+-        for name in ('cryptonote_config.h', 'veylorah_mainnet_config.h'):
++        for name in ('cryptonote_config.h', 'veylorah_mainnet_config.h', 'cairnport_vey_network.h'):
+             shutil.copyfile(ROOT/'src'/name, self.root/'src'/name)
+         # Compile stand-in keeps these orchestration tests fast. The production
+         # validator itself is real; only expensive native compilation is replaced.
+@@ -52,7 +53,10 @@ if '--build' in sys.argv:
+             'funding_addresses':[address(701+i*2,702+i*2) for i in range(4)],
+             'seed_nodes':['85.190.118.82:58080','85.190.118.134:58080']}))
+         with contextlib.redirect_stdout(io.StringIO()):
+-            return configure.configure(p,self.root)
++            manifest=configure.configure(p,self.root)
++        h=self.root/'src/cairnport_vey_network.h'
++        h.write_text(fill(h.read_text(),GOOD))
++        return manifest
+ 
+     def run_build(self,*args):
+         return subprocess.run(['bash',str(self.root/'mainnet/build-linux.sh'),*args],
+@@ -86,6 +90,14 @@ if '--build' in sys.argv:
+         self.assertIn('configuration mismatch',result.stderr)
+         self.assertFalse((self.root/'compiler-called').exists())
+ 
++    def test_unset_network_inputs_reject_before_build(self):
++        self.configure_production()
++        shutil.copyfile(ROOT/'src/cairnport_vey_network.h', self.root/'src/cairnport_vey_network.h')
++        result=self.run_build('--production')
++        self.assertNotEqual(result.returncode,0)
++        self.assertIn('NETWORK INPUTS NOT READY FOR MAINNET',result.stderr)
++        self.assertFalse((self.root/'compiler-called').exists())
++
+     def test_compiled_checker_failure_blocks_production_checksums(self):
+         self.configure_production()
+         self.env['CHECKER_RESULT']='1'
+diff --git a/mainnet/test_network_inputs.py b/mainnet/test_network_inputs.py
+new file mode 100644
+index 0000000..9c32213
+--- /dev/null
++++ b/mainnet/test_network_inputs.py
+@@ -0,0 +1,115 @@
++"""Second sweep N-1/N-6/N-12: the mainnet network-input gate (check-network-inputs.py)."""
++import importlib.util
++from pathlib import Path
++import shutil
++import tempfile
++import unittest
++import configure
++
++spec = importlib.util.spec_from_file_location('network_inputs', Path(__file__).with_name('check-network-inputs.py'))
++gate = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(gate)
++ROOT = Path(__file__).resolve().parents[1]
++ONION = 'a' * 52 + 'bcdq.onion:58083'
++ONION2 = 'b' * 52 + 'cdeq.onion:58083'
++
++def key(n):
++    return configure.encode_point(configure.mul(configure.BASE, n)).hex()
++
++GOOD = {
++    'extra_mainnet_seeds': ['5.9.10.11:58080', '51.15.20.30:58080', '', ''],
++    'mainnet_dns_seeds': ['seeds.cairnport-one.net', 'seeds.cairnport-two.org', '', ''],
++    'mainnet_tor_seeds': [ONION, ONION2, '', ''],
++    'mainnet_i2p_seeds': ['', ''],
++    'mainnet_dns_checkpoint_domains': ['', '', '', ''],
++    'mainnet_checkpoint_keys': [key(11), key(12), key(13)],
++}
++
++def fill(text, values):
++    import re
++    for name, slots in values.items():
++        literal = ', '.join('"%s"' % s for s in slots)
++        text, n = re.subn(r'(std::array<const char\*, )\d+(> ' + name + r'\{\{).*?(\}\};)',
++                          lambda m: m.group(1) + str(len(slots)) + m.group(2) + literal + m.group(3), text, flags=re.S)
++        assert n == 1, name
++    return text
++
++class NetworkInputTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.temp.cleanup)
++        self.root = Path(self.temp.name)
++        (self.root / 'src').mkdir()
++        shutil.copyfile(ROOT / 'src/veylorah_mainnet_config.h', self.root / 'src/veylorah_mainnet_config.h')
++        self.shipped = (ROOT / 'src/cairnport_vey_network.h').read_text()
++
++    def write(self, **changes):
++        values = dict(GOOD)
++        values.update(changes)
++        (self.root / 'src/cairnport_vey_network.h').write_text(fill(self.shipped, values))
++
++    def test_shipped_placeholders_refused(self):
++        (self.root / 'src/cairnport_vey_network.h').write_text(self.shipped)
++        with self.assertRaises(ValueError):
++            gate.check(self.root)
++
++    def test_filled_inputs_pass(self):
++        self.write()
++        gate.check(self.root)
++
++    def test_seeds_in_one_network_refused(self):
++        self.write(extra_mainnet_seeds=['85.190.118.10:58080', '85.190.118.11:58080', '', ''])
++        with self.assertRaisesRegex(ValueError, '/24'):
++            gate.check(self.root)
++        self.write(extra_mainnet_seeds=['85.190.119.10:58080', '85.190.120.11:58080', '', ''])
++        with self.assertRaisesRegex(ValueError, '/16'):
++            gate.check(self.root)
++
++    def test_too_few_or_private_seeds_refused(self):
++        for extra in (['5.9.10.11:58080', '', '', ''], ['10.0.0.1:58080', '51.15.20.30:58080', '', ''],
++                      ['seed.example.net:58080', '51.15.20.30:58080', '', ''], ['5.9.10.11:18080', '51.15.20.30:58080', '', '']):
++            with self.subTest(extra=extra):
++                self.write(extra_mainnet_seeds=extra)
++                with self.assertRaises(ValueError):
++                    gate.check(self.root)
++
++    def test_dns_seeds(self):
++        for names in (['seeds.cairnport.net', '', '', ''], ['a.cairnport.net', 'b.cairnport.net', '', ''], ['seed.localhost', 'x.cairnport.org', '', '']):
++            with self.subTest(names=names):
++                self.write(mainnet_dns_seeds=names)
++                with self.assertRaises(ValueError):
++                    gate.check(self.root)
++
++    def test_onion_seeds(self):
++        for seeds in ([ONION, '', '', ''], [ONION, ONION, '', ''], [ONION, 'short.onion:58083', '', ''], [ONION, ONION2.split(':')[0], '', '']):
++            with self.subTest(seeds=seeds):
++                self.write(mainnet_tor_seeds=seeds)
++                with self.assertRaises(ValueError):
++                    gate.check(self.root)
++
++    def test_checkpoint_keys(self):
++        bad_point = 'ff' * 32
++        for keys in ([key(11), key(12), ''], [key(11), key(11), key(12)], [key(11), key(12), bad_point], [key(11), key(12), key(13).upper()]):
++            with self.subTest(keys=keys):
++                self.write(mainnet_checkpoint_keys=keys)
++                with self.assertRaises(ValueError):
++                    gate.check(self.root)
++
++    def test_threshold_and_reorg_limit(self):
++        self.write()
++        p = self.root / 'src/cairnport_vey_network.h'
++        good = p.read_text()
++        p.write_text(good.replace('mainnet_checkpoint_threshold = 2', 'mainnet_checkpoint_threshold = 1'))
++        with self.assertRaisesRegex(ValueError, 'threshold'):
++            gate.check(self.root)
++        p.write_text(good.replace('default_max_reorg_depth = 30', 'default_max_reorg_depth = 0'))
++        with self.assertRaisesRegex(ValueError, 'reorg'):
++            gate.check(self.root)
++
++    def test_single_dns_checkpoint_domain_refused(self):
++        self.write(mainnet_dns_checkpoint_domains=['points.cairnport-one.net', '', '', ''])
++        with self.assertRaises(ValueError):
++            gate.check(self.root)
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/src/cairnport_vey_network.h b/src/cairnport_vey_network.h
+index 9f8a1a3..a0717e7 100644
+--- a/src/cairnport_vey_network.h
++++ b/src/cairnport_vey_network.h
+@@ -4,14 +4,39 @@
+ // launch manifest (mainnet/launch-manifest.json and veylorah_mainnet_config.h), so changing
+ // them never changes the genesis block or the network id.
+ //
+-// An empty string is an unused slot. Development builds run with empty slots. A build with
+-// CAIRNPORT_VEY_MAINNET_RELEASE defined refuses to compile while the slots below are not filled.
++// An empty string is an unused slot. Development builds run with empty slots. A mainnet
++// production build (mainnet/build-linux.sh --production sets CAIRNPORT_VEY_MAINNET_RELEASE)
++// refuses to compile while the slots below are not filled, and
++// mainnet/check-network-inputs.py refuses placeholder, private or clustered values.
+ 
+ #include <array>
+ #include <cstddef>
++#include <string>
++#include <vector>
+ 
+ namespace cairnport_vey
+ {
++  // Mainnet P2P seeds beside the two frozen ones in veylorah_mainnet::seeds ("IPv4:58080").
++  // The frozen two share one /24 (second sweep N-6): use hosts at other providers and in other
++  // networks (different /24, /16 and ASN).
++  constexpr std::array<const char*, 4> extra_mainnet_seeds{{"", "", "", ""}};
++
++  // DNS names that resolve to mainnet seeds (A records), at different DNS providers where
++  // possible. Resolved together with the IP seeds, never instead of them.
++  constexpr std::array<const char*, 4> mainnet_dns_seeds{{"", "", "", ""}};
++
++  // Onion seeds for nodes run with --tx-proxy tor / --anonymous-inbound (second sweep N-12),
++  // "<56 characters>.onion:58083" (the anonymous-inbound port the seed operator chose).
++  constexpr std::array<const char*, 4> mainnet_tor_seeds{{"", "", "", ""}};
++
++  // I2P seeds ("<52 characters>.b32.i2p:port"). Optional: a release needs the Tor seeds.
++  constexpr std::array<const char*, 2> mainnet_i2p_seeds{{"", ""}};
++
++  // DNSSEC TXT checkpoint domains ("height:hash" records, second sweep N-11). Used only with
++  // --enforce-dns-checkpointing, and off while fewer than two are set. Signed checkpoints are
++  // the primary mechanism; DNS checkpoints only add a second, weaker source.
++  constexpr std::array<const char*, 4> mainnet_dns_checkpoint_domains{{"", "", "", ""}};
++
+   // Signed checkpoints (docs: VEY-CHECKPOINTS.md in the Cairnport repository): Ed25519
+   // public keys (64 lowercase hex) of the checkpoint signers, and how many different
+   // signers must sign one checkpoint file. Private keys are never in any repository.
+@@ -37,9 +62,23 @@ namespace cairnport_vey
+     return n;
+   }
+ 
++  template<std::size_t N>
++  std::vector<std::string> slots(const std::array<const char*, N>& values)
++  {
++    std::vector<std::string> out;
++    for (const char* v : values)
++      if (v != nullptr && v[0] != '\0')
++        out.emplace_back(v);
++    return out;
++  }
++
+ #ifdef CAIRNPORT_VEY_MAINNET_RELEASE
+-  // Second sweep N-1: a mainnet release must not ship without enforced signed checkpoints
+-  // and the deep-reorg limit.
++  // Second sweep N-1/N-6/N-12: a mainnet release must not ship with only the two frozen seeds
++  // (one /24), without onion seeds, without enforced signed checkpoints or without the
++  // deep-reorg limit.
++  static_assert(2 + count_set(extra_mainnet_seeds) >= 4, "mainnet release: at least 4 IP seeds needed");
++  static_assert(count_set(mainnet_dns_seeds) >= 2, "mainnet release: at least 2 DNS seed names needed");
++  static_assert(count_set(mainnet_tor_seeds) >= 2, "mainnet release: at least 2 onion seeds needed");
+   static_assert(count_set(mainnet_checkpoint_keys) == mainnet_checkpoint_keys.size(), "mainnet release: every checkpoint key slot must be set");
+   static_assert(mainnet_checkpoint_threshold >= 2 && mainnet_checkpoint_threshold <= mainnet_checkpoint_keys.size(), "mainnet release: checkpoint threshold must be at least 2 and at most the number of keys");
+   static_assert(default_max_reorg_depth > 0, "mainnet release: the deep-reorg limit must be on");
+diff --git a/src/p2p/net_node.h b/src/p2p/net_node.h
+index 3b1d800..4411b91 100644
+--- a/src/p2p/net_node.h
++++ b/src/p2p/net_node.h
+@@ -57,6 +57,7 @@
+ #include "net/enums.h"
+ #include "net/parse.h"
+ #include "common/command_line.h"
++#include "cairnport_vey_network.h"
+ 
+ PUSH_WARNINGS
+ DISABLE_VS_WARNINGS(4355)
+@@ -301,12 +302,8 @@ namespace nodetool
+     virtual void clear_used_stripe_peers();
+ 
+   private:
+-    const std::vector<std::string> m_seed_nodes_list =
+-    { "seeds.moneroseeds.se"
+-    , "seeds.moneroseeds.ae.org"
+-    , "seeds.moneroseeds.ch"
+-    , "seeds.moneroseeds.li"
+-    };
++    // Mainnet DNS seed names (src/cairnport_vey_network.h); Monero's seed names never apply.
++    const std::vector<std::string> m_seed_nodes_list = cairnport_vey::slots(cairnport_vey::mainnet_dns_seeds);
+ 
+     bool islimitup=false;
+     bool islimitdown=false;
+diff --git a/src/p2p/net_node.inl b/src/p2p/net_node.inl
+index a140c1a..4492575 100644
+--- a/src/p2p/net_node.inl
++++ b/src/p2p/net_node.inl
+@@ -947,6 +947,8 @@ namespace nodetool
+     std::set<std::string> full_addrs;
+     if (m_nettype == cryptonote::MAINNET) {
+       for (const char* seed : veylorah_mainnet::seeds) if (*seed) full_addrs.insert(seed);
++      // Cairnport (second sweep N-6): seeds at other providers beside the two frozen ones.
++      for (const std::string& seed : cairnport_vey::slots(cairnport_vey::extra_mainnet_seeds)) full_addrs.insert(seed);
+       return full_addrs;
+     }
+     if (m_nettype == cryptonote::TESTNET)
+@@ -982,11 +984,11 @@ namespace nodetool
+   template<class t_payload_net_handler>
+   std::set<std::string> node_server<t_payload_net_handler>::get_dns_seed_nodes()
+   {
+-    if (!m_exclusive_peers.empty() || m_offline)
++    if (!m_exclusive_peers.empty() || m_offline || veylorah_mainnet::validation_only)
+     {
+       return {};
+     }
+-    if (m_nettype == cryptonote::TESTNET || m_nettype == cryptonote::MAINNET)
++    if (m_nettype == cryptonote::TESTNET || (m_nettype == cryptonote::MAINNET && m_seed_nodes_list.empty()))
+     {
+       return get_ip_seed_nodes();
+     }
+@@ -1079,8 +1081,9 @@ namespace nodetool
+       ++i;
+     }
+ 
+-    // append the fallback nodes if we have too few seed nodes to start with
+-    if (full_addrs.size() < MIN_WANTED_SEED_NODES)
++    // append the fallback nodes if we have too few seed nodes to start with; on mainnet the IP
++    // seeds are always used too, so one DNS provider cannot decide all seeds (second sweep N-6)
++    if (full_addrs.size() < MIN_WANTED_SEED_NODES || m_nettype == cryptonote::MAINNET)
+     {
+       if (full_addrs.empty())
+         MINFO("DNS seed node lookup either timed out or failed, falling back to defaults");
+@@ -1098,32 +1101,24 @@ namespace nodetool
+   template<class t_payload_net_handler>
+   std::set<std::string> node_server<t_payload_net_handler>::get_seed_nodes(epee::net_utils::zone zone)
+   {
+-    if (m_nettype == cryptonote::MAINNET && zone != epee::net_utils::zone::public_) return {};
+     switch (zone)
+     {
+     case epee::net_utils::zone::public_:
+       return get_dns_seed_nodes();
++    // Cairnport (second sweep N-12): VEY's own onion and I2P seeds. Monero's are a different
++    // network and never apply.
+     case epee::net_utils::zone::tor:
+-      if (m_nettype == cryptonote::MAINNET)
++      if (m_nettype == cryptonote::MAINNET && !veylorah_mainnet::validation_only)
+       {
+-        return {
+-          "zbjkbsxc5munw3qusl7j2hpcmikhqocdf4pqhnhtpzw5nt5jrmofptid.onion:18083",
+-          "plowsof3t5hogddwabaeiyrno25efmzfxyro2vligremt7sxpsclfaid.onion:18083",
+-          "plowsoffjexmxalw73tkjmf422gq6575fc7vicuu4javzn2ynnte6tyd.onion:18083",
+-          "plowsofe6cleftfmk2raiw5h2x66atrik3nja4bfd3zrfa2hdlgworad.onion:18083",
+-          "aclc4e2jhhtr44guufbnwk5bzwhaecinax4yip4wr4tjn27sjsfg6zqd.onion:18083",
+-          "lykcas4tus7mkm4bhsgqe4drtd4awi7gja24goscc47xfgzj54yofyqd.onion:18083",
+-        };
++        const std::vector<std::string> seeds = cairnport_vey::slots(cairnport_vey::mainnet_tor_seeds);
++        return {seeds.begin(), seeds.end()};
+       }
+       return {};
+     case epee::net_utils::zone::i2p:
+-      if (m_nettype == cryptonote::MAINNET)
++      if (m_nettype == cryptonote::MAINNET && !veylorah_mainnet::validation_only)
+       {
+-        return {
+-          "uqj3aphckqtjsitz7kxx5flqpwjlq5ppr3chazfued7xucv3nheq.b32.i2p",
+-          "vdmnehdjkpkg57nthgnjfuaqgku673r5bpbqg56ix6fyqoywgqrq.b32.i2p",
+-          "ugnlcdciyhghh2zert7c3kl4biwkirc43ke33jiy5slnd3mv2trq.b32.i2p",
+-        };
++        const std::vector<std::string> seeds = cairnport_vey::slots(cairnport_vey::mainnet_i2p_seeds);
++        return {seeds.begin(), seeds.end()};
+       }
+       return {};
+     default:
+-- 
+2.43.0
+
