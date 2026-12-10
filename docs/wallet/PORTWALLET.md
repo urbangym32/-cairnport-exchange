@@ -64,6 +64,9 @@ On top of the swap engine series (`swap/patches/eigenwallet` 0001-0012) and the 
 | 0041 | Swap review R-6: native package check finds every pin at its path and fails on another version; install with `--mode=skip-build`, check, `yarn rebuild` |
 | 0042 | Swap review R-8: an onion VEY node counts as the user's own only after "This onion node is my own" is ticked |
 | 0043 | Swap review R-11: recovery View/Spend Key copies wiped too; only if the clipboard still holds the secret; also at quit |
+| 0044 | Re-review N-2/N-4/N-6: Electrum pool waits for every server up to a deadline, reconnects through the checked SOCKS factory |
+| 0045 | Re-review N-1/N-3/N-5/N-7: header chain kept on disk, checkpoint as a build input (`CAIRNPORT_BTC_CHECKPOINTS`, required for releases), no restart from scratch on far tip claims, network-adjusted time |
+| 0046 | Re-review N-6: the swap CLI and seller program check who owns the local Tor SOCKS port |
 
 ## Build
 
@@ -97,15 +100,23 @@ mainnet the engine refuses an unpinned wallet-rpc.
   connection. With Tor on, the VEY node and `tcp://` Electrum servers must be on this
   computer or `.onion`. Settings shows the mode actually in use. An outside
   `CAIRNPORT_NETWORK` can only make it stricter.
-- **Bitcoin data is checked, not trusted** (swap patches 0025-0027, 0035-0038). The engine
-  follows a Bitcoin header chain only if it connects to the one it already has and has more
-  proof of work from the fork point on (headers must link and meet their target, retargets stay
-  within 4x, times within the median-time-past and 2 hours ahead; on mainnet at least
-  difficulty 2^44 and, in release builds, a recent checkpoint; the tip height is checked against
-  the coinbase). A transaction counts as confirmed only with a Merkle proof into that chain;
-  older transactions are proven with headers fetched back on demand. A slow server cannot stall
-  the wallet: no lock is held across network calls, every request has a deadline, and a server
-  that does not answer is skipped for a while.
+- **Bitcoin data is checked, not trusted** (swap patches 0025-0027, 0035-0038, 0044-0045). The
+  engine follows a Bitcoin header chain only if it connects to the one it already has and has
+  more proof of work from the fork point on (headers must link and meet their target, retargets
+  stay within 4x, times above the median-time-past and at most 2 hours ahead of the network's
+  time; on mainnet at least difficulty 2^45, and the tip height is checked against the
+  coinbase). The first chain must start at a mainnet checkpoint, a block about 100 or more
+  blocks below the tip that Cairnport confirms on three independent sources and passes to each
+  release build (`CAIRNPORT_BTC_CHECKPOINTS`, see `INSTALLERS.md`; a release build fails
+  without one). Development builds have none and take the first chain on trust: the 144-block
+  window with the most work among the servers. The chain is kept on disk (newest 2016 headers,
+  `header-chain-<network>.bin` in the wallet folder) and a restart resumes from it; a server
+  that claims a tip far above it cannot make the wallet start over, the headers in between are
+  fetched and must connect. A transaction counts as confirmed only with a Merkle proof into that
+  chain; older transactions are proven with headers fetched back on demand. A slow server cannot
+  stall the wallet: no lock is held across network calls, every request has a deadline, and a
+  server that sends bad data or does not answer in time is skipped for a while. Every server
+  gets until the deadline to answer: one that answers at once cannot cut off the others.
   A buyer keeps trying to refund until the seller's punish transaction is proven 3 blocks deep;
   the seller tries every copy of the refund and keeps publishing its cancel until it is proven.
   A swap refuses an Electrum list unless servers of two operators answer with our chain, or
@@ -119,11 +130,13 @@ mainnet the engine refuses an unpinned wallet-rpc.
 - **Your own Tor must really be yours.** With "Which Tor" set to your own Tor, the program on
   its port must belong to your OS user or the Tor service account; another account on the
   same computer could otherwise take the port while Tor is closed and pose as Tor. Checked
-  before the wallet starts, before node status checks, before every connection through Tor,
-  and every second (a take-over closes the app; patch 0040). While the built-in Tor is used,
-  only a listener of your own OS user is accepted, also while it restarts. A listener of root
-  counts only if it is a tor program (not a port forwarder such as docker-proxy). A Tor address
-  on another computer is refused before anything uses it.
+  before the wallet starts, before node status checks, before every connection through Tor
+  (also when an Electrum connection is made again after it dropped, patch 0044), and every
+  second (a take-over closes the app; patch 0040). The swap CLI and the seller program (asb)
+  check a SOCKS port on the same computer the same way before each connection (patch 0046).
+  While the built-in Tor is used, only a listener of your own OS user is accepted, also while
+  it restarts. A listener of root counts only if it is a tor program (not a port forwarder such
+  as docker-proxy). A Tor address on another computer is refused before anything uses it.
 - **Built-in Tor comes back.** If the built-in Tor stops, the app holds its port (nothing goes
   out) and starts Tor again on the same port, a few times with growing pauses; swaps carry on
   once Tor is back. Only if that fails does the app close.

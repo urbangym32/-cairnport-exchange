@@ -68,7 +68,7 @@ uploads `portwallet-release` with:
    expired key, and an expired old subkey beside the current one (accepted). Before tagging a
    release, run `swap/portwallet/fetch-tor.sh <version> linux-x86_64 /tmp/t` once against the
    real key.
-3. **The app**: eigenwallet core `93839a2` plus `swap/patches/eigenwallet/0001-0034`, with
+3. **The app**: eigenwallet core `93839a2` plus `swap/patches/eigenwallet/0001-0046`, with
    arti `0f225bd` and monero-oxide `c8be5d3` + `swap/patches/monero-oxide/0001` beside it
    (`swap/portwallet/prepare-tree.sh`). Cargo runs with `--locked`. All GitHub actions are
    pinned to commit SHAs and build containers to image digests. Node, Yarn (by version and
@@ -96,6 +96,28 @@ uploads `portwallet-release` with:
   publish themselves. A swap also refuses an Electrum list whose servers all belong to one operator
   (swap patch 0027). Builds without the variable (pull requests, development) use upstream's
   public list.
+- Repository variable `CAIRNPORT_BTC_CHECKPOINTS`: the Bitcoin mainnet checkpoint compiled into
+  the app (`height:blockhash`, several separated by commas). **Required for a release**: a tag
+  build fails without it, and so does a build whose checkpoint is more than about twelve weeks
+  of blocks below the expected tip. Without a checkpoint the swap engine takes the first header
+  chain the Electrum servers offer on trust, which a lying server can fake cheaply; with one,
+  every chain must contain that block. Set it shortly before **every** release:
+  1. Pick a block about 100 or more blocks below the current tip (deep enough that it will not
+     be reorganized away, recent enough that a fresh install fetches few headers; a year is
+     about 52,000 headers, 4 MB).
+  2. Get its hash from at least three independent sources and check that they agree, for
+     example your own Bitcoin Core (`bitcoin-cli getblockhash <height>`), mempool.space
+     (`https://mempool.space/api/block-height/<height>`) and blockstream.info
+     (`https://blockstream.info/api/block-height/<height>`). Take the block hash (64 hex digits
+     starting with many zeros), not a transaction id.
+  3. Set the variable (Settings > Secrets and variables > Actions > Variables), for example
+     `CAIRNPORT_BTC_CHECKPOINTS=930000:00000000000000000000...` (with the real hash). Only
+     people who can push release tags should be able to change repository variables.
+  4. Push the release tag. The build checks the format (height above 900000, 64 hex digits)
+     and that the checkpoint is recent.
+
+  The app also keeps the chain it follows on disk and resumes from it, so a checkpoint matters
+  most for a fresh install. Development builds without the variable have no checkpoint.
 - Branding: `VITE_BRAND_*` variables (see `BRANDING.md`) if the name or links change.
 
 ## Signing: what Cairnport must provide

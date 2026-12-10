@@ -1,0 +1,570 @@
+From 144cde9e5204671ebd42e75671d7f365c3081376 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:56:47 +0000
+Subject: [PATCH 18/19] Cairnport: electrum-pool waits for every server,
+ reconnects through its own factory (review N-1, N-2, N-6)
+
+N-1/N-2: call_each stopped waiting 5 s after the first answer. A lying
+server that answers at once could so cut off honest servers that are
+slower (a first request over Tor builds a circuit first, and requests to
+one server run one after another). It now waits for every server up to
+20 s (and never longer than the pool's max wait). call_each_until ends
+early only when the caller accepts an answer (for example a Merkle proof
+it checked).
+
+N-4 support: join_quorum_observed gives each result with its server and
+reports also the answers that arrive after the quorum returned, so the
+wallet can use the claims of slower servers in its next check.
+
+N-6: electrum-client reconnected by itself (retry(1)), past the pool's
+factory where connections are set up (in the Portwallet VEY build the
+factory also checks who holds the Tor SOCKS port). It is now set to
+retry(0); the pool drops a client whose connection broke and connects
+again through the factory, then tries the request once more.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ electrum-pool/src/lib.rs | 327 +++++++++++++++++++++++++++++++--------
+ 1 file changed, 260 insertions(+), 67 deletions(-)
+
+diff --git a/electrum-pool/src/lib.rs b/electrum-pool/src/lib.rs
+index 764d03b..2027151 100644
+--- a/electrum-pool/src/lib.rs
++++ b/electrum-pool/src/lib.rs
+@@ -11,9 +11,13 @@ use std::time::Instant;
+ use tokio::task::spawn_blocking;
+ use tracing::{debug, error, instrument, trace, warn};
+ 
+-/// How long [`ElectrumBalancer::call_each`] keeps waiting for the remaining nodes
+-/// once one node has answered.
+-pub const CALL_EACH_GRACE: Duration = Duration::from_secs(5);
++/// Longest time [`ElectrumBalancer::call_each`] waits for the nodes (and never longer than
++/// [`ElectrumBalancer::max_wait`]).
++///
++/// Cairnport hardening (review N-1, N-2): it waits for every node up to this time, not only a
++/// few seconds after the first answer. A lying server that answers at once must not cut off
++/// honest servers that are slower (a first request over Tor builds a circuit first).
++pub const CALL_EACH_WAIT: Duration = Duration::from_secs(20);
+ 
+ /// Longest time [`ElectrumBalancer::call_each`] and [`ElectrumBalancer::join_quorum`]
+ /// wait for the nodes, even when fewer than `min_parallel_responses` have answered,
+@@ -194,6 +198,59 @@ where
+         Ok(client.clone())
+     }
+ 
++    /// Like [`Self::get_or_init_client_sync`]; also tells whether the client was created now.
++    fn get_or_init_client_tracked(&self, idx: usize) -> Result<(Arc<C>, bool), Error> {
++        let existed = self
++            .clients
++            .read()
++            .expect("rwlock poisoned")
++            .get(idx)
++            .is_some_and(|cell| cell.get().is_some());
++        let client = self.get_or_init_client_sync(idx)?;
++        Ok((client, !existed))
++    }
++
++    /// Drops the client of node `idx` (if it is still `old`), so that the next request connects again
++    /// through the factory.
++    fn reset_client(&self, idx: usize, old: &Arc<C>) {
++        let mut clients = self.clients.write().expect("rwlock poisoned");
++        if let Some(cell) = clients.get_mut(idx)
++            && cell.get().is_some_and(|current| Arc::ptr_eq(current, old))
++        {
++            *cell = Arc::new(OnceCell::new());
++        }
++    }
++
++    /// Runs `f` on node `idx`'s client. If the connection broke, connects once more and tries again.
++    ///
++    /// Cairnport hardening (review N-6): electrum-client is set to not reconnect by itself (`retry(0)`),
++    /// because its own reconnect bypasses the factory and with it the check of who holds the Tor
++    /// SOCKS port. The pool reconnects instead, through the factory.
++    fn run_on_node<F, T>(&self, idx: usize, f: &mut F) -> Result<T, Error>
++    where
++        F: FnMut(&C) -> Result<T, Error>,
++    {
++        let (client, created) = self.get_or_init_client_tracked(idx)?;
++        let result = f(&client);
++        let error = match result {
++            Err(error) if client.needs_reconnect(&error) => error,
++            other => return other,
++        };
++        self.reset_client(idx, &client);
++        if created {
++            return Err(error);
++        }
++        debug!(server_url = self.urls[idx], error = %error, "Connection to Electrum server broke, connecting again");
++        let (client, _) = self.get_or_init_client_tracked(idx)?;
++        let result = f(&client);
++        if let Err(error) = &result
++            && client.needs_reconnect(error)
++        {
++            self.reset_client(idx, &client);
++        }
++        result
++    }
++
+     async fn get_or_init_client_async(&self, idx: usize) -> Result<Arc<C>, Error> {
+         let balancer = self.clone();
+         spawn_blocking(move || balancer.get_or_init_client_sync(idx))
+@@ -358,21 +415,6 @@ where
+             // Every pass starts at the primary (first) server
+             let idx = errors.len() % num_clients;
+ 
+-            let client = match self.get_or_init_client_sync(idx) {
+-                Ok(client) => client,
+-                Err(err) => {
+-                    trace!(
+-                        server_url = self.urls[idx],
+-                        attempt = errors.len(),
+-                        error = ?err,
+-                        "Client initialization failed, switching to next client"
+-                    );
+-
+-                    errors.push(err);
+-                    continue;
+-                }
+-            };
+-
+             let token = match self.begin_call(idx) {
+                 Ok(token) => token,
+                 Err(err) => {
+@@ -381,7 +423,7 @@ where
+                 }
+             };
+             let start = Instant::now();
+-            let result = token.run(|| f(&client));
++            let result = token.run(|| self.run_on_node(idx, &mut f));
+             drop(token);
+             match result {
+                 Ok(res) => {
+@@ -443,7 +485,30 @@ where
+         F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
+         T: Send + 'static,
+     {
+-        self.join_quorum_inner(f, false).await
++        Ok(self
++            .join_quorum_inner(f, false, None)
++            .await?
++            .into_iter()
++            .map(|(_, result)| result)
++            .collect())
++    }
++
++    /// Like [`Self::join_quorum`], with the index of the node of each result. `observe` is called
++    /// with every node's result as it arrives, also for the nodes that answer after this call
++    /// returned (their requests keep running in the background).
++    #[instrument(level = "debug", skip(self, f, observe), fields(operation = kind, total_clients = self.client_count(), min_parallel_responses = self.config.min_parallel_responses))]
++    pub async fn join_quorum_observed<F, T, O>(
++        &self,
++        kind: &str,
++        f: F,
++        observe: O,
++    ) -> Result<Vec<(usize, Result<T, Error>)>, Error>
++    where
++        F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
++        T: Send + 'static,
++        O: Fn(usize, &Result<T, Error>) + Send + Sync + 'static,
++    {
++        self.join_quorum_inner(f, false, Some(Arc::new(observe))).await
+     }
+ 
+     /// Like `join_quorum`, but wait for every started request to finish and
+@@ -459,14 +524,21 @@ where
+         F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
+         T: Send + 'static,
+     {
+-        self.join_quorum_inner(f, true).await
++        Ok(self
++            .join_quorum_inner(f, true, None)
++            .await?
++            .into_iter()
++            .map(|(_, result)| result)
++            .collect())
+     }
+ 
++    #[allow(clippy::type_complexity)]
+     async fn join_quorum_inner<F, T>(
+         &self,
+         f: F,
+         drain: bool,
+-    ) -> Result<Vec<Result<T, Error>>, Error>
++        observe: Option<Arc<dyn Fn(usize, &Result<T, Error>) + Send + Sync>>,
++    ) -> Result<Vec<(usize, Result<T, Error>)>, Error>
+     where
+         F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
+         T: Send + 'static,
+@@ -477,40 +549,44 @@ where
+ 
+         let mut tasks: FuturesUnordered<_> = (0..num_clients)
+             .map(|idx| {
+-                let f = f.clone();
++                let mut f = f.clone();
+                 let balancer = self.clone();
++                let observe = observe.clone();
+ 
+                 let handle = tokio::spawn(async move {
+-                    let token = match balancer.begin_call(idx) {
+-                        Ok(token) => token,
+-                        Err(e) => return Err(e),
+-                    };
+-                    match balancer.get_or_init_client_async(idx).await {
+-                        Ok(client) => tokio::task::spawn_blocking(move || {
+-                            let result = token.run(|| f(&client));
+-                            drop(token);
+-                            result
+-                        })
+-                        .await
++                    let result = match balancer.begin_call(idx) {
++                        Ok(token) => {
++                            let inner = balancer.clone();
++                            tokio::task::spawn_blocking(move || {
++                                let result = token.run(|| inner.run_on_node(idx, &mut f));
++                                drop(token);
++                                result
++                            })
++                            .await
+                             .map_err(|e| Error::IOError(std::io::Error::other(format!("{e:?}"))))
+-                            .and_then(|result| result),
++                            .and_then(|result| result)
++                        }
+                         Err(e) => Err(e),
++                    };
++                    if let Some(observe) = observe {
++                        observe(idx, &result);
+                     }
++                    result
+                 });
+                 async move { (idx, handle.await) }
+             })
+             .collect();
+ 
+-        let mut results: Vec<Result<T, Error>> = Vec::new();
++        let mut results: Vec<(usize, Result<T, Error>)> = Vec::new();
+         let mut successes = 0;
+         let give_up = tokio::time::Instant::now() + self.max_wait();
+         let mut pending: std::collections::HashSet<usize> = (0..num_clients).collect();
+ 
+         loop {
+-            let joined = match tokio::time::timeout_at(give_up, tasks.next()).await {
++            let (idx, joined) = match tokio::time::timeout_at(give_up, tasks.next()).await {
+                 Ok(Some((idx, joined))) => {
+                     pending.remove(&idx);
+-                    joined
++                    (idx, joined)
+                 }
+                 Ok(None) => break,
+                 Err(_) => {
+@@ -526,7 +602,7 @@ where
+                     if result.is_ok() {
+                         successes += 1;
+                     }
+-                    results.push(result);
++                    results.push((idx, result));
+                 }
+                 Err(err) if err.is_cancelled() => {
+                     // If one task is cancelled, we do not continue.
+@@ -540,9 +616,9 @@ where
+ 
+             if successes >= quorum {
+                 if drain {
+-                    while let Ok(Some((_, joined))) = tokio::time::timeout_at(give_up, tasks.next()).await {
++                    while let Ok(Some((idx, joined))) = tokio::time::timeout_at(give_up, tasks.next()).await {
+                         match joined {
+-                            Ok(result) => results.push(result),
++                            Ok(result) => results.push((idx, result)),
+                             Err(error) => {
+                                 trace!(%error, "Failed to join remaining Electrum request");
+                             }
+@@ -570,10 +646,11 @@ where
+     /// caller can go back to the same node with [`Self::call_on`] (for example
+     /// to fetch the headers that lead to the tip this node reported).
+     ///
+-    /// Waits for all nodes, but at most [`CALL_EACH_GRACE`] after the first node
+-    /// has answered, so that one dead or slow node does not slow down every call
+-    /// (review R-2), and never longer than [`Self::max_wait`]. The results are in
+-    /// completion order.
++    /// Waits for all nodes, but at most [`CALL_EACH_WAIT`] and never longer than
++    /// [`Self::max_wait`], so that one dead or slow node does not hold up the call
++    /// for long (review R-2). It does not stop early when the first node answers
++    /// (review N-1, N-2): a lying node that answers at once must not cut off the
++    /// others. The results are in completion order.
+     #[instrument(level = "debug", skip(self, f), fields(operation = kind, total_clients = self.client_count()))]
+     pub async fn call_each<F, T>(&self, kind: &str, f: F) -> Vec<(usize, Result<T, Error>)>
+     where
+@@ -584,12 +661,30 @@ where
+     }
+ 
+     /// Like [`Self::call_each`], but only on the nodes for which `include` is true.
+-    #[instrument(level = "debug", skip(self, include, f), fields(operation = kind, total_clients = self.client_count()))]
+     pub async fn call_each_where<P, F, T>(&self, kind: &str, include: P, f: F) -> Vec<(usize, Result<T, Error>)>
+     where
+         P: Fn(usize) -> bool,
+         F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
+         T: Send + 'static,
++    {
++        self.call_each_until(kind, include, f, |_, _| false).await
++    }
++
++    /// Like [`Self::call_each_where`], but returns as soon as `done` is true for an answer
++    /// (for example a proof the caller checked). The other nodes are not given up on.
++    #[instrument(level = "debug", skip(self, include, f, done), fields(operation = kind, total_clients = self.client_count()))]
++    pub async fn call_each_until<P, F, T, D>(
++        &self,
++        kind: &str,
++        include: P,
++        f: F,
++        mut done: D,
++    ) -> Vec<(usize, Result<T, Error>)>
++    where
++        P: Fn(usize) -> bool,
++        F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
++        T: Send + 'static,
++        D: FnMut(usize, &T) -> bool,
+     {
+         let mut tasks: FuturesUnordered<_> = (0..self.client_count())
+             .filter(|idx| include(*idx))
+@@ -602,9 +697,8 @@ where
+ 
+         let mut pending: std::collections::HashSet<usize> = (0..self.client_count()).filter(|idx| include(*idx)).collect();
+         let mut results = Vec::new();
+-        let mut successes = 0;
+-        let give_up = tokio::time::Instant::now() + self.max_wait();
+-        let mut deadline = give_up;
++        let deadline = tokio::time::Instant::now() + self.max_wait().min(CALL_EACH_WAIT);
++        let mut finished = false;
+         loop {
+             let next = match tokio::time::timeout_at(deadline, tasks.next()).await {
+                 Ok(next) => next,
+@@ -614,16 +708,15 @@ where
+                 break;
+             };
+             pending.remove(&idx);
+-            if result.is_ok() {
+-                successes += 1;
+-                if successes == 1 {
+-                    deadline = deadline.min(tokio::time::Instant::now() + CALL_EACH_GRACE);
+-                }
+-            }
++            let stop = matches!(&result, Ok(value) if done(idx, value));
+             results.push((idx, result));
++            if stop {
++                finished = true;
++                break;
++            }
+         }
+ 
+-        if !tasks.is_empty() {
++        if !tasks.is_empty() && !finished {
+             trace!(waiting = tasks.len(), "Not waiting longer for the remaining Electrum nodes");
+             for idx in &pending {
+                 self.give_up_on(*idx);
+@@ -634,15 +727,15 @@ where
+     }
+ 
+     /// Run the closure on the node with the given index only.
+-    pub async fn call_on<F, T>(&self, idx: usize, f: F) -> Result<T, Error>
++    pub async fn call_on<F, T>(&self, idx: usize, mut f: F) -> Result<T, Error>
+     where
+-        F: FnOnce(&C) -> Result<T, Error> + Send + 'static,
++        F: FnMut(&C) -> Result<T, Error> + Send + 'static,
+         T: Send + 'static,
+     {
+         let token = self.begin_call(idx)?;
+-        let client = self.get_or_init_client_async(idx).await?;
++        let balancer = self.clone();
+         spawn_blocking(move || {
+-            let result = token.run(|| f(&client));
++            let result = token.run(|| balancer.run_on_node(idx, &mut f));
+             drop(token);
+             result
+         })
+@@ -759,6 +852,12 @@ pub trait ElectrumClientLike: Send + Sync + 'static {
+     fn populate_tx_cache(&self, _txs: impl Iterator<Item = Arc<Transaction>>) {
+         // Default implementation does nothing
+     }
++
++    /// Whether `error` means the connection broke, so the pool should connect again
++    /// (see [`ElectrumBalancer::run_on_node`]).
++    fn needs_reconnect(&self, _error: &Error) -> bool {
++        false
++    }
+ }
+ 
+ impl ElectrumClientLike for BdkElectrumClient<Client> {
+@@ -769,6 +868,14 @@ impl ElectrumClientLike for BdkElectrumClient<Client> {
+     fn populate_tx_cache(&self, txs: impl Iterator<Item = Arc<Transaction>>) {
+         BdkElectrumClient::populate_tx_cache(self, txs)
+     }
++
++    fn needs_reconnect(&self, error: &Error) -> bool {
++        // With `retry(0)` electrum-client reports a broken connection as AllAttemptsErrored.
++        matches!(
++            error,
++            Error::AllAttemptsErrored(_) | Error::IOError(_) | Error::SharedIOError(_) | Error::Mpsc | Error::CouldntLockReader
++        )
++    }
+ }
+ 
+ /// Configuration for the Electrum balancer
+@@ -828,12 +935,11 @@ impl ElectrumClientFactory<BdkElectrumClient<Client>> for BdkElectrumClientFacto
+         };
+         let client_config = ConfigBuilder::new()
+             .timeout(Some(config.request_timeout))
+-            // TODO: Why is this set to 1?
+-            // The goal of this crate is to extract retry logic out of the electrum client library
+-            // and instead handle inside this crate. However, the electrum client library is quite inflexible.
+-            //
+-            // Setting it to 0 causes some bugs, see: https://github.com/bitcoindevkit/rust-electrum-client/issues/186
+-            .retry(1)
++            // Cairnport (review N-6): electrum-client does not reconnect by itself. Its own reconnect
++            // would connect through the SOCKS port again without the check above. A client whose
++            // connection broke stays broken (https://github.com/bitcoindevkit/rust-electrum-client/issues/186),
++            // so the pool drops it and connects again through this factory (`run_on_node`).
++            .retry(0)
+             .socks5(socks)
+             .build();
+ 
+@@ -1013,6 +1119,8 @@ mod tests {
+         should_fail: bool,
+         error_type: MockErrorType,
+         delay: Option<Duration>,
++        /// Fails only this call (1-based) with an I/O error that needs a new connection.
++        broken_on_call: Option<usize>,
+     }
+ 
+     #[derive(Debug, Clone)]
+@@ -1030,9 +1138,15 @@ mod tests {
+                 should_fail: false,
+                 error_type: MockErrorType::IOError,
+                 delay: None,
++                broken_on_call: None,
+             }
+         }
+ 
++        fn broken_on_call(mut self, call: usize) -> Self {
++            self.broken_on_call = Some(call);
++            self
++        }
++
+         fn with_failure(mut self, error_type: MockErrorType) -> Self {
+             self.should_fail = true;
+             self.error_type = error_type;
+@@ -1050,8 +1164,18 @@ mod tests {
+     }
+ 
+     impl ElectrumClientLike for MockElectrumClient {
++        fn needs_reconnect(&self, error: &Error) -> bool {
++            self.broken_on_call.is_some() && matches!(error, Error::IOError(_))
++        }
++
+         fn transaction_broadcast(&self, _tx: &Transaction) -> Result<bitcoin::Txid, Error> {
+-            self.call_count.fetch_add(1, Ordering::SeqCst);
++            let call = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
++            if self.broken_on_call == Some(call) {
++                return Err(Error::IOError(std::io::Error::new(
++                    std::io::ErrorKind::BrokenPipe,
++                    "connection broke",
++                )));
++            }
+ 
+             if let Some(delay) = self.delay {
+                 std::thread::sleep(delay);
+@@ -1083,12 +1207,14 @@ mod tests {
+     /// Mock factory for creating test clients
+     struct MockElectrumClientFactory {
+         clients: Arc<StdMutex<Vec<Arc<MockElectrumClient>>>>,
++        created: AtomicUsize,
+     }
+ 
+     impl MockElectrumClientFactory {
+         fn new() -> Self {
+             Self {
+                 clients: Arc::new(StdMutex::new(Vec::new())),
++                created: AtomicUsize::new(0),
+             }
+         }
+ 
+@@ -1107,6 +1233,7 @@ mod tests {
+             url: &str,
+             _config: &ElectrumBalancerConfig,
+         ) -> Result<Arc<MockElectrumClient>, Error> {
++            self.created.fetch_add(1, Ordering::SeqCst);
+             let clients = self.clients.lock().unwrap();
+             for client in clients.iter() {
+                 if client.url == url {
+@@ -1680,4 +1807,70 @@ mod tests {
+         assert!(start.elapsed() < Duration::from_millis(500));
+         assert_eq!(factory.clients.lock().unwrap()[1].call_count(), 1);
+     }
++    /// Review N-1/N-2: a node that answers at once does not cut off a slower one.
++    #[tokio::test]
++    async fn call_each_waits_for_slower_nodes_after_a_fast_answer() {
++        let urls = vec!["tcp://localhost:50001".to_string(), "tcp://localhost:50002".to_string()];
++        let factory = Arc::new(MockElectrumClientFactory::new());
++        factory.add_client(MockElectrumClient::new(urls[0].clone()));
++        factory.add_client(MockElectrumClient::new(urls[1].clone()).with_delay(Duration::from_secs(7)));
++        let config = ElectrumBalancerConfig {
++            request_timeout: 15,
++            min_retries: 0,
++            min_parallel_responses: 2,
++        };
++        let balancer = ElectrumBalancer::new_with_config_and_factory(urls, config, factory)
++            .await
++            .unwrap();
++        let results = balancer
++            .call_each("transaction_broadcast", |client| client.transaction_broadcast(&create_dummy_transaction()))
++            .await;
++        assert_eq!(results.len(), 2);
++        assert!(results.iter().all(|(_, r)| r.is_ok()));
++        assert!(!balancer.is_stuck(1));
++    }
++
++    /// `call_each_until` returns at the first answer the caller accepts.
++    #[tokio::test]
++    async fn call_each_until_stops_at_an_accepted_answer() {
++        let urls = vec!["tcp://localhost:50001".to_string(), "tcp://localhost:50002".to_string()];
++        let factory = Arc::new(MockElectrumClientFactory::new());
++        factory.add_client(MockElectrumClient::new(urls[0].clone()));
++        factory.add_client(MockElectrumClient::new(urls[1].clone()).with_delay(Duration::from_secs(3)));
++        let balancer = ElectrumBalancer::new_with_config_and_factory(urls, ElectrumBalancerConfig::default(), factory)
++            .await
++            .unwrap();
++        let start = Instant::now();
++        let results = balancer
++            .call_each_until(
++                "transaction_broadcast",
++                |_| true,
++                |client| client.transaction_broadcast(&create_dummy_transaction()),
++                |idx, _| idx == 0,
++            )
++            .await;
++        assert_eq!(results.len(), 1);
++        assert!(start.elapsed() < Duration::from_secs(2));
++    }
++
++    /// Review N-6: a broken connection is replaced through the factory (where the SOCKS
++    /// check runs), not by the client library on its own.
++    #[tokio::test]
++    async fn broken_connection_reconnects_through_the_factory() {
++        let urls = vec!["tcp://localhost:50001".to_string()];
++        let factory = Arc::new(MockElectrumClientFactory::new());
++        factory.add_client(MockElectrumClient::new(urls[0].clone()).broken_on_call(2));
++        let balancer = ElectrumBalancer::new_with_config_and_factory(urls, ElectrumBalancerConfig::default(), factory.clone())
++            .await
++            .unwrap();
++        let call = || balancer.call_on(0, |client: &MockElectrumClient| client.transaction_broadcast(&create_dummy_transaction()));
++        call().await.unwrap();
++        assert_eq!(factory.created.load(Ordering::SeqCst), 1);
++        // The second request finds the connection broken: the pool connects again and retries once.
++        call().await.unwrap();
++        assert_eq!(factory.created.load(Ordering::SeqCst), 2);
++        assert_eq!(factory.get_client(0).unwrap().call_count(), 3);
++        call().await.unwrap();
++        assert_eq!(factory.created.load(Ordering::SeqCst), 2);
++    }
+ }
+-- 
+2.43.0
+

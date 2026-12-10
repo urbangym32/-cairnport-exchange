@@ -130,11 +130,13 @@ never leaves the device; the node keeps only the public key.
   app shows only a hash, which would be signing blind again. The node and `CairnportAdminTool` refuse to prepare a
   longer line, and other nodes refuse a v2 record whose line is longer. Keep labels short; a reason or note is not part
   of the line.
-- **The old hash-only line (review B-6, R-9).** From 10 December 2026 (UTC) nodes refuse hardware signatures over the
-  old hash-only line (`Cairnport admin v1 <hash>`) for admin and root records and for certificates. The record date is
-  the signer's choice, so an older-dated v1 record is taken in only when the node held it before this release, or when
-  a later record of the same admin chains to it; until then it waits in memory. A certificate signed over the v1 line
-  counts only when issued before that date.
+- **The old hash-only line (review B-6, R-9, R2 H-1/H-2).** Nodes refuse every hardware signature over the old
+  hash-only line (`Cairnport admin v1 <hash>`), on every network and whatever the record's date: admin records,
+  co-signatures, root approvals, revocations and certificates alike. The device showed only a hash, so such a
+  signature could have been made blind, and its date is the signer's choice. There is no VEY mainnet yet, so v1
+  signatures exist only on test networks; refusing them everywhere means every node, new or upgraded, holds the same
+  records. On VEY_TESTNET a stored v1 record is dropped when the node starts; an admin whose chain contains one is
+  re-appointed with a new key (and a certificate signed over the v2 line).
 - All nodes must run this release before a hardware admin key signs a v2 record: older nodes do not know the v2 line
   and drop such records.
 
@@ -191,12 +193,19 @@ before it), and the record is dated at most 10 minutes ahead. This is why an adm
 the third), 100 records per admin per day (by record date), 5,000 per admin in all, 100,000 admin records in total.
 Root records have their own budget (4 records per root key for one admin or certificate and 2,000 per root key in
 all), so a full store never refuses a revocation. Records that cannot be placed yet (no approvals yet, a revoked key,
-an unchained v1 hardware record, dated ahead) wait in memory (not stored, not relayed) until the record that makes them
-placeable arrives; each key has its own share of that pool (500 records, 2 MB), so one key only pushes out its own
-records. A node tells its peers which records it has refused or holds waiting, so they are not sent again on every
-sync (review R-1); a refused record that a stored record later names is asked for again. Records taken in after
-waiting are relayed to peers (review R-3). Automatic releases wait until a peer has sent this node the
-network's data in full, so a pause cannot be missed after a restart.
+dated ahead) wait in memory (not stored, not relayed) until the record that makes them placeable arrives; each key has
+its own share of that pool (500 records, 2 MB), so one key only pushes out its own records. When the whole pool is full,
+keys without approved certificates lose records first, then the key with the most waiting records (ties go to the
+lowest key, the same on every node). A node tells its peers which records it has refused or holds waiting, so they are
+not sent again on every sync (review R-1); at most 5,000 of them go into one data request, root records first, then
+the most recent (review R2 H-5). A refused record that a stored record later names is asked for again, and so is a
+record pushed out of the pool while it waited for approvals, once its certificate is approved (review R2 H-3). Records
+taken in after waiting are relayed to peers (review R-3). Automatic releases wait until a peer has sent this node the
+network's data in full, so a pause cannot be missed after a restart. When a record the node had refused turns out to
+be needed, the node asks for the network's data again; if the record is a root record or belongs to an admin with the
+SAFETY, PRICING or FEES role (it could change a pause, the tiers or a policy), automatic releases also wait for that
+sync. One admin key can set this off at most twice an hour; later ones for that key wait for its next slot (review
+R2 H-4), so a stolen key cannot hold releases back for long by repeating it.
 
 Records the node held before this release are checked again with the same rules when the node starts; any that do not
 pass are dropped from its store (a warning is logged) (review R-5). Each admin's records

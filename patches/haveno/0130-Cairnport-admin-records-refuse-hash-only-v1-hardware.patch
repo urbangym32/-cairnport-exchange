@@ -1,0 +1,421 @@
+From 57012cbb2ea7bc8a5e9d272590302a0d7d1d1282 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:42:25 +0000
+Subject: [PATCH 130/133] Cairnport: admin records: refuse hash-only (v1)
+ hardware signatures everywhere (review R2 H-1, H-2)
+
+A hardware signature over the hash-only v1 text was signed blind, and the
+record's own date (chosen by the signer) decided whether it could still
+count. Root approvals and revocations skipped the later "a following record
+chains to it" rule, so a compromised root host could still have a hardware
+root key blind-sign a back-dated ROOT_APPROVE_CERT or ROOT_REVOKE (H-2).
+Nodes that held a v1 record before the previous build kept it while fresh
+or resynced nodes made it wait, so a latest v1 PAUSE was in force on some
+nodes and absent on others (H-1).
+
+No VEY mainnet exists yet, so v1 signatures only ever existed on test
+networks. They are now refused for every record type (admin actions,
+co-signatures, root approvals and revocations) and for certificates, on
+every network, whatever the date and whether or not a later record chains
+to them. The date cut-off, the "held before this build" exemption and the
+admission wait for v1 records are gone, so admission no longer depends on
+what a node held before. Every hardware approval must now carry the
+certificate's summary and every hardware co-signature the target's.
+
+When the waiting pool is full, ties between signers with the same rank and
+count are broken by key instead of HashMap order, so every node evicts the
+same records.
+
+On VEY_TESTNET, a stored v1 record is dropped when the store is read, and
+an admin whose chain contains one is re-appointed with a new key.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminCrypto.java     | 34 +++-----
+ .../admin/CairnportAdminAdmission.java        | 23 ++----
+ .../cairnport/admin/CairnportAdminCert.java   |  5 +-
+ .../cairnport/admin/CairnportAdminRecord.java | 28 ++-----
+ .../admin/CairnportAdminService.java          |  2 -
+ .../cairnport/admin/CairnportAdminTool.java   |  3 +-
+ .../cairnport/admin/CairnportAdminTest.java   | 81 +++++++++++++------
+ 7 files changed, 87 insertions(+), 89 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+index 390f7d4e4..8569895b9 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+@@ -97,21 +97,16 @@ public final class AdminCrypto {
+     private static final BigInteger HALF_CURVE_ORDER = ECKey.CURVE.getN().shiftRight(1);
+ 
+     /**
+-     * The text a hardware wallet signs with "Sign message" for an admin certificate or record (stage 3, hardware
+-     * keys): a fixed prefix and the hex SHA-256 of the canonical bytes, short enough to check on the device screen.
++     * The old hash-only (v1) text a hardware wallet signed for an admin certificate or record (stage 3). Review B-6, R-9,
++     * R2 H-1/H-2: the device showed only a hash, so a compromised computer could get any action signed blind, and the
++     * record's date (chosen by the signer) could not tell old signatures from new ones. No node accepts a signature over
++     * this text for any record or certificate, on any network; hardware keys sign the readable v2 texts
++     * ({@link #hardwareMessageV2}, {@link #certMessageV2}). Kept only so tests can show such signatures are refused.
+      */
+     public static String hardwareMessage(byte[] message) {
+         return "Cairnport admin v1 " + hex(sha256(message));
+     }
+ 
+-    /**
+-     * Review B-6: records dated from this time on (10 Dec 2026, UTC) that a hardware key signs must use the v2 text
+-     * ({@link #hardwareMessageV2}), which shows the action itself on the device; the hash-only v1 text let a compromised
+-     * computer get any action signed blind. Review R-9: the date alone is chosen by the signer, so an older-dated v1 record
+-     * is taken into a node's store only when a later record of the same admin chains to it, or the node held it before
+-     * this build ({@link CairnportAdminAdmission}); a certificate is the same: v1 only when issued before this time.
+-     */
+-    public static final long HARDWARE_V2_FROM = 1_796_860_800_000L;
+ 
+     /**
+      * Review R-8: the longest text a hardware wallet is asked to sign. The Ledger Bitcoin app shows a message of up to 640
+@@ -147,7 +142,7 @@ public final class AdminCrypto {
+         return sig != null && sig.length == MESSAGE_SIGNATURE_LENGTH && (sig[0] & 0xFF) != 0x30;
+     }
+ 
+-    /** Signs like a hardware wallet does (tests and the offline tool's software keys). */
++    /** Signs the refused v1 text like a hardware wallet did (tests only). */
+     public static byte[] signAsHardware(ECKey key, byte[] message) {
+         return signTextAsHardware(key, hardwareMessage(message));
+     }
+@@ -173,23 +168,20 @@ public final class AdminCrypto {
+         }
+     }
+ 
+-    /**
+-     * Verifies a signature over the canonical bytes: either strict low-S DER over sha256(message) (software keys), or
+-     * a 65-byte hardware-wallet message signature over {@link #hardwareMessage}. False on any malformed input.
+-     */
++    /** Verifies a strict low-S DER signature over sha256(message) (software keys only). False on any malformed input. */
+     public static boolean verify(byte[] pubKey, byte[] message, byte[] derSignature) {
+-        return verify(pubKey, message, derSignature, null, true);
++        return verify(pubKey, message, derSignature, null);
+     }
+ 
+     /**
+-     * Same, where a hardware signature must be over {@code v2Text} (when given), or may also be over the v1 text
+-     * ({@link #hardwareMessage}) when {@code allowV1}.
++     * Verifies a signature over the canonical bytes: either strict low-S DER over sha256(message) (software keys), or a
++     * 65-byte hardware-wallet message signature over {@code v2Text} (the readable text the device showed). A hardware
++     * signature over the hash-only v1 text ({@link #hardwareMessage}) is never accepted (review R2 H-1/H-2).
+      */
+-    public static boolean verify(byte[] pubKey, byte[] message, byte[] derSignature, @javax.annotation.Nullable String v2Text, boolean allowV1) {
++    public static boolean verify(byte[] pubKey, byte[] message, byte[] derSignature, @javax.annotation.Nullable String v2Text) {
+         if (pubKey == null || derSignature == null || pubKey.length != 33 || derSignature.length == 0 || derSignature.length > 80) return false;
+         if (derSignature.length == MESSAGE_SIGNATURE_LENGTH && (derSignature[0] & 0xFF) != 0x30) {
+-            if (v2Text != null && verifyHardware(pubKey, v2Text, derSignature)) return true;
+-            return allowV1 && verifyHardware(pubKey, hardwareMessage(message), derSignature);
++            return v2Text != null && verifyHardware(pubKey, v2Text, derSignature);
+         }
+         try {
+             ECKey.ECDSASignature sig = ECKey.ECDSASignature.decodeFromDER(derSignature);
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index c425a8561..825056f9c 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -49,8 +49,7 @@ import java.util.Set;
+  *       record, or a record a kept record chains to);</li>
+  *   <li>it is within the caps, or a held record of the same admin chains to it (the honest branch of a fork).</li>
+  * </ul>
+- * Records that cannot be placed yet (no approvals yet, a revoked key, a v1 hardware signature nobody chains to, dated
+- * ahead) wait in a bounded in-memory pool (not stored, not relayed) and are re-checked when an approval, a revocation or a
++ * Records that cannot be placed yet (no approvals yet, a revoked key, dated ahead) wait in a bounded in-memory pool (not stored, not relayed) and are re-checked when an approval, a revocation or a
+  * following record arrives, and once a minute.
+  *
+  * <p>Caps bound what any key can add: at most {@link #MAX_PER_SEQ} records per number, {@link #MAX_PER_SIGNER_PER_DAY}
+@@ -117,8 +116,6 @@ final class CairnportAdminAdmission {
+     private int total;
+     /** {@link #MAX_TOTAL}, smaller in tests. */
+     int maxTotal = MAX_TOTAL;
+-    /** True while the store read from disk is re-checked: v1 hardware records held before this build stay. */
+-    private boolean legacy;
+ 
+     /**
+      * Review R-5: re-checks the records already in the store (read from disk, possibly from an older build that let a
+@@ -130,12 +127,7 @@ final class CairnportAdminAdmission {
+         List<CairnportAdminRecord> sorted = new ArrayList<>(records);
+         sorted.sort((a, b) -> a.isRootRecord() != b.isRootRecord() ? (a.isRootRecord() ? -1 : 1) : CairnportAdminState.APPLY_ORDER.compare(a, b));
+         List<CairnportAdminRecord> keep = new ArrayList<>();
+-        legacy = true;
+-        try {
+-            for (CairnportAdminRecord r : sorted) keep.addAll(offer(r, now));
+-        } finally {
+-            legacy = false;
+-        }
++        for (CairnportAdminRecord r : sorted) keep.addAll(offer(r, now));
+         return keep;
+     }
+ 
+@@ -242,9 +234,6 @@ final class CairnportAdminAdmission {
+         if (perSigner.getOrDefault(signer, 0) >= MAX_PER_SIGNER) return Verdict.REFUSE;
+         int atSeq = perSeq.getOrDefault(signer, Map.of()).getOrDefault(r.getSeq(), 0);
+         if (isNamed(r)) return atSeq < MAX_PER_SEQ_NAMED ? Verdict.TAKE : Verdict.REFUSE;
+-        // review R-9: a hash-only (v1) hardware signature counts only for a record a later record of the same admin chains
+-        // to, or one this node held before this build (its date alone could be back-dated by a compromised computer)
+-        if (!legacy && r.isHardwareV1()) return Verdict.WAIT;
+         if (revokers.getOrDefault(signer, Set.of()).size() >= CairnportAdminRules.rootThreshold()) return Verdict.WAIT; // only what the revocation keeps
+         if (!isApproved(r.getCert())) return Verdict.WAIT;
+         if (atSeq >= MAX_PER_SEQ) return Verdict.REFUSE;
+@@ -339,7 +328,10 @@ final class CairnportAdminAdmission {
+         }
+     }
+ 
+-    /** The signer to lose a waiting record when the pool is full: no approved certificate first, then most records; root keys last. */
++    /**
++     * The signer to lose a waiting record when the pool is full: no approved certificate first, then most records, then the
++     * lowest key; root keys last.
++     */
+     private String largestSigner() {
+         String best = null;
+         int bestRank = -1;
+@@ -349,7 +341,8 @@ final class CairnportAdminAdmission {
+             CairnportAdminRecord any = waiting.get(e.getValue().iterator().next());
+             int rank = any.isRootRecord() ? 0 : isApproved(any.getCert()) ? 1 : 2;
+             int count = e.getValue().size();
+-            if (rank > bestRank || (rank == bestRank && count > bestCount)) {
++            // review R2 H-1: ties go by key, never by map order, so every node evicts the same signer's records
++            if (rank > bestRank || (rank == bestRank && (count > bestCount || (count == bestCount && e.getKey().compareTo(best) < 0)))) {
+                 best = e.getKey();
+                 bestRank = rank;
+                 bestCount = count;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+index 8a312e750..19b3253ab 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+@@ -134,10 +134,9 @@ public final class CairnportAdminCert {
+         if (rootPubKey == null || !CairnportAdminRules.isRootKey(rootPubKey)) return "not signed by a Cairnport root key";
+         // review A6 P8: no root key may also be an admin key (one key, two votes)
+         if (CairnportAdminRules.isRootKey(adminPubKey)) return "a root key cannot be an admin key";
+-        // review R-8/R-9: a hardware root signature is over the readable v2 text; the hash-only v1 text only for certificates
+-        // issued before v2 began
++        // review R-8/R-9, R2 H-1: a hardware root signature is over the readable v2 text; never the hash-only v1 text
+         byte[] bytes = signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey);
+-        if (!AdminCrypto.verify(rootPubKey, bytes, rootSignature, AdminCrypto.certMessageV2(summary(), bytes), issuedAt < AdminCrypto.HARDWARE_V2_FROM))
++        if (!AdminCrypto.verify(rootPubKey, bytes, rootSignature, AdminCrypto.certMessageV2(summary(), bytes)))
+             return "bad root signature";
+         return null;
+     }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 66c34894a..d77b77f65 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -165,25 +165,6 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         return c.num(seq).bin(prevHash).num(createdAt).str(type).map(body).bytes();
+     }
+ 
+-    @lombok.Getter(lombok.AccessLevel.NONE)
+-    @Nullable
+-    private transient volatile Boolean hardwareV1;
+-
+-    /**
+-     * True if the signature is a hardware-wallet signature over the hash-only v1 text (blind signing; review R-9). Only
+-     * meaningful for a record that passed {@link #validate()}.
+-     */
+-    public boolean isHardwareV1() {
+-        Boolean v = hardwareV1;
+-        if (v == null) {
+-            byte[] bytes = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
+-            v = AdminCrypto.isMessageSignature(signature)
+-                    && !AdminCrypto.verify(signerPubKey, bytes, signature, AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes), false);
+-            hardwareV1 = v;
+-        }
+-        return v;
+-    }
+-
+     public boolean isRootRecord() {
+         return cert == null;
+     }
+@@ -229,12 +210,13 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         }
+         String bodyErr = CairnportAdminRules.validateBody(t, body);
+         if (bodyErr != null) return bodyErr;
+-        // review B-6: a hardware signature over the hash alone (v1) counts only for records dated before v2 began (and, review
+-        // R-9, only for records a later record chains to; checked on admission)
++        // review B-6, R-9, R2 H-1/H-2: a hardware signature over the hash alone (v1, signed blind) never counts, whatever the
++        // record's date or type (admin actions, co-signatures, root approvals and revocations alike), so every node takes in
++        // the same records whatever it held before
+         byte[] bytes = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
+         String v2 = AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes);
+-        if (!AdminCrypto.verify(signerPubKey, bytes, signature, v2, createdAt < AdminCrypto.HARDWARE_V2_FROM)) return "bad signature";
+-        if (AdminCrypto.isMessageSignature(signature) && !isHardwareV1()) {
++        if (!AdminCrypto.verify(signerPubKey, bytes, signature, v2)) return "bad signature";
++        if (AdminCrypto.isMessageSignature(signature)) {
+             // review R-8: a device signature must have been over a text the device shows, and over what it co-signs or approves
+             if (v2.length() > AdminCrypto.MAX_DEVICE_TEXT) return "the text for the device is too long to be shown";
+             if (t == AdminRecordType.COSIGN && body.get("targetSummary") == null) return "a hardware co-signature must show the target's summary";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 0064afbff..a5b057ae7 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -609,8 +609,6 @@ public class CairnportAdminService {
+             CairnportAdminRecord r = new CairnportAdminRecord(pub, cert, p.getSeq(), p.getPrevHash(), p.getCreatedAt(), p.getType().name(), p.getBody(), sig);
+             String err = r.validate();
+             if (err != null) throw new IllegalArgumentException("Signed record refused: " + err);
+-            // review R-9: this node never takes a new blind (hash-only) signature, whatever the record's date
+-            if (r.isHardwareV1()) throw new IllegalArgumentException("Signed record refused: sign the readable (v2) text shown, not the old hash-only text");
+             // a record the store does not take in is not broadcast either (review R-14)
+             if (!p2PService.addPersistableNetworkPayload(r, false) || !storageService.holds(r)) throw new IllegalStateException("The network store refused the admin record");
+             prepared.remove(id);
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+index ed8e0088b..6d966627e 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -175,8 +175,7 @@ public final class CairnportAdminTool {
+         if (!err.startsWith("not signed by a Cairnport root key")) throw new IllegalStateException("Certificate: " + err);
+         if (java.util.Arrays.equals(cert.getAdminPubKey(), cert.getRootPubKey())) throw new IllegalStateException("Certificate: the admin key is the root key");
+         byte[] bytes = CairnportAdminCert.signingBytes(cert.getAdminPubKey(), cert.getLabel(), cert.getRoles(), cert.getIssuedAt(), cert.getExpiresAt(), cert.getRootPubKey());
+-        if (!AdminCrypto.verify(cert.getRootPubKey(), bytes, cert.getRootSignature(), AdminCrypto.certMessageV2(cert.summary(), bytes),
+-                cert.getIssuedAt() < AdminCrypto.HARDWARE_V2_FROM))
++        if (!AdminCrypto.verify(cert.getRootPubKey(), bytes, cert.getRootSignature(), AdminCrypto.certMessageV2(cert.summary(), bytes)))
+             throw new IllegalStateException("Certificate: bad root signature");
+     }
+ 
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index a680e6118..71052a12b 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -54,6 +54,7 @@ import java.util.Map;
+ import java.util.Random;
+ import java.util.Set;
+ import java.util.concurrent.atomic.AtomicReference;
++import javax.annotation.Nullable;
+ import org.bitcoinj.core.ECKey;
+ import org.junit.jupiter.api.AfterAll;
+ import org.junit.jupiter.api.BeforeAll;
+@@ -1110,8 +1111,8 @@ public class CairnportAdminTest {
+ 
+     static CairnportAdminRecord signHw(Admin a, AdminRecordType t, Map<String, String> body, int headerOffset) {
+         a.time += 1000;
+-        byte[] bytes = CairnportAdminRecord.signingBytesFor(a.key.getPubKey(), a.cert, ++a.seq, a.prev, a.time, t, body);
+-        byte[] sig = AdminCrypto.signAsHardware(a.key, bytes);
++        String text = CairnportAdminRecord.hardwareMessageFor(a.key.getPubKey(), a.cert, ++a.seq, a.prev, a.time, t, body);
++        byte[] sig = AdminCrypto.signTextAsHardware(a.key, text);
+         sig[0] = (byte) ((sig[0] & 0xFF) + headerOffset);
+         CairnportAdminRecord r = new CairnportAdminRecord(a.key.getPubKey(), a.cert, a.seq, a.prev, a.time, t.name(), body, sig);
+         a.prev = r.getHash();
+@@ -1151,11 +1152,13 @@ public class CairnportAdminTest {
+         Set<AdminRole> roles = EnumSet.of(AdminRole.SAFETY);
+         byte[] cb = CairnportAdminCert.signingBytesFor(adminKey.getPubKey(), "hw", roles, T0, T0 + DAY, root.getPubKey());
+         CairnportAdminCert c = CairnportAdminCert.withSignature(adminKey.getPubKey(), "hw", roles, T0, T0 + DAY, root.getPubKey(),
+-                AdminCrypto.signAsHardware(root, cb));
++                AdminCrypto.signTextAsHardware(root, CairnportAdminCert.hardwareMessageFor(adminKey.getPubKey(), "hw", roles, T0, T0 + DAY, root.getPubKey())));
+         assertNull(c.validate());
+         assertEquals(c.getCertHashHex(), CairnportAdminCert.fromProto(c.toProto()).getCertHashHex());
+-        // the text a device shows is short and fixed
++        // the old hash-only text is refused, even for a certificate issued long ago (review R2 H-1)
+         assertTrue(AdminCrypto.hardwareMessage(cb).matches("Cairnport admin v1 [0-9a-f]{64}"));
++        assertEquals("bad root signature", CairnportAdminCert.withSignature(adminKey.getPubKey(), "hw", roles, T0, T0 + DAY, root.getPubKey(),
++                AdminCrypto.signAsHardware(root, cb)).validate());
+     }
+ 
+     @Test
+@@ -1774,7 +1777,7 @@ public class CairnportAdminTest {
+     @Test
+     public void b6HardwareKeysSignTheReadableAction() throws Exception {
+         Admin a = new Admin(AdminRole.SAFETY);
+-        long at = AdminCrypto.HARDWARE_V2_FROM + 1000;
++        long at = T0 + 1000;
+         CairnportAdminCert cert = CairnportAdminCert.issue(root, a.key.getPubKey(), "safety", EnumSet.of(AdminRole.SAFETY), at - DAY, at + DAY);
+         Map<String, String> body = Map.of("scope", "ALL", "minutes", "360", "reason", "looks like BTC 5 min");
+         String summary = CairnportAdminRecord.summary(cert, 1, at, "PAUSE", body);
+@@ -1784,7 +1787,7 @@ public class CairnportAdminTest {
+         assertTrue(v2.startsWith("Cairnport admin v2 | PAUSE minutes=360 scope=ALL | "));
+         CairnportAdminRecord good = new CairnportAdminRecord(a.key.getPubKey(), cert, 1, null, at, "PAUSE", body, AdminCrypto.signTextAsHardware(a.key, v2));
+         assertNull(good.validate());
+-        // a blind (hash only) signature no longer counts for records from the v2 date on
++        // a blind (hash only) signature never counts
+         CairnportAdminRecord blind = new CairnportAdminRecord(a.key.getPubKey(), cert, 1, null, at, "PAUSE", body, AdminCrypto.signAsHardware(a.key, bytes));
+         assertEquals("bad signature", blind.validate());
+         // a summary for another action does not verify
+@@ -1993,7 +1996,7 @@ public class CairnportAdminTest {
+         assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, wrong));
+         assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, target));
+         // the device text shows the target's action, and stays short enough to be shown
+-        long at = AdminCrypto.HARDWARE_V2_FROM + 1000;
++        long at = T0 + 1000;
+         CairnportAdminCert cert = CairnportAdminCert.issue(root, f2.key.getPubKey(), "fees two", EnumSet.of(AdminRole.FEES), at - DAY, at + DAY);
+         Map<String, String> body = Map.of("target", target.getHashHex(), "targetSummary", target.summary(), "reason", "ok");
+         String text = CairnportAdminRecord.hardwareMessageFor(f2.key.getPubKey(), cert, 1, null, at, AdminRecordType.COSIGN, body);
+@@ -2015,7 +2018,7 @@ public class CairnportAdminTest {
+         assertTrue(x.cert.summary().startsWith("label=admin\\u0020PRICING roles=PRICING key=" + x.key.getPublicKeyAsHex().substring(0, 16) + " from="), x.cert.summary());
+         String approvalText = CairnportAdminRecord.hardwareMessageFor(otherRoot.getPubKey(), null, 1, null, at, AdminRecordType.ROOT_APPROVE_CERT, okApproval.getBody());
+         assertTrue(approvalText.contains("[" + x.cert.summary() + "]"), approvalText);
+-        // certificates: a hardware root key signs the readable text; the hash-only text only before v2 began
++        // certificates: a hardware root key signs the readable text, never the hash-only text
+         byte[] certBytes = CairnportAdminCert.signingBytesFor(x.key.getPubKey(), "late", EnumSet.of(AdminRole.PRICING), at, at + DAY, root.getPubKey());
+         String certText = CairnportAdminCert.hardwareMessageFor(x.key.getPubKey(), "late", EnumSet.of(AdminRole.PRICING), at, at + DAY, root.getPubKey());
+         assertTrue(certText.startsWith("Cairnport admin cert v2 | label=late roles=PRICING key="), certText);
+@@ -2025,21 +2028,53 @@ public class CairnportAdminTest {
+                 AdminCrypto.signAsHardware(root, certBytes)).validate());
+     }
+ 
+-    @Test
+-    public void r9BlindV1RecordsComeInOnlyWhenALaterRecordChainsToThem() {
+-        Admin a = new Admin(AdminRole.PRICING); // T0 is before the v2 date
+-        CairnportAdminRecord v1 = signHw(a, AdminRecordType.NOTE, note("old"), 0);
+-        assertNull(v1.validate());
+-        assertTrue(v1.isHardwareV1());
++    /** Signs with a hardware key over the old hash-only (v1) text, as a compromised computer could have it signed. */
++    static byte[] blind(ECKey key, byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, @Nullable byte[] prev, long at,
++                        AdminRecordType t, Map<String, String> body) {
++        return AdminCrypto.signAsHardware(key, CairnportAdminRecord.signingBytesFor(signerPubKey, cert, seq, prev, at, t, body));
++    }
++
++    @Test
++    public void h1BlindV1SignaturesAreRefusedForEveryRecordTypeAndDate() {
++        // review R2 H-1/H-2: no VEY mainnet exists yet, so no v1 (hash-only) hardware signature is taken on any network, for
++        // any record type, however early its date and whether or not a later record chains to it: every node, fresh or
++        // upgraded, takes in the same records
++        Admin a = new Admin(AdminRole.PRICING, AdminRole.SAFETY);
++        long early = a.cert.getIssuedAt() + 1000;
++        Map<String, String> pause = Map.of("scope", "ALL", "minutes", "360", "reason", "x");
++        CairnportAdminRecord v1 = new CairnportAdminRecord(a.key.getPubKey(), a.cert, 1, null, early, "PAUSE", pause,
++                blind(a.key, a.key.getPubKey(), a.cert, 1, null, early, AdminRecordType.PAUSE, pause));
++        assertEquals("bad signature", v1.validate());
++        assertThrows(Exception.class, () -> CairnportAdminRecord.fromProto(v1.toProtoRecord()));
++        // the same action signed over the readable text is taken
++        CairnportAdminRecord v2 = new CairnportAdminRecord(a.key.getPubKey(), a.cert, 1, null, early, "PAUSE", pause, AdminCrypto.signTextAsHardware(a.key,
++                CairnportAdminRecord.hardwareMessageFor(a.key.getPubKey(), a.cert, 1, null, early, AdminRecordType.PAUSE, pause)));
++        assertNull(v2.validate());
++        // a co-signature
++        Admin f = new Admin(AdminRole.FEES);
++        CairnportAdminRecord target = f.sign(AdminRecordType.SET_FEE_POLICY, fee("0.002"));
++        Map<String, String> cosign = Map.of("target", target.getHashHex(), "targetSummary", target.summary(), "reason", "ok");
++        Admin f2 = new Admin(AdminRole.FEES);
++        assertEquals("bad signature", new CairnportAdminRecord(f2.key.getPubKey(), f2.cert, 1, null, early, "COSIGN", cosign,
++                blind(f2.key, f2.key.getPubKey(), f2.cert, 1, null, early, AdminRecordType.COSIGN, cosign)).validate());
++        // root records: an approval (with or without the certificate's summary) and a revocation
++        for (Map<String, String> body : List.of(
++                Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex(), "certSummary", a.cert.summary()),
++                Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex()))) {
++            assertEquals("bad signature", new CairnportAdminRecord(root.getPubKey(), null, 1, null, early, "ROOT_APPROVE_CERT", body,
++                    blind(root, root.getPubKey(), null, 1, null, early, AdminRecordType.ROOT_APPROVE_CERT, body)).validate());
++        }
++        Map<String, String> approve = Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex(), "certSummary", a.cert.summary());
++        assertNull(new CairnportAdminRecord(root.getPubKey(), null, 1, null, early, "ROOT_APPROVE_CERT", approve, AdminCrypto.signTextAsHardware(root,
++                CairnportAdminRecord.hardwareMessageFor(root.getPubKey(), null, 1, null, early, AdminRecordType.ROOT_APPROVE_CERT, approve))).validate());
++        Map<String, String> revoke = Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "lastValidHash", "none");
++        assertEquals("bad signature", new CairnportAdminRecord(root.getPubKey(), null, 1, null, early, "ROOT_REVOKE", revoke,
++                blind(root, root.getPubKey(), null, 1, null, early, AdminRecordType.ROOT_REVOKE, revoke)).validate());
++        // a later record that chains to a v1 record does not make it count either
++        CairnportAdminRecord next = CairnportAdminRecord.create(a.key, a.cert, 2, v1.getHash(), early + 1000, AdminRecordType.NOTE, note("next"));
+         CairnportAdminAdmission adm = new CairnportAdminAdmission();
+-        assertTrue(adm.offer(v1, a.time).isEmpty()); // could be back-dated by a compromised computer: waits
+-        CairnportAdminRecord next = a.sign(AdminRecordType.NOTE, note("new"));
+-        assertFalse(next.isHardwareV1());
+-        assertEquals(List.of(next, v1), adm.offer(next, a.time));
+-        // a node that held it before this build keeps it
+-        CairnportAdminAdmission upgraded = new CairnportAdminAdmission();
+-        Admin b = new Admin(AdminRole.PRICING);
+-        CairnportAdminRecord held = signHw(b, AdminRecordType.NOTE, note("held"), 0);
+-        assertEquals(List.of(held), upgraded.seed(List.of(held), b.time));
++        adm.offer(next, early + 2000);
++        assertFalse(adm.isHeld(v1.getHashHex()));
+     }
++
+ }
+-- 
+2.43.0
+
