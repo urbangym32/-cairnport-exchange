@@ -1,0 +1,330 @@
+From ed0f2afeaffb983bb805b0c2f645906178e45d52 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:50:10 +0000
+Subject: [PATCH 54/57] Cairnport: signed cancel and refund transactions can be
+ exported to send another way when Tor is blocked (second sweep TOR-1)
+
+If the app cannot reach the Bitcoin network for hours (Tor blocked or
+flooded), a buyer whose seller never locked had no way to refund before
+the punish timelock except turning Tor off. The history page now has an
+"Emergency refund" button for every unfinished swap whose Bitcoin is
+locked: it shows the swap's fully signed cancel transaction and best
+refund transaction (full or partial) as hex and QR code, with when each
+becomes valid and the deadline before the seller may punish. Both pay
+only back to this wallet, so they give nobody else anything; the user can
+broadcast them from another computer, a phone wallet or any service that
+sends raw transactions. The automatic cancel and refund of a running swap
+is unchanged.
+
+New request export_emergency_refund (cancel_and_refund::emergency_transactions),
+State6::punish_timelock getter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../history/table/EmergencyRefundButton.tsx   | 84 +++++++++++++++++++
+ .../history/table/HistoryRowExpanded.tsx      |  9 ++
+ src-gui/src/renderer/rpc.ts                   | 12 +++
+ src-tauri/src/commands.rs                     |  4 +-
+ swap-machine/src/bob/mod.rs                   |  5 ++
+ swap/src/cli/api/request.rs                   | 46 ++++++++++
+ swap/src/cli/cancel_and_refund.rs             | 34 ++++++++
+ 7 files changed, 193 insertions(+), 1 deletion(-)
+ create mode 100644 src-gui/src/renderer/components/pages/history/table/EmergencyRefundButton.tsx
+
+diff --git a/src-gui/src/renderer/components/pages/history/table/EmergencyRefundButton.tsx b/src-gui/src/renderer/components/pages/history/table/EmergencyRefundButton.tsx
+new file mode 100644
+index 0000000..c5c97df
+--- /dev/null
++++ b/src-gui/src/renderer/components/pages/history/table/EmergencyRefundButton.tsx
+@@ -0,0 +1,84 @@
++import {
++  Button,
++  Dialog,
++  DialogActions,
++  DialogContent,
++  DialogContentText,
++  Typography,
++} from "@mui/material";
++import { ButtonProps } from "@mui/material/Button";
++import { useState } from "react";
++import { ExportEmergencyRefundResponse } from "models/tauriModel";
++import ActionableMonospaceTextBox from "renderer/components/other/ActionableMonospaceTextBox";
++import { exportEmergencyRefund } from "renderer/rpc";
++import DialogHeader from "../../../modal/DialogHeader";
++
++/**
++ * Cairnport (second sweep TOR-1): when the app cannot reach the Bitcoin network (Tor blocked
++ * for hours), the swap's signed cancel and refund transactions can be sent by any other means
++ * (another computer, a phone wallet, a public "broadcast transaction" page). Both pay only back
++ * to this wallet. They become valid once the cancel timelock has expired and must be in a block
++ * before the seller's punish timelock runs out.
++ */
++export default function EmergencyRefundButton({
++  swapId,
++  ...props
++}: { swapId: string } & ButtonProps) {
++  const [open, setOpen] = useState(false);
++  const [txs, setTxs] = useState<ExportEmergencyRefundResponse | null>(null);
++  const [error, setError] = useState<string | null>(null);
++
++  const onOpen = () => {
++    setOpen(true);
++    setError(null);
++    exportEmergencyRefund(swapId)
++      .then(setTxs)
++      .catch((e) => setError(String(e)));
++  };
++
++  return (
++    <>
++      <Button onClick={onOpen} {...props}>
++        Emergency refund
++      </Button>
++      <Dialog open={open} onClose={() => setOpen(false)} maxWidth="md" fullWidth>
++        <DialogHeader title="Emergency refund (when the app cannot connect)" />
++        <DialogContent>
++          <DialogContentText>
++            Use this only if the app cannot reach the Bitcoin network (for
++            example Tor is blocked) and your swap must be refunded. Try bridges
++            first (Settings &gt; Tor). The two signed transactions below send
++            your Bitcoin back to this wallet only; nobody else can use them to
++            take anything.
++          </DialogContentText>
++          {txs && (
++            <>
++              <Typography variant="subtitle2" sx={{ mt: 2 }}>
++                1. Cancel transaction: valid {txs.cancel_timelock} Bitcoin
++                blocks after your lock confirmed. Send it with any Bitcoin node
++                or wallet that can broadcast a raw transaction.
++              </Typography>
++              <ActionableMonospaceTextBox content={txs.tx_cancel_hex} enableQrCode />
++              <Typography variant="subtitle2" sx={{ mt: 2 }}>
++                2. Refund transaction ({txs.refund_type} refund): send it once
++                the cancel transaction is in a block. It must be in a block
++                within {txs.punish_timelock} blocks (about{" "}
++                {Math.round((txs.punish_timelock * 10) / 60)} hours) after the
++                cancel, or the seller can take your Bitcoin.
++              </Typography>
++              <ActionableMonospaceTextBox content={txs.tx_refund_hex} enableQrCode />
++            </>
++          )}
++          {error && (
++            <Typography color="error" sx={{ mt: 2 }}>
++              {error}
++            </Typography>
++          )}
++        </DialogContent>
++        <DialogActions>
++          <Button onClick={() => setOpen(false)}>Close</Button>
++        </DialogActions>
++      </Dialog>
++    </>
++  );
++}
+diff --git a/src-gui/src/renderer/components/pages/history/table/HistoryRowExpanded.tsx b/src-gui/src/renderer/components/pages/history/table/HistoryRowExpanded.tsx
+index f27e03f..26b2881 100644
+--- a/src-gui/src/renderer/components/pages/history/table/HistoryRowExpanded.tsx
++++ b/src-gui/src/renderer/components/pages/history/table/HistoryRowExpanded.tsx
+@@ -20,6 +20,7 @@ import { isTestnet } from "store/config";
+ import { getBitcoinTxExplorerUrl } from "utils/conversionUtils";
+ import SwapLogFileOpenButton from "./SwapLogFileOpenButton";
+ import ExportLogsButton from "./ExportLogsButton";
++import EmergencyRefundButton from "./EmergencyRefundButton";
+ 
+ export default function HistoryRowExpanded({
+   swap,
+@@ -176,6 +177,14 @@ export default function HistoryRowExpanded({
+           variant="outlined"
+           size="small"
+         />
++        {!swap.completed && (
++          <EmergencyRefundButton
++            swapId={swap.swap_id}
++            variant="outlined"
++            size="small"
++            color="warning"
++          />
++        )}
+       </Box>
+     </Box>
+   );
+diff --git a/src-gui/src/renderer/rpc.ts b/src-gui/src/renderer/rpc.ts
+index 491b911..aee5b61 100644
+--- a/src-gui/src/renderer/rpc.ts
++++ b/src-gui/src/renderer/rpc.ts
+@@ -55,6 +55,8 @@ import {
+   ContextStatus,
+   GetSwapTimelockArgs,
+   GetSwapTimelockResponse,
++  ExportEmergencyRefundArgs,
++  ExportEmergencyRefundResponse,
+   SetMoneroWalletPasswordResponse,
+   SetMoneroWalletPasswordArgs,
+ } from "models/tauriModel";
+@@ -314,6 +316,16 @@ export async function getSwapTimelock(swapId: string) {
+   );
+ }
+ 
++/** Cairnport (second sweep TOR-1): the swap's signed cancel and refund transactions as hex. */
++export async function exportEmergencyRefund(
++  swapId: string,
++): Promise<ExportEmergencyRefundResponse> {
++  return invoke<ExportEmergencyRefundArgs, ExportEmergencyRefundResponse>(
++    "export_emergency_refund",
++    { swap_id: swapId },
++  );
++}
++
+ export async function getAllSwapTimelocks() {
+   const swapIds = selectAllSwapIds(store.getState());
+ 
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index c00a4ed..2fb288c 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -8,7 +8,7 @@ use swap::cli::{
+             BalanceArgs, BuyXmrArgs, CancelAndRefundArgs, ChangeMoneroNodeArgs,
+             CheckElectrumNodeArgs, CheckElectrumNodeResponse, CheckMoneroNodeArgs,
+             CheckMoneroNodeResponse, CheckSeedArgs, CheckSeedResponse, CreateMoneroSubaddressArgs,
+-            DeleteAllLogsArgs, ExportBitcoinWalletArgs, GetBitcoinAddressArgs, GetCurrentSwapArgs,
++            DeleteAllLogsArgs, ExportBitcoinWalletArgs, ExportEmergencyRefundArgs, GetBitcoinAddressArgs, GetCurrentSwapArgs,
+             GetDataDirArgs, GetHistoryArgs, GetLogsArgs, GetMoneroAddressesArgs,
+             GetMoneroBalanceArgs, GetMoneroHistoryArgs, GetMoneroMainAddressArgs,
+             GetMoneroSeedArgs, GetMoneroSubaddressesArgs, GetMoneroSyncProgressArgs,
+@@ -43,6 +43,7 @@ macro_rules! generate_command_handlers {
+             get_swap_info,
+             get_swap_infos_all,
+             get_swap_timelock,
++            export_emergency_refund,
+             withdraw_btc,
+             buy_xmr,
+             resume_swap,
+@@ -522,6 +523,7 @@ tauri_command!(suspend_current_swap, SuspendCurrentSwapArgs, no_args);
+ tauri_command!(get_swap_info, GetSwapInfoArgs);
+ tauri_command!(get_swap_infos_all, GetSwapInfosAllArgs, no_args);
+ tauri_command!(get_swap_timelock, GetSwapTimelockArgs);
++tauri_command!(export_emergency_refund, ExportEmergencyRefundArgs);
+ tauri_command!(get_history, GetHistoryArgs, no_args);
+ tauri_command!(get_monero_addresses, GetMoneroAddressesArgs, no_args);
+ tauri_command!(get_monero_history, GetMoneroHistoryArgs, no_args);
+diff --git a/swap-machine/src/bob/mod.rs b/swap-machine/src/bob/mod.rs
+index aef8604..53f5f9f 100644
+--- a/swap-machine/src/bob/mod.rs
++++ b/swap-machine/src/bob/mod.rs
+@@ -1476,6 +1476,11 @@ pub struct State6 {
+ }
+ 
+ impl State6 {
++    /// Cairnport (second sweep TOR-1): for the emergency refund export.
++    pub fn punish_timelock(&self) -> PunishTimelock {
++        self.punish_timelock
++    }
++
+     pub fn cancel_refund_version(&self) -> bitcoin::CancelRefundVersion {
+         self.cancel_refund_version
+     }
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 36a62c4..dd51805 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -122,6 +122,52 @@ impl Request for CancelAndRefundArgs {
+     }
+ }
+ 
++// Cairnport (second sweep TOR-1): emergency refund export
++#[typeshare]
++#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub struct ExportEmergencyRefundArgs {
++    #[typeshare(serialized_as = "string")]
++    pub swap_id: Uuid,
++}
++
++/// The swap's signed cancel and refund transactions as hex, to be sent by any other means when
++/// this app cannot reach the Bitcoin network. Both pay back to this wallet only.
++#[typeshare]
++#[derive(Debug, Serialize)]
++pub struct ExportEmergencyRefundResponse {
++    #[typeshare(serialized_as = "string")]
++    pub swap_id: Uuid,
++    pub tx_cancel_hex: String,
++    pub tx_refund_hex: String,
++    /// "full" or "partial".
++    pub refund_type: String,
++    /// Bitcoin blocks after the lock confirms before the cancel transaction is valid.
++    pub cancel_timelock: u32,
++    /// Bitcoin blocks after the cancel confirms before the seller may punish.
++    pub punish_timelock: u32,
++}
++
++impl Request for ExportEmergencyRefundArgs {
++    type Response = ExportEmergencyRefundResponse;
++
++    async fn request(self, ctx: Arc<Context>) -> Result<Self::Response> {
++        let db = ctx.try_get_db().await?;
++        let tx = cli::cancel_and_refund::emergency_transactions(self.swap_id, db).await?;
++        tracing::info!(swap_id = %self.swap_id, "Exported the signed cancel and refund transactions");
++        Ok(ExportEmergencyRefundResponse {
++            swap_id: self.swap_id,
++            tx_cancel_hex: ::bitcoin::consensus::encode::serialize_hex(&tx.tx_cancel),
++            tx_refund_hex: ::bitcoin::consensus::encode::serialize_hex(&tx.tx_refund),
++            refund_type: match tx.refund_type {
++                swap_machine::bob::RefundType::Full => "full".to_string(),
++                swap_machine::bob::RefundType::Partial { .. } => "partial".to_string(),
++            },
++            cancel_timelock: tx.cancel_timelock,
++            punish_timelock: tx.punish_timelock,
++        })
++    }
++}
++
+ // MoneroRecovery
+ #[typeshare]
+ #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+diff --git a/swap/src/cli/cancel_and_refund.rs b/swap/src/cli/cancel_and_refund.rs
+index 0cedb48..83a7abe 100644
+--- a/swap/src/cli/cancel_and_refund.rs
++++ b/swap/src/cli/cancel_and_refund.rs
+@@ -112,6 +112,40 @@ async fn bail_if_alice_redeemed(
+ }
+ 
+ /// The state from which a swap in `state` can be cancelled.
++/// Cairnport (second sweep TOR-1): the swap's signed cancel and refund transactions, for the
++/// user to send by any other means when this app cannot reach the Bitcoin network (Tor blocked).
++/// They are only valid once the cancel timelock has expired; both pay back to this wallet.
++pub struct EmergencyTransactions {
++    pub tx_cancel: bitcoin::Transaction,
++    pub tx_refund: bitcoin::Transaction,
++    pub refund_type: RefundType,
++    pub cancel_timelock: u32,
++    pub punish_timelock: u32,
++}
++
++pub async fn emergency_transactions(
++    swap_id: Uuid,
++    db: Arc<dyn Database + Send + Sync>,
++) -> Result<EmergencyTransactions> {
++    let state: BobState = db.get_state(swap_id).await?.try_into()?;
++    if matches!(
++        state,
++        BobState::SwapSetupCompleted(_) | BobState::BtcLockReadyToPublish { .. }
++    ) {
++        bail!("No Bitcoin of this swap is locked yet; there is nothing to refund");
++    }
++    let state6 = state_to_cancel(swap_id, state).await?;
++    let tx_cancel = state6.signed_tx_cancel()?;
++    let (tx_refund, refund_type) = state6.construct_best_bitcoin_refund_tx()?;
++    Ok(EmergencyTransactions {
++        tx_cancel,
++        tx_refund,
++        refund_type,
++        cancel_timelock: state6.cancel_timelock.into(),
++        punish_timelock: state6.punish_timelock().into(),
++    })
++}
++
+ async fn state_to_cancel(swap_id: Uuid, state: BobState) -> Result<State6> {
+     Ok(match state {
+         BobState::SwapSetupCompleted(state2) => {
+-- 
+2.43.0
+

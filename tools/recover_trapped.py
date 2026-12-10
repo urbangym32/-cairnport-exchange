@@ -15,6 +15,11 @@ between them. Nothing here prints keys, seeds or passwords.
                      (pays the whole escrow balance, i.e. the late deposit, to TRADER_ADDRESS minus the network fee)
   3. arbitrator:     sign-submit --wallet W --workdir D --import trader.info --txset recovery.txset
                      --expect-to TRADER_ADDRESS --expect-deposit DEPOSIT_TX_HASH --max-fee ATOMIC --min-amount ATOMIC
+                     --binding STATUS_JSON
+                     (second sweep P-6: STATUS_JSON is the arbitrator's OWN node's Trades.GetCairnportStatus answer for the
+                     trade. Its recovery_destinations maps each trader's deposit hash to that trader's payout address in
+                     the signed contract; the tool signs only when --expect-deposit and --expect-to are such a pair, so a
+                     payout can never go to whoever asks, e.g. the other trader of the escrow)
                      (signs only if: the late deposit is on chain; the set holds exactly one transaction; every destination
                      is TRADER_ADDRESS; the fee is at most --max-fee; the amount received is at least --min-amount; amount
                      plus fee is the whole unlocked escrow balance, so no change and nothing else is moved; no unlock time.
@@ -625,7 +630,43 @@ def daemon_height(daemon):
         return int(json.loads(r.read())["height"])
 
 
+def check_binding(a):
+    """Second sweep P-6: the payout goes only to the depositor's payout address from the signed contract.
+
+    The binding is the arbitrator's own node's GetCairnportStatus answer for the trade (never a file from a trader):
+    recovery_destinations maps each trader's deposit transaction hash to that trader's contract payout address.
+    """
+    path = getattr(a, "binding", None)
+    if not path:
+        raise SystemExit("refusing: --binding (your own node's GetCairnportStatus answer for this trade) is required")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise SystemExit(f"refusing: {path} must be a regular file of yours that nobody else can write")
+    try:
+        with open(path) as f:
+            status = json.load(f)
+        if "status_json" in status:  # the gRPC reply as printed by the CLI
+            status = json.loads(status["status_json"])
+        if not isinstance(status, dict) or "settlement_status" not in status:
+            raise ValueError("no settlement_status field")
+    except (ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"refusing: {path} is not your node's Trades.GetCairnportStatus answer ({e})")
+    if "recovery_destinations" not in status:
+        # Review R4 L-2: until the node reports recovery_destinations there is no trustworthy source for the
+        # payout address. A hand-written file would put the requester's word back in charge, so stop here.
+        raise SystemExit(f"refusing: {path} has no recovery_destinations. This Cairnport node does not report the "
+                         "contract payout address of each deposit yet, so a late deposit cannot be paid out safely with "
+                         "this tool. Do not write or edit this field by hand; see docs/TRAPPED-RECOVERY.md (Status).")
+    destinations = status["recovery_destinations"]
+    if not isinstance(destinations, dict) or destinations.get(a.expect_deposit) is None:
+        raise SystemExit(f"refusing: {a.expect_deposit} is not a trader's deposit of this trade on your node")
+    if destinations[a.expect_deposit] != a.expect_to:
+        raise SystemExit(f"refusing: the deposit {a.expect_deposit} belongs to the trader whose contract payout address is "
+                         f"{destinations[a.expect_deposit]}, not {a.expect_to}; pay only to the depositor's own address")
+
+
 def cmd_sign_submit(a, submit=True):
+    check_binding(a)
     dep = daemon_tx(a.daemon, a.expect_deposit)
     if not dep or dep.get("in_pool") or not dep.get("block_height"):
         raise SystemExit(f"late deposit {a.expect_deposit} is not on chain; nothing to recover")
@@ -737,6 +778,7 @@ def main():
             s.add_argument("--expect-deposit", required=True)
             s.add_argument("--max-fee", type=int, required=True, help="largest network fee to sign, atomic units")
             s.add_argument("--min-amount", type=int, required=True, help="smallest amount the trader must receive, atomic units")
+            s.add_argument("--binding", required=True, help="your own node's Trades.GetCairnportStatus answer for the trade (JSON file)")
             if name == "cosign":
                 s.add_argument("--out", required=True)
     a = p.parse_args()

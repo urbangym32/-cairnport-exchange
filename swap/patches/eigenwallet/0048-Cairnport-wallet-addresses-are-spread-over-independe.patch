@@ -1,0 +1,413 @@
+From 7a1b4458a5fb51f174c5a12457667d6c93e1f592 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:56:19 +0000
+Subject: [PATCH 48/57] Cairnport: wallet addresses are spread over independent
+ Electrum servers, Cairnport's own servers last (second sweep TOR-2)
+
+Cairnport's Electrum onions were placed first in the server list, and the
+wallet's full scan and every sync went to the first server only. The
+operator, who also runs the arbitrators, so learned every Portwallet
+wallet's complete address set and could link it to swaps and to Haveno
+BTC payments (second sweep TOR-2).
+
+- electrum-pool: sequential requests no longer start at the first
+  configured server. Servers of independent operators come first, in an
+  order rotated at random per process; Cairnport's own servers (the ones
+  built in, or named in CAIRNPORT_OPERATOR_ELECTRUM) come last and see a
+  request only when no other server answers. Multi-server checks
+  (quorum, broadcast) are unchanged, so the two-operator rule still
+  holds.
+- New call_for_key: requests for different keys start at different
+  independent servers, the same key always at the same one.
+- bitcoin-wallet: the wallet sync splits the addresses into one group per
+  independent server by a hash of the wallet's public descriptor and the
+  script, so each address always goes to the same server (across syncs
+  and restarts) and no single server receives the whole set. The first
+  full scan goes to one independent server per wallet. Each server is
+  reached on its own Tor circuit (per-host SOCKS isolation).
+
+Not done here: BIP157/158 compact block filters (no server learns any
+address) need a new sync backend; documented as the next step.
+
+Tests: privacy order, keyed spreading in electrum-pool; stable partition
+in bitcoin-wallet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs | 128 +++++++++++++++++++++++++++--------
+ electrum-pool/src/lib.rs     | 126 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 224 insertions(+), 30 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index 7c57280..ef5c4dc 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -848,9 +848,14 @@ impl Wallet {
+ 
+         let progress_handle = tauri_handle.as_ref().map(|th| th.start_full_scan());
+ 
++        let server_key = wallet_server_key(
++            wallet.public_descriptor(KeychainKind::External).to_string().as_bytes(),
++        );
+         let wallet = Arc::new(wallet);
+         let ph = progress_handle.clone();
+-        let full_scan_response = client.inner.call("full_scan_wallet", move |electrum_client| {
++        // Cairnport (second sweep TOR-2): the first scan goes to one independent server per
++        // wallet, never to Cairnport's own while another answers.
++        let full_scan_response = client.inner.call_for_key(server_key, "full_scan_wallet", move |electrum_client| {
+             let callback = ph.clone().and_then(|ph| InnerSyncCallback::new(move |consumed, total| {
+                 ph.update(consumed, total);
+             })).chain(InnerSyncCallback::new(move |consumed, total| {
+@@ -1389,7 +1394,7 @@ impl Wallet {
+         batch_size: u32,
+     ) -> Vec<SyncRequestBuilderFactory> {
+         #[allow(clippy::type_complexity)]
+-        let (spks, chain_tip): (Vec<((KeychainKind, u32), ScriptBuf)>, CheckPoint) = {
++        let (spks, chain_tip, wallet_tag): (Vec<((KeychainKind, u32), ScriptBuf)>, CheckPoint, String) = {
+             let wallet = self.wallet.lock().await;
+ 
+             let spks = wallet
+@@ -1400,37 +1405,39 @@ impl Wallet {
+ 
+             let chain_tip = wallet.local_chain().tip();
+ 
+-            (spks, chain_tip)
++            (spks, chain_tip, wallet.public_descriptor(KeychainKind::External).to_string())
+         };
+ 
+-        let total_spks =
+-            u32::try_from(spks.len()).expect("Number of SPKs should not exceed u32::MAX");
+-
+-        if total_spks == 0 {
++        if spks.is_empty() {
+             tracing::debug!("Not syncing because there are no spks in our wallet");
+             return vec![];
+         }
+ 
+-        // We only use as many chunks as are useful to reduce the number of requests
+-        // given the batch size
+-        // This means: num_chunks * batch_size < total number of spks
+-        //
+-        // E.g we have 1000 spks and a batch size of 100, we only use 10 chunks at most
+-        // If we used 20 chunks we would not maximize the batch size because
+-        // each chunk would have 50 spks (which is less than the batch size)
+-        //
+-        // At least one chunk is always required. At most total_spks / batch_size or the provided num_chunks (whichever is smaller)
+-        let num_chunks = max_num_chunks.min(total_spks / batch_size).max(1);
+-        let chunk_size = total_spks.div_ceil(num_chunks);
+-
++        // Cairnport (second sweep TOR-2): the addresses are spread over the independent Electrum
++        // servers, each address always to the same server, so that no one server (and
++        // Cairnport's own ones only when no other answers) learns the whole wallet.
++        let parts = self.electrum_client.inner.spread_count();
+         let mut chunks = Vec::new();
+-
+-        for spk_chunk in spks.chunks(chunk_size as usize) {
+-            let factory = SyncRequestBuilderFactory {
+-                chain_tip: chain_tip.clone(),
+-                spks: spk_chunk.to_vec(),
+-            };
+-            chunks.push(factory);
++        for (server_key, part) in partition_spks(spks, wallet_tag.as_bytes(), parts)
++            .into_iter()
++            .enumerate()
++        {
++            let total_spks = u32::try_from(part.len()).expect("Number of SPKs should not exceed u32::MAX");
++            if total_spks == 0 {
++                continue;
++            }
++            // We only use as many chunks as are useful to reduce the number of requests
++            // given the batch size (at least one, at most total_spks / batch_size or the
++            // provided num_chunks, whichever is smaller).
++            let num_chunks = max_num_chunks.min(total_spks / batch_size).max(1);
++            let chunk_size = total_spks.div_ceil(num_chunks);
++            for spk_chunk in part.chunks(chunk_size as usize) {
++                chunks.push(SyncRequestBuilderFactory {
++                    chain_tip: chain_tip.clone(),
++                    spks: spk_chunk.to_vec(),
++                    server_key: server_key as u64,
++                });
++            }
+         }
+ 
+         chunks
+@@ -1510,11 +1517,12 @@ impl Wallet {
+         callback: InnerSyncCallback,
+     ) -> Result<()> {
+         let callback = Arc::new(SyncMutex::new(callback));
++        let server_key = sync_request_factory.server_key;
+ 
+         let sync_response = self
+             .electrum_client
+             .inner
+-            .call("sync_wallet", move |client| {
++            .call_for_key(server_key, "sync_wallet", move |client| {
+                 let sync_request_factory = sync_request_factory.clone();
+                 let callback = callback.clone();
+ 
+@@ -3957,6 +3965,41 @@ fn indicates_tx_not_found(error: &bdk_electrum::electrum_client::Error) -> bool
+ pub struct SyncRequestBuilderFactory {
+     chain_tip: bdk_wallet::chain::CheckPoint,
+     spks: Vec<((KeychainKind, u32), ScriptBuf)>,
++    /// Which independent Electrum server these addresses go to (second sweep TOR-2).
++    server_key: u64,
++}
++
++/// Cairnport (second sweep TOR-2): splits the wallet's scripts into `parts` groups by a hash of
++/// the wallet's public descriptor and the script, so the same script always lands in the same
++/// group (and so on the same server), across syncs and restarts.
++fn partition_spks<I: Clone>(
++    spks: Vec<(I, ScriptBuf)>,
++    wallet_tag: &[u8],
++    parts: usize,
++) -> Vec<Vec<(I, ScriptBuf)>> {
++    use bitcoin::hashes::{Hash, sha256};
++    let parts = parts.max(1);
++    let mut out = vec![Vec::new(); parts];
++    for (index, spk) in spks {
++        let mut data = Vec::with_capacity(wallet_tag.len() + spk.len() + 32);
++        data.extend_from_slice(b"cairnport-electrum-spread");
++        data.extend_from_slice(wallet_tag);
++        data.extend_from_slice(spk.as_bytes());
++        let h = sha256::Hash::hash(&data).to_byte_array();
++        let k = u64::from_le_bytes(h[..8].try_into().expect("8 bytes"));
++        out[(k % parts as u64) as usize].push((index, spk));
++    }
++    out
++}
++
++/// Cairnport (second sweep TOR-2): the server key for requests that carry the whole wallet
++/// (the first full scan): always the same independent server for one wallet.
++fn wallet_server_key(wallet_tag: &[u8]) -> u64 {
++    use bitcoin::hashes::{Hash, sha256};
++    let mut data = b"cairnport-electrum-wallet".to_vec();
++    data.extend_from_slice(wallet_tag);
++    let h = sha256::Hash::hash(&data).to_byte_array();
++    u64::from_le_bytes(h[..8].try_into().expect("8 bytes"))
+ }
+ 
+ impl SyncRequestBuilderFactory {
+@@ -6426,3 +6469,34 @@ mod lying_electrum_tests {
+         let _ = std::fs::remove_dir_all(store.parent().unwrap());
+     }
+ }
++
++#[cfg(test)]
++mod cairnport_spread_tests {
++    use super::*;
++
++    fn spk(i: u8) -> ScriptBuf {
++        ScriptBuf::from_bytes(vec![0x00, 0x14, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i])
++    }
++
++    #[test]
++    fn scripts_are_spread_stably_over_servers() {
++        let spks: Vec<(u32, ScriptBuf)> = (0..200u8).map(|i| (u32::from(i), spk(i))).collect();
++        let parts = partition_spks(spks.clone(), b"wallet-a", 3);
++        assert_eq!(parts.len(), 3);
++        assert_eq!(parts.iter().map(Vec::len).sum::<usize>(), 200);
++        // No server gets (nearly) all scripts.
++        assert!(parts.iter().all(|p| p.len() > 30 && p.len() < 110), "{:?}", parts.iter().map(Vec::len).collect::<Vec<_>>());
++        // The same script lands on the same server every time.
++        assert_eq!(parts, partition_spks(spks.clone(), b"wallet-a", 3));
++        // A subset of scripts keeps its servers (a later sync with more addresses).
++        let first = partition_spks(spks[..50].to_vec(), b"wallet-a", 3);
++        for (p, part) in first.iter().enumerate() {
++            assert!(part.iter().all(|x| parts[p].contains(x)));
++        }
++        // Another wallet spreads differently.
++        assert_ne!(parts, partition_spks(spks.clone(), b"wallet-b", 3));
++        // One server (or none independent): everything in one group.
++        assert_eq!(partition_spks(spks, b"wallet-a", 0)[0].len(), 200);
++        assert_ne!(wallet_server_key(b"wallet-a"), wallet_server_key(b"wallet-b"));
++    }
++}
+diff --git a/electrum-pool/src/lib.rs b/electrum-pool/src/lib.rs
+index c9929f6..fb804e0 100644
+--- a/electrum-pool/src/lib.rs
++++ b/electrum-pool/src/lib.rs
+@@ -102,6 +102,41 @@ where
+     factory: Arc<dyn ElectrumClientFactory<C> + Send + Sync>,
+     inflight: Arc<Vec<InFlight>>,
+     next_call_id: Arc<AtomicU64>,
++    /// Cairnport (second sweep TOR-2): the order in which sequential requests try the servers.
++    /// Servers of independent operators come first, in an order drawn at random per process;
++    /// Cairnport's own servers come last, so they see wallet addresses only when no other
++    /// server answers.
++    order: Arc<Vec<usize>>,
++    /// How many entries at the front of `order` are not Cairnport's own servers.
++    independent: usize,
++}
++
++/// Cairnport (second sweep TOR-2): servers of other operators first (rotated by `rotation`),
++/// operator servers last. Returns the order and how many independent servers lead it.
++pub fn privacy_order(urls: &[String], is_operator: impl Fn(&str) -> bool, rotation: usize) -> (Vec<usize>, usize) {
++    let (operator, mut independent): (Vec<usize>, Vec<usize>) =
++        (0..urls.len()).partition(|&i| is_operator(&urls[i]));
++    if !independent.is_empty() {
++        let r = rotation % independent.len();
++        independent.rotate_left(r);
++    }
++    let n = independent.len();
++    independent.extend(operator);
++    (independent, n)
++}
++
++/// A random number per call (std's randomly keyed hasher; no extra dependency).
++/// Unit tests keep the configured order, so they can name the first server.
++fn random_rotation() -> usize {
++    use std::hash::{BuildHasher, Hasher};
++    if cfg!(test) {
++        return 0;
++    }
++    std::collections::hash_map::RandomState::new().build_hasher().finish() as usize
++}
++
++fn is_cairnport_operated(url: &str) -> bool {
++    cairnport_net::electrum_operator(&cairnport_net::electrum_host(url)) == "cairnport"
+ }
+ 
+ impl<C> ElectrumBalancer<C>
+@@ -312,6 +347,8 @@ where
+             urls.iter().map(|_| Arc::new(OnceCell::new())).collect();
+ 
+         let inflight = Arc::new(urls.iter().map(|_| InFlight::default()).collect());
++        let (order, independent) =
++            privacy_order(&urls, is_cairnport_operated, random_rotation());
+ 
+         Ok(Self {
+             urls,
+@@ -320,6 +357,8 @@ where
+             factory,
+             inflight,
+             next_call_id: Arc::new(AtomicU64::new(0)),
++            order: Arc::new(order),
++            independent,
+         })
+     }
+ 
+@@ -348,6 +387,36 @@ where
+         }
+     }
+ 
++    /// Cairnport (second sweep TOR-2): like [`Self::call`], but requests with different `key`s
++    /// start at different independent servers, and the same `key` always at the same one. The
++    /// wallet uses it to spread its addresses over several servers, so that no single server,
++    /// and Cairnport's own servers only when no other one answers, learns the whole set.
++    pub async fn call_for_key<F, T>(&self, key: u64, kind: &str, f: F) -> Result<T, Error>
++    where
++        F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
++        T: Send + 'static,
++    {
++        let first = self.first_for_key(key);
++        let balancer = self.clone();
++        let kind = kind.to_string();
++        match spawn_blocking(move || balancer.call_sync_from(first, &kind, f)).await {
++            Ok(result) => result.map_err(|multi_error| multi_error.into()),
++            Err(e) => Err(Error::IOError(std::io::Error::other(e.to_string()))),
++        }
++    }
++
++    /// Position in the server order where requests for `key` start.
++    fn first_for_key(&self, key: u64) -> usize {
++        let spread = self.independent.max(1);
++        (key % spread as u64) as usize
++    }
++
++    /// How many servers the wallet spreads its addresses over: the independent servers, or one
++    /// when there are none.
++    pub fn spread_count(&self) -> usize {
++        self.independent.max(1)
++    }
++
+     /// Execute the given closure using one of the Electrum clients asynchronously,
+     /// returning the full MultiError for detailed error analysis.
+     ///
+@@ -387,7 +456,15 @@ where
+     /// Returns `MultiError` containing all individual failures, which can be inspected
+     /// by the caller or automatically converted to a single `Error` for compatibility.
+     #[instrument(level = "debug", skip(self, f), fields(operation = kind, total_clients = self.client_count(), min_retries = self.config.min_retries))]
+-    fn call_sync<F, T>(&self, kind: &str, mut f: F) -> Result<T, MultiError>
++    fn call_sync<F, T>(&self, kind: &str, f: F) -> Result<T, MultiError>
++    where
++        F: FnMut(&C) -> Result<T, Error>,
++    {
++        self.call_sync_from(0, kind, f)
++    }
++
++    /// Like [`Self::call_sync`], but the passes start at position `first` of the server order.
++    fn call_sync_from<F, T>(&self, first: usize, kind: &str, mut f: F) -> Result<T, MultiError>
+     where
+         F: FnMut(&C) -> Result<T, Error>,
+     {
+@@ -412,8 +489,9 @@ where
+                 backoff = (backoff * 2).min(MAX_BACKOFF);
+             }
+ 
+-            // Every pass starts at the primary (first) server
+-            let idx = errors.len() % num_clients;
++            // Every pass starts at the same server: the first of the privacy order
++            // (independent operators before Cairnport's own, second sweep TOR-2).
++            let idx = self.order[(first + errors.len()) % num_clients];
+ 
+             let token = match self.begin_call(idx) {
+                 Ok(token) => token,
+@@ -839,6 +917,8 @@ where
+             factory: self.factory.clone(),
+             inflight: self.inflight.clone(),
+             next_call_id: self.next_call_id.clone(),
++            order: self.order.clone(),
++            independent: self.independent,
+         }
+     }
+ }
+@@ -1265,6 +1345,46 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn privacy_order_puts_operator_servers_last() {
++        let urls: Vec<String> = ["tcp://op1:1", "tcp://a:1", "tcp://op2:1", "tcp://b:1", "tcp://c:1"]
++            .iter()
++            .map(|s| s.to_string())
++            .collect();
++        let is_op = |u: &str| u.contains("op");
++        let (order, independent) = privacy_order(&urls, is_op, 0);
++        assert_eq!(order, vec![1, 3, 4, 0, 2]);
++        assert_eq!(independent, 3);
++        // The rotation only moves the independent servers.
++        let (order, _) = privacy_order(&urls, is_op, 4);
++        assert_eq!(order, vec![3, 4, 1, 0, 2]);
++        // Only operator servers: they are used, in their order.
++        let ops: Vec<String> = vec!["tcp://op1:1".into(), "tcp://op2:1".into()];
++        assert_eq!(privacy_order(&ops, is_op, 7), (vec![0, 1], 0));
++    }
++
++    #[tokio::test]
++    async fn call_for_key_spreads_keys_over_servers_and_keeps_each_key_on_one() {
++        let urls: Vec<String> = (0..3).map(|i| format!("tcp://localhost:5100{i}")).collect();
++        let factory = Arc::new(MockElectrumClientFactory::new());
++        for url in &urls {
++            factory.add_client(MockElectrumClient::new(url.clone()));
++        }
++        let balancer = ElectrumBalancer::new_with_factory(urls, factory).await.unwrap();
++        assert_eq!(balancer.spread_count(), 3);
++        let mut seen = Vec::new();
++        for key in 0..6u64 {
++            let url = balancer
++                .call_for_key(key, "test", |c: &MockElectrumClient| Ok(c.url.clone()))
++                .await
++                .unwrap();
++            seen.push(url);
++        }
++        // Keys 0..3 land on three different servers; key k and k+3 on the same one.
++        assert_eq!(seen[0..3].iter().collect::<std::collections::HashSet<_>>().len(), 3);
++        assert_eq!(seen[0..3], seen[3..6]);
++    }
++
+     #[tokio::test]
+     async fn test_balancer_creation() {
+         let urls = vec![
+-- 
+2.43.0
+

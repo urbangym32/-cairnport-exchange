@@ -1,0 +1,136 @@
+From dcb4d56491ceb3ecaae5b8f1c84cada1b6afd35c Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:42:53 +0000
+Subject: [PATCH 65/66] Cairnport: no new swaps or quotes while the VEY node
+ refuses a deep reorganization (review M-2)
+
+When a VEY node refuses a deep reorganization it sees another chain with more
+work than its own, and which chain the network ends on is open: a VEY lock or
+redeem confirmed now could vanish. The node reports the latest refusal as
+refused_reorg_time in get_info, and records it again with each new block of
+the other chain.
+
+monero-wallet: VeyDaemonRpc::refused_reorg_time and
+Wallets::ensure_no_refused_reorg, which fails while the refusal is less than
+REFUSED_REORG_PAUSE (2 hours) old. A daemon without the field counts as no
+refusal.
+
+The seller quotes nothing while it fails (the quote preparation returns the
+error, as for an unreachable node), and the buyer's buy request refuses to
+start. Swaps already running carry on; their lock depth and timelocks still
+apply.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ monero-wallet/src/wallets.rs | 49 +++++++++++++++++++++++++++++++++++-
+ swap/src/asb/event_loop.rs   |  4 +++
+ swap/src/cli/api/request.rs  |  2 ++
+ 3 files changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index 04de6f9..ccc026b 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -90,6 +90,13 @@ impl VeyDaemonRpc {
+             .ok_or_else(|| anyhow!("VEY daemon returned no height"))
+     }
+ 
++    /// Cairnport (review M-2): unix time of the latest deep reorganization the node refused
++    /// (`refused_reorg_time` in `get_info`), or 0 when there was none.
++    pub async fn refused_reorg_time(&self) -> Result<u64> {
++        let info = self.post("get_info", json!({})).await?;
++        Ok(info.get("refused_reorg_time").and_then(Value::as_u64).unwrap_or(0))
++    }
++
+     /// Cairnport: timestamps of the last `count` blocks, oldest first (second sweep N-9).
+     pub async fn recent_block_timestamps(&self, count: u64) -> Result<Vec<u64>> {
+         let height = self.height().await?;
+@@ -544,6 +551,20 @@ impl Wallets {
+         self.rpc_client().await?.recent_block_timestamps(count).await
+     }
+ 
++    /// Cairnport (review M-2): refuse to start or quote a swap while the node is holding off a
++    /// deep reorganization. The node then sees another chain with more work than its own; which
++    /// chain the network ends on is open, so a VEY lock or redeem could vanish. The node records
++    /// a refusal again with each new block of the other chain, so the pause lasts while that
++    /// chain keeps growing and for REFUSED_REORG_PAUSE after.
++    pub async fn ensure_no_refused_reorg(&self) -> Result<()> {
++        let refused = self.rpc_client().await?.refused_reorg_time().await?;
++        let now = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_secs())
++            .unwrap_or(0);
++        refused_reorg_pause(refused, now)
++    }
++
+     pub async fn direct_rpc_block_height(&self) -> Result<u64> {
+         self.rpc_client().await?.height().await
+     }
+@@ -995,9 +1016,35 @@ fn any_confirmed_spent(statuses: &[KeyImageSpentStatus]) -> bool {
+         .any(|status| matches!(status, KeyImageSpentStatus::SpentInBlockchain))
+ }
+ 
++/// How long new swaps stay paused after the node last refused a deep reorganization.
++pub const REFUSED_REORG_PAUSE: Duration = Duration::from_secs(2 * 60 * 60);
++
++/// The pause rule of [`Wallets::ensure_no_refused_reorg`]: `refused` is the node's
++/// `refused_reorg_time` (0: none), `now` the local unix time.
++pub fn refused_reorg_pause(refused: u64, now: u64) -> Result<()> {
++    if refused != 0 && now.saturating_sub(refused) < REFUSED_REORG_PAUSE.as_secs() {
++        bail!(
++            "The VEY node refused a deep chain reorganization {} s ago: another chain with more work \
++             is competing with the one it follows. New swaps are paused until that is resolved.",
++            now.saturating_sub(refused)
++        );
++    }
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::{KeyImageSpentStatus, any_confirmed_spent, received_outputs};
++    use super::{KeyImageSpentStatus, any_confirmed_spent, received_outputs, refused_reorg_pause};
++
++    #[test]
++    fn a_recent_refused_reorganization_pauses_new_swaps() {
++        let now = 1_800_000_000;
++        assert!(refused_reorg_pause(0, now).is_ok(), "no refusal");
++        assert!(refused_reorg_pause(now - 60, now).is_err(), "a minute ago");
++        assert!(refused_reorg_pause(now - 2 * 60 * 60 + 1, now).is_err(), "inside the pause");
++        assert!(refused_reorg_pause(now - 2 * 60 * 60, now).is_ok(), "pause over");
++        assert!(refused_reorg_pause(now + 30, now).is_err(), "clock skew counts as recent");
++    }
+ 
+     #[test]
+     fn no_statuses_is_not_a_confirmed_spend() {
+diff --git a/swap/src/asb/event_loop.rs b/swap/src/asb/event_loop.rs
+index 0b8a60f..e41ad02 100644
+--- a/swap/src/asb/event_loop.rs
++++ b/swap/src/asb/event_loop.rs
+@@ -990,6 +990,10 @@ where
+                 .await
+                 .context("Failed to get the swap fee rate")?;
+ 
++                // Cairnport (review M-2): no new swaps while the VEY node holds off a deep
++                // reorganization.
++                monero_wallet_for_exposure.ensure_no_refused_reorg().await?;
++
+                 // Cairnport (review M-5): what the swaps in flight hold, against what the
+                 // buyers' lock depth covers in total.
+                 let height = monero_wallet_for_exposure
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index ec72417..c4df4a7 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1209,6 +1209,8 @@ pub async fn buy_xmr(
+     let mut event_loop_handle = context.try_get_event_loop_handle().await?;
+     // Cairnport: offers are capped at the largest swap whose VEY lock depth fits before the
+     // cancel timelock (second sweep N-2). The swap itself checks again before locking.
++    // Cairnport (review M-2): no new swap while the VEY node holds off a deep reorganization.
++    monero_wallet.ensure_no_refused_reorg().await?;
+     let max_xmr_pico = {
+         let height = monero_wallet
+             .direct_rpc_block_height()
+-- 
+2.43.0
+

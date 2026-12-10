@@ -1,0 +1,194 @@
+From d1d145aceebec85edb8c43d9e524880b4abe1d0d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:50:07 +0000
+Subject: [PATCH 133/133] Cairnport: admin records: bound the declined hashes
+ listed in data requests (review R2 H-5)
+
+Every data request listed all declined (up to 50 000) and waiting (up to
+20 000) admin record hashes as known keys, about 2.4 MB per request, and
+any key that passes validation could fill both lists by sending to a node
+directly. That cost bandwidth and seed CPU on every sync.
+
+A request now lists at most 5 000 of them (about 170 KB): hashes of root
+records (approvals and revocations) first, then the most recently declined
+or pooled ones. The node still remembers all declined records, so it does
+not take them in again; a record left off the list is at worst sent once
+more by a peer that holds it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../admin/CairnportAdminAdmission.java        | 48 ++++++++++++++++---
+ .../cairnport/admin/CairnportAdminTest.java   | 33 +++++++++++++
+ 2 files changed, 75 insertions(+), 6 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index 167d8eb87..b1b898c9d 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -84,8 +84,13 @@ final class CairnportAdminAdmission {
+     static final long MAX_WAITING_BYTES = 32L * 1024 * 1024;
+     static final int MAX_WAITING_PER_SIGNER = 500;
+     static final long MAX_WAITING_BYTES_PER_SIGNER = 2L * 1024 * 1024;
+-    /** Hashes of refused or dropped records sent as known keys in data requests (32 bytes each in a request). */
++    /** Refused or dropped records remembered (their hashes are not taken in again unless a held record names them). */
+     static final int MAX_DECLINED = 50_000;
++    /**
++     * Review R2 H-5: at most this many refused, dropped or waiting hashes go into a data request as known keys (about
++     * 34 bytes each, so about 170 KB): root records first, then the most recent.
++     */
++    static final int MAX_KNOWN_IN_REQUEST = 5_000;
+     private static final long DAY_MS = 24L * 60 * 60 * 1000;
+ 
+     enum Verdict { TAKE, WAIT, REFUSE }
+@@ -98,16 +103,22 @@ final class CairnportAdminAdmission {
+     static final class Refetch {
+         final String signer;
+         final boolean critical;
++        final boolean root;
+ 
+         Refetch(String signer, boolean critical) {
++            this(signer, critical, false);
++        }
++
++        private Refetch(String signer, boolean critical, boolean root) {
+             this.signer = signer;
+             this.critical = critical;
++            this.root = root;
+         }
+ 
+         static Refetch of(CairnportAdminRecord r) {
+             boolean critical = r.isRootRecord() || r.getCert().getRoleSet().stream()
+                     .anyMatch(role -> role == AdminRole.SAFETY || role == AdminRole.PRICING || role == AdminRole.FEES);
+-            return new Refetch(r.getSignerHex(), critical);
++            return new Refetch(r.getSignerHex(), critical, r.isRootRecord());
+         }
+     }
+ 
+@@ -142,11 +153,16 @@ final class CairnportAdminAdmission {
+     private final Map<String, String> droppedCertOf = new HashMap<>();
+     /** Declined records found to be needed since {@link #takeRefetches()} was last called. */
+     private final List<Refetch> refetches = new ArrayList<>();
++    /** When (in offer order) each declined or waiting hash was last declined or put in the pool; newest listed first. */
++    private final Map<String, Long> knownOrder = new HashMap<>();
++    private long order;
+     private int total;
+     /** {@link #MAX_TOTAL}, smaller in tests. */
+     int maxTotal = MAX_TOTAL;
+     /** {@link #MAX_WAITING}, smaller in tests. */
+     int maxWaiting = MAX_WAITING;
++    /** {@link #MAX_KNOWN_IN_REQUEST}, smaller in tests. */
++    int maxKnownInRequest = MAX_KNOWN_IN_REQUEST;
+ 
+     /**
+      * Review R-5: re-checks the records already in the store (read from disk, possibly from an older build that let a
+@@ -174,11 +190,27 @@ final class CairnportAdminAdmission {
+         return declined.containsKey(hashHex);
+     }
+ 
+-    /** Hashes (hex) a data request should list as known: refused or dropped records and the waiting ones (review R-1). */
++    /**
++     * Hashes (hex) a data request should list as known: refused or dropped records and the waiting ones (review R-1), at
++     * most {@link #MAX_KNOWN_IN_REQUEST} (review R2 H-5): root records first, then the most recently seen. Any key that
++     * passes {@link CairnportAdminRecord#validate()} can fill the declined list by sending to this node directly, so the
++     * list is kept small; a record left off it is at worst sent by a peer that holds it once more.
++     */
+     synchronized Set<String> declinedKeys() {
+-        Set<String> out = new HashSet<>(declined.keySet());
+-        out.addAll(waiting.keySet());
+-        return out;
++        List<String> all = new ArrayList<>(declined.size() + waiting.size());
++        Set<String> root = new HashSet<>();
++        declined.forEach((h, f) -> {
++            all.add(h);
++            if (f.root) root.add(h);
++        });
++        waiting.forEach((h, r) -> {
++            all.add(h);
++            if (r.isRootRecord()) root.add(h);
++        });
++        if (all.size() <= maxKnownInRequest) return new HashSet<>(all);
++        all.sort((a, b) -> root.contains(a) != root.contains(b) ? (root.contains(a) ? -1 : 1)
++                : Long.compare(knownOrder.getOrDefault(b, 0L), knownOrder.getOrDefault(a, 0L)));
++        return new HashSet<>(all.subList(0, maxKnownInRequest));
+     }
+ 
+     /** True (once) if a record this node had declined is now needed, so the network's data should be asked for again. */
+@@ -339,6 +371,7 @@ final class CairnportAdminAdmission {
+         if (held.contains(hashHex)) return;
+         declined.remove(hashHex);
+         declined.put(hashHex, Refetch.of(r));
++        knownOrder.put(hashHex, ++order);
+         while (declined.size() > MAX_DECLINED) forget(declined.keySet().iterator().next());
+     }
+ 
+@@ -364,6 +397,7 @@ final class CairnportAdminAdmission {
+                 }
+             }
+         }
++        if (!waiting.containsKey(hashHex)) knownOrder.remove(hashHex);
+         return declined.remove(hashHex) != null;
+     }
+ 
+@@ -373,6 +407,7 @@ final class CairnportAdminAdmission {
+         int size = r.toProtoRecord().getSerializedSize();
+         String signer = r.getSignerHex();
+         waiting.put(hash, r);
++        knownOrder.put(hash, ++order);
+         waitingSize.put(hash, size);
+         waitingBytes += size;
+         waitingBySigner.computeIfAbsent(signer, k -> new LinkedHashSet<>()).add(hash);
+@@ -433,6 +468,7 @@ final class CairnportAdminAdmission {
+     private void unwait(String hashHex) {
+         CairnportAdminRecord r = waiting.remove(hashHex);
+         if (r == null) return;
++        if (!declined.containsKey(hashHex)) knownOrder.remove(hashHex);
+         Integer s = waitingSize.remove(hashHex);
+         long size = s == null ? 0 : s;
+         waitingBytes -= size;
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index b1cbc028f..1683797cb 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -2028,6 +2028,39 @@ public class CairnportAdminTest {
+         assertEquals(now + 61 * 60_000, st.getRefetchNeededAt());
+     }
+ 
++    @Test
++    public void h5DataRequestsListABoundedNumberOfDeclinedHashesRootRecordsFirst() {
++        CairnportAdminAdmission adm = new CairnportAdminAdmission();
++        adm.maxKnownInRequest = 4;
++        // a root key's fifth record about one certificate is refused (the oldest declined hash here)
++        Admin a = new Admin(AdminRole.PRICING);
++        List<CairnportAdminRecord> approvals = new ArrayList<>();
++        for (int i = 0; i < CairnportAdminAdmission.MAX_ROOT_PER_TARGET + 1; i++) {
++            approvals.add(CairnportAdminRecord.create(root, null, 1, null, a.time + i, AdminRecordType.ROOT_APPROVE_CERT,
++                    Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex())));
++        }
++        for (CairnportAdminRecord r : approvals) adm.offer(r, a.time + 100);
++        CairnportAdminRecord rootDeclined = approvals.get(CairnportAdminAdmission.MAX_ROOT_PER_TARGET);
++        assertTrue(adm.isDeclined(rootDeclined.getHashHex()));
++        // then a flood of refused admin records (a third and more at one number)
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.NOTE, note("1"));
++        adm.offer(r1, a.time);
++        List<CairnportAdminRecord> refused = new ArrayList<>();
++        for (int i = 0; i < 8; i++) {
++            CairnportAdminRecord f = CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), r1.getCreatedAt() + 1 + i, AdminRecordType.NOTE, note("f" + i));
++            adm.offer(f, a.time + 100);
++            if (adm.isDeclined(f.getHashHex())) refused.add(f);
++        }
++        assertEquals(6, refused.size());
++        Set<String> known = adm.declinedKeys();
++        assertEquals(4, known.size());
++        assertTrue(known.contains(rootDeclined.getHashHex())); // root records first
++        for (int i = 3; i < 6; i++) assertTrue(known.contains(refused.get(i).getHashHex())); // then the newest
++        assertFalse(known.contains(refused.get(0).getHashHex()));
++        // the real limit keeps a request near 170 KB
++        assertTrue(CairnportAdminAdmission.MAX_KNOWN_IN_REQUEST * 34L <= 200_000);
++    }
++
+     @Test
+     public void r5StoredRecordsAreCheckedAgainAndRootRecordsHaveTheirOwnBudget() throws Exception {
+         CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
+-- 
+2.43.0
+

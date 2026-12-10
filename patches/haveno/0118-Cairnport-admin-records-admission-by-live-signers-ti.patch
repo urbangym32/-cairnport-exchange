@@ -1,0 +1,1019 @@
+From 6e2b0c67f2267eea633eb33f5296437020a2314b Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:00:40 +0000
+Subject: [PATCH 118/123] Cairnport: admin records: admission by live signers,
+ tier bound, price anchor (review B-1, B-2, B-7)
+
+B-1: a record that passed validate() only proved that its key once had a
+certificate. Any revoked, expired or single-root-signed admin key, or one
+stolen root key, could fill every node's admin store without limit, the
+60 s recount ran over all of it on the user thread (the revocation step
+was quadratic), and a restarting node whose sync gave up early could miss
+the newest pause and release on its own.
+
+- CairnportAdminAdmission decides what the store takes in. A new record
+  goes in only when its signer can act now: certificate approved by
+  rootThreshold() root keys, not expired (1 day grace), not revoked by
+  enough root keys, dated at most 10 minutes ahead. Records of a key that
+  cannot act now are history at best and are taken in only where a held
+  record needs them: the previous record of a held record of the same
+  admin, or the last valid record of a revocation backed by enough root
+  keys (and so the chain before it). Honest chains stay verifiable on a
+  late node (renewed certificates, revoked admins up to lastValidHash);
+  a dead key's new records are never stored or relayed. Records that
+  cannot be placed yet wait in a bounded in-memory pool and are re-checked
+  when an approval, revocation or following record arrives, and every
+  minute.
+- Caps: 2 records per number per admin (3 when a held record names it),
+  100 per admin per day, 5,000 per admin, 4 root records per root key and
+  admin/certificate, 2,000 per root key, 100,000 in all.
+- CairnportAdminRecordStorageService applies it in putIfAbsent, the one
+  path for network, initial-data and own records; own publishes and
+  relays now fail loudly if the record was not taken in.
+- The recount runs on its own thread; the revocation backing walks each
+  candidate's chain once instead of once per pair.
+- Automatic releases wait until a peer answered a sync request in full
+  (RequestDataManager.isDataComplete), not just until onDataReceived,
+  which also fires when paging through truncated answers gave up.
+
+B-2: SET_CONFIRMATION_TIERS amounts above Long.MAX_VALUE - 1 are refused
+by the rules (one SAFETY admin's "raise" with an overflowing upTo made
+the watcher fall back to the lower defaults). The watcher never falls back
+to weaker tiers: unusable admin tiers give the stricter of the defaults
+and the last valid admin tiers.
+
+B-7: one admin may move a fixed price at most the price step (10x) away
+from the last fixed price another admin set or co-signed; further needs a
+co-signer. Record dates are the signer's choice, so back-dated records an
+hour apart chained 10x steps in one burst; this limit does not depend on
+dates (same idea as the A10 P1 ban cap: counted by what is in force).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../admin/CairnportAdminAdmission.java        | 245 ++++++++++++++++++
+ .../CairnportAdminRecordStorageService.java   |  72 +++++
+ .../cairnport/admin/CairnportAdminRules.java  |   4 +
+ .../admin/CairnportAdminService.java          |  52 +++-
+ .../cairnport/admin/CairnportAdminState.java  |  53 +++-
+ .../haveno/core/offer/OfferBookService.java   |   4 +-
+ .../cairnport/CairnportPaymentWatcher.java    |  32 ++-
+ .../cairnport/CairnportPolicyPricing.java     |  22 ++
+ .../cairnport/admin/CairnportAdminTest.java   | 159 ++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  |  20 +-
+ .../java/haveno/network/p2p/P2PService.java   |   5 +
+ .../p2p/peers/getdata/RequestDataManager.java |   8 +
+ 12 files changed, 641 insertions(+), 35 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+new file mode 100644
+index 000000000..034743682
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -0,0 +1,245 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.admin;
++
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Deque;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Iterator;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * Which admin records a node takes into its store (and so relays and serves to other nodes). Review B-1: a record that
++ * passes {@link CairnportAdminRecord#validate()} only proves that its key once had a certificate; that alone let any
++ * old, revoked or unapproved admin key (or one stolen root key) fill every node's store without limit.
++ *
++ * <p>A new record is taken in when its signer can act <em>now</em> ("live"): not revoked by enough root keys, a certificate
++ * approved by {@link CairnportAdminRules#rootThreshold()} root keys and not expired (plus {@link #EXPIRY_GRACE_MS}), and not
++ * dated further ahead than {@link CairnportAdminRules#MAX_FUTURE_SKEW_MS}. A record of a key that cannot act now is old
++ * history at best: it is taken in only when a record already held needs it, that is when it is the previous record
++ * ({@code prevHash}) of a held record of the same admin, or the last valid record a revocation backed by enough root keys
++ * names. That keeps every honest chain verifiable on a node that syncs late (an admin whose certificate expired after
++ * renewal, or a revoked admin up to {@code lastValidHash}), while a dead key's new records are never stored or relayed.
++ * Records that cannot be placed yet wait in a bounded in-memory pool (not stored, not relayed) and are re-checked when
++ * an approval, a revocation or a following record arrives, and once a minute.
++ *
++ * <p>Caps bound what a live (for example stolen, not yet revoked) key can add: at most {@link #MAX_PER_SEQ} records per
++ * number, {@link #MAX_PER_SIGNER_PER_DAY} per signer per day (by record date) and {@link #MAX_PER_SIGNER} per signer in
++ * all; a root key at most {@link #MAX_ROOT_PER_TARGET} records per admin or certificate it names and
++ * {@link #MAX_ROOT_PER_KEY} in all; and {@link #MAX_TOTAL} records in the store.
++ *
++ * <p>This is admission only: what a held record means is still worked out by {@link CairnportAdminState}, which does not
++ * depend on when a record arrived.
++ */
++final class CairnportAdminAdmission {
++
++    static final long EXPIRY_GRACE_MS = 24L * 60 * 60 * 1000;
++    static final int MAX_PER_SEQ = 2;
++    /** Records a revocation or a following record names may make a third at one number (the honest branch of a fork). */
++    static final int MAX_PER_SEQ_NAMED = 3;
++    static final int MAX_PER_SIGNER_PER_DAY = 100;
++    static final int MAX_PER_SIGNER = 5_000;
++    static final int MAX_ROOT_PER_TARGET = 4;
++    static final int MAX_ROOT_PER_KEY = 2_000;
++    static final int MAX_TOTAL = 100_000;
++    static final int MAX_WAITING = 20_000;
++    static final long MAX_WAITING_BYTES = 32L * 1024 * 1024;
++    private static final long DAY_MS = 24L * 60 * 60 * 1000;
++
++    enum Verdict { TAKE, WAIT, REFUSE }
++
++    private final Set<String> held = new HashSet<>();
++    private final Map<String, Map<Long, Integer>> perSeq = new HashMap<>();
++    private final Map<String, Integer> perSigner = new HashMap<>();
++    private final Map<String, Integer> perSignerDay = new HashMap<>();
++    private final Map<String, Integer> perRootTarget = new HashMap<>();
++    private final Map<String, Integer> perRoot = new HashMap<>();
++    /** Admin key to the root keys that revoked it. */
++    private final Map<String, Set<String>> revokers = new HashMap<>();
++    /** Admin key to the last valid hashes its revocations name. */
++    private final Map<String, Set<String>> revokeNamed = new HashMap<>();
++    /** Certificate hash to the root keys that approved it (approval records only; the issuing key counts separately). */
++    private final Map<String, Set<String>> approvers = new HashMap<>();
++    /** "signer:hash" of records a held record of the same signer chains to. */
++    private final Set<String> namedByChain = new HashSet<>();
++    private final LinkedHashMap<String, CairnportAdminRecord> waiting = new LinkedHashMap<>();
++    private final Map<String, Integer> waitingSize = new HashMap<>();
++    private long waitingBytes;
++    private int total;
++
++    /** Indexes records already in the store (read from disk); no checks. */
++    synchronized void seed(Collection<CairnportAdminRecord> records) {
++        for (CairnportAdminRecord r : records) if (!held.contains(r.getHashHex())) index(r);
++    }
++
++    synchronized boolean isHeld(String hashHex) {
++        return held.contains(hashHex);
++    }
++
++    synchronized int waitingCount() {
++        return waiting.size();
++    }
++
++    /**
++     * Offers a record that passed {@link CairnportAdminRecord#validate()}. Returns the records to add to the store now, in
++     * order: the record itself if it may be taken in, then any waiting records that it made placeable. Empty if the
++     * record waits or is refused.
++     */
++    synchronized List<CairnportAdminRecord> offer(CairnportAdminRecord r, long now) {
++        List<CairnportAdminRecord> out = new ArrayList<>();
++        if (held.contains(r.getHashHex())) return out;
++        Verdict v = judge(r, now);
++        if (v == Verdict.WAIT) wait(r);
++        if (v != Verdict.TAKE) return out;
++        take(r, now, out);
++        return out;
++    }
++
++    /** Re-checks the waiting records (time passes: a record dated slightly ahead becomes current). */
++    synchronized List<CairnportAdminRecord> recheck(long now) {
++        List<CairnportAdminRecord> out = new ArrayList<>();
++        for (CairnportAdminRecord r : new ArrayList<>(waiting.values())) {
++            if (held.contains(r.getHashHex()) || !waiting.containsKey(r.getHashHex())) continue;
++            Verdict v = judge(r, now);
++            if (v == Verdict.TAKE) take(r, now, out);
++            else if (v == Verdict.REFUSE) unwait(r.getHashHex());
++        }
++        return out;
++    }
++
++    private void take(CairnportAdminRecord first, long now, List<CairnportAdminRecord> out) {
++        Deque<CairnportAdminRecord> work = new ArrayDeque<>();
++        work.add(first);
++        while (!work.isEmpty()) {
++            CairnportAdminRecord r = work.poll();
++            if (held.contains(r.getHashHex())) continue;
++            unwait(r.getHashHex());
++            index(r);
++            out.add(r);
++            // what this record makes placeable
++            if (!r.isRootRecord() && r.getSeq() > 1) {
++                CairnportAdminRecord prev = waiting.get(AdminCrypto.hex(r.getPrevHash()));
++                if (prev != null && judge(prev, now) == Verdict.TAKE) work.add(prev);
++            } else if (r.getRecordType() == AdminRecordType.ROOT_REVOKE || r.getRecordType() == AdminRecordType.ROOT_APPROVE_CERT) {
++                for (CairnportAdminRecord w : new ArrayList<>(waiting.values())) {
++                    if (w.isRootRecord() || held.contains(w.getHashHex())) continue;
++                    boolean concerned = r.getRecordType() == AdminRecordType.ROOT_REVOKE
++                            ? w.getSignerHex().equals(r.getBody().get("adminPubKey").toLowerCase())
++                            : w.getCert().getCertHashHex().equals(r.getBody().get("certHash").toLowerCase());
++                    if (concerned && judge(w, now) == Verdict.TAKE) work.add(w);
++                }
++            }
++        }
++    }
++
++    /** Whether the record may be taken in now, should wait for a record that makes it placeable, or is refused. */
++    Verdict judge(CairnportAdminRecord r, long now) {
++        if (total >= MAX_TOTAL) return Verdict.REFUSE;
++        if (r.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS) return Verdict.WAIT;
++        if (r.isRootRecord()) {
++            String root = r.getSignerHex();
++            if (perRoot.getOrDefault(root, 0) >= MAX_ROOT_PER_KEY) return Verdict.REFUSE;
++            if (perRootTarget.getOrDefault(rootTarget(r), 0) >= MAX_ROOT_PER_TARGET) return Verdict.REFUSE;
++            return Verdict.TAKE;
++        }
++        String signer = r.getSignerHex();
++        if (perSigner.getOrDefault(signer, 0) >= MAX_PER_SIGNER) return Verdict.REFUSE;
++        int atSeq = perSeq.getOrDefault(signer, Map.of()).getOrDefault(r.getSeq(), 0);
++        if (isNamed(r)) return atSeq < MAX_PER_SEQ_NAMED ? Verdict.TAKE : Verdict.REFUSE;
++        if (!isLive(r, now)) return Verdict.WAIT;
++        if (atSeq >= MAX_PER_SEQ) return Verdict.REFUSE;
++        if (perSignerDay.getOrDefault(signer + ":" + Math.floorDiv(r.getCreatedAt(), DAY_MS), 0) >= MAX_PER_SIGNER_PER_DAY) return Verdict.REFUSE;
++        return Verdict.TAKE;
++    }
++
++    /** The signer may act now: not revoked, certificate approved by enough root keys and not expired. */
++    private boolean isLive(CairnportAdminRecord r, long now) {
++        int threshold = CairnportAdminRules.rootThreshold();
++        if (revokers.getOrDefault(r.getSignerHex(), Set.of()).size() >= threshold) return false;
++        CairnportAdminCert c = r.getCert();
++        if (now > c.getExpiresAt() + EXPIRY_GRACE_MS) return false;
++        Set<String> roots = new HashSet<>(approvers.getOrDefault(c.getCertHashHex(), Set.of()));
++        roots.add(AdminCrypto.hex(c.getRootPubKey()));
++        return roots.size() >= threshold;
++    }
++
++    /** A held record of the same admin chains to it, or a revocation backed by enough root keys names it. */
++    private boolean isNamed(CairnportAdminRecord r) {
++        String signer = r.getSignerHex();
++        if (namedByChain.contains(signer + ":" + r.getHashHex())) return true;
++        return revokers.getOrDefault(signer, Set.of()).size() >= CairnportAdminRules.rootThreshold()
++                && revokeNamed.getOrDefault(signer, Set.of()).contains(r.getHashHex());
++    }
++
++    private static String rootTarget(CairnportAdminRecord r) {
++        String target = r.getRecordType() == AdminRecordType.ROOT_REVOKE ? r.getBody().get("adminPubKey") : r.getBody().get("certHash");
++        return r.getSignerHex() + ":" + r.getType() + ":" + (target == null ? "" : target.toLowerCase());
++    }
++
++    private void index(CairnportAdminRecord r) {
++        held.add(r.getHashHex());
++        total++;
++        String signer = r.getSignerHex();
++        if (r.isRootRecord()) {
++            perRoot.merge(signer, 1, Integer::sum);
++            perRootTarget.merge(rootTarget(r), 1, Integer::sum);
++            if (r.getRecordType() == AdminRecordType.ROOT_REVOKE) {
++                String admin = r.getBody().get("adminPubKey").toLowerCase();
++                revokers.computeIfAbsent(admin, k -> new HashSet<>()).add(signer);
++                revokeNamed.computeIfAbsent(admin, k -> new HashSet<>()).add(r.getBody().get("lastValidHash").toLowerCase());
++            } else if (r.getRecordType() == AdminRecordType.ROOT_APPROVE_CERT) {
++                approvers.computeIfAbsent(r.getBody().get("certHash").toLowerCase(), k -> new HashSet<>()).add(signer);
++            }
++            return;
++        }
++        perSigner.merge(signer, 1, Integer::sum);
++        perSeq.computeIfAbsent(signer, k -> new HashMap<>()).merge(r.getSeq(), 1, Integer::sum);
++        perSignerDay.merge(signer + ":" + Math.floorDiv(r.getCreatedAt(), DAY_MS), 1, Integer::sum);
++        if (r.getSeq() > 1) namedByChain.add(signer + ":" + AdminCrypto.hex(r.getPrevHash()));
++    }
++
++    private void wait(CairnportAdminRecord r) {
++        if (waiting.containsKey(r.getHashHex())) return;
++        int size = r.toProtoRecord().getSerializedSize();
++        waiting.put(r.getHashHex(), r);
++        waitingSize.put(r.getHashHex(), size);
++        waitingBytes += size;
++        // oldest first out; a record dropped here comes back with the next data request
++        Iterator<String> it = waiting.keySet().iterator();
++        while ((waiting.size() > MAX_WAITING || waitingBytes > MAX_WAITING_BYTES) && it.hasNext()) {
++            String h = it.next();
++            it.remove();
++            Integer s = waitingSize.remove(h);
++            waitingBytes -= s == null ? 0 : s;
++        }
++    }
++
++    private void unwait(String hashHex) {
++        if (waiting.remove(hashHex) == null) return;
++        Integer s = waitingSize.remove(hashHex);
++        waitingBytes -= s == null ? 0 : s;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+index cf5430fb8..b1e3b1823 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+@@ -28,8 +28,13 @@ import haveno.network.p2p.storage.P2PDataStorage;
+ import haveno.network.p2p.storage.payload.PersistableNetworkPayload;
+ import haveno.network.p2p.storage.persistence.MapStoreService;
+ import java.io.File;
++import java.util.List;
+ import java.util.Map;
++import java.util.stream.Collectors;
++import javax.annotation.Nullable;
++import lombok.extern.slf4j.Slf4j;
+ 
++@Slf4j
+ @Singleton
+ public class CairnportAdminRecordStorageService extends MapStoreService<CairnportAdminRecordStore, PersistableNetworkPayload> {
+     private static final String FILE_NAME = "CairnportAdminRecordStore";
+@@ -60,6 +65,73 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+         return payload instanceof CairnportAdminRecord;
+     }
+ 
++    private final CairnportAdminAdmission admission = new CairnportAdminAdmission();
++    private boolean seeded;
++    @Nullable
++    private volatile Runnable onTakenLater;
++
++    /**
++     * Review B-1: every record from the network, and this node's own, comes through here. Only records whose signer can
++     * act now, or that a held record needs (see {@link CairnportAdminAdmission}), go into the store; anything else is
++     * not stored, so it is never relayed or served either.
++     */
++    @Override
++    protected PersistableNetworkPayload putIfAbsent(P2PDataStorage.ByteArray hash, PersistableNetworkPayload payload) {
++        if (!(payload instanceof CairnportAdminRecord)) return payload;
++        CairnportAdminRecord record = (CairnportAdminRecord) payload;
++        List<CairnportAdminRecord> take;
++        synchronized (admission) {
++            seed();
++            PersistableNetworkPayload existing = getMap().get(hash);
++            if (existing != null) return existing;
++            take = admission.offer(record, System.currentTimeMillis());
++            if (take.isEmpty()) {
++                log.debug("Cairnport admin record not taken in (yet): {}", record);
++                return payload; // "already there": not added, not relayed
++            }
++            for (CairnportAdminRecord r : take) getMap().putIfAbsent(new P2PDataStorage.ByteArray(r.getHash()), r);
++        }
++        requestPersistence();
++        // records that waited for this one are not announced to the network listeners: tell the admin service
++        if (take.size() > 1 || take.get(0) != record) notifyTakenLater();
++        return take.contains(record) ? null : payload;
++    }
++
++    /** Re-checks the records waiting for admission (time passes); called once a minute by the admin service. */
++    void recheckWaiting() {
++        List<CairnportAdminRecord> take;
++        synchronized (admission) {
++            seed();
++            take = admission.recheck(System.currentTimeMillis());
++            for (CairnportAdminRecord r : take) getMap().putIfAbsent(new P2PDataStorage.ByteArray(r.getHash()), r);
++        }
++        if (!take.isEmpty()) {
++            requestPersistence();
++            notifyTakenLater();
++        }
++    }
++
++    void setOnTakenLater(@Nullable Runnable r) {
++        onTakenLater = r;
++    }
++
++    /** True if the record is in this node's store (a record refused or still waiting is not). */
++    boolean holds(CairnportAdminRecord r) {
++        return getMap().containsKey(new P2PDataStorage.ByteArray(r.getHash()));
++    }
++
++    private void notifyTakenLater() {
++        Runnable r = onTakenLater;
++        if (r != null) r.run();
++    }
++
++    private void seed() {
++        if (seeded) return;
++        seeded = true;
++        admission.seed(getMap().values().stream().filter(p -> p instanceof CairnportAdminRecord)
++                .map(p -> (CairnportAdminRecord) p).collect(Collectors.toList()));
++    }
++
+     @Override
+     protected CairnportAdminRecordStore createStore() {
+         return new CairnportAdminRecordStore();
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index db81a19b6..6f5738789 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -114,6 +114,8 @@ public final class CairnportAdminRules {
+     public static final long PAUSE_COOLDOWN_MS = 24L * 60 * 60 * 1000;
+     public static final String SCOPE_ALL = "ALL";
+     public static final int MAX_TIERS = 10;
++    /** Largest finite tier amount (sat or piconero); Long.MAX_VALUE stands for the open-ended last tier in the payment watcher. */
++    public static final java.math.BigInteger MAX_TIER_UP_TO = java.math.BigInteger.valueOf(Long.MAX_VALUE - 1);
+     /** Bans (offers, nodes, payment addresses) one admin can have in force at once (reviews A9 N2, A10 P1). */
+     public static final int MAX_BANS_IN_FORCE_PER_ADMIN = 50;
+     public static final int MAX_CONFIRMATIONS = 100;
+@@ -187,6 +189,8 @@ public final class CairnportAdminRules {
+                 if (last) { err[0] = "the last tier must be open-ended (*:confirmations)"; return null; }
+                 if (!kv[0].matches("[1-9][0-9]{0,29}")) { err[0] = "upTo is a whole number of sat or piconero, no leading zeros"; return null; }
+                 upTo = new java.math.BigInteger(kv[0]);
++                // review B-2: every amount must fit the payment watcher's numbers (a larger one made it fall back to the defaults)
++                if (upTo.compareTo(MAX_TIER_UP_TO) > 0) { err[0] = "upTo must be at most " + MAX_TIER_UP_TO; return null; }
+                 if (upTo.signum() <= 0 || (lastUpTo != null && upTo.compareTo(lastUpTo) <= 0)) { err[0] = "upTo amounts must rise"; return null; }
+                 lastUpTo = upTo;
+             }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index e5acfb3ca..0f0435eea 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -35,6 +35,8 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
+ import java.util.concurrent.TimeUnit;
+ import java.util.function.Consumer;
+ import java.util.stream.Collectors;
+@@ -124,21 +126,44 @@ public class CairnportAdminService {
+         recompute();
+     }
+ 
++    /**
++     * Review B-1: the recount runs on its own thread, not on the user thread, so a large record set can never stall the
++     * desktop screen or the trade protocol; listeners run on that thread (as they did for recounts from other threads).
++     */
++    private final ScheduledExecutorService recomputeExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
++        Thread t = new Thread(r, "CairnportAdminRecompute");
++        t.setDaemon(true);
++        return t;
++    });
++
+     private void start() {
+         if (!started.compareAndSet(false, true)) return;
+         p2PService.getP2PDataStorage().addAppendOnlyDataStoreListener(payload -> {
+-            if (payload instanceof CairnportAdminRecord && recomputeScheduled.compareAndSet(false, true)) {
+-                UserThread.runAfter(() -> {
+-                    recomputeScheduled.set(false);
+-                    recompute();
+-                }, RECOMPUTE_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+-            }
++            if (payload instanceof CairnportAdminRecord) scheduleRecompute();
+         });
++        storageService.setOnTakenLater(this::scheduleRecompute);
+         // records dated slightly ahead become valid later, and an idle admin session must lock itself
+-        UserThread.runPeriodically(() -> {
+-            recompute();
+-            maybeIdleLock();
+-        }, 60, TimeUnit.SECONDS);
++        recomputeExecutor.scheduleWithFixedDelay(() -> {
++            try {
++                storageService.recheckWaiting();
++                recompute();
++            } catch (Throwable t) {
++                log.warn("Cairnport admin recount failed", t);
++            }
++        }, 60, 60, TimeUnit.SECONDS);
++        UserThread.runPeriodically(this::maybeIdleLock, 60, TimeUnit.SECONDS);
++    }
++
++    private void scheduleRecompute() {
++        if (!recomputeScheduled.compareAndSet(false, true)) return;
++        recomputeExecutor.schedule(() -> {
++            recomputeScheduled.set(false);
++            try {
++                recompute();
++            } catch (Throwable t) {
++                log.warn("Cairnport admin recount failed", t);
++            }
++        }, RECOMPUTE_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+     }
+ 
+     public synchronized void recompute() {
+@@ -500,7 +525,7 @@ public class CairnportAdminService {
+             CairnportAdminRecord r = new CairnportAdminRecord(pub, cert, p.getSeq(), p.getPrevHash(), p.getCreatedAt(), p.getType().name(), p.getBody(), sig);
+             String err = r.validate();
+             if (err != null) throw new IllegalArgumentException("Signed record refused: " + err);
+-            if (!p2PService.addPersistableNetworkPayload(r, true)) throw new IllegalStateException("The network store refused the admin record");
++            if (!p2PService.addPersistableNetworkPayload(r, true) || !storageService.holds(r)) throw new IllegalStateException("The network store refused the admin record");
+             prepared.remove(id);
+             log.info("Cairnport admin action {} published (hardware key): {}", p.getType(), r);
+             recompute();
+@@ -568,7 +593,7 @@ public class CairnportAdminService {
+         CairnportAdminRecord r = CairnportAdminRecord.create(unlockedKey, cert, seq, prev == null ? null : prev.getHash(), createdAt, type, body);
+         String err = r.validate();
+         if (err != null) throw new IllegalStateException("Built an invalid admin record: " + err);
+-        if (!p2PService.addPersistableNetworkPayload(r, true)) throw new IllegalStateException("The network store refused the admin record");
++        if (!p2PService.addPersistableNetworkPayload(r, true) || !storageService.holds(r)) throw new IllegalStateException("The network store refused the admin record");
+         lastUse = System.currentTimeMillis();
+         log.info("Cairnport admin action {} published: {}", type, r);
+         recompute();
+@@ -580,6 +605,9 @@ public class CairnportAdminService {
+         String err = r.validate();
+         if (err != null) throw new IllegalArgumentException("Record refused: " + err);
+         p2PService.addPersistableNetworkPayload(r, true);
++        // review B-1: a record of a key that cannot act now is kept only where a held record needs it
++        if (!storageService.holds(r)) throw new IllegalArgumentException("Record not taken in: its signer cannot act now (revoked, expired or not yet "
++                + "approved by enough root keys) and no record this node holds needs it, or a record limit is reached");
+         recompute();
+         return r;
+     }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 1c6b54c99..4c35d289f 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -194,6 +194,8 @@ public final class CairnportAdminState {
+     private final transient Set<CairnportAdminRecord> forkedRecords = new HashSet<>();
+     /** Applied fixed prices for the step check, oldest first ([price, time]). */
+     private final transient Map<String, List<BigDecimal[]>> stepHistory = new HashMap<>();
++    /** Applied fixed prices with their signers, oldest first ([price, signers]), for the one-admin anchor (review B-7). */
++    private final transient Map<String, List<Object[]>> fixedPrices = new HashMap<>();
+ 
+     private CairnportAdminState() {}
+ 
+@@ -238,9 +240,11 @@ public final class CairnportAdminState {
+                 long k = keptSeq(cand, key, byHashAll);
+                 Set<String> backers = new HashSet<>();
+                 // review A7 N5: a root key backs a rollback if it names the same record or one on the same chain before it
++                // (review B-1: the chain is walked once per candidate, not once per pair)
++                Set<String> chain = ancestorsOrSame(cand.getBody().get("lastValidHash").toLowerCase(), byHashAll);
+                 for (CairnportAdminRecord o : revs) {
+-                    if (isAncestorOrSame(o.getBody().get("lastValidHash").toLowerCase(), cand.getBody().get("lastValidHash").toLowerCase(), byHashAll))
+-                        backers.add(o.getSignerHex());
++                    String named = o.getBody().get("lastValidHash").toLowerCase();
++                    if ("none".equals(named) || chain.contains(named)) backers.add(o.getSignerHex());
+                 }
+                 if (backers.size() < rootThreshold) continue;
+                 if (best == null || k < keptSeq(best, key, byHashAll)
+@@ -442,17 +446,18 @@ public final class CairnportAdminState {
+         return null;
+     }
+ 
+-    /** True if record {@code a} ("none" = before everything) is {@code b} or on b's chain before it. */
+-    private static boolean isAncestorOrSame(String a, String b, Map<String, CairnportAdminRecord> byHash) {
+-        if ("none".equals(a) || a.equals(b)) return true;
++    /** Record {@code b} and every record on its chain before it that this node holds, by hash (the names a backer may use). */
++    private static Set<String> ancestorsOrSame(String b, Map<String, CairnportAdminRecord> byHash) {
++        Set<String> out = new HashSet<>();
++        out.add(b);
+         CairnportAdminRecord cur = byHash.get(b);
+         for (int steps = 0; cur != null && steps <= byHash.size(); steps++) {
+-            if (cur.getSeq() <= 1) return false;
++            if (cur.getSeq() <= 1) break;
+             String prev = AdminCrypto.hex(cur.getPrevHash());
+-            if (prev.equals(a)) return true;
++            if (!out.add(prev)) break;
+             cur = byHash.get(prev);
+         }
+-        return false;
++        return out;
+     }
+ 
+     /** Links a revoked signer: only the chain that ends at its last valid record counts, whatever else it signed. */
+@@ -558,7 +563,17 @@ public final class CairnportAdminState {
+                 Mode mode = Mode.valueOf(b.get("mode"));
+                 // review A6 P1: a market without a policy trades at the market price, so the first fixed price is a switch
+                 Mode curMode = cur == null ? CairnportAdminRules.defaultMode() : cur.getMode();
+-                return curMode != mode ? "switch between fixed and market price" : null;
++                if (curMode != mode) return "switch between fixed and market price";
++                // review B-7: one admin moves a fixed price at most the price step away from the last fixed price that another
++                // admin set or co-signed, however the records are dated (dates are the signer's choice: back-dated records
++                // 1 hour apart chained 10x steps in one burst); further needs a co-signer
++                if (mode == Mode.FIXED && b.get("usdPrice") != null) {
++                    BigDecimal anchor = priceAnchor(b.get("market"), r.getSignerHex());
++                    if (anchor != null && !CairnportAdminRules.withinPriceStep(anchor, new BigDecimal(b.get("usdPrice"))))
++                        return "price more than " + CairnportAdminRules.MAX_PRICE_STEP + " times away from the last price another admin set or co-signed ("
++                                + anchor.toPlainString() + ")";
++                }
++                return null;
+             }
+             case SET_CONFIRMATION_TIERS: {
+                 TierPolicy cur = tierPolicies.get(b.get("market"));
+@@ -671,7 +686,10 @@ public final class CairnportAdminState {
+                     if (refused != null) return refused;
+                 }
+                 MarketPolicy p = new MarketPolicy(market, mode, price, at, r.getHashHex(), label, r.getSignerHex());
+-                if (price != null) stepHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(new BigDecimal[]{price, BigDecimal.valueOf(at)});
++                if (price != null) {
++                    stepHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(new BigDecimal[]{price, BigDecimal.valueOf(at)});
++                    fixedPrices.computeIfAbsent(market, k -> new ArrayList<>()).add(new Object[]{price, List.copyOf(signers)});
++                }
+                 marketPolicies.put(market, p);
+                 marketHistory.computeIfAbsent(market, k -> new ArrayList<>()).add(p);
+                 return null;
+@@ -712,6 +730,21 @@ public final class CairnportAdminState {
+         }
+     }
+ 
++    /**
++     * The fixed price one admin's new price is measured against (review B-7): the newest applied fixed price that another
++     * admin set or that was co-signed, else the market's first fixed price; null if there is none.
++     */
++    @Nullable
++    private BigDecimal priceAnchor(String market, String signer) {
++        List<Object[]> h = fixedPrices.get(market);
++        if (h == null || h.isEmpty()) return null;
++        for (int i = h.size() - 1; i >= 0; i--) {
++            @SuppressWarnings("unchecked") List<String> signers = (List<String>) h.get(i)[1];
++            if (signers.size() > 1 || !signers.contains(signer)) return (BigDecimal) h.get(i)[0];
++        }
++        return (BigDecimal) h.get(0)[0];
++    }
++
+     /** The fixed prices a new price at {@code at} must stay within the step of: all from the last hour, and the last one before it. */
+     private List<BigDecimal> recentFixedPrices(String market, long at) {
+         List<BigDecimal> out = new ArrayList<>();
+diff --git a/core/src/main/java/haveno/core/offer/OfferBookService.java b/core/src/main/java/haveno/core/offer/OfferBookService.java
+index e2e0b662e..eb6355580 100644
+--- a/core/src/main/java/haveno/core/offer/OfferBookService.java
++++ b/core/src/main/java/haveno/core/offer/OfferBookService.java
+@@ -199,12 +199,12 @@ public class OfferBookService {
+             @Override
+             public void onDataReceived() {
+                 haveno.core.trade.cairnport.CairnportPolicyPricing.watchAdmin(haveno.core.cairnport.admin.CairnportAdminService.getInstance());
+-                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived();
++                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived(p2PService::isDataComplete);
+             }
+ 
+             @Override
+             public void onUpdatedDataReceived() {
+-                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived();
++                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived(p2PService::isDataComplete);
+             }
+         });
+ 
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 9a39e2c74..353dafcff 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -143,16 +143,17 @@ public final class CairnportPaymentWatcher {
+     /**
+      * The admin's emergency pause (admin stage 3). Fails closed (review 10 M-1): until this node's price and admin rules
+      * have loaded from the network, every market counts as paused, so a pause published while the node was offline,
+-     * or stricter tiers, cannot be missed.
++     * or stricter tiers, cannot be missed. Review B-1: and until a peer has sent the network's data in full.
+      */
+     static final java.util.function.Predicate<String> ADMIN_PAUSE = market ->
+-            !CairnportPolicyPricing.isLoaded() || haveno.core.cairnport.admin.CairnportAdminPause.isPaused(market);
++            !CairnportPolicyPricing.isLoadedForRelease() || haveno.core.cairnport.admin.CairnportAdminPause.isPaused(market);
+     private static volatile java.util.function.Function<String, List<long[]>> tierSource = ADMIN_TIERS;
+     private static volatile java.util.function.Predicate<String> pauseCheck = ADMIN_PAUSE;
+ 
+     /** Tests only: replaces the admin's tiers (null restores them). */
+     static void setConfirmationTierSource(java.util.function.Function<String, List<long[]>> source) {
+         tierSource = source == null ? ADMIN_TIERS : source;
++        if (source == null) lastValidAdminTiers.clear();
+     }
+ 
+     /** Tests only: replaces the admin's pause check (null restores it). */
+@@ -174,18 +175,35 @@ public final class CairnportPaymentWatcher {
+      * else the defaults, and never fewer than {@code minimum} (the node's setting, at least 3 BTC / 10 XMR).
+      */
+     static int tierConfirmations(String market, long amount, int minimum) {
+-        long[][] tiers = XMR.equals(market) ? DEFAULT_XMR_TIERS : DEFAULT_BTC_TIERS;
++        long[][] defaults = XMR.equals(market) ? DEFAULT_XMR_TIERS : DEFAULT_BTC_TIERS;
++        long[][] tiers = defaults;
+         try {
+             List<long[]> admin = tierSource.apply(market);
+             if (admin != null) {
+-                if (validTiers(admin, XMR.equals(market) ? 10 : 3)) tiers = admin.toArray(new long[0][]);
+-                else log.warn("Cairnport: the admin confirmation tiers for {} are invalid; using the defaults", market);
++                if (validTiers(admin, XMR.equals(market) ? 10 : 3)) {
++                    tiers = admin.toArray(new long[0][]);
++                    lastValidAdminTiers.put(market, tiers);
++                } else {
++                    // review B-2: never fall back to weaker defaults: keep the stricter of the defaults and the last valid admin tiers
++                    log.warn("Cairnport: the admin confirmation tiers for {} are invalid; using the stricter of the defaults and the last valid admin tiers", market);
++                    long[][] last = lastValidAdminTiers.get(market);
++                    return (int) Math.max(minimum, Math.max(confirmationsFor(defaults, amount), last == null ? 0 : confirmationsFor(last, amount)));
++                }
+             }
+         } catch (RuntimeException e) {
+             log.warn("Cairnport: cannot read the admin confirmation tiers for {}: {}", market, e.getMessage());
++            long[][] last = lastValidAdminTiers.get(market);
++            if (last != null) tiers = last;
+         }
+-        for (long[] t : tiers) if (amount <= t[0]) return (int) Math.max(minimum, t[1]);
+-        return (int) Math.max(minimum, tiers[tiers.length - 1][1]);
++        return (int) Math.max(minimum, confirmationsFor(tiers, amount));
++    }
++
++    /** The last admin tiers per market that passed {@link #validTiers} (review B-2). */
++    private static final Map<String, long[][]> lastValidAdminTiers = new ConcurrentHashMap<>();
++
++    private static long confirmationsFor(long[][] tiers, long amount) {
++        for (long[] t : tiers) if (amount <= t[0]) return t[1];
++        return tiers[tiers.length - 1][1];
+     }
+ 
+     /** Amounts strictly rising, last tier open-ended, confirmations rising (not falling) from the coin's floor up to 100. */
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+index 10c75b2ff..45a8b8faa 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+@@ -77,6 +77,8 @@ public final class CairnportPolicyPricing {
+     private static final AtomicReference<CairnportAdminService> watched = new AtomicReference<>();
+     private static volatile boolean adminLoaded;
+     private static volatile boolean networkDataReceived;
++    @Nullable
++    private static volatile java.util.function.BooleanSupplier dataComplete;
+     private static volatile String lastSignature;
+     private static final java.util.Set<String> warnedLowPrice = java.util.concurrent.ConcurrentHashMap.newKeySet();
+     private static final List<Runnable> policyListeners = new CopyOnWriteArrayList<>();
+@@ -116,6 +118,15 @@ public final class CairnportPolicyPricing {
+      * path), so admin records from the network are in; the rules count as loaded only after that.
+      */
+     public static void onNetworkDataReceived() {
++        onNetworkDataReceived(null);
++    }
++
++    /**
++     * Same, with a way to ask whether a peer has sent the network's data in full (review B-1: a node that gave up paging
++     * through truncated answers gets onDataReceived too, possibly without the newest pause).
++     */
++    public static void onNetworkDataReceived(@Nullable java.util.function.BooleanSupplier complete) {
++        if (complete != null) dataComplete = complete;
+         networkDataReceived = true;
+         CairnportAdminService admin = watched.get();
+         if (admin != null) admin.recompute();
+@@ -130,6 +141,17 @@ public final class CairnportPolicyPricing {
+         return policyForTest != null || (adminLoaded && networkDataReceived);
+     }
+ 
++    /**
++     * Review B-1: automatic releases wait for more than {@link #isLoaded()}: the network's data must have arrived in full
++     * from a peer, so the newest pause cannot be missing (fail closed; until then the payment watcher treats every
++     * market as paused and the seller confirms by hand).
++     */
++    static boolean isLoadedForRelease() {
++        if (policyForTest != null) return true;
++        java.util.function.BooleanSupplier complete = dataComplete;
++        return isLoaded() && complete != null && complete.getAsBoolean();
++    }
++
+     private CairnportPolicyPricing() {
+     }
+ 
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index c9988efa9..7c7027ccd 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -21,6 +21,7 @@ package haveno.core.cairnport.admin;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
+ import static org.junit.jupiter.api.Assertions.assertNotNull;
+ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+@@ -354,6 +355,11 @@ public class CairnportAdminTest {
+         b.time += CairnportAdminState.PRICE_STEP_WINDOW_MS + 1000;
+         CairnportAdminRecord b3 = b.sign(AdminRecordType.SET_MARKET_POLICY, price("XMRM", "1000"));
+         s = CairnportAdminState.compute(List.of(b1, b2, b3), T0 + DAY);
++        // review B-7: the hour rule alone allows it, but one admin may not move 100x from the first price on their own
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, b3));
++        Admin c = new Admin(AdminRole.PRICING);
++        c.time = b.time;
++        s = CairnportAdminState.compute(List.of(b1, b2, b3, cosign(c, b3)), T0 + DAY);
+         assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, b3));
+     }
+ 
+@@ -1608,4 +1614,157 @@ public class CairnportAdminTest {
+         all.add(other.sign(AdminRecordType.BAN_OFFER, Map.of("offerId", "by-other", "reason", "r")));
+         assertTrue(CairnportAdminState.compute(all, other.time + 1000).getBannedOfferIds().contains("by-other"));
+     }
++
++    // ---- review B-1: admission to the store ----
++
++    static Map<String, String> note(String text) {
++        return Map.of("text", text);
++    }
++
++    @Test
++    public void b1ExpiredKeyCannotAddNewRecordsButItsHistoryStillLinks() {
++        Admin a = new Admin(AdminRole.PRICING); // valid T0 - 1 day .. T0 + 30 days
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        CairnportAdminRecord r2 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "11"));
++        long later = T0 + 400 * DAY; // the certificate expired long ago
++        CairnportAdminAdmission adm = new CairnportAdminAdmission();
++        // the thief's new record, dated inside the old window, is not taken in
++        CairnportAdminRecord forged = CairnportAdminRecord.create(a.key, a.cert, 3, r2.getHash(), r2.getCreatedAt() + 1, AdminRecordType.SET_MARKET_POLICY, price("BTC", "1"));
++        assertTrue(adm.offer(forged, later).isEmpty());
++        assertTrue(adm.offer(r1, later).isEmpty()); // waits: nothing held needs it yet
++        // a renewed certificate's record chains to the old ones: the honest history comes in with it
++        CairnportAdminCert renewed = CairnportAdminCert.issue(root, a.key.getPubKey(), "renewed", EnumSet.of(AdminRole.PRICING), later - DAY, later + 30 * DAY);
++        CairnportAdminRecord r3 = CairnportAdminRecord.create(a.key, renewed, 3, r2.getHash(), later, AdminRecordType.SET_MARKET_POLICY, price("BTC", "12"));
++        assertEquals(List.of(r3), adm.offer(r3, later));
++        assertEquals(List.of(r2, r1), adm.offer(r2, later)); // r2 is named by r3, and r1 (waiting) by r2
++        assertTrue(adm.isHeld(r1.getHashHex()));
++        assertFalse(adm.isHeld(forged.getHashHex()));
++        assertTrue(adm.offer(forged, later).isEmpty()); // still not: no held record names it
++    }
++
++    @Test
++    public void b1RevokedKeyKeepsOnlyTheRecordsTheRevocationKeeps() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        CairnportAdminRecord r2 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "11"));
++        CairnportAdminRecord revoke = revoke(a.key, r2.getHashHex(), a.time + 1000);
++        long now = a.time + 2000;
++        CairnportAdminAdmission adm = new CairnportAdminAdmission();
++        assertEquals(List.of(revoke), adm.offer(revoke, now));
++        // the honest records arrive late, out of order: taken in, because the revocation names r2 and r2 names r1
++        assertTrue(adm.offer(r1, now).isEmpty());
++        assertEquals(List.of(r2, r1), adm.offer(r2, now));
++        // the thief's records after the revocation (or a fork dated before it) are not
++        CairnportAdminRecord r3 = CairnportAdminRecord.create(a.key, a.cert, 3, r2.getHash(), r2.getCreatedAt() + 1, AdminRecordType.NOTE, note("x"));
++        CairnportAdminRecord fork = CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), r1.getCreatedAt() + 1, AdminRecordType.NOTE, note("y"));
++        assertTrue(adm.offer(r3, now).isEmpty());
++        assertTrue(adm.offer(fork, now).isEmpty());
++        assertFalse(adm.isHeld(r3.getHashHex()));
++    }
++
++    @Test
++    public void b1UnapprovedCertificateWaitsForTheSecondRootKey() {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            Admin a = new Admin(AdminRole.PRICING); // signed by one root key only
++            CairnportAdminRecord r1 = a.sign(AdminRecordType.NOTE, note("hello"));
++            CairnportAdminAdmission adm = new CairnportAdminAdmission();
++            assertTrue(adm.offer(r1, a.time).isEmpty());
++            assertEquals(1, adm.waitingCount());
++            // a stolen root key alone mints certificates whose records never get in
++            CairnportAdminRecord selfApp = CairnportAdminRecord.create(root, null, 1, null, a.time + 1,
++                    AdminRecordType.ROOT_APPROVE_CERT, Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex()));
++            assertEquals(List.of(selfApp), adm.offer(selfApp, a.time + 10));
++            assertFalse(adm.isHeld(r1.getHashHex()));
++            CairnportAdminRecord app = CairnportAdminRecord.create(otherRoot, null, 1, null, a.time + 2,
++                    AdminRecordType.ROOT_APPROVE_CERT, Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex()));
++            assertEquals(List.of(app, r1), adm.offer(app, a.time + 10));
++            assertEquals(0, adm.waitingCount());
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++    }
++
++    @Test
++    public void b1LiveKeyAndRootKeyAreCapped() {
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminAdmission adm = new CairnportAdminAdmission();
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.NOTE, note("1"));
++        long now = a.time;
++        assertEquals(1, adm.offer(r1, now).size());
++        // forks: two records at one number at most
++        for (int i = 0; i < 5; i++) {
++            CairnportAdminRecord f = CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), r1.getCreatedAt() + 1 + i, AdminRecordType.NOTE, note("f" + i));
++            assertEquals(i < 2 ? 1 : 0, adm.offer(f, now).size());
++        }
++        // a flood of a stolen live key: at most MAX_PER_SIGNER_PER_DAY records per day
++        Admin b = new Admin(AdminRole.PRICING);
++        int taken = 0;
++        for (int i = 0; i < CairnportAdminAdmission.MAX_PER_SIGNER_PER_DAY + 20; i++) taken += adm.offer(b.sign(AdminRecordType.NOTE, note("n" + i)), b.time).size();
++        assertEquals(CairnportAdminAdmission.MAX_PER_SIGNER_PER_DAY, taken);
++        // one root key: a few revocations per admin
++        int roots = 0;
++        for (int i = 0; i < 10; i++) roots += adm.offer(revoke(b.key, "none", T0 + i), T0 + DAY).size();
++        assertEquals(CairnportAdminAdmission.MAX_ROOT_PER_TARGET, roots);
++        // the state's revocation work stays small however many records the root key signs (review B-1, step 1 was quadratic)
++        List<CairnportAdminRecord> many = new ArrayList<>();
++        Admin c = new Admin(AdminRole.PRICING);
++        for (int i = 0; i < 2000; i++) many.add(c.sign(AdminRecordType.NOTE, note("c" + i)));
++        for (int i = 0; i < 400; i++) many.add(revoke(c.key, many.get(i % 2000).getHashHex(), T0 + i));
++        long t = System.nanoTime();
++        CairnportAdminState.compute(many, c.time + 1000);
++        assertTrue(System.nanoTime() - t < 20_000_000_000L);
++    }
++
++    @Test
++    public void b2TierAmountsMustFitTheWatcher() {
++        String[] err = new String[1];
++        // the proof's record: a "raise" whose first amount overflows a long made the watcher use the (lower) defaults
++        assertNull(CairnportAdminRules.parseTiers("XMRM", "9223372036854775808:25,*:26", err));
++        assertNull(CairnportAdminRules.parseTiers("XMRM", "9223372036854775807:25,*:26", err));
++        Admin a = new Admin(AdminRole.SAFETY);
++        assertNotNull(CairnportAdminRules.validateBody(AdminRecordType.SET_CONFIRMATION_TIERS,
++                Map.of("market", "XMRM", "tiers", "9223372036854775808:25,*:26")));
++        assertNotNull(a.sign(AdminRecordType.SET_CONFIRMATION_TIERS, Map.of("market", "XMRM", "tiers", "9223372036854775808:25,*:26")).validate());
++        // the largest amount the rules take is below the watcher's open-ended marker
++        List<CairnportAdminState.ConfirmationTier> top = CairnportAdminRules.parseTiers("XMRM", "9223372036854775806:25,*:26", err);
++        assertNotNull(top);
++        assertTrue(top.get(0).getUpTo().longValueExact() < Long.MAX_VALUE);
++    }
++
++    @Test
++    public void b7BackDatedPriceStepsDoNotAddUp() {
++        long hour = CairnportAdminState.PRICE_STEP_WINDOW_MS;
++        Admin a = new Admin(AdminRole.PRICING);
++        Admin b = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord byB = b.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "1"));
++        // a thief with a's key signs records offline, each dated an hour after the last and 10x the one before
++        a.time = b.time;
++        List<CairnportAdminRecord> all = new ArrayList<>(List.of(byB));
++        List<CairnportAdminRecord> burst = new ArrayList<>();
++        String usd = "1";
++        for (int i = 0; i < 4; i++) {
++            a.time += hour + 1000;
++            usd = new BigDecimal(usd).multiply(BigDecimal.TEN).toPlainString();
++            CairnportAdminRecord r = CairnportAdminRecord.create(a.key, a.cert, ++a.seq, a.prev, a.time, AdminRecordType.SET_MARKET_POLICY, price("BTC", usd));
++            a.prev = r.getHash();
++            burst.add(r);
++        }
++        all.addAll(burst);
++        CairnportAdminState s = CairnportAdminState.compute(all, a.time + 1000);
++        // the first step (10x from b's price) applies; the rest would leave the step around b's price: they need a co-signer
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, burst.get(0)));
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, burst.get(1)));
++        for (int i = 2; i < burst.size(); i++) assertNotEquals(CairnportAdminState.Status.APPLIED, statusOf(s, burst.get(i)));
++        assertEquals(new BigDecimal("10"), s.getMarketPolicy("BTC").getUsdPrice());
++        // a second admin moving the price on is a new anchor for a
++        b.time = a.time + 1000;
++        CairnportAdminRecord byB2 = b.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "50"));
++        a.time = b.time;
++        CairnportAdminRecord next = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "90")); // 90x from b's first price, 1.8x from its new one
++        all.add(byB2);
++        all.add(next);
++        s = CairnportAdminState.compute(all, a.time + hour);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, next));
++    }
+ }
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index b82922ec1..10dcbf426 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -392,14 +392,26 @@ public class CairnportSecurityPassTest {
+             assertEquals(4, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_000L, 3));
+             assertEquals(30, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_001L, 3));
+             assertEquals(10, CairnportPaymentWatcher.tierConfirmations("XMRM", 1L, 10));
+-            // invalid admin tiers fall back to the defaults: below the floor, falling, not open-ended, over 100, failing source
++            // invalid admin tiers (below the floor, falling, not open-ended, over 100, failing source) never lower anything:
++            // review B-2: the stricter of the defaults and the last valid admin tiers counts
+             for (List<long[]> bad : List.of(List.of(new long[] {Long.MAX_VALUE, 2}), List.of(new long[] {10L, 9}, new long[] {Long.MAX_VALUE, 5}),
+-                    List.of(new long[] {10L, 5}), List.of(new long[] {Long.MAX_VALUE, 101}), List.<long[]>of())) {
++                    List.of(new long[] {10L, 5}), List.of(new long[] {Long.MAX_VALUE, 101}), List.<long[]>of(),
++                    List.of(new long[] {Long.MAX_VALUE, 25}, new long[] {Long.MAX_VALUE, 26}))) {
+                 CairnportPaymentWatcher.setConfirmationTierSource(m -> bad);
+-                assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++                assertEquals(30, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++                assertEquals(4, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 3));
+             }
+             CairnportPaymentWatcher.setConfirmationTierSource(m -> { throw new IllegalStateException("x"); });
+-            assertEquals(3, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 3));
++            assertEquals(4, CairnportPaymentWatcher.tierConfirmations("BTC", 1L, 3));
++            // with no valid admin tiers seen, the defaults
++            CairnportPaymentWatcher.setConfirmationTierSource(null);
++            CairnportPaymentWatcher.setConfirmationTierSource(m -> List.<long[]>of());
++            assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", 2_000_000_000L, 3));
++            // review B-2 (proof TierOverflow): co-signed XMR tiers *:25, then one admin's "raise" whose upTo overflows a long
++            CairnportPaymentWatcher.setConfirmationTierSource(m -> List.of(new long[] {Long.MAX_VALUE, 25}));
++            assertEquals(25, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 10));
++            CairnportPaymentWatcher.setConfirmationTierSource(m -> List.of(new long[] {Long.MAX_VALUE, 25}, new long[] {Long.MAX_VALUE, 26}));
++            assertEquals(25, CairnportPaymentWatcher.tierConfirmations("XMRM", 1_000_000_000_000L, 10));
+             // pause: answers per market; a failing check counts as paused
+             CairnportPaymentWatcher.setPauseCheck(null);
+             assertTrue(CairnportPaymentWatcher.isPaused("BTC")); // admin rules not loaded: fails closed (review 10 M-1)
+diff --git a/p2p/src/main/java/haveno/network/p2p/P2PService.java b/p2p/src/main/java/haveno/network/p2p/P2PService.java
+index 8bcb33bb6..be51d9de3 100644
+--- a/p2p/src/main/java/haveno/network/p2p/P2PService.java
++++ b/p2p/src/main/java/haveno/network/p2p/P2PService.java
+@@ -620,6 +620,11 @@ public class P2PService implements SetupListener, MessageListener, ConnectionLis
+         return isBootstrapped;
+     }
+ 
++    /** True once a peer has sent this node the network's data in full (see {@link RequestDataManager#isDataComplete()}). */
++    public boolean isDataComplete() {
++        return requestDataManager != null && requestDataManager.isDataComplete();
++    }
++
+     // true once the hidden service is published and preliminary data has arrived
+     public boolean isNetworkReady() {
+         return networkReadyBinding.get();
+diff --git a/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java b/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
+index 48eba6fd8..c3bfa27e8 100644
+--- a/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
++++ b/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
+@@ -268,6 +268,14 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+         }
+     }
+ 
++    /**
++     * True once some peer answered a data request of a sync cycle in full (not truncated). A node that gave up paging
++     * through truncated answers has called onDataReceived but may still lack data (Cairnport: the admin's pause).
++     */
++    public boolean isDataComplete() {
++        return completedSyncCycle >= 0;
++    }
++
+     public Optional<NodeAddress> getNodeAddressOfPreliminaryDataRequest() {
+         return nodeAddressOfPreliminaryDataRequest;
+     }
+-- 
+2.43.0
+

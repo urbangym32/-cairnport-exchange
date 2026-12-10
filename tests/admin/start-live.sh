@@ -14,7 +14,7 @@ start() { # name kind port [api]
     ( umask 077; printf 'apiPassword=apitest\n' > $D/$name/haveno.properties )
     args+=(--apiPort=$api --apiBindAddress=127.0.0.1 --passwordRequired=false --useNativeXmrWallet=false)
   fi
-  nohup java -Xmx1g -Dcairnport.testHarness=true ${EXTRA:-} -cp "$jar" $main "${args[@]}" >> $D/$name.out 2>&1 &
+  nohup java -Xmx1g -XX:-UseBASE64Intrinsics -Dcairnport.testHarness=true ${EXTRA:-} -cp "$jar" $main "${args[@]}" >> $D/$name.out 2>&1 &
   echo $! > $D/$name.pid
 }
 start "$@"

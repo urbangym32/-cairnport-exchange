@@ -1,0 +1,314 @@
+From 3822e65e49890400b82ce429975396cbebedc26f Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 05:53:50 +0000
+Subject: [PATCH 162/183] Cairnport: tests follow the co-signed governance
+ rules (second sweep P-1)
+
+The single privilege key is gone on Cairnport networks: alerts show only with a
+co-signed ALERT_APPROVE, private notifications are refused and arbitrators need the
+build pin plus a co-signed ARBITRATOR_ADD. The unit tests run on VEY_TESTNET by
+default, so SigTest, PrivateNotificationManagerTest and ArbitratorManagerTest still
+expected a listed key to publish alerts and admit arbitrators.
+
+- The key and metadata signature checks (stable map ordering, metadata and owner
+  binding, legacy round trip, alert ordering by signed date, malformed signatures,
+  registration key and address collision handling) are what the code keeps on
+  networks that are not Cairnport networks; they now run with the network override
+  switched off.
+- New Cairnport cases: a pasted private key publishes no alert and a key-signed
+  alert stays hidden without approval; an alert with an exact co-signed approval
+  shows and any change of its text, kind, version or date is refused; a private
+  notification signed by the public dev key is ignored and no key is trusted for
+  them; a listed registration key admits no arbitrator, an admission record alone
+  or a pin alone admits none, both together do, a newer registration on the same
+  address with another key never displaces it, and a filter ban still applies.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../alert/PrivateNotificationManagerTest.java | 52 +++++++++++++
+ .../arbitration/ArbitratorManagerTest.java    | 76 +++++++++++++++++++
+ .../test/java/haveno/core/crypto/SigTest.java | 47 ++++++++++++
+ 3 files changed, 175 insertions(+)
+
+diff --git a/core/src/test/java/haveno/core/alert/PrivateNotificationManagerTest.java b/core/src/test/java/haveno/core/alert/PrivateNotificationManagerTest.java
+index 615a35691..8b54f032c 100644
+--- a/core/src/test/java/haveno/core/alert/PrivateNotificationManagerTest.java
++++ b/core/src/test/java/haveno/core/alert/PrivateNotificationManagerTest.java
+@@ -20,6 +20,7 @@ package haveno.core.alert;
+ import com.google.common.util.concurrent.SettableFuture;
+ import haveno.common.crypto.KeyRing;
+ import haveno.common.crypto.Sig;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.user.User;
+ import haveno.network.p2p.DecryptedDirectMessageListener;
+ import haveno.network.p2p.DecryptedMessageWithPubKey;
+@@ -34,6 +35,8 @@ import haveno.network.p2p.storage.HashMapChangedListener;
+ import haveno.network.p2p.storage.payload.ProtectedStorageEntry;
+ import org.bitcoinj.core.ECKey;
+ import org.bitcoinj.core.Utils;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ import org.mockito.ArgumentCaptor;
+ import org.mockito.InOrder;
+@@ -65,6 +68,20 @@ public class PrivateNotificationManagerTest {
+     private final SettableFuture<Connection> sendFuture = SettableFuture.create();
+     private final AtomicReference<String> result = new AtomicReference<>();
+ 
++    // second sweep P-1: the signature checks below are the behaviour kept on networks that are not Cairnport networks;
++    // each Cairnport case switches the network on itself
++    @BeforeEach
++    public void notCairnportNetwork() {
++        System.setProperty("cairnport.unitTest", "true");
++        CairnportGovernance.setTestOverrides(false, null);
++    }
++
++    @AfterEach
++    public void clearNetworkOverride() {
++        CairnportGovernance.setTestOverrides(null, null);
++        System.clearProperty("cairnport.unitTest");
++    }
++
+     @Test
+     public void alertOrderingUsesSignedDateAndMalformedSignaturesAreIgnored() {
+         P2PService p2p = mock(P2PService.class);
+@@ -131,6 +148,41 @@ public class PrivateNotificationManagerTest {
+         assertEquals(valid, notifications.privateNotificationProperty().get());
+     }
+ 
++    @Test
++    public void cairnportNetworkRefusesPrivateNotificationsAndKeySignedAlerts() {
++        CairnportGovernance.setTestOverrides(true, null);
++        ECKey key = new ECKey();
++        // a private notification correctly signed by the dev key (what --useDevPrivilegeKeys used to trust) is ignored
++        P2PService p2p = mock(P2PService.class);
++        PrivateNotificationManager notifications = new PrivateNotificationManager(p2p, networkNode,
++                mock(MailboxMessageService.class), mock(KeyRing.class), false, true);
++        ArgumentCaptor<DecryptedDirectMessageListener> listener = ArgumentCaptor.forClass(DecryptedDirectMessageListener.class);
++        verify(p2p).addDecryptedDirectMessageListener(listener.capture());
++        ECKey devKey = ECKey.fromPrivate(new java.math.BigInteger(1, Utils.HEX.decode(haveno.common.app.DevEnv.DEV_PRIVILEGE_PRIV_KEY)));
++        PrivateNotificationPayload payload = new PrivateNotificationPayload("dev signed");
++        payload.setSigAndPubKey(devKey.signMessage(Utils.HEX.encode("dev signed".getBytes(StandardCharsets.UTF_8))), Sig.generateKeyPair().getPublic());
++        listener.getValue().onDirectMessage(new DecryptedMessageWithPubKey(new PrivateNotificationMessage(payload, address, "1"),
++                Sig.generateKeyPair().getPublic()), address);
++        assertNull(notifications.privateNotificationProperty().get());
++        assertTrue(notifications.getPubKeyList().isEmpty());
++
++        // alerts signed with a key, however new, do not show without a co-signed ALERT_APPROVE
++        P2PService alertP2p = mock(P2PService.class);
++        AlertManager alerts = new AlertManager(alertP2p, null, mock(User.class), false, true) {
++            @Override
++            protected List<String> getPubKeyList() {
++                return List.of(Utils.HEX.encode(key.getPubKey()));
++            }
++        };
++        ArgumentCaptor<HashMapChangedListener> alertListener = ArgumentCaptor.forClass(HashMapChangedListener.class);
++        verify(alertP2p).addHashSetChangedListener(alertListener.capture());
++        CairnportGovernance.setTestOverrides(false, null);
++        Alert signed = signedAlert(key, "key signed", 2000);
++        CairnportGovernance.setTestOverrides(true, null);
++        alertListener.getValue().onAdded(List.of(alertEntry(signed, 2000)));
++        assertNull(alerts.alertMessageProperty().get());
++    }
++
+     private Alert signedAlert(ECKey key, String message, long date) {
+         Alert alert = new Alert(message, false, false, "1.0.0");
+         alert.setSigAndPubKey("legacy-signature", Sig.generateKeyPair().getPublic());
+diff --git a/core/src/test/java/haveno/core/arbitration/ArbitratorManagerTest.java b/core/src/test/java/haveno/core/arbitration/ArbitratorManagerTest.java
+index cf03c64e3..b0d3576c5 100644
+--- a/core/src/test/java/haveno/core/arbitration/ArbitratorManagerTest.java
++++ b/core/src/test/java/haveno/core/arbitration/ArbitratorManagerTest.java
+@@ -22,6 +22,8 @@ import haveno.common.UserThread;
+ import haveno.common.crypto.Encryption;
+ import haveno.common.crypto.PubKeyRing;
+ import haveno.common.crypto.Sig;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.filter.Filter;
+ import haveno.core.filter.FilterManager;
+ import haveno.core.support.dispute.arbitration.arbitrator.Arbitrator;
+@@ -36,9 +38,12 @@ import haveno.network.p2p.storage.payload.ProtectedStorageEntry;
+ import javafx.beans.property.SimpleObjectProperty;
+ import org.bitcoinj.core.ECKey;
+ import org.bitcoinj.core.Utils;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ import org.mockito.ArgumentCaptor;
+ import org.mockito.MockedStatic;
++import org.mockito.Mockito;
+ 
+ import java.security.PublicKey;
+ import java.util.ArrayList;
+@@ -69,6 +74,77 @@ import static org.mockito.Mockito.when;
+ 
+ public class ArbitratorManagerTest {
+ 
++    // second sweep P-1: registration keys are the behaviour kept on networks that are not Cairnport networks; the
++    // Cairnport case (build pin and co-signed ARBITRATOR_ADD) switches the network on itself
++    @BeforeEach
++    public void notCairnportNetwork() {
++        System.setProperty("cairnport.unitTest", "true");
++        CairnportGovernance.setTestOverrides(false, null);
++    }
++
++    @AfterEach
++    public void clearNetworkOverride() {
++        CairnportGovernance.setTestOverrides(null, null);
++        System.clearProperty("cairnport.unitTest");
++    }
++
++    @Test
++    public void testCairnportNetworkAdmitsOnlyPinnedAndCosignAdmittedArbitrators() {
++        P2PService p2PService = mock(P2PService.class);
++        FilterManager filterManager = mock(FilterManager.class);
++        ArbitratorService service = new ArbitratorService(p2PService, filterManager);
++        ECKey registrationKey = new ECKey();
++        PubKeyRing ring = new PubKeyRing(Sig.generateKeyPair().getPublic(), Encryption.generateKeyPair().getPublic());
++        PubKeyRing otherRing = new PubKeyRing(Sig.generateKeyPair().getPublic(), Encryption.generateKeyPair().getPublic());
++        NodeAddress address = new NodeAddress("arbitrator:9999");
++        String signature = registrationKey.signMessage(Utils.HEX.encode(ring.getSignaturePubKey().getEncoded()));
++        Arbitrator keyRegistered = new Arbitrator(address, ring, List.of("en"), 1,
++                registrationKey.getPubKey(), signature, null, null, null);
++        // same address, another signature key, newer registration: must never displace the admitted identity
++        Arbitrator impostor = new Arbitrator(address, otherRing, List.of("en"), 2,
++                new byte[0], "", null, null, null);
++        ProtectedStorageEntry keyEntry = mock(ProtectedStorageEntry.class);
++        ProtectedStorageEntry impostorEntry = mock(ProtectedStorageEntry.class);
++        when(keyEntry.getProtectedStoragePayload()).thenReturn(keyRegistered);
++        when(impostorEntry.getProtectedStoragePayload()).thenReturn(impostor);
++        when(p2PService.getDataMap()).thenReturn(Map.of(
++                new P2PDataStorage.ByteArray(new byte[]{1}), keyEntry,
++                new P2PDataStorage.ByteArray(new byte[]{2}), impostorEntry));
++        ArbitratorManager manager = new ArbitratorManager(null, service, mock(User.class), filterManager) {
++            @Override
++            public boolean isPublicKeyInList(String pubKey) {
++                return pubKey.equals(Utils.HEX.encode(registrationKey.getPubKey())); // a listed key no longer counts
++            }
++        };
++        String keyHash = CairnportGovernance.keyHash(ring);
++        CairnportAdminState admitted = mock(CairnportAdminState.class);
++        when(admitted.isArbitratorAdmitted(address.getFullAddress(), keyHash)).thenReturn(true);
++
++        CairnportGovernance.setTestOverrides(true, List.of());
++        // a listed registration key with a valid signature admits nobody
++        assertTrue(manager.getVerifiedDisputeAgents().isEmpty());
++        try (MockedStatic<CairnportGovernance> governance = mockStatic(CairnportGovernance.class, Mockito.CALLS_REAL_METHODS)) {
++            governance.when(CairnportGovernance::currentState).thenReturn(admitted);
++            // a co-signed ARBITRATOR_ADD alone is not enough: the identity must be pinned in the build
++            assertTrue(manager.getVerifiedDisputeAgents().isEmpty());
++            CairnportGovernance.setTestOverrides(true, List.of(CairnportGovernance.arbitratorId(address, ring)));
++            assertEquals(Map.of(address, keyRegistered), manager.getVerifiedDisputeAgents());
++            manager.updateMap();
++            assertEquals(Map.of(address, keyRegistered), manager.getObservableMap());
++            // pinned but without the admission record: not admitted
++            governance.when(CairnportGovernance::currentState).thenReturn(mock(CairnportAdminState.class));
++            assertTrue(manager.getVerifiedDisputeAgents().isEmpty());
++            governance.when(CairnportGovernance::currentState).thenReturn(null);
++            assertTrue(manager.getVerifiedDisputeAgents().isEmpty());
++            // an approved filter that bans the address still removes it
++            governance.when(CairnportGovernance::currentState).thenReturn(admitted);
++            Filter filter = mock(Filter.class);
++            when(filter.getArbitrators()).thenReturn(List.of(address.getFullAddress()));
++            when(filterManager.getFilter()).thenReturn(filter);
++            assertTrue(manager.getVerifiedDisputeAgents().isEmpty());
++        }
++    }
++
+     @Test
+     public void testVerifiesAgentsBeforeResolvingAddressCollisions() {
+         P2PService p2PService = mock(P2PService.class);
+diff --git a/core/src/test/java/haveno/core/crypto/SigTest.java b/core/src/test/java/haveno/core/crypto/SigTest.java
+index 1552466f8..9a7717bc1 100644
+--- a/core/src/test/java/haveno/core/crypto/SigTest.java
++++ b/core/src/test/java/haveno/core/crypto/SigTest.java
+@@ -25,6 +25,8 @@ import haveno.common.crypto.Sig;
+ import haveno.common.file.FileUtil;
+ import haveno.core.alert.Alert;
+ import haveno.core.alert.AlertManager;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.user.User;
+ import haveno.network.p2p.P2PService;
+ import haveno.network.p2p.storage.HashMapChangedListener;
+@@ -42,14 +44,19 @@ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.time.Clock;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Random;
+ import java.util.function.Consumer;
+ import org.mockito.ArgumentCaptor;
++import org.mockito.MockedStatic;
++import org.mockito.Mockito;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
+ import static org.mockito.Mockito.verify;
+ 
+ public class SigTest {
+@@ -67,10 +74,16 @@ public class SigTest {
+         dir.mkdir();
+         KeyStorage keyStorage = new KeyStorage(dir);
+         keyRing = new KeyRing(keyStorage, null, true);
++        // second sweep P-1: the metadata signature checks below are the behaviour kept on networks that are not Cairnport
++        // networks; on a Cairnport network no key signs an alert (see cairnportNetworkShowsOnlyCosignApprovedAlerts)
++        System.setProperty("cairnport.unitTest", "true");
++        CairnportGovernance.setTestOverrides(false, null);
+     }
+ 
+     @AfterEach
+     public void tearDown() throws IOException {
++        CairnportGovernance.setTestOverrides(null, null);
++        System.clearProperty("cairnport.unitTest");
+         FileUtil.deleteDirectory(dir);
+     }
+ 
+@@ -143,6 +156,40 @@ public class SigTest {
+         assertAlertAccepted(signingKey, Alert.fromProto(reordered), true);
+     }
+ 
++    @Test
++    public void cairnportNetworkShowsOnlyCosignApprovedAlerts() {
++        ECKey signingKey = new ECKey();
++        Alert keySigned = signedAlert(signingKey); // a valid metadata signature from a listed key, as before
++        CairnportGovernance.setTestOverrides(true, null);
++        // no pasted private key publishes an alert, even one the manager would list
++        Alert pasted = new Alert("release message", true, false, "99.0.0");
++        assertFalse(alertManager(signingKey, mock(P2PService.class)).addAlertMessageIfKeyIsValid(pasted, Utils.HEX.encode(signingKey.getPrivKeyBytes())));
++        // a key signature alone does not show an alert: there are no admin records, so nothing is approved
++        assertAlertAccepted(signingKey, keySigned, false);
++
++        CairnportAdminState state = mock(CairnportAdminState.class);
++        Mockito.when(state.getAlertApprovals()).thenReturn(List.of(Map.of("message", keySigned.getMessage(), "kind", "UPDATE",
++                "version", "99.0.0", "alertAt", Long.toString(keySigned.getCreationTimeStamp()))));
++        try (MockedStatic<CairnportGovernance> governance = mockStatic(CairnportGovernance.class, Mockito.CALLS_REAL_METHODS)) {
++            governance.when(CairnportGovernance::currentState).thenReturn(state);
++            // a co-signed ALERT_APPROVE carrying its exact text, kind, version and date shows it, whoever signed the entry
++            assertAlertAccepted(new ECKey(), keySigned, true);
++            // any change of what was approved is refused (the approval binds the kind; for an UPDATE alert the
++            // pre-release flag changes nothing a client does, so it is not part of the kind)
++            List<Consumer<protobuf.Alert.Builder>> mutations = List.of(
++                    builder -> builder.setMessage("different message"),
++                    builder -> builder.setIsUpdateInfo(false),
++                    builder -> builder.setIsUpdateInfo(false).setIsPreReleaseInfo(true),
++                    builder -> builder.setVersion("999.0.0"),
++                    builder -> builder.putExtraData("creationTimeStamp", Long.toString(keySigned.getCreationTimeStamp() + 1)));
++            for (Consumer<protobuf.Alert.Builder> mutation : mutations) {
++                protobuf.Alert.Builder builder = keySigned.toProtoMessage().getAlert().toBuilder();
++                mutation.accept(builder);
++                assertAlertAccepted(signingKey, Alert.fromProto(builder.build()), false);
++            }
++        }
++    }
++
+     private Alert signedAlert(ECKey signingKey) {
+         AlertManager manager = alertManager(signingKey, mock(P2PService.class));
+         Alert alert = new Alert("release message", true, false, "99.0.0");
+-- 
+2.43.0
+

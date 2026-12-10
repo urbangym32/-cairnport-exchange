@@ -1,0 +1,386 @@
+From 998c78432b425618a4e1aedec86d72ddc2976f0e Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:44:19 +0000
+Subject: [PATCH 36/43] Cairnport: seller and deposit decisions no longer rest
+ on one server's word (review R-3, R-4)
+
+R-3 (seller):
+- refund_btc reads Bob's TxRefund / TxPartialRefund from every copy the
+  servers send and uses the first one whose signature gives the Monero
+  key. A copy with a garbage witness first no longer ends the swap with
+  an error; the refund watchers keep looking (every 30 s) instead of
+  failing when no valid copy is there yet.
+- CancelTimelockExpired publishes TxCancel unless it is in a proven
+  block (a copy on one server is no proof); if publishing fails and a
+  server has a copy, BtcCancelled goes on and keeps publishing TxCancel
+  every minute until it is proven, so a server that only pretends to
+  have it cannot keep Alice from punishing.
+- BtcEarlyRefundable is only given up on a TxCancel with a proven
+  confirmation, not one a server merely reports.
+
+R-4 (buyer's anti-spam deposit): leaving the reclaim race needs a
+TxWithhold that is final in proven blocks; a reported or unconfirmed
+one no longer stops the reclaim (publishing TxReclaim fails while a
+real TxWithhold conflicts with it, and is retried).
+
+ensure_broadcasted no longer skips publishing a transaction that a
+server reports in its mempool: such a report can be false, so it is
+published anyway (servers that know it refuse it, which is fine). This
+also makes the buyer's TxCancel/refund re-publishing (0026) effective.
+
+Tests: refund_btc with a garbage copy first, and only a garbage copy;
+withhold_ends_reclaim only for a final TxWithhold.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs    | 13 ++++++-
+ swap-machine/Cargo.toml         |  2 +-
+ swap-machine/src/alice/mod.rs   | 68 +++++++++++++++++++++------------
+ swap-machine/src/lib.rs         | 16 ++++++++
+ swap/src/protocol/alice/swap.rs | 68 ++++++++++++++++++++++++++-------
+ swap/src/protocol/bob/swap.rs   | 35 +++++++++++++++--
+ 6 files changed, 157 insertions(+), 45 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index 8984599..f413deb 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -941,7 +941,18 @@ impl Wallet {
+ 
+         let status = self.status_of_script(&tx).await?;
+ 
+-        if matches!(status, ScriptStatus::InMempool | ScriptStatus::Confirmed(_)) {
++        if matches!(status, ScriptStatus::Confirmed(_)) {
++            let subscription = self.subscribe_to(Box::new(tx)).await;
++            return Ok((txid, subscription));
++        }
++
++        // Review R-3/R-4: one server reporting the transaction in its mempool does not mean
++        // the others have it (a lying server can report it without having it). Publish it
++        // anyway; servers that know it already refuse it, which is fine.
++        if matches!(status, ScriptStatus::InMempool) {
++            if let Err(error) = self.broadcast_without_subscription(tx.clone(), kind).await {
++                tracing::debug!(%txid, %kind, error = %format!("{error:#}"), "Publishing a transaction a server reports in its mempool failed");
++            }
+             let subscription = self.subscribe_to(Box::new(tx)).await;
+             return Ok((txid, subscription));
+         }
+diff --git a/swap-machine/Cargo.toml b/swap-machine/Cargo.toml
+index 9359f23..dd42d37 100644
+--- a/swap-machine/Cargo.toml
++++ b/swap-machine/Cargo.toml
+@@ -31,6 +31,7 @@ swap-serde = { path = "../swap-serde" }
+ utxo-ownership-proof = { path = "../utxo-ownership-proof" }
+ thiserror = { workspace = true }
+ tracing = { workspace = true }
++tokio = { workspace = true }
+ uuid = { workspace = true, features = ["serde"] }
+ 
+ [features]
+@@ -39,7 +40,6 @@ test-support = []
+ 
+ [dev-dependencies]
+ serde_json = { workspace = true }
+-tokio = { workspace = true }
+ 
+ [lints]
+ workspace = true
+diff --git a/swap-machine/src/alice/mod.rs b/swap-machine/src/alice/mod.rs
+index 0bd265b..3d33cf1 100644
+--- a/swap-machine/src/alice/mod.rs
++++ b/swap-machine/src/alice/mod.rs
+@@ -1214,30 +1214,52 @@ impl State3 {
+         &self,
+         bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
+     ) -> Result<Option<monero_oxide_ext::PrivateKey>> {
+-        let refund_tx = bitcoin_wallet
+-            .get_raw_transaction(self.tx_refund().txid())
++        // Review R-3: the txid does not commit to the witness, so a lying server can send
++        // TxRefund with a garbage witness first. Try every copy; a copy whose signature
++        // does not give the key counts as not found.
++        let refund_copies = bitcoin_wallet
++            .get_raw_transaction_copies(self.tx_refund().txid())
+             .await?;
++        for refund_tx in refund_copies {
++            match self.extract_monero_private_key_from_refund(refund_tx) {
++                Ok(spend_key) => return Ok(Some(spend_key)),
++                Err(error) => tracing::warn!(?error, "Skipping a TxRefund candidate"),
++            }
++        }
++
+         // We can't rely on swaps having the deposit amount set, so we need
+         // to make sure we dont' fail immediately because of it
+-        let partial_refund_tx = if self.btc_amnesty_amount.is_some() {
+-            bitcoin_wallet
+-                .get_raw_transaction(self.tx_partial_refund()?.txid())
+-                .await?
+-        } else {
+-            None
+-        };
+-
+-        match (refund_tx, partial_refund_tx) {
+-            (Some(refund_tx), _) => {
+-                let spend_key = self.extract_monero_private_key_from_refund(refund_tx)?;
+-                Ok(Some(spend_key))
++        if self.btc_amnesty_amount.is_some() {
++            let partial_refund_copies = bitcoin_wallet
++                .get_raw_transaction_copies(self.tx_partial_refund()?.txid())
++                .await?;
++            for partial_refund_tx in partial_refund_copies {
++                match self.extract_monero_private_key_from_partial_refund(partial_refund_tx) {
++                    Ok(spend_key) => return Ok(Some(spend_key)),
++                    Err(error) => tracing::warn!(?error, "Skipping a TxPartialRefund candidate"),
++                }
+             }
+-            (_, Some(partial_refund_tx)) => {
+-                let spend_key =
+-                    self.extract_monero_private_key_from_partial_refund(partial_refund_tx)?;
+-                Ok(Some(spend_key))
++        }
++
++        Ok(None)
++    }
++
++    /// Reads the Monero key from a refund that a server reported. Review R-3: a server
++    /// can report it, or hand out a copy with a garbage witness, before (or without) the
++    /// real one being published, so this keeps looking instead of giving up.
++    async fn wait_for_refund_key(
++        &self,
++        bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
++    ) -> Result<monero_oxide_ext::PrivateKey> {
++        loop {
++            match self.refund_btc(bitcoin_wallet).await {
++                Ok(Some(spend_key)) => return Ok(spend_key),
++                Ok(None) => tracing::warn!(
++                    "A Bitcoin refund transaction was reported, but no server has a copy with a valid signature yet"
++                ),
++                Err(error) => tracing::warn!(?error, "Failed to fetch the Bitcoin refund transaction"),
+             }
+-            (None, None) => Ok(None),
++            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+         }
+     }
+ 
+@@ -1254,9 +1276,7 @@ impl State3 {
+             .await
+             .context("Failed to monitor refund transaction")?;
+ 
+-        self.refund_btc(bitcoin_wallet).await?.context(
+-            "Bitcoin refund transaction not found even though we saw it in the mempool previously",
+-        )
++        self.wait_for_refund_key(bitcoin_wallet).await
+     }
+ 
+     pub async fn watch_for_btc_tx_partial_refund(
+@@ -1272,9 +1292,7 @@ impl State3 {
+             .await
+             .context("Failed to monitor refund transaction")?;
+ 
+-        self.refund_btc(bitcoin_wallet).await?.context(
+-            "Bitcoin refund transaction not found even though we saw it in the mempool previously",
+-        )
++        self.wait_for_refund_key(bitcoin_wallet).await
+     }
+ 
+     // Check if the maximum possible BTC loss is < 1 / max_loss_part of the swap volume
+diff --git a/swap-machine/src/lib.rs b/swap-machine/src/lib.rs
+index b896a4a..ec14c63 100644
+--- a/swap-machine/src/lib.rs
++++ b/swap-machine/src/lib.rs
+@@ -288,6 +288,7 @@ mod tests {
+         let refund_transaction = bob_state6.construct_best_bitcoin_refund_tx().unwrap().0;
+ 
+         lying_server::check(&bob_state6, &punish_transaction, &redeem_transaction).await;
++        lying_server::check_alice_refund(&alice_state3, &refund_transaction).await;
+ 
+         // A `State6` created from `State3` recovers the Monero lock keys from Alice's `TxRedeem`.
+         let s_a = bob_state6_from_state3
+@@ -648,6 +649,21 @@ mod lying_server {
+         ScriptStatus::Confirmed(Confirmed::new(confirmations - 1))
+     }
+ 
++    /// Review R-3: a copy of Bob's refund with a garbage witness first does not keep the
++    /// seller from reading the Monero key from the real one.
++    pub(crate) async fn check_alice_refund(state3: &crate::alice::State3, refund: &Transaction) {
++        let txid = refund.compute_txid();
++        let mut garbage = refund.clone();
++        garbage.input[0].witness = ::bitcoin::Witness::from_slice(&[vec![1u8; 71], vec![2u8; 71], vec![3u8; 10]]);
++        assert_eq!(garbage.compute_txid(), txid);
++
++        let mut chain = Chain::default();
++        chain.copies.insert(txid, vec![Arc::new(garbage.clone())]);
++        assert!(state3.refund_btc(&chain).await.unwrap().is_none());
++        chain.copies.insert(txid, vec![Arc::new(garbage), Arc::new(refund.clone())]);
++        assert!(state3.refund_btc(&chain).await.unwrap().is_some());
++    }
++
+     pub(crate) async fn check(state6: &bob::State6, punish: &Transaction, redeem: &Transaction) {
+         let punish_txid = punish.compute_txid();
+         assert_eq!(punish_txid, state6.construct_tx_punish().unwrap().txid());
+diff --git a/swap/src/protocol/alice/swap.rs b/swap/src/protocol/alice/swap.rs
+index af7a1a0..4aa51d6 100644
+--- a/swap/src/protocol/alice/swap.rs
++++ b/swap/src/protocol/alice/swap.rs
+@@ -363,8 +363,9 @@ where
+                 // and wait for the cancel transaction to be broadcasted.
+                 tokio::select! {
+                     // If Bob cancels the swap, he can refund himself.
+-                    // Nothing for us to do anymore.
+-                    result = tx_cancel_status.wait_until_seen() => {
++                    // Nothing for us to do anymore. Review R-3: only once TxCancel is in a
++                    // proven block; a server that merely reports it must not stop the early refund.
++                    result = tx_cancel_status.wait_until_confirmed_with(1u32) => {
+                         result?;
+                         AliceState::SafelyAborted
+                     }
+@@ -898,21 +899,26 @@ where
+             backoff::future::retry_notify::<_, anyhow::Error, _, _, _, _>(
+                 backoff,
+                 || async {
+-                    if state3
+-                        .check_for_tx_cancel(&*bitcoin_wallet)
+-                        .await
+-                        .context("Failed to check for existence of Bitcoin cancel transaction on chain")
+-                        .map_err(backoff::Error::transient)?
+-                        .is_some()
+-                    {
++                    // Review R-3: a copy of TxCancel on one server is no proof that it will be
++                    // mined. Publish it unless it is in a proven block; BtcCancelled keeps it
++                    // published until it is.
++                    if tx_cancel_is_proven(&*bitcoin_wallet, &state3).await {
+                         return Ok(());
+                     }
+ 
+-                    state3
+-                        .submit_tx_cancel(&*bitcoin_wallet)
+-                        .await
+-                        .context("Failed to submit cancel transaction")
+-                        .map_err(backoff::Error::transient)?;
++                    if let Err(error) = state3.submit_tx_cancel(&*bitcoin_wallet).await {
++                        // Publishing fails if TxCancel is in a block we cannot prove yet; then a
++                        // server has a copy, and BtcCancelled keeps publishing it.
++                        if state3
++                            .check_for_tx_cancel(&*bitcoin_wallet)
++                            .await
++                            .context("Failed to check for existence of Bitcoin cancel transaction on chain")
++                            .map_err(backoff::Error::transient)?
++                            .is_none()
++                        {
++                            return Err(backoff::Error::transient(error.context("Failed to submit cancel transaction")));
++                        }
++                    }
+ 
+                     Ok(())
+                 },
+@@ -990,6 +996,7 @@ where
+                         state3: Box::new(updated_state3),
+                     }
+                 }
++                infallible = keep_tx_cancel_published(&*bitcoin_wallet, swap_id, &state3) => match infallible {},
+             }
+         }
+         AliceState::BtcRefunded {
+@@ -1470,6 +1477,39 @@ async fn cancel_timelock_not_expired(
+     ))
+ }
+ 
++
++/// How often TxCancel is published again while it is not in a proven block.
++const TX_CANCEL_REPUBLISH_INTERVAL: Duration = Duration::from_secs(60);
++
++/// Whether TxCancel is in a block of the chain the wallet follows (Merkle-proven).
++async fn tx_cancel_is_proven(bitcoin_wallet: &dyn BitcoinWallet, state3: &State3) -> bool {
++    match bitcoin_wallet.status_of_script(&state3.tx_cancel()).await {
++        Ok(status) => status.is_confirmed(),
++        Err(error) => {
++            tracing::warn!(error = %format!("{error:#}"), "Failed to check the status of TxCancel");
++            false
++        }
++    }
++}
++
++/// Review R-3: keeps publishing TxCancel while it is not in a proven block, so that a
++/// server that only pretends to have it cannot keep us from punishing. Never returns.
++async fn keep_tx_cancel_published(
++    bitcoin_wallet: &dyn BitcoinWallet,
++    swap_id: Uuid,
++    state3: &State3,
++) -> std::convert::Infallible {
++    loop {
++        tokio::time::sleep(TX_CANCEL_REPUBLISH_INTERVAL).await;
++        if tx_cancel_is_proven(bitcoin_wallet, state3).await {
++            continue;
++        }
++        if let Err(error) = state3.submit_tx_cancel(bitcoin_wallet).await {
++            tracing::warn!(%swap_id, error = %format!("{error:#}"), "Failed to re-publish the Bitcoin cancel transaction");
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::build_transfer_destinations;
+diff --git a/swap/src/protocol/bob/swap.rs b/swap/src/protocol/bob/swap.rs
+index 03cc9a4..52e010d 100644
+--- a/swap/src/protocol/bob/swap.rs
++++ b/swap/src/protocol/bob/swap.rs
+@@ -1847,8 +1847,10 @@ async fn advance_state(
+                             tracing::info!("Remaining refund timelock expired, can now publish TxReclaim");
+                             Ok(BobState::ReclaimTimelockExpired(state))
+                         }
+-                        // Watch for Alice publishing TxWithhold
+-                        _ = tx_withhold_status.wait_until_seen() => {
++                        // Watch for Alice publishing TxWithhold. Review R-4: only once it is final
++                        // in proven blocks; a server that merely reports it must not stop us
++                        // from reclaiming the deposit.
++                        _ = tx_withhold_status.wait_until_final() => {
+                             tracing::info!("Alice published TxWithhold, amnesty output is being burnt");
+                             Ok(BobState::BtcWithholdPublished(state))
+                         }
+@@ -1867,12 +1869,15 @@ async fn advance_state(
+                         .map_err(backoff::Error::transient)?;
+                     let tx_withhold_status = bitcoin_wallet.status_of_script(&tx_withhold).await.map_err(backoff::Error::transient)?;
+ 
+-                    if tx_withhold_status.has_been_seen() {
++                    // Review R-4: only a TxWithhold that is final in proven blocks ends the
++                    // reclaim. While it is only reported (or in the mempool), publishing TxReclaim
++                    // fails if it conflicts, and we retry.
++                    if withhold_ends_reclaim(&tx_withhold_status, bitcoin_wallet.finality_confirmations()) {
+                         tracing::info!("TxWithhold was already published, transitioning to BtcWithholdPublished");
+                         return Ok(BobState::BtcWithholdPublished(state));
+                     }
+ 
+-                    // TxWithhold not published, we can publish TxReclaim
++                    // TxWithhold not final, we publish TxReclaim
+                     // Alice always sends the amnesty signature in swap setup
+                     let transaction = state.signed_amnesty_transaction()
+                         .context("Couldn't construct Bitcoin amnesty transaction")
+@@ -2163,3 +2168,25 @@ async fn advance_hermes(
+     .await
+     .expect("we never stop retrying to advance the Hermes channel")
+ }
++
++/// Review R-4: whether TxWithhold ends the race to reclaim the anti-spam deposit. Only
++/// a TxWithhold that is final in proven blocks does; one that a server merely reports
++/// does not.
++fn withhold_ends_reclaim(status: &bitcoin_wallet::ScriptStatus, finality_confirmations: u32) -> bool {
++    status.is_confirmed_with(finality_confirmations)
++}
++
++#[cfg(test)]
++mod withhold_tests {
++    use super::withhold_ends_reclaim;
++    use bitcoin_wallet::ScriptStatus;
++    use bitcoin_wallet::primitives::Confirmed;
++
++    #[test]
++    fn only_a_final_withhold_ends_the_reclaim() {
++        assert!(!withhold_ends_reclaim(&ScriptStatus::Unseen, 3));
++        assert!(!withhold_ends_reclaim(&ScriptStatus::InMempool, 3));
++        assert!(!withhold_ends_reclaim(&ScriptStatus::Confirmed(Confirmed::new(1)), 3));
++        assert!(withhold_ends_reclaim(&ScriptStatus::Confirmed(Confirmed::new(2)), 3));
++    }
++}
+-- 
+2.43.0
+

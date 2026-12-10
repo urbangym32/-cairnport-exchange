@@ -38,6 +38,40 @@ The user never handles BTC in an outside wallet. Each leg keeps its own guarante
 - The price can move between legs. Both legs are quoted together and each one carries its own `--max-price`. Leg 2 refuses a worse price and leaves the BTC in place, so it can be retried.
 - Fees are paid twice: two BTC transactions and two coin transactions.
 
+## Bitcoin data in both legs
+
+In leg 1 the user is the seller and locks XMR or VEY once the bot's BTC lock is confirmed. That
+confirmation must not rest on one Electrum server's word: a server run by the bot could report a
+lock that does not exist. The engine therefore (swap patches 0025-0027 and 0035-0038, XMR variant
+0007-0009 and 0012-0015):
+- follows a Bitcoin header chain only if it connects to the chain it already has and has more
+  proof of work from the fork point on; a chain that does not connect never replaces ours, a
+  release build starts from a recent checkpoint, and header times and retargets are checked;
+- counts a transaction as confirmed only with a Merkle proof into that chain, also for old
+  transactions (headers are fetched back on demand);
+- does not let a slow or silent server stall it: every request has a deadline, and a server that
+  does not answer is skipped for a while;
+- refuses to start the seller on mainnet unless Electrum servers of two operators answer with our
+  chain, or one of them is the user's own node (on this machine; on the local network only with
+  Tor off); Cairnport's servers count as one operator, so the app's list mixes them with
+  independent public servers; more operator hosts can be named in `CAIRNPORT_OPERATOR_ELECTRUM`;
+- as seller, tries every copy of its refund transaction it can find and keeps publishing the
+  cancel transaction until it is proven; an early refund ends only on a proven cancel;
+- as buyer in leg 2, keeps trying to refund until the seller's punish transaction is proven 3
+  blocks deep, so a server that only shows a copy of it cannot stop the refund; a withheld deposit
+  counts as seen only with a proof.
+
+The coin nodes must be the user's own as well: the VEY node (VEY buyer) and the Monero node (XMR
+buyer) on this machine or an onion address (VEY patch 0028, XMR variant 0010). An onion address
+only protects the connection and says nothing about who runs the node, so an onion node counts
+only after the user confirms it is their own (VEY patch 0042, XMR variant 0017): the Portwallet
+setting "This onion node is my own", or `--my-onion-vey-node-is-my-own` /
+`--my-onion-monero-node-is-my-own` on the command line. Never confirm it for a public node or a
+node run by the seller.
+
+Each swap has its own p2p identity, kept for resuming it, and each app session starts with a new
+one, so sellers cannot link a user's swaps by peer id (VEY patch 0039, XMR variant 0016).
+
 ## Test
 
 `swap/e2e-route/xmr-to-vey.sh` runs the whole route on the private Monero regtest, VEY test chain and Bitcoin regtest. The results are in `docs/swaps/SWAP-TEST-RESULTS.md` (round 5).

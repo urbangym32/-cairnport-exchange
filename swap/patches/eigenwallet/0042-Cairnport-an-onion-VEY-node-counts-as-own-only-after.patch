@@ -1,0 +1,329 @@
+From 5cb16f378055104130adf039f62e257bc703f0d6 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:02:02 +0000
+Subject: [PATCH 42/43] Cairnport: an onion VEY node counts as own only after
+ the user confirms it (review R-8)
+
+An onion address protects the connection but says nothing about who
+runs the node. A swap now accepts an onion VEY node only after the user
+confirms it is a node they run: the GUI setting "This onion node is my
+own" (kept for that exact URL), the command-line flag
+--my-onion-vey-node-is-my-own, or CAIRNPORT_MY_ONION_VEY_NODE_IS_MY_OWN=1.
+A node on this machine still passes without it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cairnport-net/src/lib.rs                      | 51 ++++++++++++++++---
+ .../modal/context-error/VeyNodeSetup.tsx      |  2 +-
+ .../components/pages/help/SettingsBox.tsx     | 42 ++++++++++++++-
+ src-gui/src/renderer/rpc.ts                   |  2 +
+ src-gui/src/store/features/settingsSlice.ts   |  7 +++
+ src-tauri/src/commands.rs                     |  9 ++++
+ swap/src/cli/api/tauri_bindings.rs            |  3 ++
+ swap/src/cli/command.rs                       |  9 ++++
+ 8 files changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/cairnport-net/src/lib.rs b/cairnport-net/src/lib.rs
+index d5d7408..e91347d 100644
+--- a/cairnport-net/src/lib.rs
++++ b/cairnport-net/src/lib.rs
+@@ -279,22 +279,54 @@ fn check_independent_electrum_servers_in(
+ /// address (the same as the command-line flag `--i-trust-a-remote-clearnet-vey-node`).
+ pub const ALLOW_REMOTE_CLEARNET_VEY_NODE_ENV: &str = "CAIRNPORT_I_TRUST_A_REMOTE_CLEARNET_VEY_NODE";
+ 
+-/// The VEY node a swap judges the seller's lock with must be the user's own: on this machine or an
+-/// onion address (review M-10). A remote node over plain HTTP, or run by someone else, can lie about
+-/// the lock, and the buyer then gives the seller the key to the BTC.
++/// Environment variable that confirms an onion VEY node is the user's own (the same as the
++/// command-line flag `--my-onion-vey-node-is-my-own` or the GUI setting).
++pub const ONION_NODE_IS_OWN_ENV: &str = "CAIRNPORT_MY_ONION_VEY_NODE_IS_MY_OWN";
++
++static ONION_NODE_IS_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Records whether the user confirmed that the onion VEY node they set is their own (review R-8).
++pub fn set_onion_node_is_own(own: bool) {
++    ONION_NODE_IS_OWN.store(own, std::sync::atomic::Ordering::SeqCst);
++}
++
++/// True if the user confirmed that their onion VEY node is their own (setting, flag or env).
++pub fn onion_node_is_own() -> bool {
++    ONION_NODE_IS_OWN.load(std::sync::atomic::Ordering::SeqCst) || std::env::var(ONION_NODE_IS_OWN_ENV).as_deref() == Ok("1")
++}
++
++/// The VEY node a swap judges the seller's lock with must be the user's own (review M-10, R-8). A
++/// remote node over plain HTTP, or run by someone else, can lie about the lock, and the buyer then
++/// gives the seller the key to the BTC.
++///
++/// A node on this machine passes. An onion address only protects the connection, it says nothing
++/// about who runs the node: it passes only once the user confirmed it is their own node
++/// ([`set_onion_node_is_own`], `--my-onion-vey-node-is-my-own` or [`ONION_NODE_IS_OWN_ENV`]).
+ /// `allow_remote` (the loud override) lets any node through.
+ pub fn check_swap_vey_node(host: &str, allow_remote: bool) -> Result<(), String> {
+-    if is_loopback_host(host) || is_onion_host(host) {
++    check_swap_vey_node_with(host, allow_remote, onion_node_is_own())
++}
++
++fn check_swap_vey_node_with(host: &str, allow_remote: bool, onion_is_own: bool) -> Result<(), String> {
++    if is_loopback_host(host) || (is_onion_host(host) && onion_is_own) {
+         return Ok(());
+     }
+     if allow_remote || std::env::var(ALLOW_REMOTE_CLEARNET_VEY_NODE_ENV).as_deref() == Ok("1") {
+         return Ok(());
+     }
++    if is_onion_host(host) {
++        return Err(format!(
++            "the VEY node {host} is an onion address. Onion only protects the connection; a swap checks the \
++             seller's VEY lock with this node, so it must be a node you run yourself. If it is, confirm it: tick \
++             \"This onion node is my own\" in the settings, pass --my-onion-vey-node-is-my-own or set \
++             {ONION_NODE_IS_OWN_ENV}=1. Do not confirm it for a public or a seller's onion node."
++        ));
++    }
+     Err(format!(
+         "the VEY node {host} is neither on this machine nor an onion address. A swap checks the seller's VEY \
+          lock with this node, so it must be your own node: run it on this machine (http://127.0.0.1:<port>) or \
+-         reach it as an onion service. To use a remote node anyway, pass --i-trust-a-remote-clearnet-vey-node \
+-         or set {ALLOW_REMOTE_CLEARNET_VEY_NODE_ENV}=1"
++         reach your own node as an onion service. To use a remote node anyway, pass \
++         --i-trust-a-remote-clearnet-vey-node or set {ALLOW_REMOTE_CLEARNET_VEY_NODE_ENV}=1"
+     ))
+ }
+ 
+@@ -542,7 +574,12 @@ mod electrum_operator_tests {
+     fn swap_vey_node_must_be_own() {
+         assert!(check_swap_vey_node("127.0.0.1", false).is_ok());
+         assert!(check_swap_vey_node("localhost", false).is_ok());
+-        assert!(check_swap_vey_node("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion", false).is_ok());
++        let onion = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion";
++        assert!(check_swap_vey_node_with(onion, false, false).is_err());
++        assert!(check_swap_vey_node_with(onion, false, true).is_ok());
++        assert!(check_swap_vey_node_with(onion, true, false).is_ok());
++        assert!(check_swap_vey_node_with("127.0.0.1", false, false).is_ok());
++        assert!(check_swap_vey_node_with("node.example.com", false, true).is_err());
+         assert!(check_swap_vey_node("node.example.com", false).is_err());
+         assert!(check_swap_vey_node("203.0.113.5", false).is_err());
+         assert!(check_swap_vey_node("node.example.com", true).is_ok());
+diff --git a/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx b/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
+index 18ec07c..917b335 100644
+--- a/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
++++ b/src-gui/src/renderer/components/modal/context-error/VeyNodeSetup.tsx
+@@ -23,7 +23,7 @@ export const NO_VEY_NODE_MARKER = "Add your VEY node in Settings";
+ // authenticate them), and user:pass@ is refused so the shown host is the host we connect to.
+ const NODE_URL = /^http:\/\/[^\s/@]+:\d{1,5}\/?$/;
+ 
+-function hostOf(url: string): string | null {
++export function hostOf(url: string): string | null {
+   try {
+     const u = new URL(url.trim());
+     if (u.username || u.password) return null;
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index c0b3c60..1ff5c1c 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -1,6 +1,6 @@
+ import { invoke } from "@tauri-apps/api/core";
+ import { isTorSocksAddress } from "renderer/components/modal/context-error/TorSetup";
+-import { isVeyNodeUrl, needsRemoteNodeWarning } from "renderer/components/modal/context-error/VeyNodeSetup";
++import { hostOf, isVeyNodeUrl, needsRemoteNodeWarning } from "renderer/components/modal/context-error/VeyNodeSetup";
+ import {
+   Table,
+   TableBody,
+@@ -24,6 +24,8 @@ import {
+   DialogTitle,
+   useTheme,
+   Switch,
++  Checkbox,
++  FormControlLabel,
+   SelectChangeEvent,
+   ToggleButton,
+   ToggleButtonGroup,
+@@ -49,6 +51,7 @@ import {
+   setTorSocksAddress,
+   setTorMode,
+   setAllowOnionDials,
++  setOwnOnionNodeUrl,
+   setEnableMoneroTor,
+   setUseMoneroRpcPool,
+   setMoneroRedeemPolicy,
+@@ -298,8 +301,25 @@ function MoneroNodeUrlSetting() {
+   const [isRefreshing, setIsRefreshing] = useState(false);
+ 
+   const currentNodes = useSettings((s) => s.nodesV2[network][Blockchain.Monero]);
++  // Cairnport (review R-8): an onion address only protects the connection. A swap accepts an
++  // onion node only after the user confirms it is a node they run (for this exact URL).
++  const ownOnionNodeUrl = useSettings((s) => s.ownOnionNodeUrl ?? null);
++  const isOnionNode = hostOf(moneroNodeUrl)?.endsWith(".onion") === true;
++  const onionIsOwn = isOnionNode && ownOnionNodeUrl === moneroNodeUrl;
++
++  const setOnionIsOwn = (own: boolean) => {
++    dispatch(setOwnOnionNodeUrl(own ? moneroNodeUrl : null));
++    invoke("set_onion_node_is_own", { own }).catch((e) =>
++      console.error("Failed to pass the onion node setting:", e),
++    );
++  };
+ 
+   const handleNodeUrlChange = (newUrl: string) => {
++    if (newUrl.trim() !== ownOnionNodeUrl) {
++      invoke("set_onion_node_is_own", { own: false }).catch((e) =>
++        console.error("Failed to pass the onion node setting:", e),
++      );
++    }
+     // Remove existing nodes and add the new one
+     currentNodes.forEach((node) => {
+       dispatch(removeNode({ network, type: Blockchain.Monero, node }));
+@@ -406,6 +426,26 @@ function MoneroNodeUrlSetting() {
+             </Tooltip>
+           </>
+         </Box>
++        {isOnionNode && (
++          <Box>
++            <FormControlLabel
++              control={
++                <Checkbox
++                  checked={onionIsOwn}
++                  onChange={(event) => setOnionIsOwn(event.target.checked)}
++                  size="small"
++                />
++              }
++              label="This onion node is my own (I run it)"
++            />
++            <Typography variant="caption" color="text.secondary" display="block">
++              Onion only protects the connection. Swaps check the seller's VEY
++              lock with this node, so a node run by someone else could fake it.
++              Swaps use an onion node only after you tick this. Do not tick it
++              for a public or a seller's node.
++            </Typography>
++          </Box>
++        )}
+         {moneroNodeUrl && torOn && needsRemoteNodeWarning(moneroNodeUrl) && (
+           <Typography variant="caption" color="error.main">
+             With Tor on, a node on another computer must be a .onion address.
+diff --git a/src-gui/src/renderer/rpc.ts b/src-gui/src/renderer/rpc.ts
+index 3dd43a2..491b911 100644
+--- a/src-gui/src/renderer/rpc.ts
++++ b/src-gui/src/renderer/rpc.ts
+@@ -223,6 +223,8 @@ export async function initializeContext() {
+     monero_node_config: moneroNodeConfig,
+     use_tor: useTor,
+     allow_onion_dials: store.getState().settings.allowOnionDials === true,
++    onion_node_is_own:
++      store.getState().settings.ownOnionNodeUrl === moneroNodeUrl,
+     enable_monero_tor: useMoneroTor,
+     rendezvous_points: rendezvousPoints,
+   };
+diff --git a/src-gui/src/store/features/settingsSlice.ts b/src-gui/src/store/features/settingsSlice.ts
+index 05c270b..1300763 100644
+--- a/src-gui/src/store/features/settingsSlice.ts
++++ b/src-gui/src/store/features/settingsSlice.ts
+@@ -71,6 +71,8 @@ export interface SettingsState {
+   lastAppliedDefaultRendezvousPointsV1?: number | null;
+   /// Whether we have already cleared logs after upgrading
+   hasClearedLogsOnUpgrade: boolean;
++  /** Cairnport (review R-8): the onion VEY node URL the user confirmed is a node they run. */
++  ownOnionNodeUrl: string | null;
+   /// "Backup data on chain" (Apollo). On by default. Applies to new swaps only.
+   enableApolloV2: boolean;
+ }
+@@ -158,6 +160,7 @@ const initialState: SettingsState = {
+   lastAppliedDefaultNodesV2: null,
+   lastAppliedDefaultRendezvousPointsV1: null,
+   hasClearedLogsOnUpgrade: false,
++  ownOnionNodeUrl: null,
+   enableApolloV2: false, // Cairnport: off until Apollo (on-chain swap backup) is tested with VEY swaps
+ };
+ 
+@@ -253,6 +256,9 @@ const alertsSlice = createSlice({
+     resetSettings(_) {
+       return initialState;
+     },
++    setOwnOnionNodeUrl(slice, action: PayloadAction<string | null>) {
++      slice.ownOnionNodeUrl = action.payload;
++    },
+     setAllowOnionDials(slice, action: PayloadAction<boolean>) {
+       slice.allowOnionDials = action.payload;
+     },
+@@ -417,6 +423,7 @@ export const {
+   setTorSocksAddress,
+   setTorMode,
+   setAllowOnionDials,
++  setOwnOnionNodeUrl,
+   setEnableMoneroTor,
+   setUseMoneroRpcPool,
+   setUserHasSeenIntroduction,
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index c48b0c4..2824fb6 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -53,6 +53,7 @@ macro_rules! generate_command_handlers {
+             cancel_and_refund,
+             initialize_context,
+             get_network_mode,
++            set_onion_node_is_own,
+             get_builtin_tor_status,
+             check_monero_node,
+             check_electrum_node,
+@@ -262,6 +263,8 @@ pub async fn initialize_context(
+     // Parse rendeuvous points
+     let rendezvous_points = settings.rendezvous_points.extract_peer_addresses();
+ 
++    cairnport_net::set_onion_node_is_own(settings.onion_node_is_own);
++
+     // Now populate the context in the background
+     let context_result = ContextBuilder::new(testnet)
+         .with_bitcoin(Bitcoin {
+@@ -580,6 +583,12 @@ async fn wait_for_builtin_tor(
+     }
+ }
+ 
++/// Cairnport: the user ticked or cleared "This onion node is my own" (review R-8).
++#[tauri::command]
++pub fn set_onion_node_is_own(own: bool) {
++    cairnport_net::set_onion_node_is_own(own);
++}
++
+ /// Cairnport: state of the built-in Tor for the Settings page.
+ #[tauri::command]
+ pub fn get_builtin_tor_status() -> crate::builtin_tor::Status {
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index 607d4cc..a49325f 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -1379,6 +1379,9 @@ pub struct TauriSettings {
+     pub use_tor: bool,
+     #[serde(default)]
+     pub allow_onion_dials: bool,
++    /// The user confirmed that their onion VEY node is a node they run (review R-8).
++    #[serde(default)]
++    pub onion_node_is_own: bool,
+     /// Whether to route Monero wallet traffic through Tor
+     pub enable_monero_tor: bool,
+     /// The list of rendezvous points to connect to
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 5646710..9113777 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -432,6 +432,9 @@ fn require_own_vey_node(monero: &Monero) -> Result<()> {
+     let host = url
+         .host_str()
+         .ok_or_else(|| anyhow::anyhow!("--monero-node-address has no host"))?;
++    if monero.onion_node_is_own {
++        cairnport_net::set_onion_node_is_own(true);
++    }
+     cairnport_net::check_swap_vey_node(host, monero.allow_remote_clearnet_vey_node)
+         .map_err(|e| anyhow::anyhow!("--monero-node-address: {e}"))?;
+     if monero.allow_remote_clearnet_vey_node && !cairnport_net::is_loopback_host(host) && !cairnport_net::is_onion_host(host) {
+@@ -453,6 +456,12 @@ pub struct Monero {
+         help = "Let a swap use a VEY node that is neither on this machine nor an onion address. That node decides whether the seller's VEY lock is real."
+     )]
+     pub allow_remote_clearnet_vey_node: bool,
++
++    #[structopt(
++        long = "my-onion-vey-node-is-my-own",
++        help = "Confirm that the onion VEY node given with --monero-node-address is a node you run yourself. Onion only protects the connection; do not use this for a public or a seller's onion node."
++    )]
++    pub onion_node_is_own: bool,
+ }
+ 
+ #[derive(structopt::StructOpt, Debug, PartialEq, Default)]
+-- 
+2.43.0
+

@@ -1,0 +1,123 @@
+From 96c0392754411b9f21cac8df242a3a554e03a84a Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:59:44 +0000
+Subject: [PATCH 160/183] Cairnport: admin records: a deferred critical refetch
+ holds releases at once (review L-1)
+
+A declined admin record that turns out to be needed set refetchNeededAt
+(the data counts as incomplete, automatic releases wait) only when its key
+had a free refetch slot (2 per key per hour, review R2 H-4). Over that
+limit the refetch was deferred and nothing held releases until the slot
+opened, up to an hour later, although the record waited for may be a pause
+or stricter tiers of a SAFETY, PRICING or FEES key.
+
+Now a critical refetch over the limit holds releases from the moment it is
+found, and no sync counts as complete until the deferred refetch has gone
+out and a sync after it has completed. Only the network request waits for
+the key's next slot. Non-critical refetches are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../CairnportAdminRecordStorageService.java   | 18 ++++++++++---
+ .../cairnport/admin/CairnportAdminTest.java   | 25 +++++++++++++++++++
+ 2 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+index 928b3e92f..a5b672a10 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+@@ -87,6 +87,11 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+     private final Map<String, Deque<Long>> refetchTimes = new HashMap<>();
+     /** Per key: a refetch waiting for a free slot, and whether it is critical. */
+     private final Map<String, Boolean> deferredRefetch = new HashMap<>();
++    /**
++     * Review L-1: a critical refetch is waiting for its key's next slot. Automatic releases are held from the moment it
++     * is found, not only once the network request goes out: the record waited for may be a pause or stricter tiers.
++     */
++    private volatile boolean criticalRefetchDeferred;
+ 
+     @Override
+     protected void initializePersistenceManager() {
+@@ -176,7 +181,8 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+      * R2 H-4): data received in full before that time may lack it, so it does not count as complete for automatic releases.
+      */
+     public long getRefetchNeededAt() {
+-        return refetchNeededAt;
++        // review L-1: while a critical refetch waits for its slot, no data received so far counts as complete
++        return criticalRefetchDeferred ? Long.MAX_VALUE : refetchNeededAt;
+     }
+ 
+     /** True if the record is in this node's store (a record refused or still waiting is not). */
+@@ -193,8 +199,9 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+      * Applies the per-key limit to the declined records found to be needed (and to refetches deferred earlier). Returns
+      * true if the network's data is to be asked for again now. Review R2 H-4: only a critical record (one that could change
+      * a pause, the tiers or a policy) makes the data count as incomplete until that sync has run; for any other key's
+-     * records the sync is asked for, but automatic releases go on once a full sync cycle has completed before.
+-     * Called with the admission lock held.
++     * records the sync is asked for, but automatic releases go on once a full sync cycle has completed before. Review L-1:
++     * a critical refetch over its key's limit holds automatic releases at once and until its own sync has run; only the
++     * network request waits for the key's next slot. Called with the admission lock held.
+      */
+     boolean refetches(List<CairnportAdminAdmission.Refetch> found, long now) {
+         for (CairnportAdminAdmission.Refetch f : found) deferredRefetch.merge(f.signer, f.critical, Boolean::logicalOr);
+@@ -214,7 +221,10 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+             while (!times.isEmpty() && times.peekFirst() <= now - HOUR_MS) times.pollFirst();
+             return times.isEmpty();
+         });
+-        if (critical) refetchNeededAt = now;
++        // review L-1: a critical refetch that has to wait still holds releases now; only the network request waits
++        boolean criticalWaiting = deferredRefetch.containsValue(Boolean.TRUE);
++        if (critical || criticalWaiting) refetchNeededAt = now;
++        criticalRefetchDeferred = criticalWaiting;
+         return resync;
+     }
+ 
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 462c7eda5..e4753f296 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -2038,9 +2038,12 @@ public class CairnportAdminTest {
+         for (int i = 0; i < 5; i++) sh = farmRefetch(st, safety, sh);
+         assertEquals(1 + CairnportAdminRecordStorageService.MAX_REFETCH_PER_KEY_PER_HOUR, resyncs[0]);
+         assertTrue(st.getRefetchNeededAt() >= before);
++        // review L-1: the deferred critical refetch holds releases while it waits: no sync, however recent, counts
++        assertEquals(Long.MAX_VALUE, st.getRefetchNeededAt());
+         // the deferred ones are coalesced into one refetch when the key's next slot opens (an hour later)
+         long now = System.currentTimeMillis();
+         assertFalse(st.refetches(List.of(), now + 60_000));
++        assertEquals(Long.MAX_VALUE, st.getRefetchNeededAt());
+         assertTrue(st.refetches(List.of(), now + 61 * 60_000));
+         assertEquals(now + 61 * 60_000, st.getRefetchNeededAt());
+         assertFalse(st.refetches(List.of(), now + 62 * 60_000));
+@@ -2049,6 +2052,28 @@ public class CairnportAdminTest {
+         assertEquals(now + 61 * 60_000, st.getRefetchNeededAt());
+     }
+ 
++    @Test
++    public void l1ACriticalRefetchOverTheLimitHoldsReleasesAtOnce() throws Exception { // review L-1
++        CairnportAdminRecordStorageService st = storage(List.of());
++        long t = 1_800_000_000_000L;
++        // the key's two refetches this hour are used
++        for (int i = 0; i < CairnportAdminRecordStorageService.MAX_REFETCH_PER_KEY_PER_HOUR; i++)
++            assertTrue(st.refetches(List.of(new CairnportAdminAdmission.Refetch("safety", false)), t + i));
++        assertEquals(0, st.getRefetchNeededAt());
++        // a non-critical one over the limit waits and does not hold releases
++        assertFalse(st.refetches(List.of(new CairnportAdminAdmission.Refetch("safety", false)), t + 10));
++        assertEquals(0, st.getRefetchNeededAt());
++        // a critical one over the limit: the request waits, but releases are held from now (the old code held nothing for
++        // up to an hour), and a full sync that completes while it waits does not lift the hold
++        assertFalse(st.refetches(List.of(new CairnportAdminAdmission.Refetch("safety", true)), t + 20));
++        assertTrue(st.getRefetchNeededAt() > t + 30 * 60_000);
++        assertFalse(st.refetches(List.of(), t + 30 * 60_000));
++        assertTrue(st.getRefetchNeededAt() > t + 59 * 60_000);
++        // once the slot opens the refetch goes out, and releases wait for a sync after that
++        assertTrue(st.refetches(List.of(), t + 61 * 60_000));
++        assertEquals(t + 61 * 60_000, st.getRefetchNeededAt());
++    }
++
+     @Test
+     public void h5DataRequestsListABoundedNumberOfDeclinedHashesRootRecordsFirst() {
+         CairnportAdminAdmission adm = new CairnportAdminAdmission();
+-- 
+2.43.0
+

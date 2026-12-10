@@ -1,0 +1,628 @@
+From e2aaa600e42ed4cc89d3ae5083b39dd0f9001207 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:00:56 +0000
+Subject: [PATCH 120/123] Cairnport: market-data API: own listener against slow
+ clients, robust trade-statistics filter (review B-3, B-4)
+
+B-3: the JDK HttpServer read request lines and headers on the 2-thread
+executor before any of our code ran, and the connection cap was set as
+sun.net.httpserver.maxConnections, which JDK 21 does not read (it reads
+jdk.httpserver.maxConnections). Two half-sent requests every 9 s kept the
+API unavailable (proof B-poc/ApiDos, ApiDos2). A virtual-thread executor
+does not help: the JDK server pins carrier threads while reading.
+
+CairnportApiHttp replaces it: one GET per connection, each connection on
+its own virtual thread, the request head must arrive in full within 3 s
+in total (not per read), every connection is closed after 10 s, at most
+256 connections and at most 8 per address (IPv6 /64), checked at accept
+time; loopback (onion visitors) is limited in total only. The rate limit,
+cache and responses are unchanged.
+
+B-4: unsigned trade statistics dated up to a day ahead were the "newest"
+and 51 of them took over the median of the newest 100, so every real
+trade became the outlier (proof B-poc/Outlier). Statistics dated more than
+2 minutes ahead are now ignored, and the outlier reference is the median
+price of the open offers (an offer needs a deposit and an arbitrator's
+signature), or without offers a median over hours in which each hour with
+trades has one vote, so a burst of forged statistics counts once.
+
+Tests run the proofs' scenarios against the new listener and filter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../trade/cairnport/CairnportApiHttp.java     | 235 ++++++++++++++++++
+ .../cairnport/CairnportMarketDataApi.java     | 124 +++++----
+ .../cairnport/CairnportSecurityPassTest.java  | 115 +++++++++
+ 3 files changed, 411 insertions(+), 63 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
+new file mode 100644
+index 000000000..20e79891c
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
+@@ -0,0 +1,235 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.trade.cairnport;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.net.SocketTimeoutException;
++import java.nio.charset.StandardCharsets;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.ScheduledFuture;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.function.Function;
++import java.util.function.Predicate;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * The market-data API's HTTP listener: one GET per connection, nothing else (review B-3).
++ *
++ * <p>The JDK's built-in HTTP server read the request line and headers on its small worker pool before any of our code
++ * ran, and its connection cap was set under the wrong property name, so two half-sent requests every few seconds kept
++ * the API unavailable (proof B-poc/ApiDos). Here every connection gets its own virtual thread, so a slow sender holds
++ * nothing but its own socket; the request head must arrive in full within {@link #HEAD_TIMEOUT_MS} (total, not per
++ * read) and a connection is closed after {@link #LIFETIME_MS} whatever it does; at most {@link #MAX_CONNECTIONS}
++ * connections are open, and at most {@link #MAX_PER_ADDRESS} from one address (an IPv6 /64), checked when the connection
++ * is accepted. Onion visitors all come from 127.0.0.1, so loopback is not limited per address, only in total.
++ */
++@Slf4j
++final class CairnportApiHttp {
++
++    static final int MAX_CONNECTIONS = 256;
++    static final int MAX_PER_ADDRESS = 8;
++    static final long HEAD_TIMEOUT_MS = 3000;
++    static final long LIFETIME_MS = 10_000;
++    static final int MAX_HEAD_BYTES = 8192;
++
++    /** A response: status, JSON body and extra headers. */
++    static final class Response {
++        final int status;
++        final String body;
++        final Map<String, String> headers = new LinkedHashMap<>();
++
++        Response(int status, String body) {
++            this.status = status;
++            this.body = body;
++        }
++
++        Response header(String name, String value) {
++            headers.put(name, value);
++            return this;
++        }
++    }
++
++    interface Handler {
++        Response handle(String method, String target, InetAddress remote);
++    }
++
++    private final Handler handler;
++    private final Function<InetAddress, String> bucket;
++    private final Predicate<InetAddress> limitPerAddress;
++    private final AtomicInteger open = new AtomicInteger();
++    private final Map<String, AtomicInteger> perAddress = new ConcurrentHashMap<>();
++    private final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor(r -> {
++        Thread t = new Thread(r, "CairnportMarketApiReaper");
++        t.setDaemon(true);
++        return t;
++    });
++    private volatile ServerSocket serverSocket;
++
++    /** {@code limitPerAddress}: which addresses the per-address limit applies to (by default all but loopback). */
++    CairnportApiHttp(Handler handler, Function<InetAddress, String> bucket, Predicate<InetAddress> limitPerAddress) {
++        this.handler = handler;
++        this.bucket = bucket;
++        this.limitPerAddress = limitPerAddress;
++    }
++
++    CairnportApiHttp(Handler handler, Function<InetAddress, String> bucket) {
++        this(handler, bucket, a -> !a.isLoopbackAddress());
++    }
++
++    void start(InetSocketAddress bind) throws IOException {
++        ServerSocket ss = new ServerSocket();
++        ss.setReuseAddress(true);
++        ss.bind(bind, 64);
++        serverSocket = ss;
++        Thread acceptor = new Thread(this::acceptLoop, "CairnportMarketApiAccept");
++        acceptor.setDaemon(true);
++        acceptor.start();
++    }
++
++    int getPort() {
++        return serverSocket.getLocalPort();
++    }
++
++    void stop() {
++        ServerSocket ss = serverSocket;
++        serverSocket = null;
++        try {
++            if (ss != null) ss.close();
++        } catch (IOException ignored) {
++            // closing anyway
++        }
++        reaper.shutdownNow();
++    }
++
++    private void acceptLoop() {
++        ServerSocket ss;
++        while ((ss = serverSocket) != null) {
++            Socket s;
++            try {
++                s = ss.accept();
++            } catch (IOException e) {
++                if (serverSocket != null) log.warn("Cairnport market-data API accept failed: {}", e.toString());
++                continue;
++            }
++            InetAddress remote = s.getInetAddress();
++            String key = limitPerAddress.test(remote) ? bucket.apply(remote) : null;
++            if (open.incrementAndGet() > MAX_CONNECTIONS || (key != null && perAddress.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > MAX_PER_ADDRESS)) {
++                release(key);
++                closeQuietly(s);
++                continue;
++            }
++            ScheduledFuture<?> deadline = reaper.schedule(() -> closeQuietly(s), LIFETIME_MS, TimeUnit.MILLISECONDS);
++            Thread.ofVirtual().name("CairnportMarketApi").start(() -> {
++                try {
++                    serve(s, remote);
++                } catch (IOException | RuntimeException e) {
++                    log.debug("Cairnport market-data API connection ended: {}", e.toString());
++                } finally {
++                    deadline.cancel(false);
++                    closeQuietly(s);
++                    release(key);
++                }
++            });
++        }
++    }
++
++    private void release(String key) {
++        open.decrementAndGet();
++        if (key == null) return;
++        perAddress.computeIfPresent(key, (k, v) -> v.decrementAndGet() <= 0 ? null : v);
++    }
++
++    private void serve(Socket s, InetAddress remote) throws IOException {
++        String head = readHead(s);
++        if (head == null) return; // too slow, too long or closed: no answer
++        String requestLine = head.substring(0, head.indexOf("\r\n"));
++        String[] parts = requestLine.split(" ", -1);
++        Response r;
++        if (parts.length != 3 || !parts[2].startsWith("HTTP/1.")) r = new Response(400, "{\"error\":\"bad request\"}");
++        else r = handler.handle(parts[0], parts[1], remote);
++        write(s.getOutputStream(), r);
++    }
++
++    /** The request line and headers, or null if they do not arrive in full within the time and size limits. */
++    static String readHead(Socket s) throws IOException {
++        long deadline = System.currentTimeMillis() + HEAD_TIMEOUT_MS;
++        InputStream in = s.getInputStream();
++        ByteArrayOutputStream buf = new ByteArrayOutputStream();
++        byte[] chunk = new byte[1024];
++        while (true) {
++            long left = deadline - System.currentTimeMillis();
++            if (left <= 0) return null;
++            s.setSoTimeout((int) Math.max(1, left));
++            int n;
++            try {
++                n = in.read(chunk);
++            } catch (SocketTimeoutException e) {
++                return null;
++            }
++            if (n < 0) return null;
++            buf.write(chunk, 0, n);
++            if (buf.size() > MAX_HEAD_BYTES) return null;
++            String text = buf.toString(StandardCharsets.ISO_8859_1);
++            if (text.contains("\r\n\r\n")) return text;
++        }
++    }
++
++    private static void write(OutputStream out, Response r) throws IOException {
++        byte[] body = r.body.getBytes(StandardCharsets.UTF_8);
++        StringBuilder sb = new StringBuilder("HTTP/1.1 ").append(r.status).append(' ').append(reason(r.status)).append("\r\n");
++        r.headers.forEach((k, v) -> sb.append(k).append(": ").append(v).append("\r\n"));
++        sb.append("Content-Length: ").append(body.length).append("\r\nConnection: close\r\n\r\n");
++        out.write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
++        out.write(body);
++        out.flush();
++    }
++
++    private static String reason(int status) {
++        switch (status) {
++            case 200: return "OK";
++            case 400: return "Bad Request";
++            case 404: return "Not Found";
++            case 405: return "Method Not Allowed";
++            case 414: return "URI Too Long";
++            case 429: return "Too Many Requests";
++            default: return "Error";
++        }
++    }
++
++    private static void closeQuietly(Socket s) {
++        try {
++            s.close();
++        } catch (IOException ignored) {
++            // already closed
++        }
++    }
++}
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index d3287cfa5..340fc5ee1 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -23,8 +23,6 @@ import com.google.gson.JsonArray;
+ import com.google.gson.JsonObject;
+ import com.google.inject.Inject;
+ import com.google.inject.Singleton;
+-import com.sun.net.httpserver.HttpExchange;
+-import com.sun.net.httpserver.HttpServer;
+ import haveno.common.config.Config;
+ import haveno.common.util.Utilities;
+ import haveno.core.cairnport.admin.CairnportAdminState;
+@@ -38,7 +36,6 @@ import lombok.extern.slf4j.Slf4j;
+ 
+ import javax.annotation.Nullable;
+ import java.io.IOException;
+-import java.io.OutputStream;
+ import java.math.BigDecimal;
+ import java.math.BigInteger;
+ import java.math.RoundingMode;
+@@ -53,8 +50,6 @@ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.concurrent.ConcurrentHashMap;
+-import java.util.concurrent.ExecutorService;
+-import java.util.concurrent.Executors;
+ 
+ /**
+  * Cairnport stage 5: a free, read-only market-data API so price trackers and other exchanges can list Cairnport's
+@@ -92,6 +87,10 @@ public class CairnportMarketDataApi {
+     static final int CACHE_ENTRIES = 64;
+     /** Review 10 M-3: trades priced outside median / 3 .. median * 3 of the last 100 are left out. */
+     static final int OUTLIER_FACTOR = 3;
++    /** Review B-4: trade statistics dated more than this ahead of the clock are left out. */
++    static final long STATS_FUTURE_SKEW_MS = 2 * 60 * 1000L;
++    /** Review B-4: how many hours (with trades, newest first) vote for the reference price when there are no offers. */
++    static final int STATS_REFERENCE_HOURS = 24 * 30;
+     private static volatile CairnportMarketDataApi started;
+ 
+     private final Map<String, long[]> rate = new ConcurrentHashMap<>(); // address -> {window start ms, count}
+@@ -104,8 +103,7 @@ public class CairnportMarketDataApi {
+         }
+     });
+     private final Map<String, Object[]> statsMemo = new ConcurrentHashMap<>(); // market -> {time ms, list}
+-    private HttpServer server;
+-    private ExecutorService executor;
++    private CairnportApiHttp server;
+     private int ratePerMinute = 60;
+ 
+     @Inject
+@@ -124,22 +122,11 @@ public class CairnportMarketDataApi {
+         // Cairnport Tor mode: no clearnet listener; the API is offered as an onion service instead
+         if (pub && haveno.common.cairnport.CairnportNet.torMode())
+             throw new IllegalStateException("cairnport.marketApiPublic needs --cairnportNetwork=clearnet; in Tor mode publish the API as an onion service with -Dcairnport.marketApiOnion=true");
+-        // review 10 M-2: without these the JDK server waits forever for a slow client (slowloris); read once per JVM
+-        if (System.getProperty("sun.net.httpserver.maxReqTime") == null) System.setProperty("sun.net.httpserver.maxReqTime", "10");
+-        if (System.getProperty("sun.net.httpserver.maxRspTime") == null) System.setProperty("sun.net.httpserver.maxRspTime", "10");
+-        if (System.getProperty("sun.net.httpserver.maxConnections") == null) System.setProperty("sun.net.httpserver.maxConnections", "64");
+-        if (System.getProperty("sun.net.httpserver.maxReqHeaders") == null) System.setProperty("sun.net.httpserver.maxReqHeaders", "40");
+         try {
+             InetSocketAddress bind = pub ? new InetSocketAddress(port) : new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
+-            server = HttpServer.create(bind, 16);
+-            server.createContext("/api/v1/", this::handle);
+-            executor = Executors.newFixedThreadPool(2, r -> {
+-                Thread t = new Thread(r, "CairnportMarketDataApi");
+-                t.setDaemon(true);
+-                return t;
+-            });
+-            server.setExecutor(executor);
+-            server.start();
++            // review B-3: our own small listener (CairnportApiHttp) instead of the JDK server, which a few slow clients starved
++            server = new CairnportApiHttp(this::handle, CairnportMarketDataApi::bucket);
++            server.start(bind);
+             started = this;
+             log.info("Cairnport market-data API on {}:{} ({})", pub ? "all interfaces" : "127.0.0.1", port, pub ? "public" : "loopback only");
+             if (Boolean.parseBoolean(System.getProperty("cairnport.marketApiOnion", "false")))
+@@ -189,8 +176,7 @@ public class CairnportMarketDataApi {
+     }
+ 
+     public synchronized void shutDown() {
+-        if (server != null) server.stop(0);
+-        if (executor != null) executor.shutdownNow();
++        if (server != null) server.stop();
+         server = null;
+         started = null;
+     }
+@@ -208,22 +194,18 @@ public class CairnportMarketDataApi {
+         }
+     }
+ 
+-    private void handle(HttpExchange ex) throws IOException {
++    CairnportApiHttp.Response handle(String method, String target, InetAddress remote) {
+         try {
+-            if (!"GET".equals(ex.getRequestMethod())) {
+-                send(ex, 405, error("only GET"));
+-                return;
+-            }
+-            if (!allow(ex.getRemoteAddress() == null || ex.getRemoteAddress().getAddress() == null ? "?" : bucket(ex.getRemoteAddress().getAddress()))) {
+-                ex.getResponseHeaders().add("Retry-After", "60");
+-                send(ex, 429, error("too many requests"));
+-                return;
+-            }
+-            URI uri = ex.getRequestURI();
+-            if (uri.getRawPath().length() + (uri.getRawQuery() == null ? 0 : uri.getRawQuery().length()) > 300) {
+-                send(ex, 414, error("request too long"));
+-                return;
++            if (!"GET".equals(method)) return response(405, error("only GET"));
++            if (!allow(remote == null ? "?" : bucket(remote))) return response(429, error("too many requests")).header("Retry-After", "60");
++            if (target.length() > 300) return response(414, error("request too long"));
++            URI uri;
++            try {
++                uri = new URI(target);
++            } catch (java.net.URISyntaxException e) {
++                return response(400, error("bad request"));
+             }
++            if (uri.getRawPath() == null) return response(400, error("bad request"));
+             Map<String, String> q = query(uri.getRawQuery());
+             String key = canonical(uri.getRawPath(), q);
+             long now = System.currentTimeMillis();
+@@ -233,20 +215,15 @@ public class CairnportMarketDataApi {
+                 body = (String) hit[1];
+             } else {
+                 body = route(uri.getRawPath(), q, now);
+-                if (body == null) {
+-                    send(ex, 404, error("not found; see /api/v1/pairs"));
+-                    return;
+-                }
++                if (body == null) return response(404, error("not found; see /api/v1/pairs"));
+                 cache.put(key, new Object[] {now, body});
+             }
+-            send(ex, 200, body);
++            return response(200, body);
+         } catch (BadRequest e) {
+-            send(ex, 400, error(e.getMessage()));
++            return response(400, error(e.getMessage()));
+         } catch (RuntimeException e) {
+             log.warn("Cairnport market-data API error: {}", e.toString());
+-            send(ex, 500, error("internal error"));
+-        } finally {
+-            ex.close();
++            return response(500, error("internal error"));
+         }
+     }
+ 
+@@ -403,22 +380,47 @@ public class CairnportMarketDataApi {
+         if (memo != null && now - (long) memo[0] < CACHE_MS) return (List<TradeStatistics3>) memo[1];
+         List<TradeStatistics3> out = new ArrayList<>();
+         for (TradeStatistics3 t : tradeStatisticsManager.getTradeStatisticsListCopy())
+-            if (market.equals(t.getCurrency()) && t.isValid() && t.getTradePrice().getValue() > 0) out.add(t);
++            // review B-4: statistics dated ahead (the network takes them up to a day ahead) would count as the newest
++            if (market.equals(t.getCurrency()) && t.isValid() && t.getTradePrice().getValue() > 0 && t.getDateAsLong() <= now + STATS_FUTURE_SKEW_MS) out.add(t);
+         out.sort(Comparator.comparingLong(TradeStatistics3::getDateAsLong).reversed());
+-        out = withoutOutliers(out);
++        long[] book = offers(market).stream().mapToLong(o -> o.price).sorted().toArray();
++        out = withoutOutliers(out, now, book.length == 0 ? null : book[book.length / 2]);
+         statsMemo.put(market, new Object[] {now, out});
+         return out;
+     }
+ 
+-    /** Leaves out trades priced more than OUTLIER_FACTOR times above or below the median of the newest 100 (review 10 M-3). */
++    /** Leaves out trades priced more than OUTLIER_FACTOR times away from the reference price (review 10 M-3, B-4). */
+     static List<TradeStatistics3> withoutOutliers(List<TradeStatistics3> newestFirst) {
+-        if (newestFirst.size() < 3) return newestFirst;
+-        long[] prices = newestFirst.stream().limit(100).mapToLong(t -> t.getTradePrice().getValue()).sorted().toArray();
+-        long median = prices[prices.length / 2];
++        return withoutOutliers(newestFirst, System.currentTimeMillis(), null);
++    }
++
++    /**
++     * Review B-4: trade statistics are unsigned and free to publish, so the reference is not the median of the newest
++     * 100 (51 forged ones took it over). It is the median price of the open offers ({@code bookMedian}; an offer needs a
++     * deposit and an arbitrator's signature), or without offers the median over hours: each hour with trades (the
++     * newest {@link #STATS_REFERENCE_HOURS}) gives one vote, its own median, so a burst of forged statistics, whatever
++     * their number, is one vote.
++     */
++    static List<TradeStatistics3> withoutOutliers(List<TradeStatistics3> newestFirst, long now, @Nullable Long bookMedian) {
++        if (newestFirst.isEmpty() || (bookMedian == null && newestFirst.size() < 3)) return newestFirst;
++        long reference;
++        if (bookMedian != null) {
++            reference = bookMedian;
++        } else {
++            java.util.TreeMap<Long, List<Long>> byHour = new java.util.TreeMap<>(Comparator.reverseOrder());
++            for (TradeStatistics3 t : newestFirst) {
++                if (t.getDateAsLong() > now + STATS_FUTURE_SKEW_MS) continue;
++                byHour.computeIfAbsent(Math.floorDiv(t.getDateAsLong(), 3_600_000L), k -> new ArrayList<>()).add(t.getTradePrice().getValue());
++            }
++            if (byHour.isEmpty()) return new ArrayList<>();
++            long[] votes = byHour.values().stream().limit(STATS_REFERENCE_HOURS)
++                    .mapToLong(l -> l.stream().mapToLong(Long::longValue).sorted().toArray()[l.size() / 2]).sorted().toArray();
++            reference = votes[votes.length / 2];
++        }
+         List<TradeStatistics3> out = new ArrayList<>();
+         for (TradeStatistics3 t : newestFirst) {
+             long p = t.getTradePrice().getValue();
+-            if (p <= median * (double) OUTLIER_FACTOR && p * (double) OUTLIER_FACTOR >= median) out.add(t);
++            if (t.getDateAsLong() <= now + STATS_FUTURE_SKEW_MS && p <= reference * (double) OUTLIER_FACTOR && p * (double) OUTLIER_FACTOR >= reference) out.add(t);
+         }
+         return out;
+     }
+@@ -531,15 +533,11 @@ public class CairnportMarketDataApi {
+         return GSON.toJson(o);
+     }
+ 
+-    private static void send(HttpExchange ex, int status, String body) throws IOException {
+-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+-        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+-        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+-        ex.getResponseHeaders().set("Cache-Control", status == 200 ? "public, max-age=10" : "no-store"); // review 10 L-7
+-        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+-        ex.sendResponseHeaders(status, bytes.length);
+-        try (OutputStream os = ex.getResponseBody()) {
+-            os.write(bytes);
+-        }
++    private static CairnportApiHttp.Response response(int status, String body) {
++        return new CairnportApiHttp.Response(status, body)
++                .header("Content-Type", "application/json; charset=utf-8")
++                .header("Access-Control-Allow-Origin", "*")
++                .header("Cache-Control", status == 200 ? "public, max-age=10" : "no-store") // review 10 L-7
++                .header("X-Content-Type-Options", "nosniff");
+     }
+ }
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 10dcbf426..f316018c9 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -474,4 +474,119 @@ public class CairnportSecurityPassTest {
+         assertFalse(api.allow("1.2.3.4"));
+         assertTrue(api.allow("5.6.7.8"));
+     }
++
++    /** One GET over a fresh connection; the status, or -1 if it failed. */
++    private static int get(int port, int timeoutMs) {
++        try (java.net.Socket c = new java.net.Socket()) {
++            c.connect(new java.net.InetSocketAddress("127.0.0.1", port), timeoutMs);
++            c.setSoTimeout(timeoutMs);
++            c.getOutputStream().write("GET /api/v1/pairs HTTP/1.1\r\nHost: x\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
++            String line = new java.io.BufferedReader(new java.io.InputStreamReader(c.getInputStream(), java.nio.charset.StandardCharsets.ISO_8859_1)).readLine();
++            return line == null ? -1 : Integer.parseInt(line.split(" ")[1]);
++        } catch (java.io.IOException | RuntimeException e) {
++            return -1;
++        }
++    }
++
++    private static java.net.Socket halfRequest(int port) throws java.io.IOException {
++        java.net.Socket c = new java.net.Socket("127.0.0.1", port);
++        c.getOutputStream().write("GET /api/v1/pairs HTTP/1.1\r\nHost: x\r\n".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)); // never finished
++        return c;
++    }
++
++    @Test
++    public void marketApiSlowClientsDoNotStarveOthers() throws Exception { // review B-3, proofs B-poc/ApiDos and ApiDos2
++        CairnportApiHttp http = new CairnportApiHttp((m, t, a) -> new CairnportApiHttp.Response(200, "{}"), a -> a.getHostAddress());
++        http.start(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0));
++        List<java.net.Socket> held = new java.util.concurrent.CopyOnWriteArrayList<>();
++        java.util.concurrent.ScheduledExecutorService attacker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
++        try {
++            int port = http.getPort();
++            // ApiDos: 200 half-sent requests held open, then a normal request
++            for (int i = 0; i < 200; i++) held.add(halfRequest(port));
++            Thread.sleep(300);
++            long t0 = System.currentTimeMillis();
++            assertEquals(200, get(port, 5000));
++            assertTrue(System.currentTimeMillis() - t0 < 2000);
++            // the slow senders are cut once the head time is up
++            Thread.sleep(CairnportApiHttp.HEAD_TIMEOUT_MS + 1000);
++            int stillOpen = 0;
++            for (java.net.Socket c : held) {
++                try {
++                    c.setSoTimeout(50);
++                    if (c.getInputStream().read() != -1) stillOpen++;
++                } catch (java.net.SocketTimeoutException e) {
++                    stillOpen++;
++                } catch (java.io.IOException e) {
++                    // closed by the server
++                }
++            }
++            assertEquals(0, stillOpen);
++            // ApiDos2: two half requests every second, normal requests keep working
++            attacker.scheduleAtFixedRate(() -> {
++                try {
++                    for (int i = 0; i < 2; i++) held.add(halfRequest(port));
++                } catch (java.io.IOException e) {
++                    // the server may refuse
++                }
++            }, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
++            for (int k = 0; k < 4; k++) {
++                t0 = System.currentTimeMillis();
++                assertEquals(200, get(port, 5000));
++                assertTrue(System.currentTimeMillis() - t0 < 2000);
++                Thread.sleep(700);
++            }
++        } finally {
++            attacker.shutdownNow();
++            http.stop();
++            for (java.net.Socket c : held) c.close();
++        }
++        // per address: a client that is not loopback gets at most MAX_PER_ADDRESS connections at once
++        CairnportApiHttp limited = new CairnportApiHttp((m, t, a) -> new CairnportApiHttp.Response(200, "{}"), a -> a.getHostAddress(), a -> true);
++        limited.start(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0));
++        List<java.net.Socket> mine = new java.util.ArrayList<>();
++        try {
++            for (int i = 0; i < CairnportApiHttp.MAX_PER_ADDRESS; i++) mine.add(halfRequest(limited.getPort()));
++            Thread.sleep(300);
++            assertEquals(-1, get(limited.getPort(), 1000)); // the next one from the same address is closed at once
++            for (java.net.Socket c : mine) c.close();
++            Thread.sleep(300);
++            assertEquals(200, get(limited.getPort(), 2000));
++        } finally {
++            limited.stop();
++        }
++    }
++
++    private static haveno.core.trade.statistics.TradeStatistics3 stat(long price, long date) {
++        haveno.core.trade.statistics.TradeStatistics3 t = org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatistics3.class);
++        org.mockito.Mockito.when(t.getTradePrice()).thenReturn(haveno.core.monetary.Price.valueOf("BTC", price));
++        org.mockito.Mockito.when(t.getDateAsLong()).thenReturn(date);
++        return t;
++    }
++
++    @Test
++    public void forgedTradeStatisticsDoNotTakeOverTheMarketData() { // review B-4, proof B-poc/Outlier
++        long now = System.currentTimeMillis(), hour = 3_600_000L;
++        List<haveno.core.trade.statistics.TradeStatistics3> honest = new java.util.ArrayList<>();
++        for (int i = 0; i < 300; i++) honest.add(stat(10_000, now - i * hour / 4));
++        // the proof: 51 forged at 10x, dated now + 23 h
++        List<haveno.core.trade.statistics.TradeStatistics3> all = new java.util.ArrayList<>(honest);
++        for (int i = 0; i < 51; i++) all.add(stat(100_000, now + 23 * hour - i * 1000));
++        all.sort(java.util.Comparator.comparingLong(haveno.core.trade.statistics.TradeStatistics3::getDateAsLong).reversed());
++        List<haveno.core.trade.statistics.TradeStatistics3> kept = CairnportMarketDataApi.withoutOutliers(all, now, null);
++        assertEquals(300, kept.size());
++        assertEquals(10_000, kept.get(0).getTradePrice().getValue());
++        // the same 51 dated a minute ago (not ahead): one hour, one vote
++        all = new java.util.ArrayList<>(honest);
++        for (int i = 0; i < 51; i++) all.add(stat(100_000, now - 60_000 + i));
++        all.sort(java.util.Comparator.comparingLong(haveno.core.trade.statistics.TradeStatistics3::getDateAsLong).reversed());
++        kept = CairnportMarketDataApi.withoutOutliers(all, now, null);
++        assertEquals(300, kept.size());
++        // even 1000 forged spread over every hour lose against the open offers' prices
++        all = new java.util.ArrayList<>(honest);
++        for (int i = 0; i < 1000; i++) all.add(stat(100_000, now - i * hour / 10));
++        all.sort(java.util.Comparator.comparingLong(haveno.core.trade.statistics.TradeStatistics3::getDateAsLong).reversed());
++        kept = CairnportMarketDataApi.withoutOutliers(all, now, 10_500L);
++        assertEquals(300, kept.size());
++    }
+ }
+-- 
+2.43.0
+

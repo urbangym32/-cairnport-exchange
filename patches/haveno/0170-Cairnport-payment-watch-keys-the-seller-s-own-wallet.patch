@@ -1,0 +1,362 @@
+From 5e4d6cb80cb2a488a3659dac2c306c9b70ceadb7 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:44:03 +0000
+Subject: [PATCH 170/183] Cairnport: payment watch keys: the seller's own
+ wallet must show the key, spend-key type required, own Monero peers matched
+ by address (review R4, P-5)
+
+A Bitcoin message signature proves that someone holds the key, not that
+the seller does: a "support" scammer signs this node's message with their
+own key and passes the signature on. A Bitcoin watch key is now saved only
+if a wallet with private keys on this node's own Bitcoin node holds it
+(checked in the app; Cairnport's watch-only wallet never counts), or the
+seller types the last 8 characters of the key's third receive address,
+which the app never shows, from their own wallet. The desktop warns in red
+when no wallet of the seller's own node holds the key. The message to sign
+names the seller's own account key and says to sign it only in their own
+wallet.
+
+A Monero "verify" answer must name signature_type "spend"; one that does
+not say is refused, so a view-key signature never passes.
+
+Own Monero peers: a host name in cairnport.xmrOwnPeers is matched by the
+addresses it resolves to (get_connections lists addresses), the address
+field is matched too, and every start logs plainly that Monero releases
+stay manual until own peers are named. No default is filled in: a node on
+this machine is no independent peer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../java/haveno/core/trade/TradeManager.java  |   1 +
+ .../cairnport/CairnportPaymentWatcher.java    | 111 +++++++++++++++++-
+ .../cairnport/CairnportSecurityPassTest.java  |  71 ++++++++++-
+ .../cryptoaccounts/CryptoAccountsView.java    |  19 ++-
+ 4 files changed, 195 insertions(+), 7 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index 45935b5ef..9bb68fbf9 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -388,6 +388,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+         // cairnport: watch Bitcoin payments when a Bitcoin node is configured
+         haveno.core.trade.cairnport.CairnportPaymentWatcher paymentWatcher = haveno.core.trade.cairnport.CairnportPaymentWatcher.get();
+         if (paymentWatcher != null) paymentWatcher.start(this);
++        haveno.core.trade.cairnport.CairnportPaymentWatcher.setAccountKeyHash(haveno.core.cairnport.admin.CairnportGovernance.keyHash(keyRing.getPubKeyRing()));
+ 
+         if (p2PService.isBootstrapped()) {
+             initTrades();
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 123c69f9d..63fba5ab9 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -420,6 +420,11 @@ public final class CairnportPaymentWatcher {
+         Set<String> ownPeers = new HashSet<>();
+         for (String peer : System.getProperty("cairnport.xmrOwnPeers", "").split(",")) if (!peer.isBlank()) ownPeers.add(peer.trim().toLowerCase(java.util.Locale.ROOT));
+         w.xmrOwnPeers = Set.copyOf(ownPeers);
++        // review R4 (own peers): say plainly at every start why Monero releases wait, instead of each trade failing later
++        if (XMR_REQUIRE_OWN_PEERS && !xmrWatch.isEmpty() && ownPeers.isEmpty())
++            log.error("Cairnport: Monero payments are watched, but no automatic release happens until -Dcairnport.xmrOwnPeers names "
++                    + "your own Monero nodes on other machines (IP address, IP:port or .onion, comma-separated; a host name is "
++                    + "looked up to its addresses). Until then the seller confirms Monero payments by hand.");
+         return w;
+     }
+ 
+@@ -709,6 +714,21 @@ public final class CairnportPaymentWatcher {
+      * matching private key. A new key applies to trades only after {@link #WATCH_KEY_COOLING_HOURS}.
+      */
+     public void setWatchKey(String accountId, String descriptor, @Nullable String signature) {
++        setWatchKey(accountId, descriptor, signature, null);
++    }
++
++    /** Review R4 (P-5): how many characters of the key's third receive address the seller types from their own wallet. */
++    public static final int OWN_WALLET_CHECK_CHARS = 8;
++
++    /**
++     * Review R4 (P-5): as {@link #setWatchKey(String, String, String)}. A signature proves that someone holds the key,
++     * not that the seller does: a "support" scammer can sign this node's message with their own key and send the
++     * signature along. So, besides the signature, either a wallet with private keys on this node's own Bitcoin node
++     * holds the key (checked here, no paste needed), or the seller types the last {@link #OWN_WALLET_CHECK_CHARS}
++     * characters of the key's third receive address (index 2) as their own wallet shows it ({@code ownWalletCheck});
++     * the app never shows that address, so the seller has to open their own wallet to find it.
++     */
++    public void setWatchKey(String accountId, String descriptor, @Nullable String signature, @Nullable String ownWalletCheck) {
+         if (descriptor == null || descriptor.isBlank()) {
+             putWatchKey(accountId, null);
+             return;
+@@ -718,6 +738,14 @@ public final class CairnportPaymentWatcher {
+         String checked = sources.get(0).checkedDescriptor(descriptor.trim()); // node call outside the keys lock
+         if (signature == null || signature.isBlank())
+             throw new CairnportTradeSafety.Refused("Cairnport: sign the watch key message with the key's first address in your own wallet and give the signature");
++        if (ownWalletHolding(checked) == null) {
++            String third = sources.get(0).deriveAddress(checked, 2);
++            String typed = ownWalletCheck == null ? "" : ownWalletCheck.trim();
++            if (typed.length() < OWN_WALLET_CHECK_CHARS || !third.endsWith(typed))
++                throw new CairnportTradeSafety.Refused("Cairnport: open your own wallet and type the last " + OWN_WALLET_CHECK_CHARS
++                        + " characters of this key's third receive address (index 2). If someone gave you this key, a signature or "
++                        + "those characters, do not save it: payments would go to them. Cairnport support never asks you to change a watch key");
++        }
+         String first = sources.get(0).deriveAddress(checked, 0);
+         String scriptPubKey = sources.get(0).call("validateaddress", null, first).getAsJsonObject().get("scriptPubKey").getAsString();
+         if (!btcSignatureMatchesScript(watchKeyChallenge(accountId), signature.trim(), scriptPubKey))
+@@ -726,6 +754,38 @@ public final class CairnportPaymentWatcher {
+         putWatchKey(accountId, checked);
+     }
+ 
++    /**
++     * Review R4 (P-5): the name of a wallet with private keys on this node's own Bitcoin node that holds the first
++     * address of {@code checkedDescriptor}, or null (none, or the node cannot say). Cairnport's own watch-only wallet
++     * never counts.
++     */
++    @Nullable
++    String ownWalletHolding(String checkedDescriptor) {
++        try {
++            CairnportBtcRpc node = sources.get(0);
++            String first = node.deriveAddress(checkedDescriptor, 0);
++            for (JsonElement name : node.call("listwallets", null).getAsJsonArray()) {
++                String wallet = name.getAsString();
++                if (CairnportBtcRpc.WATCH_WALLET.equals(wallet)) continue;
++                JsonObject info = node.call("getwalletinfo", wallet).getAsJsonObject();
++                if (!info.has("private_keys_enabled") || !info.get("private_keys_enabled").getAsBoolean()) continue;
++                JsonObject address = node.call("getaddressinfo", wallet, first).getAsJsonObject();
++                if (address.has("ismine") && address.get("ismine").getAsBoolean()
++                        && address.has("solvable") && address.get("solvable").getAsBoolean()) return wallet;
++            }
++        } catch (RuntimeException e) {
++            log.debug("Cairnport: could not ask the Bitcoin node's wallets about a watch key: {}", e.toString());
++        }
++        return null;
++    }
++
++    /** Review R4 (P-5): true if a wallet with private keys on this node's own Bitcoin node holds the key (see {@link #ownWalletHolding}). */
++    public boolean isHeldByOwnNodeWallet(String descriptor) {
++        requirePublicDescriptor(descriptor.trim());
++        if (sources.isEmpty()) return false;
++        return ownWalletHolding(sources.get(0).checkedDescriptor(descriptor.trim())) != null;
++    }
++
+     /** The first {@code count} addresses of a Bitcoin watch key, for the seller to compare with their own wallet before saving it. */
+     public List<String> previewAddresses(String descriptor, int count) {
+         requirePublicDescriptor(descriptor.trim());
+@@ -754,7 +814,18 @@ public final class CairnportPaymentWatcher {
+             challenges.addProperty(accountId, java.util.HexFormat.of().formatHex(nonce));
+             writeState(state);
+         }
+-        return "Cairnport watch key for payment account " + accountId + ", " + Config.baseCurrencyNetwork() + ", " + challenges.get(accountId).getAsString();
++        // review R4 (P-5): bound to this seller's own account key as well, and says where it may be signed
++        String account = accountKeyHash == null ? "" : ", seller account key " + accountKeyHash.substring(0, Math.min(16, accountKeyHash.length()));
++        return "Cairnport watch key for payment account " + accountId + ", " + Config.baseCurrencyNetwork() + account + ", "
++                + challenges.get(accountId).getAsString() + ". Sign this only in your own wallet; never send it to anyone";
++    }
++
++    /** Review R4 (P-5): the hash of this node's account signature key, named in the watch key message. */
++    @Nullable
++    private static volatile String accountKeyHash;
++
++    public static void setAccountKeyHash(@Nullable String keyHash) {
++        accountKeyHash = keyHash;
+     }
+ 
+     /**
+@@ -871,7 +942,8 @@ public final class CairnportPaymentWatcher {
+     /** A wallet RPC "verify" answer that proves the spend key (a view-key signature proves only the view key, which may be shared). */
+     static boolean xmrSignatureAccepted(JsonObject verify) {
+         if (!verify.has("good") || !verify.get("good").getAsBoolean()) return false;
+-        return !verify.has("signature_type") || "spend".equals(verify.get("signature_type").getAsString());
++        // review R4 (P-5): the type must be named; a wallet RPC that does not say would let a view-key signature through
++        return verify.has("signature_type") && "spend".equals(verify.get("signature_type").getAsString());
+     }
+ 
+     /** The stored watch entry of a payment account (a Bitcoin descriptor or "xmr-view:ADDRESS#ACCOUNT"), or null. */
+@@ -1309,18 +1381,49 @@ public final class CairnportPaymentWatcher {
+     /** Null if the node is connected to at least one of the operator's own nodes. */
+     @Nullable
+     static String xmrPeerProblem(JsonObject connections, Set<String> ownPeers) {
+-        if (ownPeers.isEmpty()) return "no own Monero nodes are configured (cairnport.xmrOwnPeers)";
++        if (ownPeers.isEmpty()) return "no own Monero nodes are configured: set -Dcairnport.xmrOwnPeers to the IP addresses or .onion names "
++                + "of your own Monero nodes on other machines";
++        // review R4 (own peers): get_connections lists addresses, so a host name is matched by what it resolves to
++        Set<String> own = resolveOwnPeers(ownPeers);
+         if (connections.has("connections")) {
+             for (JsonElement e : connections.getAsJsonArray("connections")) {
+                 JsonObject c = e.getAsJsonObject();
+                 String host = c.has("host") ? c.get("host").getAsString().toLowerCase(java.util.Locale.ROOT) : "";
+                 String port = c.has("port") ? c.get("port").getAsString() : "";
+-                if (ownPeers.contains(host) || ownPeers.contains(host + ":" + port)) return null;
++                String address = c.has("address") ? c.get("address").getAsString().toLowerCase(java.util.Locale.ROOT) : "";
++                if (own.contains(host) || own.contains(host + ":" + port) || (!address.isEmpty() && own.contains(address))) return null;
+             }
+         }
+         return "not connected to any of the operator's own Monero nodes " + ownPeers;
+     }
+ 
++    /**
++     * Review R4 (own peers): {@code ownPeers} plus, for each entry that is a host name (not an address and not an onion),
++     * the addresses it resolves to now, with the same port if one was given. A name that does not resolve adds nothing.
++     */
++    static Set<String> resolveOwnPeers(Set<String> ownPeers) {
++        Set<String> out = new HashSet<>(ownPeers);
++        for (String peer : ownPeers) {
++            String host = peer;
++            String port = null;
++            int colon = peer.lastIndexOf(':');
++            if (colon > 0 && peer.indexOf(':') == colon) { // host:port (an IPv6 literal has several colons)
++                host = peer.substring(0, colon);
++                port = peer.substring(colon + 1);
++            }
++            if (host.endsWith(".onion") || com.google.common.net.InetAddresses.isInetAddress(host) || host.startsWith("[")) continue;
++            try {
++                for (java.net.InetAddress a : java.net.InetAddress.getAllByName(host)) {
++                    String ip = a.getHostAddress().toLowerCase(java.util.Locale.ROOT);
++                    out.add(port == null ? ip : ip + ":" + port);
++                }
++            } catch (java.net.UnknownHostException e) {
++                log.warn("Cairnport: own Monero node {} (cairnport.xmrOwnPeers) does not resolve", host);
++            }
++        }
++        return out;
++    }
++
+     /** Second sweep N-4: refuses to count confirmations on watch node i unless its view of the chain can be trusted. */
+     private void xmrRequireHonestView(int i) {
+         CairnportXmrRpc daemon = xmrWatchDaemons.get(i);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index c5a30ee5b..1ba2a83b0 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -175,6 +175,73 @@ public class CairnportSecurityPassTest {
+         assertNull(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of("203.0.113.7:18080")));
+         assertNotNull(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of("198.51.100.1")));
+         assertNotNull(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of()));
++        assertTrue(CairnportPaymentWatcher.xmrPeerProblem(connections, java.util.Set.of()).contains("cairnport.xmrOwnPeers"));
++        // review R4 (own peers): a host name is matched by the addresses it resolves to
++        JsonObject local = JsonParser.parseString("{\"connections\":[{\"host\":\"127.0.0.1\",\"port\":\"18080\"}]}").getAsJsonObject();
++        assertNull(CairnportPaymentWatcher.xmrPeerProblem(local, java.util.Set.of("localhost:18080")));
++        assertNotNull(CairnportPaymentWatcher.xmrPeerProblem(local, java.util.Set.of("localhost:18089")));
++        assertTrue(CairnportPaymentWatcher.resolveOwnPeers(java.util.Set.of("abc.onion", "203.0.113.7")).equals(java.util.Set.of("abc.onion", "203.0.113.7")));
++    }
++
++    /**
++     * Review R4 (P-5): a scammer can sign this node's message with their own key and pass the signature on. So the key is
++     * saved only if a wallet with private keys on this node's own Bitcoin node holds it, or the seller types the end of
++     * the key's third address (which the app never shows) from their own wallet. The message names the seller's account key.
++     */
++    @Test
++    public void r4BitcoinWatchKeyNeedsTheSellersOwnWallet() throws Exception {
++        org.bitcoinj.core.ECKey key = new org.bitcoinj.core.ECKey();
++        String wpkh = "0014" + java.util.HexFormat.of().formatHex(org.bitcoinj.core.Utils.sha256hash160(key.getPubKey()));
++        String third = "tb1qthirdaddressofthiskeyQ7XK2M9P";
++        boolean[] ownNode = {false};
++        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        server.createContext("/", exchange -> {
++            JsonObject req = JsonParser.parseString(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
++            String method = req.get("method").getAsString();
++            String path = exchange.getRequestURI().getPath();
++            String result;
++            switch (method) {
++                case "getdescriptorinfo": result = "{\"hasprivatekeys\":false,\"descriptor\":\"wpkh(tpubX/0/*)#chk\"}"; break;
++                case "deriveaddresses": {
++                    int index = req.getAsJsonArray("params").get(1).getAsJsonArray().get(0).getAsInt();
++                    result = "[\"" + (index == 2 ? third : "tb1qaddress" + index) + "\"]";
++                    break;
++                }
++                case "validateaddress": result = "{\"scriptPubKey\":\"" + wpkh + "\"}"; break;
++                case "listwallets": result = "[\"cairnport-watch\",\"mine\"]"; break;
++                case "getwalletinfo": result = "{\"private_keys_enabled\":" + (path.endsWith("/mine") && ownNode[0]) + "}"; break;
++                case "getaddressinfo": result = "{\"ismine\":true,\"solvable\":true}"; break; // the watch-only wallet says so too
++                default: result = "null";
++            }
++            byte[] body = ("{\"result\":" + result + ",\"error\":null,\"id\":\"cairnport\"}").getBytes(StandardCharsets.UTF_8);
++            exchange.sendResponseHeaders(200, body.length);
++            try (OutputStream out = exchange.getResponseBody()) {
++                out.write(body);
++            }
++        });
++        server.start();
++        java.io.File dir = java.nio.file.Files.createTempDirectory("cp-watch-own").toFile();
++        CairnportPaymentWatcher w = new CairnportPaymentWatcher(List.of(new CairnportBtcRpc("http://127.0.0.1:" + server.getAddress().getPort(), "u", "p")),
++                null, null, 1, 3, new java.io.File(dir, "keys.json"), new java.io.File(dir, "state.json"));
++        String descriptor = "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*)";
++        CairnportPaymentWatcher.setAccountKeyHash("ab12cd34ef56ab78cd90ef12ab34cd56");
++        try {
++            assertTrue(w.watchKeyChallenge("acc").contains("seller account key ab12cd34ef56ab78"));
++            String sig = key.signMessage(w.watchKeyChallenge("acc"));
++            assertFalse(w.isHeldByOwnNodeWallet(descriptor)); // the watch-only wallet never counts
++            assertThrows(CairnportTradeSafety.Refused.class, () -> w.setWatchKey("acc", descriptor, sig)); // a relayed signature alone
++            assertThrows(CairnportTradeSafety.Refused.class, () -> w.setWatchKey("acc", descriptor, sig, "Q7XK2M9X"));
++            assertThrows(CairnportTradeSafety.Refused.class, () -> w.setWatchKey("acc", descriptor, sig, "2M9P")); // too short
++            w.setWatchKey("acc", descriptor, sig, " Q7XK2M9P ");
++            assertEquals("wpkh(tpubX/0/*)#chk", w.getWatchKey("acc"));
++            // a wallet with private keys on the seller's own node holds it: proven in the app, nothing to type
++            ownNode[0] = true;
++            assertTrue(w.isHeldByOwnNodeWallet(descriptor));
++            w.setWatchKey("acc2", descriptor, key.signMessage(w.watchKeyChallenge("acc2")));
++            assertEquals("wpkh(tpubX/0/*)#chk", w.getWatchKey("acc2"));
++        } finally {
++            CairnportPaymentWatcher.setAccountKeyHash(null);
++        }
+     }
+ 
+     @Test
+@@ -426,7 +493,9 @@ public class CairnportSecurityPassTest {
+         assertNotNull(w.watchKeyCoolingProblem("acc", w.getWatchKey("acc"), now));
+         assertNull(w.watchKeyCoolingProblem("acc", w.getWatchKey("acc"), now + CairnportPaymentWatcher.WATCH_KEY_COOLING_HOURS * 3_600_000L + 1));
+         assertNotNull(w.watchKeyCoolingProblem("acc", "xmr-view:" + primary0 + "#22", now + CairnportPaymentWatcher.WATCH_KEY_COOLING_HOURS * 3_600_000L + 1));
+-        assertTrue(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":true}").getAsJsonObject()));
++        // review R4 (P-5): a "good" answer that does not name the signature type is not a spend-key proof
++        assertFalse(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":true}").getAsJsonObject()));
++        assertTrue(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":true,\"signature_type\":\"spend\"}").getAsJsonObject()));
+         assertFalse(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":true,\"signature_type\":\"view\"}").getAsJsonObject()));
+         assertFalse(CairnportPaymentWatcher.xmrSignatureAccepted(JsonParser.parseString("{\"good\":false,\"signature_type\":\"spend\"}").getAsJsonObject()));
+         assertThrows(CairnportTradeSafety.Refused.class, () -> w.setWatchKey("acc2", "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*)")); // no Bitcoin node set up
+diff --git a/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java b/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java
+index d4726d066..d65d0f1dd 100644
+--- a/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java
++++ b/desktop/src/main/java/haveno/desktop/main/account/content/cryptoaccounts/CryptoAccountsView.java
+@@ -299,12 +299,24 @@ public class CryptoAccountsView extends PaymentAccountsView<GridPane, CryptoAcco
+             javafx.scene.control.TextField signature = new javafx.scene.control.TextField();
+             signature.setPromptText("Signature");
+             box.getChildren().addAll(warning, signHelp, challenge, signature);
++            // review R4 (P-5): a signature can be relayed by whoever gave the key; the seller also reads their own wallet
++            javafx.scene.control.TextField ownCheck = new javafx.scene.control.TextField();
++            if (btc) {
++                javafx.scene.control.Label ownHelp = new javafx.scene.control.Label("Open your own wallet and type the last "
++                        + haveno.core.trade.cairnport.CairnportPaymentWatcher.OWN_WALLET_CHECK_CHARS + " characters of this key's third "
++                        + "receive address (index 2). This app never shows it. Not needed if the key is in a wallet of your own Bitcoin node.");
++                ownHelp.setWrapText(true);
++                ownCheck.setPromptText("Last " + haveno.core.trade.cairnport.CairnportPaymentWatcher.OWN_WALLET_CHECK_CHARS + " characters of the third address");
++                box.getChildren().addAll(ownHelp, ownCheck);
++            }
+             javafx.scene.control.Button save = new javafx.scene.control.Button("Save watch key");
+             javafx.scene.control.Button remove = new javafx.scene.control.Button("Remove watch key");
+             save.setOnAction(e -> {
+                 String text = key.getText();
+                 String acct = walletAccount.getText();
+                 String sig = signature.getText();
++                String own = ownCheck.getText();
++                ownCheck.clear();
+                 key.clear(); // never leave a pasted key on screen, even if it is refused (review A5 N10)
+                 signature.clear();
+                 save.setDisable(true);
+@@ -314,14 +326,17 @@ public class CryptoAccountsView extends PaymentAccountsView<GridPane, CryptoAcco
+                         if (btc) {
+                             // second sweep P-5: the seller compares the first addresses with their own wallet before saving
+                             java.util.List<String> first = w.previewAddresses(text, 2);
++                            boolean ownNode = w.isHeldByOwnNodeWallet(text);
++                            String notOwn = ownNode ? "" : "\n\nWARNING: no wallet of your own Bitcoin node holds this key. Check it in your own wallet, "
++                                    + "not in anything someone sent you.";
+                             java.util.concurrent.CompletableFuture<Boolean> agreed = new java.util.concurrent.CompletableFuture<>();
+                             javafx.application.Platform.runLater(() -> new haveno.desktop.main.overlays.popups.Popup()
+                                     .confirmation("Your own wallet must show these as the first two receive addresses of this key:\n\n"
+-                                            + first.get(0) + "\n" + first.get(1) + "\n\nIf it does not, cancel: the key is not yours, and payments would go to someone else.")
++                                            + first.get(0) + "\n" + first.get(1) + "\n\nIf it does not, cancel: the key is not yours, and payments would go to someone else." + notOwn)
+                                     .actionButtonText("My wallet shows these").onAction(() -> agreed.complete(true))
+                                     .closeButtonText("Cancel").onClose(() -> agreed.complete(false)).show());
+                             if (!agreed.get()) throw new IllegalStateException("Not saved: the addresses were not confirmed");
+-                            w.setWatchKey(account.getId(), text, sig);
++                            w.setWatchKey(account.getId(), text, sig, own);
+                         } else {
+                             w.setXmrWatchKey(account.getId(), text, Integer.parseInt(acct.trim()), sig);
+                         }
+-- 
+2.43.0
+

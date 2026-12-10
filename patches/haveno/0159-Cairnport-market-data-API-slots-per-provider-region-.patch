@@ -1,0 +1,491 @@
+From a63700fbf672bdae8db9bc6b8f509431a9293899 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:59:44 +0000
+Subject: [PATCH 159/183] Cairnport: market-data API: slots per provider
+ region, a reserve for new clients, no loopback exemption (review M-1)
+
+The public listener allowed 256 connections, 8 per /64 and 32 per /48, so
+8 IPv6 /48s (cheap from tunnel brokers, mostly inside one provider /32)
+could hold every slot and keep all other clearnet clients out. Loopback had
+no per-address limit, so behind a reverse proxy on the same host one client
+could hold all 256.
+
+- One region (IPv6 /32, IPv4 /16) holds at most 48 connections.
+- The last 64 slots only go to a client whose region holds none yet, so a
+  client from elsewhere still gets in while the rest are taken; taking
+  those too needs 64 more provider allocations.
+- Loopback is limited like any other address.
+- -Dcairnport.marketApiProxyHeader=X-Real-IP (or X-Forwarded-For, last
+  address) names the header a trusted reverse proxy on this host sets. A
+  loopback connection is then limited, slots and request rate, by that
+  address once its request head is in (at most 64 proxy connections wait
+  for their head). Only address literals are taken, never looked up.
+
+The proof from the review (8 /48s held 256 of 256; one client behind a
+local proxy held 256 of 256) is a unit test now: from one /32 they get
+48, from eight /32s 192, an unrelated client still gets a slot, a local
+proxy's single client gets 8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../trade/cairnport/CairnportApiHttp.java     | 164 ++++++++++++++----
+ .../cairnport/CairnportMarketDataApi.java     |  10 +-
+ .../cairnport/CairnportSecurityPassTest.java  | 121 ++++++++++++-
+ 3 files changed, 261 insertions(+), 34 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
+index 5cb06339c..ba5215294 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportApiHttp.java
+@@ -59,6 +59,14 @@ import lombok.extern.slf4j.Slf4j;
+  * they can never take the slots of local tools or clearnet clients; Tor limits streams per circuit and asks for proof of
+  * work under load (see CairnportMarketDataApi), and their requests are served first come, first served through a small
+  * fair gate instead of one shared rate bucket that one onion client could empty for all.
++ *
++ * <p>Review M-1: the /48 limit alone let 8 IPv6 /48s (cheap from tunnel brokers, most of them inside one provider /32)
++ * hold every slot. Now a whole region (IPv6 /32, IPv4 /16) holds at most {@link #MAX_PER_REGION}, and the last
++ * {@link #RESERVED_FOR_NEW} slots are kept for regions that hold no connection yet, so a client from elsewhere still gets
++ * in while the rest are taken. Loopback is no longer exempt from these limits: a reverse proxy on the same host used to
++ * make every client look like 127.0.0.1, so one client could hold all slots. Behind an HTTP reverse proxy the operator
++ * names the header it sets ({@code -Dcairnport.marketApiProxyHeader}, for example X-Real-IP); then a loopback connection
++ * is limited (slots and request rate) by the address in that header, taken once the request head has arrived.
+  */
+ @Slf4j
+ final class CairnportApiHttp {
+@@ -69,6 +77,12 @@ final class CairnportApiHttp {
+     static final long LIFETIME_MS = 10_000;
+     static final int MAX_HEAD_BYTES = 8192;
+     static final int MAX_PER_WIDE = 32;
++    /** Review M-1: at most this many connections from one IPv6 /32 or IPv4 /16. */
++    static final int MAX_PER_REGION = 48;
++    /** Review M-1: these slots are only for a connection from a region that holds none yet. */
++    static final int RESERVED_FOR_NEW = 64;
++    /** Review M-1: connections from the trusted reverse proxy that have not sent their request head yet. */
++    static final int MAX_PROXY_PENDING = 64;
+     static final int MAX_ACCEPTS_PER_MINUTE = 120;
+     static final int MAX_ONION_CONNECTIONS = 128;
+     /** Onion requests handled at once; the rest wait in arrival order (fair) up to {@link #ONION_WAIT_MS}. */
+@@ -99,7 +113,11 @@ final class CairnportApiHttp {
+     private final Handler handler;
+     private final Function<InetAddress, String> bucket;
+     private final Predicate<InetAddress> limitPerAddress;
++    /** Review M-1: the header the trusted reverse proxy on loopback sets to the client's address, or null. */
++    @javax.annotation.Nullable
++    private final String proxyHeader;
+     private final AtomicInteger open = new AtomicInteger();
++    private final AtomicInteger proxyPending = new AtomicInteger();
+     private final AtomicInteger openOnion = new AtomicInteger();
+     private final Map<String, AtomicInteger> perAddress = new ConcurrentHashMap<>();
+     /** Accepts per address in the current minute: [window start, count]. */
+@@ -115,15 +133,27 @@ final class CairnportApiHttp {
+     });
+     private volatile ServerSocket serverSocket;
+ 
+-    /** {@code limitPerAddress}: which addresses the per-address limit applies to (by default all but loopback). */
+-    CairnportApiHttp(Handler handler, Function<InetAddress, String> bucket, Predicate<InetAddress> limitPerAddress) {
++    /**
++     * {@code limitPerAddress}: which addresses the per-address limits apply to (by default all, loopback included; review
++     * M-1). {@code proxyHeader}: the header a reverse proxy on loopback sets to the client's address (X-Real-IP or
++     * X-Forwarded-For), or null when there is none; a loopback connection is then limited by that address.
++     */
++    CairnportApiHttp(Handler handler, Function<InetAddress, String> bucket, Predicate<InetAddress> limitPerAddress,
++                     @javax.annotation.Nullable String proxyHeader) {
++        if (proxyHeader != null && !proxyHeader.matches("[A-Za-z0-9-]{1,64}"))
++            throw new IllegalArgumentException("The proxy header must be a header name such as X-Real-IP, not '" + proxyHeader + "'");
+         this.handler = handler;
+         this.bucket = bucket;
+         this.limitPerAddress = limitPerAddress;
++        this.proxyHeader = proxyHeader;
++    }
++
++    CairnportApiHttp(Handler handler, Function<InetAddress, String> bucket, Predicate<InetAddress> limitPerAddress) {
++        this(handler, bucket, limitPerAddress, null);
+     }
+ 
+     CairnportApiHttp(Handler handler, Function<InetAddress, String> bucket) {
+-        this(handler, bucket, a -> !a.isLoopbackAddress());
++        this(handler, bucket, a -> true, null);
+     }
+ 
+     void start(InetSocketAddress bind) throws IOException {
+@@ -192,7 +222,9 @@ final class CairnportApiHttp {
+                 continue;
+             }
+             InetAddress remote = s.getInetAddress();
+-            Slot slot = onion ? admitOnion() : admit(remote);
++            // review M-1: a connection from the trusted reverse proxy is admitted by its client's address once the head is in
++            boolean viaProxy = !onion && proxyHeader != null && remote.isLoopbackAddress();
++            Slot slot = onion ? admitOnion() : viaProxy ? admitProxyPending() : admit(remote);
+             if (slot == null) {
+                 closeQuietly(s);
+                 continue;
+@@ -200,7 +232,7 @@ final class CairnportApiHttp {
+             ScheduledFuture<?> deadline = reaper.schedule(() -> closeQuietly(s), LIFETIME_MS, TimeUnit.MILLISECONDS);
+             Thread.ofVirtual().name("CairnportMarketApi").start(() -> {
+                 try {
+-                    serve(s, remote, onion);
++                    serve(s, remote, onion, viaProxy ? slot : null);
+                 } catch (IOException | RuntimeException e) {
+                     log.debug("Cairnport market-data API connection ended: {}", e.toString());
+                 } finally {
+@@ -217,36 +249,56 @@ final class CairnportApiHttp {
+         final boolean onion;
+         final String key;
+         final String wideKey;
++        final String regionKey;
++        /** A trusted proxy's connection still waiting for its head (counts in {@link #proxyPending} only). */
++        final boolean proxyPending;
++        /** Set once released, so a slot is never released twice. */
++        private boolean released;
+ 
+         Slot(boolean onion, String key, String wideKey) {
++            this(onion, key, wideKey, null, false);
++        }
++
++        Slot(boolean onion, String key, String wideKey, String regionKey, boolean proxyPending) {
+             this.onion = onion;
+             this.key = key;
+             this.wideKey = wideKey;
++            this.regionKey = regionKey;
++            this.proxyPending = proxyPending;
+         }
+     }
+ 
+-    /** Takes a slot for a connection on the main listener, or null (and nothing held) if a limit is reached. */
+-    Slot admit(InetAddress remote) {
++    /**
++     * Takes a slot for a connection on the main listener, or null (and nothing held) if a limit is reached. Review M-1:
++     * besides the total, the /64 and the /48, a region (IPv6 /32, IPv4 /16) holds at most {@link #MAX_PER_REGION}, and
++     * the last {@link #RESERVED_FOR_NEW} slots only go to a region that holds no connection yet.
++     */
++    synchronized Slot admit(InetAddress remote) {
+         String key = limitPerAddress.test(remote) ? bucket.apply(remote) : null;
+-        String wideKey = key == null ? null : "w:" + wideBucket(remote);
+         if (key != null && !acceptAllowed(key)) return null;
+-        if (open.incrementAndGet() > MAX_CONNECTIONS) {
+-            open.decrementAndGet();
+-            return null;
+-        }
+-        if (key == null) return new Slot(false, null, null);
+-        if (perAddress.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > MAX_PER_ADDRESS) {
+-            decrement(key);
+-            open.decrementAndGet();
+-            return null;
++        if (key == null) { // not limited per address (only where the caller asked for that)
++            if (open.get() >= MAX_CONNECTIONS) return null;
++            open.incrementAndGet();
++            return new Slot(false, null, null);
+         }
+-        if (perAddress.computeIfAbsent(wideKey, k -> new AtomicInteger()).incrementAndGet() > MAX_PER_WIDE) {
+-            decrement(wideKey);
+-            decrement(key);
+-            open.decrementAndGet();
++        String wideKey = "w:" + wideBucket(remote);
++        String regionKey = "r:" + regionBucket(remote);
++        int inRegion = perAddressCount(regionKey);
++        int limit = inRegion == 0 ? MAX_CONNECTIONS : MAX_CONNECTIONS - RESERVED_FOR_NEW;
++        if (open.get() >= limit || perAddressCount(key) >= MAX_PER_ADDRESS || perAddressCount(wideKey) >= MAX_PER_WIDE
++                || inRegion >= MAX_PER_REGION) return null;
++        open.incrementAndGet();
++        for (String k : new String[] {key, wideKey, regionKey}) perAddress.computeIfAbsent(k, x -> new AtomicInteger()).incrementAndGet();
++        return new Slot(false, key, wideKey, regionKey, false);
++    }
++
++    /** Review M-1: a connection from the trusted reverse proxy, before its head (and so its client's address) is known. */
++    Slot admitProxyPending() {
++        if (proxyPending.incrementAndGet() > MAX_PROXY_PENDING) {
++            proxyPending.decrementAndGet();
+             return null;
+         }
+-        return new Slot(false, key, wideKey);
++        return new Slot(false, null, null, null, true);
+     }
+ 
+     private Slot admitOnion() {
+@@ -257,14 +309,21 @@ final class CairnportApiHttp {
+         return new Slot(true, null, null);
+     }
+ 
+-    void release(Slot slot) {
++    synchronized void release(Slot slot) {
++        if (slot.released) return;
++        slot.released = true;
+         if (slot.onion) {
+             openOnion.decrementAndGet();
+             return;
+         }
++        if (slot.proxyPending) {
++            proxyPending.decrementAndGet();
++            return;
++        }
+         open.decrementAndGet();
+         if (slot.key != null) decrement(slot.key);
+         if (slot.wideKey != null) decrement(slot.wideKey);
++        if (slot.regionKey != null) decrement(slot.regionKey);
+     }
+ 
+     private void decrement(String key) {
+@@ -291,23 +350,70 @@ final class CairnportApiHttp {
+ 
+     /** The wider network an address belongs to: IPv6 /48, IPv4 /24. */
+     static String wideBucket(InetAddress address) {
++        return prefix(address, 6, 3);
++    }
++
++    /** Review M-1: the region an address belongs to: IPv6 /32 (one provider's allocation), IPv4 /16. */
++    static String regionBucket(InetAddress address) {
++        return prefix(address, 4, 2);
++    }
++
++    private static String prefix(InetAddress address, int v6Bytes, int v4Bytes) {
+         byte[] b = address.getAddress();
+-        int n = b.length == 16 ? 6 : 3;
++        int n = b.length == 16 ? v6Bytes : v4Bytes;
+         StringBuilder sb = new StringBuilder(b.length == 16 ? "v6:" : "v4:");
+         for (int k = 0; k < n; k++) sb.append(String.format("%02x", b[k]));
+         return sb.toString();
+     }
+ 
+-    private void serve(Socket s, InetAddress remote, boolean onion) throws IOException {
++    private void serve(Socket s, InetAddress remote, boolean onion, @javax.annotation.Nullable Slot pending) throws IOException {
+         String head = readHead(s);
++        if (pending != null) release(pending); // the head is in (or never comes): no longer pending
+         if (head == null) return; // too slow, too long or closed: no answer
+         String requestLine = head.substring(0, head.indexOf("\r\n"));
+         String[] parts = requestLine.split(" ", -1);
+         Response r;
+-        if (parts.length != 3 || !parts[2].startsWith("HTTP/1.")) r = new Response(400, "{\"error\":\"bad request\"}");
+-        else if (onion) r = serveOnion(parts[0], parts[1], remote);
+-        else r = handler.handle(parts[0], parts[1], remote);
+-        write(s.getOutputStream(), r);
++        Slot client = null;
++        try {
++            if (pending != null) {
++                // review M-1: the proxy's client is limited like a direct one; without the header, as loopback itself
++                InetAddress forwarded = forwardedAddress(head, proxyHeader);
++                remote = forwarded != null ? forwarded : remote;
++                client = admit(remote);
++                if (client == null) {
++                    write(s.getOutputStream(), new Response(503, "{\"error\":\"busy, try again\"}").header("Retry-After", "5"));
++                    return;
++                }
++            }
++            if (parts.length != 3 || !parts[2].startsWith("HTTP/1.")) r = new Response(400, "{\"error\":\"bad request\"}");
++            else if (onion) r = serveOnion(parts[0], parts[1], remote);
++            else r = handler.handle(parts[0], parts[1], remote);
++            write(s.getOutputStream(), r);
++        } finally {
++            if (client != null) release(client);
++        }
++    }
++
++    /**
++     * Review M-1: the client address the trusted reverse proxy put in {@code header} (the last one, for X-Forwarded-For,
++     * which is the one the proxy added), or null if there is none or it is not an IP address literal (never looked up).
++     */
++    @javax.annotation.Nullable
++    static InetAddress forwardedAddress(String head, String header) {
++        String value = null;
++        for (String line : head.split("\r\n")) {
++            int colon = line.indexOf(':');
++            if (colon > 0 && line.substring(0, colon).trim().equalsIgnoreCase(header)) value = line.substring(colon + 1);
++        }
++        if (value == null) return null;
++        String[] hops = value.split(",");
++        String last = hops[hops.length - 1].trim();
++        if (last.startsWith("[") && last.endsWith("]")) last = last.substring(1, last.length() - 1);
++        try {
++            return com.google.common.net.InetAddresses.forString(last);
++        } catch (IllegalArgumentException e) {
++            return null;
++        }
+     }
+ 
+     /** Onion requests: first come, first served, a few at a time (review R-6). */
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index 285fb15c1..0c19a891c 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -69,6 +69,8 @@ import java.util.concurrent.ConcurrentHashMap;
+  * {@code -Dcairnport.marketApiPublic=true} (the operator normally puts it behind a web server with TLS). Only GET,
+  * no request body, at most {@code cairnport.marketApiRatePerMinute} (default 60) requests per minute per address (IPv6
+  * per /64), answers cached for 10 s, at most 2 requests served at once, a slow client is cut off after 10 s.
++ * Behind an HTTP reverse proxy on the same host, set {@code -Dcairnport.marketApiProxyHeader=X-Real-IP} (the header the
++ * proxy sets to the client's address); otherwise every proxied client shares the limits of 127.0.0.1 (review M-1).
+  *
+  * <p>Second sweep P-10: the network's trade statistics are unsigned and any peer can publish them, so prices, volumes
+  * and trades listed come only from trades this node took part in and saw settled (run the API on an arbitrator node),
+@@ -169,10 +171,16 @@ public class CairnportMarketDataApi {
+         try {
+             InetSocketAddress bind = pub ? new InetSocketAddress(port) : new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
+             // review B-3: our own small listener (CairnportApiHttp) instead of the JDK server, which a few slow clients starved
+-            server = new CairnportApiHttp(this::handle, CairnportMarketDataApi::bucket);
++            // review M-1: loopback is limited like any address unless a trusted reverse proxy names its clients
++            String proxyHeader = System.getProperty("cairnport.marketApiProxyHeader");
++            if (proxyHeader != null && proxyHeader.isBlank()) proxyHeader = null;
++            server = new CairnportApiHttp(this::handle, CairnportMarketDataApi::bucket, a -> true, proxyHeader == null ? null : proxyHeader.trim());
+             server.start(bind);
+             started = this;
+             log.info("Cairnport market-data API on {}:{} ({})", pub ? "all interfaces" : "127.0.0.1", port, pub ? "public" : "loopback only");
++            if (proxyHeader == null) log.info("Cairnport market-data API: connections from this computer are limited like any other client; "
++                    + "behind a reverse proxy on this host set -Dcairnport.marketApiProxyHeader=X-Real-IP (the header it sets to the client's address)");
++            else log.info("Cairnport market-data API: connections from this computer are limited by the address in their {} header", proxyHeader.trim());
+             if (Boolean.parseBoolean(System.getProperty("cairnport.marketApiOnion", "false")))
+                 publishOnion(server.startOnion(this::handleOnion));
+         } catch (IOException e) {
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 7e6f4d10d..70faf0a08 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -731,7 +731,8 @@ public class CairnportSecurityPassTest {
+ 
+     @Test
+     public void marketApiSlowClientsDoNotStarveOthers() throws Exception { // review B-3, proofs B-poc/ApiDos and ApiDos2
+-        CairnportApiHttp http = new CairnportApiHttp((m, t, a) -> new CairnportApiHttp.Response(200, "{}"), a -> a.getHostAddress());
++        // no per-address limit here (all test connections come from 127.0.0.1): this part is about slow senders
++        CairnportApiHttp http = new CairnportApiHttp((m, t, a) -> new CairnportApiHttp.Response(200, "{}"), a -> a.getHostAddress(), a -> false);
+         http.start(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0));
+         List<java.net.Socket> held = new java.util.concurrent.CopyOnWriteArrayList<>();
+         java.util.concurrent.ScheduledExecutorService attacker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+@@ -776,8 +777,8 @@ public class CairnportSecurityPassTest {
+             http.stop();
+             for (java.net.Socket c : held) c.close();
+         }
+-        // per address: a client that is not loopback gets at most MAX_PER_ADDRESS connections at once
+-        CairnportApiHttp limited = new CairnportApiHttp((m, t, a) -> new CairnportApiHttp.Response(200, "{}"), a -> a.getHostAddress(), a -> true);
++        // per address: a client gets at most MAX_PER_ADDRESS connections at once (loopback too, review M-1)
++        CairnportApiHttp limited = new CairnportApiHttp((m, t, a) -> new CairnportApiHttp.Response(200, "{}"), a -> a.getHostAddress());
+         limited.start(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0));
+         List<java.net.Socket> mine = new java.util.ArrayList<>();
+         try {
+@@ -796,7 +797,8 @@ public class CairnportSecurityPassTest {
+     public void marketApiCountersAndOnionListener() throws Exception { // review R-6
+         java.net.InetAddress a = java.net.InetAddress.getByName("2001:db8:1:1::5");
+         java.net.InetAddress loop = java.net.InetAddress.getLoopbackAddress();
+-        CairnportApiHttp http = new CairnportApiHttp((m, t, x) -> new CairnportApiHttp.Response(200, "{}"), CairnportMarketDataApi::bucket);
++        CairnportApiHttp http = new CairnportApiHttp((m, t, x) -> new CairnportApiHttp.Response(200, "{}"), CairnportMarketDataApi::bucket,
++                x -> !x.isLoopbackAddress());
+         // a connection refused by the total cap does not lower its address's count
+         List<CairnportApiHttp.Slot> slots = new java.util.ArrayList<>();
+         slots.add(http.admit(a));
+@@ -851,6 +853,117 @@ public class CairnportSecurityPassTest {
+         org.junit.jupiter.api.Assertions.assertNotEquals(429, api.handleOnion("GET", "/api/v1/nothing", loop).status);
+     }
+ 
++    /** Review M-1: the proof (ApiSlotExhaustionProof) held 256 of 256 slots from 8 IPv6 /48s, or 256 through a local proxy. */
++    @Test
++    public void marketApiSlotsCannotBeHeldFromAFewIpv6NetworksOrThroughALocalProxy() throws Exception {
++        java.net.InetAddress outsider = java.net.InetAddress.getByName("198.51.100.20");
++        // 8 /48s of one provider /32 (tunnel brokers hand them out from one /32), 6 /64s each, as many connections as they get
++        CairnportApiHttp http = new CairnportApiHttp((m, t, x) -> new CairnportApiHttp.Response(200, "{}"), CairnportMarketDataApi::bucket);
++        List<CairnportApiHttp.Slot> slots = new java.util.ArrayList<>();
++        int held = holdFromSlash48s(http, slots, k -> "2001:470:" + Integer.toHexString(0x100 + k) + ":");
++        assertEquals(CairnportApiHttp.MAX_PER_REGION, held);
++        assertNotNull(http.admit(outsider));
++        // 8 /48s in 8 different /32s: they fill the shared slots, but the slots kept for new regions stay free
++        http = new CairnportApiHttp((m, t, x) -> new CairnportApiHttp.Response(200, "{}"), CairnportMarketDataApi::bucket);
++        slots.clear();
++        held = holdFromSlash48s(http, slots, k -> "2001:db" + Integer.toHexString(0x10 + k) + ":1:");
++        assertEquals(CairnportApiHttp.MAX_CONNECTIONS - CairnportApiHttp.RESERVED_FOR_NEW, held);
++        assertTrue(held < CairnportApiHttp.MAX_CONNECTIONS);
++        CairnportApiHttp.Slot first = http.admit(outsider);
++        assertNotNull(first); // an unrelated client still gets a slot
++        assertNull(http.admit(java.net.InetAddress.getByName("198.51.100.21"))); // a second from that /16 waits for a shared slot
++        // the rest of the kept slots go one per region (/32), so taking them all needs that many more provider allocations
++        int fromNewRegions = 0;
++        for (int r = 0; r < CairnportApiHttp.RESERVED_FOR_NEW + 10; r++) {
++            CairnportApiHttp.Slot slot = http.admit(java.net.InetAddress.getByName("2a01:" + Integer.toHexString(0x1000 + r) + "::1"));
++            if (slot != null) {
++                slots.add(slot);
++                fromNewRegions++;
++            }
++        }
++        assertEquals(CairnportApiHttp.RESERVED_FOR_NEW - 1, fromNewRegions);
++        assertEquals(CairnportApiHttp.MAX_CONNECTIONS, http.openCount());
++        for (CairnportApiHttp.Slot slot : slots) http.release(slot);
++        http.release(first);
++        http.release(first); // a slot is released once only
++        assertEquals(0, http.openCount());
++
++        // loopback (a reverse proxy on the same host) is no longer exempt: one client behind it held all 256
++        java.net.InetAddress loop = java.net.InetAddress.getLoopbackAddress();
++        http = new CairnportApiHttp((m, t, x) -> new CairnportApiHttp.Response(200, "{}"), CairnportMarketDataApi::bucket);
++        int fromLoopback = 0;
++        while (http.admit(loop) != null && fromLoopback < 1000) fromLoopback++;
++        assertEquals(CairnportApiHttp.MAX_PER_ADDRESS, fromLoopback);
++
++        // with the proxy's header named, the proxy's clients are limited one by one, by the address the proxy gives
++        assertThrows(IllegalArgumentException.class, () -> new CairnportApiHttp((m, t, x) -> null, CairnportMarketDataApi::bucket, x -> true, "X-Real-IP: 1"));
++        java.util.concurrent.CountDownLatch hold = new java.util.concurrent.CountDownLatch(1);
++        List<String> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
++        CairnportApiHttp proxied = new CairnportApiHttp((m, t, x) -> {
++            seen.add(x.getHostAddress());
++            if (x.getHostAddress().equals("203.0.113.7")) {
++                try {
++                    hold.await(20, java.util.concurrent.TimeUnit.SECONDS);
++                } catch (InterruptedException e) {
++                    Thread.currentThread().interrupt();
++                }
++            }
++            return new CairnportApiHttp.Response(200, "{}");
++        }, CairnportMarketDataApi::bucket, x -> true, "X-Real-IP");
++        proxied.start(new java.net.InetSocketAddress(loop, 0));
++        List<java.net.Socket> busy = new java.util.ArrayList<>();
++        try {
++            int port = proxied.getPort();
++            for (int i = 0; i < CairnportApiHttp.MAX_PER_ADDRESS; i++) busy.add(proxiedRequest(port, "X-Real-IP: 203.0.113.7"));
++            long end = System.currentTimeMillis() + 5000;
++            while (seen.size() < CairnportApiHttp.MAX_PER_ADDRESS && System.currentTimeMillis() < end) Thread.sleep(20);
++            assertEquals(CairnportApiHttp.MAX_PER_ADDRESS, proxied.openCount());
++            assertEquals(503, status(proxiedRequest(port, "X-Real-IP: 203.0.113.7")));
++            assertEquals(200, status(proxiedRequest(port, "x-real-ip: 192.0.2.44")));
++            assertTrue(seen.contains("192.0.2.44"));
++        } finally {
++            hold.countDown();
++            for (java.net.Socket c : busy) c.close();
++            proxied.stop();
++        }
++        // X-Forwarded-For: the address the proxy added (the last one); anything but an address literal is not trusted
++        assertEquals("203.0.113.9", CairnportApiHttp.forwardedAddress("GET / HTTP/1.1\r\nX-Forwarded-For: 10.0.0.1, 203.0.113.9\r\n\r\n", "X-Forwarded-For").getHostAddress());
++        assertEquals("2001:db8:0:0:0:0:0:5", CairnportApiHttp.forwardedAddress("GET / HTTP/1.1\r\nX-Real-IP: [2001:db8::5]\r\n\r\n", "X-Real-IP").getHostAddress());
++        assertNull(CairnportApiHttp.forwardedAddress("GET / HTTP/1.1\r\nX-Real-IP: example.com\r\n\r\n", "X-Real-IP"));
++        assertNull(CairnportApiHttp.forwardedAddress("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "X-Real-IP"));
++    }
++
++    /** Opens as many connections as {@code http} admits from 8 /48s (prefix(k) + "<64>::1"), 6 /64s each, repeatedly. */
++    private static int holdFromSlash48s(CairnportApiHttp http, List<CairnportApiHttp.Slot> slots, java.util.function.IntFunction<String> prefix) throws Exception {
++        int held = 0;
++        for (int round = 0; round < 10; round++) {
++            for (int k = 0; k < 8; k++) {
++                for (int n = 0; n < 6; n++) {
++                    CairnportApiHttp.Slot slot = http.admit(java.net.InetAddress.getByName(prefix.apply(k) + Integer.toHexString(n + 1) + "::1"));
++                    if (slot != null) {
++                        slots.add(slot);
++                        held++;
++                    }
++                }
++            }
++        }
++        return held;
++    }
++
++    private static java.net.Socket proxiedRequest(int port, String header) throws java.io.IOException {
++        java.net.Socket c = new java.net.Socket("127.0.0.1", port);
++        c.getOutputStream().write(("GET /api/v1/pairs HTTP/1.1\r\nHost: x\r\n" + header + "\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
++        return c;
++    }
++
++    private static int status(java.net.Socket c) throws java.io.IOException {
++        try (c) {
++            c.setSoTimeout(5000);
++            String line = new java.io.BufferedReader(new java.io.InputStreamReader(c.getInputStream(), java.nio.charset.StandardCharsets.ISO_8859_1)).readLine();
++            return line == null ? -1 : Integer.parseInt(line.split(" ")[1]);
++        }
++    }
++
+     @Test
+     public void tradeStatisticsAreJudgedByTheirOwnDayAndBackDatedArrivalsAreLeftOut() { // review R-7
+         long now = 1_796_900_000_000L, hour = 3_600_000L, day = 24 * hour;
+-- 
+2.43.0
+

@@ -1,0 +1,416 @@
+From bcd36632d7d49e49c7cb968e854f1077c124e716 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:26:52 +0000
+Subject: [PATCH 62/66] Cairnport: the release notice carries a sequence and an
+ expiry; release builds must pin its key and the verified sellers (review L-3)
+
+The signed release notice (second sweep P-12) and the verified-seller
+list (N-10) are compile-time settings that the installer workflow did
+not set, so both were off in shipped builds; and a notice, once signed,
+could be served again for ever to hide a later security release.
+
+- A notice now signs sequence, issued and expires (Unix seconds,
+  validity at most 90 days). The app keeps the highest sequence it has
+  accepted (release-notice-state.json in its data folder) and refuses a
+  lower one, an expired notice, and one dated in the future.
+- When no current notice could be checked for 30 days (counted from the
+  first check if none ever was), the app says so and sends the user to
+  the official page.
+- src-tauri/build.rs: with CAIRNPORT_RELEASE=1 (installer workflow,
+  release tags) the build fails unless CAIRNPORT_RELEASE_NOTICE_KEY (64
+  hex), CAIRNPORT_RELEASE_NOTICE_URL (https or onion) and
+  CAIRNPORT_VERIFIED_SELLERS (at least one peer id) are set. The
+  workflow reads them from reviewed files in
+  swap/portwallet/release-inputs/.
+
+Tests: replayed, expired, future and over-long notices refused; stale
+after 30 days; the state survives a restart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../components/alert/SecurityNoticesAlert.tsx |  17 +-
+ src-tauri/build.rs                            |  32 +++
+ src-tauri/src/commands.rs                     |  11 +-
+ src-tauri/src/release_notice.rs               | 212 ++++++++++++++++--
+ 4 files changed, 249 insertions(+), 23 deletions(-)
+
+diff --git a/src-gui/src/renderer/components/alert/SecurityNoticesAlert.tsx b/src-gui/src/renderer/components/alert/SecurityNoticesAlert.tsx
+index 5261ece..90e6247 100644
+--- a/src-gui/src/renderer/components/alert/SecurityNoticesAlert.tsx
++++ b/src-gui/src/renderer/components/alert/SecurityNoticesAlert.tsx
+@@ -6,9 +6,11 @@ import { useIsContextAvailable } from "store/hooks";
+ import SetPasswordModal from "../pages/monero/SetPasswordModal";
+ 
+ type ReleaseNoticeStatus = {
+-  notice: { app: string; version: string; page: string; message: string };
++  notice: { app: string; version: string; page: string; message: string } | null;
+   newer: boolean;
+   this_version: string;
++  problem: string | null;
++  stale: boolean;
+ };
+ 
+ /**
+@@ -67,7 +69,18 @@ export function ReleaseNoticeAlert() {
+       .then(setStatus)
+       .catch(() => setStatus(null));
+   }, []);
+-  if (!status?.newer) return null;
++  if (status?.stale) {
++    // Cairnport (review L-3): no current signed notice for a long time (blocked, or an old
++    // notice served again). Do not assume this version is the newest one.
++    return (
++      <Alert severity="warning" variant="filled">
++        Portwallet could not check for a current release notice for more than 30 days
++        {status.problem ? ` (${status.problem})` : ""}. Look on the official Cairnport page
++        yourself for a newer version, and check its signature.
++      </Alert>
++    );
++  }
++  if (!status?.newer || !status.notice) return null;
+   return (
+     <Alert severity="info" variant="filled">
+       Portwallet {status.notice.version} is out (signed notice; you have{" "}
+diff --git a/src-tauri/build.rs b/src-tauri/build.rs
+index 6833e8c..39e526b 100644
+--- a/src-tauri/build.rs
++++ b/src-tauri/build.rs
+@@ -22,5 +22,37 @@ fn main() {
+         println!("cargo:rustc-link-lib=stdc++");
+     }
+ 
++    cairnport_release_inputs();
++
+     tauri_build::build();
+ }
++
++/// Cairnport (review L-3): a release build (CAIRNPORT_RELEASE=1, set by the installer
++/// workflow) must pin the release notice key and address and name the verified sellers;
++/// without them the notice check and the verified-seller preference are silently off.
++fn cairnport_release_inputs() {
++    for var in [
++        "CAIRNPORT_RELEASE",
++        "CAIRNPORT_RELEASE_NOTICE_KEY",
++        "CAIRNPORT_RELEASE_NOTICE_URL",
++        "CAIRNPORT_VERIFIED_SELLERS",
++    ] {
++        println!("cargo:rerun-if-env-changed={var}");
++    }
++    if std::env::var("CAIRNPORT_RELEASE").as_deref() != Ok("1") {
++        return;
++    }
++    let get = |var: &str| std::env::var(var).unwrap_or_default().trim().to_string();
++    let key = get("CAIRNPORT_RELEASE_NOTICE_KEY");
++    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
++        panic!("Release build: CAIRNPORT_RELEASE_NOTICE_KEY must be the 64-hex ed25519 public key of the release notice");
++    }
++    let url = get("CAIRNPORT_RELEASE_NOTICE_URL");
++    if !url.starts_with("https://") && !(url.starts_with("http://") && url.contains(".onion/")) {
++        panic!("Release build: CAIRNPORT_RELEASE_NOTICE_URL must be an https (or onion) address");
++    }
++    let sellers = get("CAIRNPORT_VERIFIED_SELLERS");
++    if sellers.split(',').filter(|s| !s.trim().is_empty()).count() == 0 {
++        panic!("Release build: CAIRNPORT_VERIFIED_SELLERS must name at least one verified seller peer id");
++    }
++}
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 8e527c3..11f74e5 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -634,8 +634,15 @@ pub fn clipboard_address_check(app: tauri::AppHandle, expected: String) -> Strin
+ /// Cairnport (second sweep P-12): the signed release notice, if this build pins a key. Display
+ /// only: nothing is downloaded or installed.
+ #[tauri::command]
+-pub async fn check_release_notice() -> Result<Option<crate::release_notice::ReleaseNoticeStatus>, String> {
+-    crate::release_notice::check().await
++pub async fn check_release_notice(
++    app: tauri::AppHandle,
++) -> Result<Option<crate::release_notice::ReleaseNoticeStatus>, String> {
++    use tauri::Manager;
++    let dir = app
++        .path()
++        .app_local_data_dir()
++        .map_err(|e| format!("No data folder for the release notice state: {e}"))?;
++    crate::release_notice::check(&dir).await
+ }
+ 
+ /// Cairnport (second sweep TOR-1): checks pasted bridge lines against the strict grammar the
+diff --git a/src-tauri/src/release_notice.rs b/src-tauri/src/release_notice.rs
+index 72b4bb7..e8454fb 100644
+--- a/src-tauri/src/release_notice.rs
++++ b/src-tauri/src/release_notice.rs
+@@ -8,13 +8,27 @@
+ //! signature in hex over the exact bytes). A notice whose signature does not check is dropped.
+ //!
+ //! The app only shows what a good notice says: the new version and the official page. It never
+-//! downloads or runs anything. A build without a pinned key does not check at all.
++//! downloads or runs anything. A build without a pinned key does not check at all; release builds
++//! refuse to build without one (build.rs, review L-3).
++//!
++//! Freshness (review L-3): a notice carries `sequence`, `issued` and `expires` (Unix seconds),
++//! all signed. The app keeps the highest sequence it has accepted and refuses a lower one, and
++//! refuses an expired notice, so an attacker on the network path or a mirror cannot keep showing
++//! an old notice to hide a security release. When no current notice could be checked for
++//! `STALE_AFTER_DAYS`, the app says so.
+ 
+ use ed25519_dalek::{Signature, VerifyingKey};
+ use serde::{Deserialize, Serialize};
+ 
+ /// Largest notice or signature accepted.
+ const MAX_NOTICE_BYTES: usize = 16 * 1024;
++/// Longest validity a notice may claim (`expires - issued`).
++const MAX_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
++/// Clock difference tolerated for `issued`.
++const CLOCK_SKEW_SECS: u64 = 24 * 60 * 60;
++/// After this many days without a current notice, the app says it could not check.
++pub const STALE_AFTER_DAYS: u64 = 30;
++const STATE_FILE: &str = "release-notice-state.json";
+ 
+ /// What the release team signs.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -28,15 +42,95 @@ pub struct ReleaseNotice {
+     /// Short text shown to the user.
+     #[serde(default)]
+     pub message: String,
++    /// Increases with every notice the release team signs (review L-3).
++    pub sequence: u64,
++    /// When the notice was signed (Unix seconds).
++    pub issued: u64,
++    /// After this time the notice is no longer accepted (Unix seconds).
++    pub expires: u64,
+ }
+ 
+ /// What the GUI shows.
+ #[derive(Debug, Clone, Serialize)]
+ pub struct ReleaseNoticeStatus {
+-    pub notice: ReleaseNotice,
++    /// The current notice, when one was fetched and accepted now.
++    pub notice: Option<ReleaseNotice>,
+     /// The notice names a newer version than this build.
+     pub newer: bool,
+     pub this_version: String,
++    /// Why no current notice could be checked now, if it could not.
++    pub problem: Option<String>,
++    /// No current notice could be checked for `STALE_AFTER_DAYS` or more: the user should look
++    /// on the official page themselves.
++    pub stale: bool,
++}
++
++/// Kept in the app's data folder (review L-3).
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub struct NoticeState {
++    /// Highest sequence accepted so far.
++    pub highest_sequence: u64,
++    /// When a current notice was last accepted (Unix seconds), if ever.
++    pub last_good: Option<u64>,
++    /// When this app first checked (Unix seconds).
++    pub first_check: Option<u64>,
++}
++
++impl NoticeState {
++    /// Accepts `notice` (already signature-checked) at time `now`: it must be current and not
++    /// older than the newest one seen. Updates the state when it is.
++    pub fn accept(&mut self, notice: &ReleaseNotice, now: u64) -> Result<(), String> {
++        if notice.expires <= now {
++            return Err("the release notice has expired (an old notice was served)".into());
++        }
++        if notice.issued > now.saturating_add(CLOCK_SKEW_SECS) {
++            return Err("the release notice is dated in the future (check the computer's clock)".into());
++        }
++        if notice.expires <= notice.issued || notice.expires - notice.issued > MAX_VALIDITY_SECS {
++            return Err("the release notice claims an invalid validity period".into());
++        }
++        if notice.sequence < self.highest_sequence {
++            return Err(format!(
++                "the release notice is older than one seen before (sequence {} < {}); an old notice was served",
++                notice.sequence, self.highest_sequence
++            ));
++        }
++        self.highest_sequence = notice.sequence;
++        self.last_good = Some(now);
++        Ok(())
++    }
++
++    /// Whether no current notice has been accepted for `STALE_AFTER_DAYS` (counted from the
++    /// first check when none ever was).
++    pub fn is_stale(&self, now: u64) -> bool {
++        let Some(since) = self.last_good.or(self.first_check) else {
++            return false;
++        };
++        now.saturating_sub(since) >= STALE_AFTER_DAYS * 24 * 60 * 60
++    }
++}
++
++fn load_state(dir: &std::path::Path) -> NoticeState {
++    // A missing or damaged file starts over; its only effect is a weaker replay check.
++    std::fs::read(dir.join(STATE_FILE))
++        .ok()
++        .and_then(|b| serde_json::from_slice(&b).ok())
++        .unwrap_or_default()
++}
++
++fn save_state(dir: &std::path::Path, state: &NoticeState) -> Result<(), String> {
++    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
++    let tmp = dir.join(format!("{STATE_FILE}.tmp"));
++    std::fs::write(&tmp, serde_json::to_vec(state).map_err(|e| e.to_string())?)
++        .map_err(|e| e.to_string())?;
++    std::fs::rename(&tmp, dir.join(STATE_FILE)).map_err(|e| e.to_string())
++}
++
++fn unix_now() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
+ }
+ 
+ /// The pinned key and the notice address, if this build has them.
+@@ -120,11 +214,7 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+     Ok(bytes.to_vec())
+ }
+ 
+-/// Fetches and checks the notice. `Ok(None)` when this build has no pinned key.
+-pub async fn check() -> Result<Option<ReleaseNoticeStatus>, String> {
+-    let Some((key, url)) = pinned() else {
+-        return Ok(None);
+-    };
++async fn fetch_notice(key: &VerifyingKey, url: &str) -> Result<ReleaseNotice, String> {
+     let client = cairnport_net::reqwest_builder_no_system_proxy(reqwest::Client::builder())
+         .timeout(std::time::Duration::from_secs(60))
+         .build()
+@@ -132,13 +222,46 @@ pub async fn check() -> Result<Option<ReleaseNoticeStatus>, String> {
+     let body = fetch(&client, url).await?;
+     let sig = fetch(&client, &format!("{url}.sig")).await?;
+     let sig = String::from_utf8(sig).map_err(|_| "release notice signature is not text".to_string())?;
+-    let notice = verify_notice(&key, &body, &sig)?;
++    verify_notice(key, &body, &sig)
++}
++
++/// Fetches and checks the notice. `Ok(None)` when this build has no pinned key. `state_dir`
++/// keeps the highest sequence seen and when a current notice was last accepted.
++pub async fn check(state_dir: &std::path::Path) -> Result<Option<ReleaseNoticeStatus>, String> {
++    let Some((key, url)) = pinned() else {
++        return Ok(None);
++    };
++    let now = unix_now();
++    let mut state = load_state(state_dir);
++    state.first_check.get_or_insert(now);
+     let this_version = env!("CARGO_PKG_VERSION").to_string();
+-    Ok(Some(ReleaseNoticeStatus {
+-        newer: is_newer(&notice.version, &this_version),
+-        notice,
+-        this_version,
+-    }))
++    let accepted = match fetch_notice(&key, url).await {
++        Ok(notice) => state.accept(&notice, now).map(|()| notice),
++        Err(e) => Err(e),
++    };
++    if let Err(e) = save_state(state_dir, &state) {
++        tracing::warn!(error = %e, "Could not store the release notice state");
++    }
++    let status = match accepted {
++        Ok(notice) => ReleaseNoticeStatus {
++            newer: is_newer(&notice.version, &this_version),
++            notice: Some(notice),
++            this_version,
++            problem: None,
++            stale: false,
++        },
++        Err(problem) => {
++            tracing::warn!(%problem, "Could not check for a current release notice");
++            ReleaseNoticeStatus {
++                notice: None,
++                newer: false,
++                this_version,
++                problem: Some(problem),
++                stale: state.is_stale(now),
++            }
++        }
++    };
++    Ok(Some(status))
+ }
+ 
+ #[cfg(test)]
+@@ -150,7 +273,57 @@ mod tests {
+         hex::encode(key.sign(body.as_bytes()).to_bytes())
+     }
+ 
+-    const NOTICE: &str = r#"{"app":"portwallet","version":"5.2.0","page":"https://cairnport.example/portwallet","message":"Fixes for bridges."}"#;
++    const NOTICE: &str = r#"{"app":"portwallet","version":"5.2.0","page":"https://cairnport.example/portwallet","message":"Fixes for bridges.","sequence":7,"issued":1000000,"expires":2000000}"#;
++
++    fn notice(sequence: u64, issued: u64, expires: u64) -> ReleaseNotice {
++        ReleaseNotice {
++            app: "portwallet".into(),
++            version: "5.2.0".into(),
++            page: "https://cairnport.example/".into(),
++            message: String::new(),
++            sequence,
++            issued,
++            expires,
++        }
++    }
++
++    /// Cairnport (review L-3): an old (replayed) or expired notice is refused, and the app
++    /// says when it has not seen a current notice for a long time.
++    #[test]
++    fn old_and_expired_notices_are_refused() {
++        let day = 24 * 60 * 60;
++        let t0 = 1_700_000_000;
++        let mut state = NoticeState::default();
++        state.first_check = Some(t0);
++        state.accept(&notice(5, t0, t0 + 30 * day), t0).unwrap();
++        assert_eq!(state.highest_sequence, 5);
++        // The same notice again, or a newer one, is fine.
++        state.accept(&notice(5, t0, t0 + 30 * day), t0 + day).unwrap();
++        state.accept(&notice(6, t0 + day, t0 + 31 * day), t0 + day).unwrap();
++        // An older one (replay) is refused.
++        assert!(state.accept(&notice(5, t0, t0 + 30 * day), t0 + 2 * day).is_err());
++        // Expired, from the future, or with an overly long validity: refused.
++        assert!(state.accept(&notice(9, t0, t0 + day), t0 + 2 * day).is_err());
++        assert!(state.accept(&notice(9, t0 + 5 * day, t0 + 20 * day), t0 + day).is_err());
++        assert!(state.accept(&notice(9, t0, t0 + 365 * day), t0 + day).is_err());
++        assert_eq!(state.highest_sequence, 6);
++        // Stale once nothing current was accepted for 30 days.
++        assert!(!state.is_stale(t0 + 20 * day));
++        assert!(state.is_stale(t0 + day + STALE_AFTER_DAYS * day));
++        // Never accepted any: counted from the first check.
++        let fresh = NoticeState { first_check: Some(t0), ..Default::default() };
++        assert!(fresh.is_stale(t0 + STALE_AFTER_DAYS * day));
++    }
++
++    #[test]
++    fn state_survives_a_restart() {
++        let dir = std::env::temp_dir().join(format!("cairnport-notice-{}", std::process::id()));
++        let mut state = NoticeState::default();
++        state.accept(&notice(3, 10, 100), 20).unwrap();
++        save_state(&dir, &state).unwrap();
++        assert_eq!(load_state(&dir), state);
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
+ 
+     #[test]
+     fn good_notice_is_accepted() {
+@@ -182,14 +355,15 @@ mod tests {
+         let key = SigningKey::from_bytes(&[7u8; 32]);
+         let pubkey = key.verifying_key();
+         for body in [
+-            r#"{"app":"other","version":"5.2.0","page":"https://x.example/"}"#,
+-            r#"{"app":"portwallet","version":"latest","page":"https://x.example/"}"#,
+-            r#"{"app":"portwallet","version":"5.2.0","page":"http://x.example/"}"#,
+-            r#"{"app":"portwallet","version":"5.2.0","page":"javascript:alert(1)"}"#,
++            r#"{"app":"other","version":"5.2.0","page":"https://x.example/","sequence":1,"issued":1,"expires":2}"#,
++            r#"{"app":"portwallet","version":"latest","page":"https://x.example/","sequence":1,"issued":1,"expires":2}"#,
++            r#"{"app":"portwallet","version":"5.2.0","page":"http://x.example/","sequence":1,"issued":1,"expires":2}"#,
++            r#"{"app":"portwallet","version":"5.2.0","page":"javascript:alert(1)","sequence":1,"issued":1,"expires":2}"#,
++            r#"{"app":"portwallet","version":"5.2.0","page":"https://x.example/"}"#,
+         ] {
+             assert!(verify_notice(&pubkey, body.as_bytes(), &signed(&key, body)).is_err(), "{body}");
+         }
+-        let onion = r#"{"app":"portwallet","version":"5.2.0","page":"http://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuv.onion/"}"#;
++        let onion = r#"{"app":"portwallet","version":"5.2.0","page":"http://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuv.onion/","sequence":1,"issued":1,"expires":2}"#;
+         assert!(verify_notice(&pubkey, onion.as_bytes(), &signed(&key, onion)).is_ok());
+     }
+ }
+-- 
+2.43.0
+

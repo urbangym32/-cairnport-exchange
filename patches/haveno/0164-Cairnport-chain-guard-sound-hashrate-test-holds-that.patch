@@ -1,0 +1,1271 @@
+From 82c522a37d2c1e46e699aed2601c1dd4d195edf0 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:22:20 +0000
+Subject: [PATCH 164/183] Cairnport: chain guard: sound hashrate test, holds
+ that never revert trades, bounded checkpoint waits, per-trader escrow shares
+ (review R4-1, R4-3)
+
+Review R4-1: the hashrate check compared the last 30 blocks with the day using the
+newest timestamps. The time of 30 blocks varies by about 18%, so with honest blocks
+it fired almost every day, one block dated two hours ahead (allowed by the network)
+also fired it, and each firing paused all new trades and deposit unlocks for 24
+hours. The pause even moved trades that had unlocked back to "confirmed".
+
+- Block times are now measured between medians of 11 timestamps, so no single
+  miner's timestamp moves them. The last 60 blocks are compared with the day's
+  rate and only a change of 2.5x or more, seen at each of the last 10 tips,
+  counts. Over two simulated years of honest blocks (exponential block times,
+  clock noise, the network's median rule) not one tip comes near the alarm level
+  (unit test); a 3x hash burst or most of the hash leaving is seen.
+- The reaction is mild: for 6 hours the confirmations of trades whose requirement
+  is fixed then are doubled (never above the cap because of it) and the
+  open-escrow cap is halved. It never pauses trading or holds deposits.
+- A deep reorganisation (which needs a majority) still holds new trades and the
+  deposits that have not unlocked yet, now for 6 hours.
+- A stale tip is judged by this node's own time since the tip last moved, so a
+  back-dated block holds nothing beyond the next block.
+- A hold is only checked before a trade moves forward: the deposit state used to
+  revert a trade is the chain state alone, so no hold moves a trade back.
+- Only new headers are read on each refresh (plus 32 below the last tip to see
+  shallow reorganisations), not 720 every 30 seconds.
+
+Review R4-3: after the first checkpoint every deposit waited for a later one, for
+ever, and a wrong checkpoint halted trading. Now a deposit waits for a matching
+checkpoint above its block only while the latest checkpoint is less than 720
+blocks old, and at most 90 blocks past its confirmation requirement; after that
+the confirmation count decides (logged). A checkpoint co-signed before its block
+existed is ignored. A checkpoint that does not match this node's chain refuses
+new trades and holds deposits that have not unlocked yet for at most 6 hours
+from when this node first saw the mismatch (the first-seen time is kept across
+restarts, so a restart never starts the hold again); then it is only reported.
+
+Open-escrow cap (review R4, griefing): the cap counts only funded escrow that a
+reorganisation could still reverse (not checkpointed, not deeper than the longest
+requirement). Each counterparty may use at most 25% of it, funded or not, and
+trades between traders without a completed trade on this node at most 50%, so a
+griefer taking its own offers through sockpuppets blocks only its own share.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/core/trade/Trade.java    |  18 +-
+ .../java/haveno/core/trade/TradeManager.java  |   6 +-
+ .../trade/cairnport/CairnportChainGuard.java  | 431 +++++++++++++-----
+ .../trade/cairnport/CairnportTradeSafety.java |  90 +++-
+ .../cairnport/CairnportChainGuardTest.java    | 307 +++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  |  85 ----
+ 6 files changed, 724 insertions(+), 213 deletions(-)
+ create mode 100644 core/src/test/java/haveno/core/trade/cairnport/CairnportChainGuardTest.java
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 7597d77d0..0edeb874e 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -4903,13 +4903,14 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     /**
+-     * Second sweep N-1: deposits do not count as unlocked while settlement is suspended, while the chain guard pauses
+-     * (deep reorganisation, hashrate change, stale tip, checkpoint mismatch) or, once operator checkpoints exist, until
+-     * a checkpoint matching this node's chain covers the deposits' blocks.
++     * Second sweep N-1: deposits do not count as unlocked while settlement is suspended, while the chain guard holds
++     * (deep reorganisation, stale tip, a checkpoint mismatch for a bounded time) or, while the operator publishes
++     * checkpoints, for a bounded time until a checkpoint matching this node's chain covers the deposits' blocks.
++     * Review R4-1: only checked before the trade moves forward; a hold never moves a trade back.
+      */
+     private boolean isCairnportDepositUnlockHeld() {
+         if (getCairnportSafety().isSettlementSuspended()) return true;
+-        String hold = haveno.core.trade.cairnport.CairnportChainGuard.get().depositHoldReason(getCairnportMaxDepositHeight(), System.currentTimeMillis());
++        String hold = haveno.core.trade.cairnport.CairnportChainGuard.get().depositHoldReason(getCairnportMaxDepositHeight(), getRequiredDepositConfirmations(), System.currentTimeMillis());
+         if (hold != null) log.debug("Cairnport: deposits of {} {} held: {}", getClass().getSimpleName(), getShortId(), hold);
+         return hold != null;
+     }
+@@ -4929,7 +4930,9 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             // fix the confirmation requirement from the whole escrow and the current block reward
+             if (safety.getRequiredConfirmations() == null) {
+                 BigInteger escrow = makerDepositTx.getIncomingAmount().add(takerDepositTx == null ? BigInteger.ZERO : takerDepositTx.getIncomingAmount());
+-                safety.getOrSetRequiredConfirmations(escrow, haveno.core.trade.cairnport.CairnportTradeSafety.getConservativeBlockReward());
++                // review R4-1: during a hashrate anomaly the requirement fixed now is doubled
++                safety.getOrSetRequiredConfirmations(escrow, haveno.core.trade.cairnport.CairnportTradeSafety.getConservativeBlockReward(),
++                        haveno.core.trade.cairnport.CairnportChainGuard.get().confirmationFactor(System.currentTimeMillis()));
+             }
+ 
+             // watch each deposit's block
+@@ -5327,9 +5330,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         if (makerDepositTx == null || (!hasBuyerAsTakerWithoutDeposit() && takerDepositTx == null)) return State.ARBITRATOR_PUBLISHED_DEPOSIT_TXS;
+         if (makerDepositTx.isFailed() || (!hasBuyerAsTakerWithoutDeposit() && takerDepositTx.isFailed())) return State.ARBITRATOR_PUBLISHED_DEPOSIT_TXS;
+         if (makerDepositTx.getNumConfirmations() == null || (!hasBuyerAsTakerWithoutDeposit() && takerDepositTx.getNumConfirmations() == null)) return State.ARBITRATOR_PUBLISHED_DEPOSIT_TXS;
+-        if (makerDepositTx.getNumConfirmations() >= getDepositsFinalizedConfirmations() && (hasBuyerAsTakerWithoutDeposit() || takerDepositTx.getNumConfirmations() >= getDepositsFinalizedConfirmations()) && !isCairnportDepositUnlockHeld()) return State.DEPOSIT_TXS_FINALIZED_IN_BLOCKCHAIN;
++        // review R4-1: the chain state only; a chain guard hold must never revert a trade that already moved forward
++        if (makerDepositTx.getNumConfirmations() >= getDepositsFinalizedConfirmations() && (hasBuyerAsTakerWithoutDeposit() || takerDepositTx.getNumConfirmations() >= getDepositsFinalizedConfirmations())) return State.DEPOSIT_TXS_FINALIZED_IN_BLOCKCHAIN;
+         int required = getRequiredDepositConfirmations();
+-        if (makerDepositTx.getNumConfirmations() >= required && (hasBuyerAsTakerWithoutDeposit() || takerDepositTx.getNumConfirmations() >= required) && !isCairnportDepositUnlockHeld()) return State.DEPOSIT_TXS_UNLOCKED_IN_BLOCKCHAIN;
++        if (makerDepositTx.getNumConfirmations() >= required && (hasBuyerAsTakerWithoutDeposit() || takerDepositTx.getNumConfirmations() >= required)) return State.DEPOSIT_TXS_UNLOCKED_IN_BLOCKCHAIN;
+         if (makerDepositTx.isConfirmed() && (hasBuyerAsTakerWithoutDeposit() || takerDepositTx.isConfirmed())) return State.DEPOSIT_TXS_CONFIRMED_IN_BLOCKCHAIN;
+         if (isSeen(makerDepositTx) && (hasBuyerAsTakerWithoutDeposit() || isSeen(takerDepositTx))) return State.DEPOSIT_TXS_SEEN_IN_NETWORK;
+         return State.ARBITRATOR_PUBLISHED_DEPOSIT_TXS;
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index fccea92b7..8a7bd3ce8 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -878,7 +878,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                 checkArgument(request.getTradePrice() > 0, "Trade price must be positive");
+                 offer.verifyTradePrice(request.getTradePrice(), true);
+                 // Cairnport security pass (SEC-A4 M2): maker side of the confirmation cap
+-                haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit(), java.util.List.of(request.getTakerPubKeyRing()));
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
+                 haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+                 haveno.core.cairnport.user.CairnportDeclarationService.requireAccepted(); // 0062 (A2-05): maker side needs the declaration too
+@@ -1010,7 +1010,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+ 
+             // Cairnport security pass (SEC-A4 M2): arbitrator side of the confirmation cap
+             try {
+-                haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
++                haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit(), java.util.List.of(offer.getPubKeyRing(), request.getTakerPubKeyRing()));
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
+                 haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+             } catch (Exception e) {
+@@ -1170,7 +1170,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                         checkArgument(!wasOfferAlreadyUsedInTrade(offer.getId()));
+ 
+                         // Cairnport security pass (SEC-A4 M2): the confirmation cap applies to every take, not only gRPC ones
+-                        haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(tradeAmount, offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit());
++                        haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(tradeAmount, offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit(), java.util.List.of(offer.getPubKeyRing()));
+                         haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
+                         haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+ 
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
+index 3ad533ced..65a3c3e6e 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
+@@ -32,6 +32,7 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.NavigableMap;
+ import java.util.TreeMap;
++import java.util.concurrent.ConcurrentSkipListMap;
+ import java.util.function.Supplier;
+ import javax.annotation.Nullable;
+ import lombok.extern.slf4j.Slf4j;
+@@ -47,14 +48,30 @@ import monero.daemon.model.MoneroBlockHeader;
+  * cost of one block as a fraction of the block reward. That bound only holds while the rentable hash costs more than
+  * VEY's rewards, which cannot be checked from the chain, so the guard adds:</p>
+  * <ul>
+- * <li>a cap on the open escrow of all trades this node takes part in (for an arbitrator: every trade it arbitrates),
+- * because one reorganisation reverses every deposit inside its depth, not only one trade's;</li>
+- * <li>an automatic pause of new trades and of deposit unlocks after a reorganisation deeper than a few blocks, a jump or
+- * drop of the difficulty-implied hashrate, or a tip that stopped moving;</li>
+- * <li>operator checkpoints ({@code VEY_CHECKPOINT} admin records): once one exists, deposits unlock only when a
+- * checkpoint at or above their block matches this node's chain, and a checkpoint that does not match pauses trading.
+- * The VEY nodes enforce the same checkpoints, so a reorganisation below one is refused by the node itself.</li>
++ * <li>a cap on the open escrow of the trades this node takes part in ({@link CairnportTradeSafety}), with a share per
++ * trader and a share for traders without history on this node, because one reorganisation reverses every deposit
++ * inside its depth, not only one trade's;</li>
++ * <li>after a reorganisation deeper than a few blocks (which needs a majority of the hash): new trades are refused and
++ * deposits that have not unlocked yet stay locked for {@link #REORG_PAUSE_MINUTES};</li>
++ * <li>a hashrate anomaly test (review R4-1): block times are measured between medians of 11 timestamps (so no single
++ * miner's timestamp moves them, and a timestamp up to two hours ahead changes nothing), the last
++ * {@link #RECENT_WINDOW} blocks are compared with the day's rate, and only a sustained change of 2.5x or more counts.
++ * Over ten simulated years of honest blocks the test never fires (see the unit test). Its reaction is mild on purpose:
++ * for {@link #ELEVATED_MINUTES} the confirmations of trades whose requirement is fixed then are doubled and the
++ * open-escrow cap is halved. It never holds deposits and never pauses trading;</li>
++ * <li>a tip that stopped moving on this node (stalled chain, or an eclipsed daemon) holds new trades and deposit unlocks
++ * while it lasts;</li>
++ * <li>operator checkpoints ({@code VEY_CHECKPOINT} admin records, co-signed by two admins on hardware keys, review
++ * R4-3). They are only ever waited for while the operator publishes them: a deposit waits for a matching checkpoint
++ * above its block only while the latest checkpoint is less than {@link #CHECKPOINT_LIVE_BLOCKS} old, and at most
++ * {@link #CHECKPOINT_MAX_WAIT_BLOCKS} blocks past its confirmation requirement; after that the confirmation count alone
++ * decides (logged). A checkpoint that names a block that did not exist when it was co-signed is ignored. A checkpoint
++ * that does not match this node's chain refuses new trades and holds deposits that have not unlocked yet for at most
++ * {@link #CHECKPOINT_MISMATCH_HOLD_MINUTES} from when this node first saw the mismatch; after that it is only
++ * reported.</li>
+  * </ul>
++ * <p>A hold never moves a trade back: deposits that once counted as unlocked stay unlocked (the trade only checks the
++ * hold before moving forward).</p>
+  */
+ @Slf4j
+ public final class CairnportChainGuard {
+@@ -63,49 +80,99 @@ public final class CairnportChainGuard {
+ 
+     /** The attacker's net cost of one block, after keeping its reward, in basis points of the block reward. */
+     public static final long RENTAL_PREMIUM_BPS = Math.max(1, CairnportSettings.atMost("cairnport.rentalPremiumBps", 2500));
+-    /** Open escrow, in block rewards, that an attacker could take with one reorganisation as deep as the longest requirement. */
++    /**
++     * Open escrow, in block rewards, that an attacker could take with one reorganisation as deep as the longest
++     * requirement: such a reorganisation costs {@code MAX_CONFIRMATIONS x premium} rewards, which must be at least
++     * {@code SECURITY_MULTIPLE} times the escrow it can reverse (720 x 0.25 / 2 = 90 rewards by default).
++     */
+     public static final long MAX_OPEN_ESCROW_REWARDS = CairnportSettings.atMost("cairnport.maxOpenEscrowRewards",
+             Math.max(1, CairnportTradeSafety.MAX_CONFIRMATIONS * RENTAL_PREMIUM_BPS / 10_000 / CairnportTradeSafety.SECURITY_MULTIPLE));
+-    /** A reorganisation deeper than this pauses trading. */
++    /** Review R4 (open-escrow griefing): the share of the cap one trader's open trades may use. */
++    public static final long PER_TRADER_ESCROW_PCT = CairnportSettings.atMost("cairnport.perTraderEscrowPct", 25);
++    /** Review R4 (open-escrow griefing): the share of the cap that trades between traders without history on this node may use. */
++    public static final long NEW_TRADER_ESCROW_PCT = CairnportSettings.atMost("cairnport.newTraderEscrowPct", 50);
++    /** A reorganisation deeper than this pauses new trades and the unlock of deposits that have not unlocked yet. */
+     public static final long MAX_REORG_DEPTH = CairnportSettings.atMost("cairnport.maxReorgDepth", 3);
+-    /** Hashrate of the last {@link #SPIKE_WINDOW} blocks above this percentage of the day's (or below its inverse) pauses trading. */
+-    public static final long HASHRATE_CHANGE_PCT = Math.max(101, CairnportSettings.atMost("cairnport.hashrateChangePct", 150));
+-    /** A tip older than this holds deposit unlocks and new trades (stalled chain, or an eclipsed node). */
++    /** How long a deep reorganisation holds new trades and deposits that have not unlocked yet. */
++    public static final long REORG_PAUSE_MINUTES = CairnportSettings.atLeast("cairnport.chainPauseMinutes", 6 * 60);
++    /** Hashrate test: the recent rate must be this many times the day's rate (or its inverse), in percent. */
++    public static final long HASHRATE_ALARM_PCT = Math.max(200, CairnportSettings.atMost("cairnport.hashrateAlarmPct", 250));
++    /** Hashrate test: the change must be seen at this many consecutive tips. */
++    public static final int HASHRATE_SUSTAIN_BLOCKS = (int) Math.max(1, CairnportSettings.atMost("cairnport.hashrateSustainBlocks", 10));
++    /** How long a hashrate anomaly keeps confirmations doubled and the open-escrow cap halved after it was last seen. */
++    public static final long ELEVATED_MINUTES = CairnportSettings.atLeast("cairnport.hashrateElevatedMinutes", 6 * 60);
++    /** A tip that has not moved for this long (and is this old) holds deposit unlocks and new trades. */
+     public static final long MAX_TIP_AGE_MINUTES = CairnportSettings.atMost("cairnport.maxTipAgeMinutes", 30);
+-    /** How long a pause lasts after the last event that triggered it. */
+-    public static final long PAUSE_MINUTES = CairnportSettings.atLeast("cairnport.chainPauseMinutes", 24 * 60);
++    /** Checkpoints are waited for only while the latest matching one is at most this many blocks below the tip. */
++    public static final long CHECKPOINT_LIVE_BLOCKS = Math.max(1, Long.getLong("cairnport.checkpointLiveBlocks", 720));
++    /** A deposit waits for a checkpoint at most this many blocks past its confirmation requirement. */
++    public static final long CHECKPOINT_MAX_WAIT_BLOCKS = Math.max(0, Long.getLong("cairnport.checkpointMaxWaitBlocks", 90));
++    /** A checkpoint that does not match this node's chain holds trading at most this long after this node first saw it. */
++    public static final long CHECKPOINT_MISMATCH_HOLD_MINUTES = Math.max(0, Long.getLong("cairnport.checkpointMismatchHoldMinutes", 6 * 60));
+     /** Off only on the isolated testnet harness, whose blocks are mined in bursts. */
+     public static final boolean ENABLED = CairnportSettings.onUnlessTestnet("cairnport.chainGuard");
+ 
+-    public static final int SPIKE_WINDOW = 30;
+-    public static final int HISTORY = 720;
++    /** Blocks over which a median timestamp is taken (no single miner moves it). */
++    static final int MTP_WINDOW = 11;
++    /** Blocks of the recent rate. */
++    public static final int RECENT_WINDOW = 60;
++    /** Blocks of the day's rate. */
++    public static final int DAY_WINDOW = 720;
++    /** Headers kept and read: the day, the medians and the sustained tips. */
++    public static final int HISTORY = DAY_WINDOW + MTP_WINDOW + 40;
++    /** Monero's (and VEY's) limit on how far ahead of a node's clock a block may be dated. */
++    static final long FUTURE_TIME_LIMIT_SECONDS = 2 * 60 * 60;
+     static final long TARGET_SECONDS = 120;
+     private static final long REFRESH_MS = 30_000;
++    /** Re-read this many blocks below the last known tip on each refresh, to see shallow reorganisations. */
++    private static final int REFETCH_BLOCKS = 32;
+ 
+     private static final Gson GSON = new Gson();
+     private static volatile CairnportChainGuard instance;
+-    private static volatile Supplier<NavigableMap<Long, String>> checkpointSource = () -> {
++    private static volatile Supplier<NavigableMap<Long, Checkpoint>> checkpointSource = () -> {
+         haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
+-        return admin == null ? Collections.emptyNavigableMap() : admin.getState().getCheckpoints();
++        if (admin == null) return Collections.emptyNavigableMap();
++        TreeMap<Long, Checkpoint> out = new TreeMap<>();
++        admin.getState().getCheckpointRecords().forEach((h, c) -> out.put(h, new Checkpoint(c.getHash(), c.getEffectiveAt())));
++        return out;
+     };
+ 
+-    /** Persisted part of the guard, so a restart neither ends a pause nor forgets the blocks it saw. */
++    /** An applied checkpoint: the block hash at its height, and when it took effect (its co-signature, ms). */
++    public static final class Checkpoint {
++        final String hash;
++        final long at;
++
++        public Checkpoint(String hash, long at) {
++            this.hash = hash;
++            this.at = at;
++        }
++    }
++
++    /** Persisted part of the guard, so a restart neither ends a reorganisation pause nor forgets the blocks it saw. */
+     static class Persisted {
+-        long pausedUntil;
++        /** end of the pause after a deep reorganisation (review R4-1: the hashrate test no longer pauses) */
++        long reorgPausedUntil;
+         String pauseReason;
++        /** end of the hashrate anomaly reaction */
++        long elevatedUntil;
++        String elevatedReason;
+         /** block height to block hash, the last {@link #HISTORY} heights seen */
+         TreeMap<Long, String> seen = new TreeMap<>();
+-        /** the highest checkpoint height seen in force, so a node that stops receiving checkpoints still requires them */
+-        long checkpointsRequiredFrom = -1;
++        /** "height:hash" of a mismatching checkpoint to when this node first saw the mismatch (bounds the hold, never extends it) */
++        TreeMap<String, Long> mismatchSeenAt = new TreeMap<>();
+     }
+ 
+     @Nullable private final File file;
+     private Persisted state = new Persisted();
+     private long lastRefresh;
+-    private long tipTimestampSec;
++    private long tipHeight = -1;
++    /** this node's clock when it first saw the current tip height (ms) */
++    private long tipSeenAt;
+     /** the highest checkpoint height that matches this node's chain, -1 if none */
+     private long verifiedCheckpointHeight = -1;
+     @Nullable private String checkpointMismatch;
++    private long checkpointMismatchSince;
++    private final NavigableMap<Long, MoneroBlockHeader> headerCache = new ConcurrentSkipListMap<>();
+ 
+     CairnportChainGuard(@Nullable File file) {
+         this.file = file;
+@@ -114,12 +181,13 @@ public final class CairnportChainGuard {
+                 Persisted p = GSON.fromJson(Files.readString(file.toPath(), StandardCharsets.UTF_8), Persisted.class);
+                 if (p != null) {
+                     if (p.seen == null) p.seen = new TreeMap<>();
++                    if (p.mismatchSeenAt == null) p.mismatchSeenAt = new TreeMap<>();
+                     state = p;
+                 }
+             } catch (Exception e) {
+-                // an unreadable file must not end a pause: pause again
+-                log.error("Cairnport: chain guard state {} is unreadable; pausing trading: {}", file, e.getMessage());
+-                pause("chain guard state could not be read", System.currentTimeMillis());
++                // an unreadable file must not end a reorganisation pause: pause again (bounded like any reorganisation pause)
++                log.error("Cairnport: chain guard state {} is unreadable; pausing new trades: {}", file, e.getMessage());
++                pauseForReorg("chain guard state could not be read", System.currentTimeMillis());
+             }
+         }
+     }
+@@ -136,7 +204,7 @@ public final class CairnportChainGuard {
+     }
+ 
+     /** For tests: replace the instance and the checkpoint source. */
+-    static void setForTest(@Nullable CairnportChainGuard guard, @Nullable Supplier<NavigableMap<Long, String>> checkpoints) {
++    static void setForTest(@Nullable CairnportChainGuard guard, @Nullable Supplier<NavigableMap<Long, Checkpoint>> checkpoints) {
+         instance = guard;
+         if (checkpoints != null) checkpointSource = checkpoints;
+     }
+@@ -156,19 +224,51 @@ public final class CairnportChainGuard {
+         return n.max(BigInteger.valueOf(min)).min(BigInteger.valueOf(Integer.MAX_VALUE)).intValueExact();
+     }
+ 
+-    /** Refuses a new trade when the open escrow of this node's trades plus the new escrow is above the cap. */
+-    public static void checkOpenExposure(BigInteger newEscrow, BigInteger openEscrow, BigInteger blockReward) {
++    /** Open escrow of this node's trades, split as the cap needs it (all atomic units). */
++    public static final class Exposure {
++        /** funded escrow of open trades a reorganisation could still reverse */
++        public BigInteger funded = BigInteger.ZERO;
++        /** escrow of open trades (funded or not) in which neither trader has history on this node */
++        public BigInteger unproven = BigInteger.ZERO;
++        /** escrow of open trades (funded or not) per trader key (a counterparty's, never this node's own) */
++        public final Map<String, BigInteger> perTrader = new TreeMap<>();
++    }
++
++    /**
++     * Refuses a new trade when it would bring the funded open escrow above the cap (halved during a hashrate anomaly),
++     * one of its traders above {@link #PER_TRADER_ESCROW_PCT} of the cap, or trades between traders without history on
++     * this node above {@link #NEW_TRADER_ESCROW_PCT} of the cap. {@code traders} are the new trade's counterparties
++     * (keys), {@code unproven} whether none of them has history on this node.
++     */
++    public static void checkOpenExposure(BigInteger newEscrow, Exposure open, BigInteger blockReward, List<String> traders, boolean unproven, boolean elevated) {
+         BigInteger cap = blockReward.multiply(BigInteger.valueOf(MAX_OPEN_ESCROW_REWARDS));
+-        BigInteger total = newEscrow.add(openEscrow);
++        if (elevated) cap = cap.divide(BigInteger.TWO);
++        String hint = "; try again when open trades have settled";
++        BigInteger total = newEscrow.add(open.funded);
+         if (total.compareTo(cap) > 0) {
+             throw new CairnportTradeSafety.Refused("the escrow of open trades would reach " + total + " atomic units, above the limit of "
+-                    + MAX_OPEN_ESCROW_REWARDS + " block rewards (" + cap + ") that one chain reorganisation may put at risk; try again when open trades have settled");
++                    + cap + " (" + MAX_OPEN_ESCROW_REWARDS + " block rewards" + (elevated ? ", halved during a hashrate anomaly" : "")
++                    + ") that one chain reorganisation may put at risk" + hint);
++        }
++        BigInteger perTrader = cap.multiply(BigInteger.valueOf(PER_TRADER_ESCROW_PCT)).divide(BigInteger.valueOf(100));
++        for (String t : traders) {
++            BigInteger mine = open.perTrader.getOrDefault(t, BigInteger.ZERO).add(newEscrow);
++            if (mine.compareTo(perTrader) > 0)
++                throw new CairnportTradeSafety.Refused("this trader's open trades would hold " + mine + " atomic units of escrow on this node, above the per-trader limit of "
++                        + perTrader + hint);
++        }
++        if (unproven) {
++            BigInteger share = cap.multiply(BigInteger.valueOf(NEW_TRADER_ESCROW_PCT)).divide(BigInteger.valueOf(100));
++            BigInteger mine = open.unproven.add(newEscrow);
++            if (mine.compareTo(share) > 0)
++                throw new CairnportTradeSafety.Refused("open trades between traders without completed trades on this node would hold " + mine
++                        + " atomic units, above their share of " + share + "; the rest is kept for traders with history" + hint);
+         }
+     }
+ 
+     // ------------------------------ chain observation ------------------------------
+ 
+-    /** Reads the last {@link #HISTORY} block headers and the checkpoints, at most every 30 seconds. */
++    /** Reads the new block headers (the last {@link #HISTORY} on the first call) and the checkpoints, at most every 30 seconds. */
+     public void refresh(@Nullable MoneroDaemon monerod) {
+         if (!ENABLED || monerod == null) return;
+         synchronized (this) {
+@@ -179,116 +279,197 @@ public final class CairnportChainGuard {
+         try {
+             long tip = monerod.getLastBlockHeader().getHeight();
+             long start = Math.max(1, tip - HISTORY + 1);
+-            List<MoneroBlockHeader> headers = monerod.getBlockHeadersByRange(start, tip);
+-            NavigableMap<Long, String> checkpoints = checkpointSource.get();
+-            // checkpoints in the fetched range are checked against the headers; below it only the latest one needs reading
+-            Map<Long, String> checkpointHashes = new TreeMap<>();
++            // review R4: only the new headers are read, plus a few below the last known tip to see shallow reorganisations;
++            // if the lowest re-read block changed, the whole window is read again
++            long from = start;
++            if (!headerCache.isEmpty() && headerCache.lastKey() <= tip) from = Math.max(start, headerCache.lastKey() - REFETCH_BLOCKS);
++            List<MoneroBlockHeader> fresh = monerod.getBlockHeadersByRange(from, tip);
++            if (from > start && !fresh.isEmpty()) {
++                MoneroBlockHeader lowest = fresh.get(0);
++                MoneroBlockHeader cached = headerCache.get(lowest.getHeight());
++                if (cached == null || !cached.getHash().equals(lowest.getHash())) {
++                    headerCache.clear();
++                    fresh = monerod.getBlockHeadersByRange(start, tip);
++                }
++            } else if (from == start) {
++                headerCache.clear();
++            }
++            headerCache.tailMap(tip, false).clear();
++            for (MoneroBlockHeader h : fresh) headerCache.put(h.getHeight(), h);
++            headerCache.headMap(start, false).clear();
++            NavigableMap<Long, Checkpoint> checkpoints = checkpointSource.get();
++            // checkpoints in the read range are checked against the headers; below it only the latest one needs reading
++            Map<Long, MoneroBlockHeader> extra = new TreeMap<>();
+             Long below = checkpoints.floorKey(start - 1);
+-            if (below != null) checkpointHashes.put(below, monerod.getBlockHeaderByHeight(below).getHash());
+-            observe(headers, checkpoints, checkpointHashes, System.currentTimeMillis());
++            if (below != null) extra.put(below, monerod.getBlockHeaderByHeight(below));
++            observe(new ArrayList<>(headerCache.values()), checkpoints, extra, System.currentTimeMillis());
+         } catch (Exception e) {
+             log.warn("Cairnport: chain guard could not read the chain: {}", e.getMessage());
+         }
+     }
+ 
+     /**
+-     * Records the headers (any order), pauses on a deep reorganisation or a hashrate change, and checks the checkpoints
+-     * against this chain. {@code extraHashes} are this chain's hashes at checkpoint heights outside {@code headers}.
++     * Records the headers (any order), pauses on a deep reorganisation, runs the hashrate test, and checks the
++     * checkpoints against this chain. {@code extra} are this chain's headers at checkpoint heights outside {@code headers}.
+      */
+-    synchronized void observe(List<MoneroBlockHeader> headers, NavigableMap<Long, String> checkpoints, Map<Long, String> extraHashes, long now) {
++    synchronized void observe(List<MoneroBlockHeader> headers, NavigableMap<Long, Checkpoint> checkpoints, Map<Long, MoneroBlockHeader> extra, long now) {
+         if (headers.isEmpty()) return;
+         List<MoneroBlockHeader> sorted = new ArrayList<>(headers);
+         sorted.sort(Comparator.comparingLong(MoneroBlockHeader::getHeight));
+-        TreeMap<Long, String> chain = new TreeMap<>();
+-        for (MoneroBlockHeader h : sorted) chain.put(h.getHeight(), h.getHash());
+-        chain.putAll(extraHashes);
++        TreeMap<Long, MoneroBlockHeader> chain = new TreeMap<>();
++        for (MoneroBlockHeader h : sorted) chain.put(h.getHeight(), h);
++        extra.forEach(chain::putIfAbsent);
+         MoneroBlockHeader top = sorted.get(sorted.size() - 1);
+-        tipTimestampSec = top.getTimestamp() == null ? 0 : top.getTimestamp();
++        if (top.getHeight() != tipHeight) {
++            // review R4-1: the tip's age is this node's own time since it saw the tip change; on the first look it is the
++            // tip's timestamp, never later than now (a miner's back-dated tip lasts only until the next block)
++            long stamped = top.getTimestamp() == null ? 0 : Math.min(now, top.getTimestamp() * 1000);
++            tipSeenAt = tipHeight < 0 ? stamped : now;
++            tipHeight = top.getHeight();
++        }
+ 
+         // reorganisation: the lowest seen height whose block changed
+         if (!state.seen.isEmpty()) {
+             long oldTip = state.seen.lastKey();
+             Long changedFrom = null;
+             for (Map.Entry<Long, String> e : state.seen.entrySet()) {
+-                String current = chain.get(e.getKey());
+-                if (current != null && !current.equals(e.getValue())) { changedFrom = e.getKey(); break; }
++                MoneroBlockHeader current = chain.get(e.getKey());
++                if (current != null && !current.getHash().equals(e.getValue())) { changedFrom = e.getKey(); break; }
+             }
+             if (changedFrom != null) {
+                 long depth = oldTip - changedFrom + 1;
+-                if (depth > MAX_REORG_DEPTH) pause("reorganisation of " + depth + " blocks from height " + changedFrom, now);
++                if (depth > MAX_REORG_DEPTH) pauseForReorg("reorganisation of " + depth + " blocks from height " + changedFrom, now);
+                 else log.info("Cairnport: chain guard saw a reorganisation of {} blocks from height {}", depth, changedFrom);
+             }
+         }
+-        state.seen.putAll(chain);
++        for (MoneroBlockHeader h : sorted) state.seen.put(h.getHeight(), h.getHash());
++        state.seen.tailMap(top.getHeight(), false).clear(); // a shorter chain after a reorganisation
+         while (state.seen.size() > HISTORY) state.seen.pollFirstEntry();
+ 
+-        // hashrate change
+-        String change = hashrateChange(sorted);
+-        if (change != null) pause(change, now);
++        // hashrate test (review R4-1): elevates, never pauses
++        String anomaly = hashrateAnomaly(sorted);
++        if (anomaly != null) {
++            if (now >= state.elevatedUntil) log.warn("Cairnport: chain guard doubles new trades' confirmations and halves the open-escrow cap for {} minutes: {}", ELEVATED_MINUTES, anomaly);
++            state.elevatedUntil = now + ELEVATED_MINUTES * 60_000L;
++            state.elevatedReason = anomaly;
++        }
+ 
+-        // checkpoints
+-        checkpointMismatch = null;
+-        verifiedCheckpointHeight = -1;
+-        for (Map.Entry<Long, String> cp : checkpoints.descendingMap().entrySet()) {
+-            String ours = chain.get(cp.getKey());
++        // checkpoints (review R4-3)
++        String mismatch = null;
++        long verified = -1;
++        for (Map.Entry<Long, Checkpoint> cp : checkpoints.descendingMap().entrySet()) {
++            MoneroBlockHeader ours = chain.get(cp.getKey());
+             if (ours == null) continue; // above the tip, or not read
+-            if (!ours.equals(cp.getValue())) {
+-                checkpointMismatch = "this node's VEY chain has block " + ours + " at checkpoint height " + cp.getKey() + ", the operator's checkpoint names " + cp.getValue();
+-                pause(checkpointMismatch, now);
+-                break;
++            Checkpoint c = cp.getValue();
++            // a checkpoint co-signed before its block could exist names a block nobody had seen: ignore it
++            if (ours.getTimestamp() != null && c.at / 1000 < ours.getTimestamp() - FUTURE_TIME_LIMIT_SECONDS) {
++                log.warn("Cairnport: chain guard ignores checkpoint {} at height {}: it took effect before that block existed", c.hash, cp.getKey());
++                continue;
+             }
+-            if (verifiedCheckpointHeight < 0) verifiedCheckpointHeight = cp.getKey();
++            if (!ours.getHash().equals(c.hash)) {
++                if (mismatch == null) {
++                    mismatch = "this node's VEY chain has block " + ours.getHash() + " at checkpoint height " + cp.getKey() + ", the operator's checkpoint names " + c.hash;
++                    String key = cp.getKey() + ":" + c.hash;
++                    Long since = state.mismatchSeenAt.get(key);
++                    if (since == null) {
++                        since = now;
++                        state.mismatchSeenAt.put(key, now);
++                        while (state.mismatchSeenAt.size() > 100) state.mismatchSeenAt.pollFirstEntry();
++                        log.error("Cairnport: chain guard: {}; new trades and deposits that have not unlocked yet are held for at most {} minutes", mismatch, CHECKPOINT_MISMATCH_HOLD_MINUTES);
++                    }
++                    checkpointMismatchSince = since;
++                }
++                continue;
++            }
++            if (verified < 0) verified = cp.getKey();
++        }
++        if (mismatch != null && now - checkpointMismatchSince >= CHECKPOINT_MISMATCH_HOLD_MINUTES * 60_000L) {
++            if (checkpointMismatch == null || !mismatch.equals(checkpointMismatch)) log.error("Cairnport: chain guard no longer holds trading for a checkpoint mismatch (hold time over): {}", mismatch);
+         }
+-        if (!checkpoints.isEmpty()) state.checkpointsRequiredFrom = Math.max(state.checkpointsRequiredFrom, checkpoints.lastKey());
++        checkpointMismatch = mismatch;
++        verifiedCheckpointHeight = verified;
+         save();
+     }
+ 
++    /** Median of the timestamps of the {@link #MTP_WINDOW} blocks ending at index {@code end} (seconds), null if missing. */
++    @Nullable
++    private static Long medianTime(List<MoneroBlockHeader> sorted, int end) {
++        long[] t = new long[MTP_WINDOW];
++        for (int i = 0; i < MTP_WINDOW; i++) {
++            Long ts = sorted.get(end - i).getTimestamp();
++            if (ts == null) return null;
++            t[i] = ts;
++        }
++        java.util.Arrays.sort(t);
++        return t[MTP_WINDOW / 2];
++    }
++
++    /** Sum of the difficulty of the blocks at indexes {@code (from, to]}, null if missing. */
++    @Nullable
++    private static BigInteger work(List<MoneroBlockHeader> sorted, int from, int to) {
++        BigInteger w = BigInteger.ZERO;
++        for (int i = from + 1; i <= to; i++) {
++            BigInteger d = sorted.get(i).getDifficulty();
++            if (d == null) return null;
++            w = w.add(d);
++        }
++        return w;
++    }
++
+     /**
+-     * The difficulty-implied hashrate of the last {@link #SPIKE_WINDOW} blocks against the whole window: both are total
+-     * difficulty over elapsed time, so a burst of extra hash (or hash that left to mine elsewhere) shows at once,
+-     * before the difficulty adjusts. Null if normal or too few blocks.
++     * Ratio of the recent block time to the time the day's hashrate predicts for the recent work, at the tip with index
++     * {@code end}: about 1 for honest blocks, below 1 when hash joined, above 1 when hash left. Null if not computable.
+      */
+     @Nullable
+-    static String hashrateChange(List<MoneroBlockHeader> sortedHeaders) {
+-        int n = sortedHeaders.size();
+-        if (n < 4 * SPIKE_WINDOW) return null;
+-        BigInteger recent = hashrate(sortedHeaders.subList(n - SPIKE_WINDOW - 1, n));
+-        BigInteger day = hashrate(sortedHeaders);
+-        if (recent == null || day == null || day.signum() <= 0) return "block timestamps do not advance over the last " + SPIKE_WINDOW + " blocks";
+-        BigInteger limit = BigInteger.valueOf(HASHRATE_CHANGE_PCT);
+-        BigInteger hundred = BigInteger.valueOf(100);
+-        if (recent.multiply(hundred).compareTo(day.multiply(limit)) > 0)
+-            return "hashrate of the last " + SPIKE_WINDOW + " blocks (" + recent + " H/s) is more than " + HASHRATE_CHANGE_PCT + "% of the day's (" + day + " H/s)";
+-        if (day.multiply(hundred).compareTo(recent.multiply(limit)) > 0)
+-            return "hashrate of the last " + SPIKE_WINDOW + " blocks (" + recent + " H/s) fell below 100/" + HASHRATE_CHANGE_PCT + " of the day's (" + day + " H/s)";
+-        return null;
++    static Double rateRatio(List<MoneroBlockHeader> sorted, int end) {
++        int recentStart = end - RECENT_WINDOW, dayStart = end - DAY_WINDOW;
++        if (dayStart - MTP_WINDOW + 1 < 0) return null;
++        Long tEnd = medianTime(sorted, end), tRecent = medianTime(sorted, recentStart), tDay = medianTime(sorted, dayStart);
++        BigInteger wRecent = work(sorted, recentStart, end), wDay = work(sorted, dayStart, end);
++        if (tEnd == null || tRecent == null || tDay == null || wRecent == null || wDay == null || wDay.signum() <= 0) return null;
++        double daySeconds = Math.max(1, tEnd - tDay);
++        double recentSeconds = Math.max(0, tEnd - tRecent);
++        double expected = daySeconds * wRecent.doubleValue() / wDay.doubleValue();
++        return expected <= 0 ? null : recentSeconds / expected;
+     }
+ 
+-    /** Sum of the difficulty of every block after the first, over the time from the first to the last. */
++    /**
++     * Review R4-1: a hashrate change of at least {@link #HASHRATE_ALARM_PCT} percent (either way) between the last
++     * {@link #RECENT_WINDOW} blocks and the day, seen at each of the last {@link #HASHRATE_SUSTAIN_BLOCKS} tips. Times are
++     * medians of 11 timestamps, so no single block's timestamp moves the result. Null if normal or too few blocks.
++     */
+     @Nullable
+-    private static BigInteger hashrate(List<MoneroBlockHeader> headers) {
+-        MoneroBlockHeader first = headers.get(0), last = headers.get(headers.size() - 1);
+-        if (first.getTimestamp() == null || last.getTimestamp() == null) return null;
+-        long seconds = last.getTimestamp() - first.getTimestamp();
+-        if (seconds <= 0) return null;
+-        BigInteger work = BigInteger.ZERO;
+-        for (MoneroBlockHeader h : headers.subList(1, headers.size())) {
+-            if (h.getDifficulty() == null) return null;
+-            work = work.add(h.getDifficulty());
++    static String hashrateAnomaly(List<MoneroBlockHeader> sorted) {
++        int n = sorted.size();
++        if (n < DAY_WINDOW + MTP_WINDOW + HASHRATE_SUSTAIN_BLOCKS) return null;
++        double limit = HASHRATE_ALARM_PCT / 100.0;
++        Boolean fast = null;
++        double worst = 1;
++        for (int end = n - 1; end > n - 1 - HASHRATE_SUSTAIN_BLOCKS; end--) {
++            if (sorted.get(end).getHeight() - sorted.get(end - DAY_WINDOW).getHeight() != DAY_WINDOW) return null; // not contiguous
++            Double r = rateRatio(sorted, end);
++            if (r == null) return null;
++            boolean isFast = r * limit < 1, isSlow = r > limit;
++            if (!isFast && !isSlow) return null;
++            if (fast != null && fast != isFast) return null;
++            fast = isFast;
++            worst = end == n - 1 ? r : worst;
+         }
+-        return work.divide(BigInteger.valueOf(seconds));
++        return fast
++                ? String.format("the last %d blocks came %.1f times faster than the day's rate at each of the last %d blocks (hash joined)", RECENT_WINDOW, 1 / Math.max(worst, 1e-9), HASHRATE_SUSTAIN_BLOCKS)
++                : String.format("the last %d blocks came %.1f times slower than the day's rate at each of the last %d blocks (hash left)", RECENT_WINDOW, worst, HASHRATE_SUSTAIN_BLOCKS);
+     }
+ 
+     /** A trade deposit moved: a reorganisation at least {@code depth} blocks deep. */
+     public synchronized void reportReorg(long depth, String what) {
+         if (!ENABLED) return;
+-        if (depth > MAX_REORG_DEPTH) pause("reorganisation of at least " + depth + " blocks moved " + what, System.currentTimeMillis());
++        if (depth > MAX_REORG_DEPTH) pauseForReorg("reorganisation of at least " + depth + " blocks moved " + what, System.currentTimeMillis());
+     }
+ 
+-    private void pause(String reason, long now) {
+-        long until = now + PAUSE_MINUTES * 60_000L;
+-        if (until > state.pausedUntil) state.pausedUntil = until;
+-        if (!reason.equals(state.pauseReason)) log.error("Cairnport: chain guard pauses new trades and deposit unlocks until {}: {}", new java.util.Date(state.pausedUntil), reason);
++    private void pauseForReorg(String reason, long now) {
++        long until = now + REORG_PAUSE_MINUTES * 60_000L;
++        if (until > state.reorgPausedUntil) state.reorgPausedUntil = until;
++        if (!reason.equals(state.pauseReason)) log.error("Cairnport: chain guard holds new trades and deposits that have not unlocked yet until {}: {}", new java.util.Date(state.reorgPausedUntil), reason);
+         state.pauseReason = reason;
+         save();
+     }
+@@ -307,37 +488,71 @@ public final class CairnportChainGuard {
+ 
+     // ------------------------------ decisions ------------------------------
+ 
++    /** True while a hashrate anomaly doubles new trades' confirmations and halves the open-escrow cap. */
++    public synchronized boolean isElevated(long now) {
++        return ENABLED && now < state.elevatedUntil;
++    }
++
++    /** Factor for the confirmations of a trade whose requirement is fixed now: 2 during a hashrate anomaly, else 1. */
++    public synchronized int confirmationFactor(long now) {
++        return isElevated(now) ? 2 : 1;
++    }
++
++    @Nullable
++    private String activeMismatch(long now) {
++        return checkpointMismatch != null && now - checkpointMismatchSince < CHECKPOINT_MISMATCH_HOLD_MINUTES * 60_000L ? checkpointMismatch : null;
++    }
++
+     /** Why new trades are refused now, or null. */
+     @Nullable
+     public synchronized String newTradeRefusal(long now) {
+         if (!ENABLED) return null;
+-        if (now < state.pausedUntil) return "VEY chain safety pause until " + new java.util.Date(state.pausedUntil) + ": " + state.pauseReason;
+-        if (checkpointMismatch != null) return checkpointMismatch;
+-        if (tipTimestampSec > 0 && now / 1000 - tipTimestampSec > MAX_TIP_AGE_MINUTES * 60)
+-            return "the VEY chain tip is " + (now / 1000 - tipTimestampSec) / 60 + " minutes old; this node may be cut off from the network";
++        if (now < state.reorgPausedUntil) return "VEY chain safety pause until " + new java.util.Date(state.reorgPausedUntil) + ": " + state.pauseReason;
++        String mismatch = activeMismatch(now);
++        if (mismatch != null) return mismatch;
++        return staleTip(now);
++    }
++
++    @Nullable
++    private String staleTip(long now) {
++        if (tipHeight < 0) return null;
++        // this node's own time since the tip changed (on the first look: since the tip's timestamp), so neither a
++        // back-dated nor a future-dated tip keeps the hold on beyond the next block
++        long sinceSeen = now - tipSeenAt;
++        if (sinceSeen > MAX_TIP_AGE_MINUTES * 60_000L)
++            return "the VEY chain tip has not moved for " + sinceSeen / 60_000 + " minutes; this node may be cut off from the network";
+         return null;
+     }
+ 
+     /**
+-     * Why a trade whose deposits are at heights up to {@code maxDepositHeight} must not count as unlocked yet, or null.
+-     * Once any checkpoint exists, the deposits must lie at or below a checkpoint that matches this node's chain.
++     * Why a trade whose deposits are at heights up to {@code maxDepositHeight} and need {@code required} confirmations must
++     * not count as unlocked yet, or null. Only checked before a trade moves forward: a hold never moves a trade back.
+      */
+     @Nullable
+-    public synchronized String depositHoldReason(@Nullable Long maxDepositHeight, long now) {
++    public synchronized String depositHoldReason(@Nullable Long maxDepositHeight, int required, long now) {
+         if (!ENABLED) return null;
+         String refusal = newTradeRefusal(now);
+         if (refusal != null) return refusal;
+-        boolean required = state.checkpointsRequiredFrom >= 0 || !checkpointSource.get().isEmpty();
+-        if (!required) return null;
++        if (verifiedCheckpointHeight < 0 || tipHeight < 0) return null; // no checkpoints in use: confirmations decide
++        if (tipHeight - verifiedCheckpointHeight > CHECKPOINT_LIVE_BLOCKS) return null; // the operator stopped: confirmations decide
+         if (maxDepositHeight == null) return "deposits are not yet in a block";
+-        if (verifiedCheckpointHeight < maxDepositHeight)
+-            return "waiting for an operator checkpoint at or above the deposits' block " + maxDepositHeight
+-                    + (verifiedCheckpointHeight < 0 ? " (no checkpoint matches this node's chain yet)" : " (latest matching checkpoint " + verifiedCheckpointHeight + ")");
+-        return null;
++        if (verifiedCheckpointHeight >= maxDepositHeight) return null;
++        long confirmations = tipHeight - maxDepositHeight + 1;
++        if (confirmations >= (long) required + CHECKPOINT_MAX_WAIT_BLOCKS) {
++            log.warn("Cairnport: chain guard: no checkpoint covers deposits at {} after {} confirmations; the confirmation count decides", maxDepositHeight, confirmations);
++            return null;
++        }
++        return "waiting for an operator checkpoint at or above the deposits' block " + maxDepositHeight + " (latest matching checkpoint "
++                + verifiedCheckpointHeight + "; at most " + ((long) required + CHECKPOINT_MAX_WAIT_BLOCKS - confirmations) + " more blocks)";
+     }
+ 
+     /** True if deposits at heights up to {@code maxDepositHeight} are below a checkpoint that matches this node's chain. */
+     public synchronized boolean isCheckpointed(@Nullable Long maxDepositHeight) {
+         return maxDepositHeight != null && verifiedCheckpointHeight >= maxDepositHeight;
+     }
++
++    /** Confirmations of a block at {@code height} on this node's chain as last read, or -1 if unknown. */
++    public synchronized long confirmationsOf(@Nullable Long height) {
++        return height == null || tipHeight < 0 ? -1 : Math.max(0, tipHeight - height + 1);
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index bee343829..569639d8d 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -1116,6 +1116,16 @@ public final class CairnportTradeSafety {
+      * confirmations than the cap at the current block reward. Without a daemon connection the check refuses too.
+      */
+     public static void checkOfferWithinCap(BigInteger amount, BigInteger maxBuyerDeposit, BigInteger maxSellerDeposit) {
++        checkOfferWithinCap(amount, maxBuyerDeposit, maxSellerDeposit, java.util.List.of());
++    }
++
++    /**
++     * As above, for a trade with these counterparties (the maker's node passes the taker, the arbitrator both traders;
++     * this node's own key is never counted): each has its own share of the open-escrow cap, and traders without a
++     * completed trade on this node share part of it (review R4, open-escrow griefing).
++     */
++    public static void checkOfferWithinCap(BigInteger amount, BigInteger maxBuyerDeposit, BigInteger maxSellerDeposit,
++                                           java.util.Collection<haveno.common.crypto.PubKeyRing> counterparties) {
+         checkWitnessPolicy("offer or take a trade"); // 0035 (AppSec M2): node policy, checked before any trade starts
+         try {
+             haveno.common.cairnport.TorVersionStatus.checkTradingAllowed("offer or take a trade"); // second sweep TOR-3
+@@ -1133,20 +1143,64 @@ public final class CairnportTradeSafety {
+         // second sweep N-1: chain pause, checkpoint mismatch and the open-escrow cap
+         CairnportChainGuard guard = CairnportChainGuard.get();
+         guard.refresh(haveno.core.trade.HavenoUtils.xmrConnectionService.getMonerod());
+-        String refusal = guard.newTradeRefusal(System.currentTimeMillis());
++        long now = System.currentTimeMillis();
++        String refusal = guard.newTradeRefusal(now);
+         if (refusal != null) throw new Refused(refusal + "; new trades are paused");
+-        CairnportChainGuard.checkOpenExposure(escrow, getOpenEscrowAtRisk(guard), reward);
++        java.util.List<String> keys = new java.util.ArrayList<>();
++        for (haveno.common.crypto.PubKeyRing k : counterparties) if (k != null) keys.add(traderKey(k));
++        java.util.Set<String> proven = provenTraders();
++        boolean unproven = keys.isEmpty() ? false : keys.stream().noneMatch(proven::contains);
++        CairnportChainGuard.checkOpenExposure(escrow, getOpenExposure(guard, proven), reward, keys, unproven, guard.isElevated(now));
++    }
++
++    static String traderKey(haveno.common.crypto.PubKeyRing ring) {
++        return haveno.common.util.Utilities.bytesAsHexString(haveno.common.crypto.Hash.getSha256Hash(ring.getSignaturePubKeyBytes()));
++    }
++
++    /** Counterparty keys of a trade, as this node sees them (never this node's own key). */
++    private static java.util.List<String> counterpartyKeys(haveno.core.trade.Trade trade) {
++        java.util.List<String> out = new java.util.ArrayList<>();
++        for (haveno.core.trade.protocol.TradePeer p : java.util.Arrays.asList(trade.getMaker(), trade.getTaker())) {
++            if (p == null || p.getPubKeyRing() == null) continue;
++            if (trade.isMaker() && p == trade.getMaker()) continue;
++            if (trade.isTaker() && p == trade.getTaker()) continue;
++            out.add(traderKey(p.getPubKeyRing()));
++        }
++        return out;
++    }
++
++    /** Traders with at least one trade on this node that completed with a payout and without a dispute. */
++    private static java.util.Set<String> provenTraders() {
++        java.util.Set<String> out = new java.util.HashSet<>();
++        if (haveno.core.trade.HavenoUtils.tradeManager == null) return out;
++        for (haveno.core.trade.Trade trade : haveno.core.trade.HavenoUtils.tradeManager.getClosedTrades()) {
++            if (!trade.isPayoutPublished() || trade.getDisputeState().isDisputed()) continue;
++            out.addAll(counterpartyKeys(trade));
++        }
++        return out;
+     }
+ 
+-    /** Escrow of this node's open trades that a reorganisation could still reverse: payout not published, deposits not checkpointed. */
+-    private static BigInteger getOpenEscrowAtRisk(CairnportChainGuard guard) {
+-        BigInteger total = BigInteger.ZERO;
+-        if (haveno.core.trade.HavenoUtils.tradeManager == null) return total;
++    /**
++     * Escrow of this node's open trades. The cap counts only funded escrow that a reorganisation could still reverse:
++     * deposits published, payout not published, deposits neither checkpointed nor deeper than the longest requirement
++     * (the depth the cap prices). The per-trader and new-trader shares count every open trade without a payout, funded
++     * or not, so a griefer's unpaid trades use up only its own share.
++     */
++    private static CairnportChainGuard.Exposure getOpenExposure(CairnportChainGuard guard, java.util.Set<String> proven) {
++        CairnportChainGuard.Exposure out = new CairnportChainGuard.Exposure();
++        if (haveno.core.trade.HavenoUtils.tradeManager == null) return out;
+         for (haveno.core.trade.Trade trade : haveno.core.trade.HavenoUtils.tradeManager.getOpenTrades()) {
+-            if (trade.isPayoutPublished() || guard.isCheckpointed(trade.getCairnportMaxDepositHeight())) continue;
+-            total = total.add(trade.getAmount()).add(trade.getBuyerSecurityDepositBeforeMiningFee()).add(trade.getSellerSecurityDepositBeforeMiningFee());
++            if (trade.isPayoutPublished()) continue;
++            BigInteger escrow = trade.getAmount().add(trade.getBuyerSecurityDepositBeforeMiningFee()).add(trade.getSellerSecurityDepositBeforeMiningFee());
++            java.util.List<String> keys = counterpartyKeys(trade);
++            for (String k : keys) out.perTrader.merge(k, escrow, BigInteger::add);
++            if (!keys.isEmpty() && keys.stream().noneMatch(proven::contains)) out.unproven = out.unproven.add(escrow);
++            Long height = trade.getCairnportMaxDepositHeight();
++            if (!trade.isDepositsPublished() || guard.isCheckpointed(height)) continue;
++            if (guard.confirmationsOf(height) >= MAX_CONFIRMATIONS) continue;
++            out.funded = out.funded.add(escrow);
+         }
+-        return total;
++        return out;
+     }
+ 
+     /** Highest block height of the recorded deposits, or null while any watched deposit is unconfirmed or none is watched. */
+@@ -1200,8 +1254,18 @@ public final class CairnportTradeSafety {
+ 
+     /** Fix the requirement once, when both deposits are first known. Returns the stored requirement. */
+     public synchronized int getOrSetRequiredConfirmations(BigInteger escrowAmount, BigInteger blockReward) {
++        return getOrSetRequiredConfirmations(escrowAmount, blockReward, 1);
++    }
++
++    /**
++     * As above, with the requirement multiplied by {@code factor} (review R4-1: 2 while the chain guard sees a hashrate
++     * anomaly), never above the cap because of the factor.
++     */
++    public synchronized int getOrSetRequiredConfirmations(BigInteger escrowAmount, BigInteger blockReward, int factor) {
+         if (state.requiredConfirmations != null) return state.requiredConfirmations;
+-        int n = computeRequiredConfirmations(escrowAmount, blockReward);
++        int base = computeRequiredConfirmations(escrowAmount, blockReward);
++        int n = withFactor(base, factor);
++        if (n != base) event("hashrate anomaly: deposit confirmations raised from " + base + " to " + n);
+         state.requiredConfirmations = n;
+         state.escrowAmount = escrowAmount.toString();
+         state.blockRewardAtCalc = blockReward.toString();
+@@ -1212,6 +1276,12 @@ public final class CairnportTradeSafety {
+         return n;
+     }
+ 
++    /** {@code base x factor}, but the factor alone never lifts a requirement above {@link #MAX_CONFIRMATIONS}. */
++    static int withFactor(int base, int factor) {
++        if (factor <= 1 || base >= MAX_CONFIRMATIONS) return base;
++        return (int) Math.min((long) base * factor, MAX_CONFIRMATIONS);
++    }
++
+     public synchronized Integer getRequiredConfirmations() {
+         return state.requiredConfirmations;
+     }
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportChainGuardTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportChainGuardTest.java
+new file mode 100644
+index 000000000..091661221
+--- /dev/null
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportChainGuardTest.java
+@@ -0,0 +1,307 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.trade.cairnport;
++
++import java.io.File;
++import java.math.BigInteger;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.NavigableMap;
++import java.util.Random;
++import java.util.TreeMap;
++import monero.daemon.model.MoneroBlockHeader;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Second sweep N-1 with review R4-1 and R4-3: the VEY chain guard. */
++public class CairnportChainGuardTest {
++
++    private static final long T0 = 1_700_000_000L;
++    private static final NavigableMap<Long, CairnportChainGuard.Checkpoint> NONE = new TreeMap<>();
++
++    @AfterEach
++    public void reset() {
++        CairnportChainGuard.setForTest(null, () -> new TreeMap<>());
++    }
++
++    /** Honest blocks: exponential block times at a constant hashrate, timestamps with clock noise, Monero's median rule. */
++    private static List<MoneroBlockHeader> honest(Random rnd, int blocks, long difficulty) {
++        List<MoneroBlockHeader> out = new ArrayList<>();
++        double t = T0;
++        for (int h = 1; h <= blocks; h++) {
++            t += -Math.log(1 - rnd.nextDouble()) * 120;
++            out.add(header(h, "main-" + h, stamp(out, t + rnd.nextGaussian() * 20), difficulty));
++        }
++        return out;
++    }
++
++    /** A timestamp the network accepts: above the median of the last 60. */
++    private static long stamp(List<MoneroBlockHeader> chain, double t) {
++        int n = chain.size();
++        if (n == 0) return (long) t;
++        long[] last = new long[Math.min(60, n)];
++        for (int i = 0; i < last.length; i++) last[i] = chain.get(n - 1 - i).getTimestamp();
++        java.util.Arrays.sort(last);
++        return Math.max((long) t, last[last.length / 2] + 1);
++    }
++
++    private static MoneroBlockHeader header(long height, String hash, long timestamp, long difficulty) {
++        MoneroBlockHeader h = new MoneroBlockHeader();
++        h.setHeight(height);
++        h.setHash(hash);
++        h.setTimestamp(timestamp);
++        h.setDifficulty(BigInteger.valueOf(difficulty));
++        return h;
++    }
++
++    /** Evenly spaced blocks, the last {@code recent} at another spacing; blocks from {@code forkFrom} on carry {@code fork} in the hash. */
++    private static List<MoneroBlockHeader> chain(long from, long to, String fork, long forkFrom, long secondsPerBlock, int recent, long recentSecondsPerBlock) {
++        List<MoneroBlockHeader> out = new ArrayList<>();
++        long t = T0;
++        for (long h = from; h <= to; h++) {
++            t += h > to - recent ? recentSecondsPerBlock : secondsPerBlock;
++            out.add(header(h, (h >= forkFrom ? fork : "main") + "-" + h, t, 120_000));
++        }
++        return out;
++    }
++
++    private static List<MoneroBlockHeader> chain(long to) {
++        return chain(1, to, "main", Long.MAX_VALUE, 120, 0, 120);
++    }
++
++    private static long tipMs(List<MoneroBlockHeader> c) {
++        return c.get(c.size() - 1).getTimestamp() * 1000;
++    }
++
++    // ------------------------------ review R4-1: the hashrate test ------------------------------
++
++    @Test
++    public void hashrateTestNeverFiresOnTwoYearsOfHonestBlocks() {
++        Random rnd = new Random(20261210L);
++        List<MoneroBlockHeader> c = honest(rnd, 2 * 365 * 720, 120_000);
++        double alarm = CairnportChainGuard.HASHRATE_ALARM_PCT / 100.0;
++        int alarms = 0;
++        double min = 1, max = 1;
++        int first = CairnportChainGuard.DAY_WINDOW + CairnportChainGuard.MTP_WINDOW;
++        for (int end = first; end < c.size(); end++) {
++            double r = CairnportChainGuard.rateRatio(c, end);
++            min = Math.min(min, r);
++            max = Math.max(max, r);
++            if (r * alarm < 1 || r > alarm) alarms++; // a single tip, without even the sustained-change rule
++        }
++        assertEquals(0, alarms, "honest block-time noise must never look like a 2.5x hashrate change (ratios seen " + min + " to " + max + ")");
++        // and through the guard itself, block by block for a week: nothing elevated, held or refused
++        CairnportChainGuard guard = new CairnportChainGuard(null);
++        int from = c.size() - 7 * 720;
++        for (int end = from; end < c.size(); end++) {
++            List<MoneroBlockHeader> window = c.subList(end - CairnportChainGuard.HISTORY + 1, end + 1);
++            long now = c.get(end).getTimestamp() * 1000 + 30_000;
++            guard.observe(window, NONE, Map.of(), now);
++            assertFalse(guard.isElevated(now));
++            assertNull(guard.newTradeRefusal(now));
++            assertNull(guard.depositHoldReason(c.get(end).getHeight() - 20, 10, now));
++        }
++    }
++
++    @Test
++    public void oneMinersTimestampsNeverMoveTheTest() {
++        Random rnd = new Random(7);
++        List<MoneroBlockHeader> c = honest(rnd, CairnportChainGuard.HISTORY + 100, 120_000);
++        // the newest block dated two hours ahead (Monero's future limit) ...
++        List<MoneroBlockHeader> ahead = new ArrayList<>(c);
++        MoneroBlockHeader tip = ahead.get(ahead.size() - 1);
++        ahead.set(ahead.size() - 1, header(tip.getHeight(), tip.getHash(), tip.getTimestamp() + 7200, 120_000));
++        assertNull(CairnportChainGuard.hashrateAnomaly(ahead));
++        assertTrue(Math.abs(CairnportChainGuard.rateRatio(ahead, ahead.size() - 1) - CairnportChainGuard.rateRatio(c, c.size() - 1)) < 0.1);
++        // ... or back-dated to just above the median of the last 60
++        List<MoneroBlockHeader> back = new ArrayList<>(c.subList(0, c.size() - 1));
++        back.add(header(tip.getHeight(), tip.getHash(), stamp(back, 0), 120_000));
++        assertNull(CairnportChainGuard.hashrateAnomaly(back));
++        // ... one in every ten blocks dated two hours ahead
++        List<MoneroBlockHeader> some = new ArrayList<>();
++        for (MoneroBlockHeader h : c) some.add(h.getHeight() % 10 == 0 ? header(h.getHeight(), h.getHash(), h.getTimestamp() + 7200, 120_000) : h);
++        assertNull(CairnportChainGuard.hashrateAnomaly(some));
++    }
++
++    @Test
++    public void sustainedHashrateChangesAreSeen() {
++        int n = CairnportChainGuard.HISTORY;
++        assertNull(CairnportChainGuard.hashrateAnomaly(chain(n)));
++        assertNotNull(CairnportChainGuard.hashrateAnomaly(chain(1, n, "main", Long.MAX_VALUE, 120, 90, 36))); // 3.3x the hash for 3 hours
++        assertNotNull(CairnportChainGuard.hashrateAnomaly(chain(1, n, "main", Long.MAX_VALUE, 120, 90, 400))); // most of the hash left
++        // a short burst (fewer blocks than the sustained rule needs at the alarm level) is not an anomaly
++        assertNull(CairnportChainGuard.hashrateAnomaly(chain(1, n, "main", Long.MAX_VALUE, 120, 8, 1)));
++    }
++
++    @Test
++    public void hashrateAnomalyElevatesButNeverHolds() {
++        CairnportChainGuard guard = new CairnportChainGuard(null);
++        List<MoneroBlockHeader> c = chain(1, CairnportChainGuard.HISTORY, "main", Long.MAX_VALUE, 120, 90, 36);
++        long now = tipMs(c) + 10_000;
++        guard.observe(c, NONE, Map.of(), now);
++        assertTrue(guard.isElevated(now));
++        assertEquals(2, guard.confirmationFactor(now));
++        assertNull(guard.newTradeRefusal(now), "a hashrate anomaly never pauses trading");
++        assertNull(guard.depositHoldReason(c.get(c.size() - 1).getHeight() - 30, 10, now), "a hashrate anomaly never holds deposits");
++        assertFalse(guard.isElevated(now + CairnportChainGuard.ELEVATED_MINUTES * 60_000L + 1));
++        // doubled requirement, but never pushed above the cap by the factor
++        assertEquals(40, CairnportTradeSafety.withFactor(20, 2));
++        assertEquals(CairnportTradeSafety.MAX_CONFIRMATIONS, CairnportTradeSafety.withFactor(CairnportTradeSafety.MAX_CONFIRMATIONS - 1, 2));
++        assertEquals(CairnportTradeSafety.MAX_CONFIRMATIONS + 5, CairnportTradeSafety.withFactor(CairnportTradeSafety.MAX_CONFIRMATIONS + 5, 2));
++    }
++
++    // ------------------------------ reorganisations and the tip ------------------------------
++
++    @Test
++    public void deepReorganisationsPauseForABoundedTime() throws Exception {
++        File file = Files.createTempDirectory("chain-guard").resolve("guard.json").toFile();
++        CairnportChainGuard guard = new CairnportChainGuard(file);
++        long at = (T0 + 202 * 120) * 1000L;
++        guard.observe(chain(200), NONE, Map.of(), at);
++        assertNull(guard.newTradeRefusal(at));
++        guard.observe(chain(1, 201, "a", 198, 120, 0, 120), NONE, Map.of(), at); // 3 blocks: normal
++        assertNull(guard.newTradeRefusal(at));
++        guard.observe(chain(1, 202, "b", 196, 120, 0, 120), NONE, Map.of(), at); // 6 blocks
++        assertNotNull(guard.newTradeRefusal(at));
++        assertNotNull(guard.depositHoldReason(100L, 10, at));
++        assertNotNull(new CairnportChainGuard(file).newTradeRefusal(at), "a restart does not end it");
++        assertNull(new CairnportChainGuard(file).newTradeRefusal(at + CairnportChainGuard.REORG_PAUSE_MINUTES * 60_000L + 1));
++    }
++
++    @Test
++    public void staleTipCountsThisNodesOwnTime() {
++        CairnportChainGuard guard = new CairnportChainGuard(null);
++        List<MoneroBlockHeader> c = chain(200);
++        long tip = tipMs(c);
++        guard.observe(c, NONE, Map.of(), tip + 1000);
++        assertNull(guard.newTradeRefusal(tip + 60_000));
++        assertNotNull(guard.newTradeRefusal(tip + (CairnportChainGuard.MAX_TIP_AGE_MINUTES + 1) * 60_000));
++        // a new block dated in the past (a miner's choice) is fresh for this node
++        List<MoneroBlockHeader> next = new ArrayList<>(c);
++        next.add(header(201, "main-201", c.get(150).getTimestamp() + 1, 120_000));
++        long later = tip + 3 * 3600_000L;
++        guard.observe(next, NONE, Map.of(), later);
++        assertNull(guard.newTradeRefusal(later + 60_000));
++    }
++
++    // ------------------------------ review R4-3: checkpoints ------------------------------
++
++    private static NavigableMap<Long, CairnportChainGuard.Checkpoint> cps(Object... heightHashAt) {
++        TreeMap<Long, CairnportChainGuard.Checkpoint> m = new TreeMap<>();
++        for (int i = 0; i < heightHashAt.length; i += 3) m.put((Long) heightHashAt[i], new CairnportChainGuard.Checkpoint((String) heightHashAt[i + 1], (Long) heightHashAt[i + 2]));
++        return m;
++    }
++
++    @Test
++    public void checkpointsAreWaitedForOnlyBoundedly() {
++        List<MoneroBlockHeader> c = chain(300);
++        long tip = tipMs(c);
++        long late = tip; // co-signed after the blocks existed
++        CairnportChainGuard guard = new CairnportChainGuard(null);
++        guard.observe(c, NONE, Map.of(), tip);
++        assertNull(guard.depositHoldReason(290L, 10, tip)); // no checkpoints: confirmations decide
++        guard.observe(c, cps(250L, "main-250", late), Map.of(), tip);
++        assertTrue(guard.isCheckpointed(250L));
++        assertNull(guard.depositHoldReason(240L, 10, tip));
++        assertNotNull(guard.depositHoldReason(295L, 10, tip)); // 6 confirmations: waits for the next checkpoint
++        assertNotNull(guard.depositHoldReason(null, 10, tip));
++        // ... but never longer than the requirement plus CHECKPOINT_MAX_WAIT_BLOCKS
++        List<MoneroBlockHeader> c4 = chain(400);
++        guard.observe(c4, cps(250L, "main-250", late), Map.of(), tipMs(c4));
++        long d = 400 - 10 - CairnportChainGuard.CHECKPOINT_MAX_WAIT_BLOCKS + 1;
++        assertTrue(d > 250);
++        assertNull(guard.depositHoldReason(d, 10, tipMs(c4)));
++        assertNotNull(guard.depositHoldReason(d + 1, 10, tipMs(c4)));
++        // when the operator stops publishing, nothing waits for checkpoints any more
++        List<MoneroBlockHeader> longer = chain((int) (250 + CairnportChainGuard.CHECKPOINT_LIVE_BLOCKS + 5));
++        guard.observe(longer.subList(longer.size() - CairnportChainGuard.HISTORY, longer.size()), cps(250L, "main-250", late),
++                Map.of(250L, longer.get(249)), tipMs(longer));
++        assertNull(guard.depositHoldReason(longer.get(longer.size() - 3).getHeight(), 10, tipMs(longer)));
++    }
++
++    @Test
++    public void aMismatchingCheckpointHoldsOnlyForABoundedTime() throws Exception {
++        File file = Files.createTempDirectory("chain-guard").resolve("guard.json").toFile();
++        List<MoneroBlockHeader> c = chain(300);
++        long tip = tipMs(c);
++        CairnportChainGuard guard = new CairnportChainGuard(file);
++        guard.observe(c, cps(250L, "main-250", tip, 280L, "other-280", tip), Map.of(), tip);
++        assertNotNull(guard.newTradeRefusal(tip));
++        assertNotNull(guard.depositHoldReason(290L, 10, tip));
++        long after = tip + CairnportChainGuard.CHECKPOINT_MISMATCH_HOLD_MINUTES * 60_000L + 1;
++        // a restart does not start the hold again
++        CairnportChainGuard restarted = new CairnportChainGuard(file);
++        List<MoneroBlockHeader> c2 = chain(1, 300, "main", Long.MAX_VALUE, 120, 0, 120);
++        restarted.observe(c2, cps(250L, "main-250", tip, 280L, "other-280", tip), Map.of(), after - 120_000);
++        restarted.observe(c2, cps(250L, "main-250", tip, 280L, "other-280", tip), Map.of(), after);
++        String before = restarted.newTradeRefusal(after - 120_000);
++        assertTrue(before != null && before.contains("checkpoint"), "still held just before the hold time ends: " + before);
++        String refusal = restarted.newTradeRefusal(after);
++        assertTrue(refusal == null || !refusal.contains("checkpoint"), "the mismatch no longer holds trading: " + refusal);
++        assertTrue(restarted.isCheckpointed(250L), "the matching checkpoint still counts");
++    }
++
++    @Test
++    public void aCheckpointForABlockThatDidNotExistYetIsIgnored() {
++        List<MoneroBlockHeader> c = chain(300);
++        long tip = tipMs(c);
++        long early = (T0 + 100 * 120) * 1000L; // co-signed when the chain was at about height 100
++        CairnportChainGuard guard = new CairnportChainGuard(null);
++        guard.observe(c, cps(280L, "other-280", early), Map.of(), tip);
++        assertNull(guard.newTradeRefusal(tip), "a checkpoint signed before its block existed is ignored, not a halt");
++        assertFalse(guard.isCheckpointed(280L));
++        assertNull(guard.depositHoldReason(290L, 10, tip));
++    }
++
++    // ------------------------------ open-escrow cap ------------------------------
++
++    @Test
++    public void openEscrowHasPerTraderAndNewTraderShares() {
++        BigInteger reward = BigInteger.valueOf(1000);
++        BigInteger cap = reward.multiply(BigInteger.valueOf(CairnportChainGuard.MAX_OPEN_ESCROW_REWARDS));
++        CairnportChainGuard.Exposure open = new CairnportChainGuard.Exposure();
++        open.funded = cap.subtract(BigInteger.ONE);
++        CairnportChainGuard.checkOpenExposure(BigInteger.ONE, open, reward, List.of(), false, false);
++        assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportChainGuard.checkOpenExposure(BigInteger.TWO, open, reward, List.of(), false, false));
++        // halved during a hashrate anomaly
++        CairnportChainGuard.Exposure half = new CairnportChainGuard.Exposure();
++        half.funded = cap.divide(BigInteger.TWO);
++        assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportChainGuard.checkOpenExposure(BigInteger.ONE, half, reward, List.of(), false, true));
++        // one griefer's unpaid trades fill only its own share ...
++        BigInteger perTrader = cap.multiply(BigInteger.valueOf(CairnportChainGuard.PER_TRADER_ESCROW_PCT)).divide(BigInteger.valueOf(100));
++        CairnportChainGuard.Exposure griefer = new CairnportChainGuard.Exposure();
++        griefer.perTrader.put("griefer", perTrader);
++        assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportChainGuard.checkOpenExposure(BigInteger.ONE, griefer, reward, List.of("griefer"), false, false));
++        CairnportChainGuard.checkOpenExposure(BigInteger.ONE, griefer, reward, List.of("honest"), false, false);
++        // ... and many fresh identities only the share of traders without history
++        BigInteger share = cap.multiply(BigInteger.valueOf(CairnportChainGuard.NEW_TRADER_ESCROW_PCT)).divide(BigInteger.valueOf(100));
++        CairnportChainGuard.Exposure sybils = new CairnportChainGuard.Exposure();
++        sybils.unproven = share;
++        assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportChainGuard.checkOpenExposure(BigInteger.ONE, sybils, reward, List.of("fresh"), true, false));
++        CairnportChainGuard.checkOpenExposure(BigInteger.ONE, sybils, reward, List.of("known"), false, false);
++    }
++}
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 70faf0a08..e69686be1 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -157,91 +157,6 @@ public class CairnportSecurityPassTest {
+         assertThrows(IllegalArgumentException.class, () -> CairnportTradeSafety.checkWithinCap(BigInteger.valueOf(91).multiply(reward), reward));
+     }
+ 
+-    @Test
+-    public void openEscrowIsCappedAcrossTrades() { // second sweep N-1
+-        BigInteger reward = BigInteger.valueOf(1000);
+-        BigInteger cap = reward.multiply(BigInteger.valueOf(CairnportChainGuard.MAX_OPEN_ESCROW_REWARDS));
+-        CairnportChainGuard.checkOpenExposure(BigInteger.ONE, cap.subtract(BigInteger.ONE), reward);
+-        assertThrows(CairnportTradeSafety.Refused.class, () -> CairnportChainGuard.checkOpenExposure(BigInteger.TWO, cap.subtract(BigInteger.ONE), reward));
+-    }
+-
+-    private static List<monero.daemon.model.MoneroBlockHeader> chain(long from, long to, String fork, long forkFrom, long secondsPerBlock, long recentSecondsPerBlock) {
+-        List<monero.daemon.model.MoneroBlockHeader> out = new java.util.ArrayList<>();
+-        long t = 1_700_000_000L;
+-        for (long h = from; h <= to; h++) {
+-            t += h > to - CairnportChainGuard.SPIKE_WINDOW ? recentSecondsPerBlock : secondsPerBlock;
+-            monero.daemon.model.MoneroBlockHeader header = new monero.daemon.model.MoneroBlockHeader();
+-            header.setHeight(h);
+-            header.setHash((h >= forkFrom ? fork : "main") + "-" + h);
+-            header.setTimestamp(t);
+-            header.setDifficulty(BigInteger.valueOf(120_000));
+-            out.add(header);
+-        }
+-        return out;
+-    }
+-
+-    @Test
+-    public void chainGuardPausesOnDeepReorganisationsOnly() throws Exception { // second sweep N-1
+-        java.io.File file = java.nio.file.Files.createTempDirectory("chain-guard").resolve("guard.json").toFile();
+-        CairnportChainGuard guard = new CairnportChainGuard(file);
+-        java.util.NavigableMap<Long, String> none = new java.util.TreeMap<>();
+-        long at = 1_700_000_000_000L + 202 * 120_000L; // chain time of the tip
+-        guard.observe(chain(1, 200, "main", Long.MAX_VALUE, 120, 120), none, java.util.Map.of(), at);
+-        assertNull(guard.newTradeRefusal(at));
+-        // a 3-block reorganisation is normal
+-        guard.observe(chain(1, 201, "a", 198, 120, 120), none, java.util.Map.of(), at);
+-        assertNull(guard.newTradeRefusal(at));
+-        // a 6-block one pauses new trades and deposit unlocks, also after a restart
+-        guard.observe(chain(1, 202, "b", 196, 120, 120), none, java.util.Map.of(), at);
+-        assertNotNull(guard.newTradeRefusal(at));
+-        assertNotNull(guard.depositHoldReason(100L, at));
+-        assertNotNull(new CairnportChainGuard(file).newTradeRefusal(at));
+-        // the pause ends by itself
+-        assertNull(new CairnportChainGuard(file).newTradeRefusal(at + CairnportChainGuard.PAUSE_MINUTES * 60_000L + 1));
+-    }
+-
+-    @Test
+-    public void chainGuardPausesOnHashrateChanges() { // second sweep N-1
+-        assertNull(CairnportChainGuard.hashrateChange(chain(1, 720, "main", Long.MAX_VALUE, 120, 120)));
+-        assertNotNull(CairnportChainGuard.hashrateChange(chain(1, 720, "main", Long.MAX_VALUE, 120, 40))); // three times the hash joined
+-        assertNotNull(CairnportChainGuard.hashrateChange(chain(1, 720, "main", Long.MAX_VALUE, 120, 400))); // most of the hash left
+-        assertNotNull(CairnportChainGuard.hashrateChange(chain(1, 720, "main", Long.MAX_VALUE, 120, 0))); // timestamps stopped
+-    }
+-
+-    @Test
+-    public void depositsUnlockOnlyBelowAMatchingCheckpoint() { // second sweep N-1
+-        long tipMs = (1_700_000_000L + 300 * 120) * 1000L;
+-        java.util.TreeMap<Long, String> checkpoints = new java.util.TreeMap<>();
+-        CairnportChainGuard.setForTest(null, () -> checkpoints);
+-        try {
+-            CairnportChainGuard guard = new CairnportChainGuard(null);
+-            guard.observe(chain(1, 300, "main", Long.MAX_VALUE, 120, 120), checkpoints, java.util.Map.of(), tipMs);
+-            assertNull(guard.depositHoldReason(290L, tipMs)); // no checkpoint published: the confirmation count decides
+-            checkpoints.put(250L, "main-250");
+-            guard.observe(chain(1, 300, "main", Long.MAX_VALUE, 120, 120), checkpoints, java.util.Map.of(), tipMs);
+-            assertNull(guard.depositHoldReason(240L, tipMs));
+-            assertTrue(guard.isCheckpointed(250L));
+-            assertNotNull(guard.depositHoldReason(260L, tipMs)); // above the latest checkpoint
+-            assertNotNull(guard.depositHoldReason(null, tipMs));
+-            // a checkpoint naming another block pauses trading
+-            checkpoints.put(280L, "other-280");
+-            guard.observe(chain(1, 300, "main", Long.MAX_VALUE, 120, 120), checkpoints, java.util.Map.of(), tipMs);
+-            assertNotNull(guard.newTradeRefusal(tipMs));
+-            assertNotNull(guard.depositHoldReason(240L, tipMs));
+-        } finally {
+-            CairnportChainGuard.setForTest(null, null);
+-        }
+-    }
+-
+-    @Test
+-    public void staleTipHoldsNewTrades() { // second sweep N-1
+-        CairnportChainGuard guard = new CairnportChainGuard(null);
+-        long tipMs = (1_700_000_000L + 200 * 120) * 1000L;
+-        guard.observe(chain(1, 200, "main", Long.MAX_VALUE, 120, 120), new java.util.TreeMap<>(), java.util.Map.of(), tipMs);
+-        assertNull(guard.newTradeRefusal(tipMs + 60_000));
+-        assertNotNull(guard.newTradeRefusal(tipMs + (CairnportChainGuard.MAX_TIP_AGE_MINUTES + 1) * 60_000));
+-    }
+-
+     @Test
+     public void moneroConfirmationsCountOnlyOnNodesWithAnHonestView() { // second sweep N-4
+         long now = 1_800_000_000L;
+-- 
+2.43.0
+

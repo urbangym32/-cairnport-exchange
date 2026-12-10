@@ -1,0 +1,1095 @@
+From 7159c7d1d66a5922d18a1806034eb7e0602d4809 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:45:29 +0000
+Subject: [PATCH 134/183] Cairnport: replace the single privilege key with
+ co-signed hardware admin records (second sweep P-1, EP-1, N-3)
+
+One software key (CairnportSettings.PRIVILEGE_PUB_KEYS) could admit any number of
+arbitrators, publish filters (arbitrator, seed and price node bans, persisted to
+the config file), alerts and private notifications. Registration even sent the raw
+private key over gRPC to the online arbitrator node.
+
+On Cairnport networks that key is gone:
+- New roles ARBITRATORS, FILTERS and ANNOUNCEMENTS, one per function, and new
+  admin record types ARBITRATOR_ADD, ARBITRATOR_REMOVE, FILTER_APPROVE and
+  ALERT_APPROVE. Adding an arbitrator, approving a filter and approving an alert
+  always need a second admin with the same role (co-signature, 72 h window).
+  Every signature on these records, and every co-signature of them, must come
+  from a hardware key (v2 text the device shows); only the isolated testnet
+  harness may use software keys.
+- An arbitrator counts only if it is pinned in the build
+  (CairnportGovernance.PINNED_ARBITRATORS, "host:port|sha256(signature key)") and a
+  co-signed ARBITRATOR_ADD admits it. One ARBITRATOR_REMOVE or a new build removes
+  it. No arbitrator is pinned yet: the operator adds the real identities.
+- RegisterDisputeAgent refuses any registration key on these networks: the node
+  registers without a key and logs the identity to admit. Mediators and refund
+  agents cannot register.
+- A filter counts only if a co-signed FILTER_APPROVE names its hash and its
+  readable content (CairnportGovernance.describeFilter, at most 200 characters so a
+  device shows all of it). So seed, node and arbitrator bans never apply or persist
+  from one signature. A filter that loses its approval is dropped with its
+  persisted bans. FilterManager.addCairnportFilter publishes one with a one-time
+  key and returns the body to approve.
+- An alert counts only if a co-signed ALERT_APPROVE carries its exact text, kind,
+  version and date; alert text may not carry links, domains or addresses.
+- Private notifications are not accepted at all.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../java/haveno/core/alert/AlertManager.java  |  32 ++-
+ .../alert/PrivateNotificationManager.java     |   5 +-
+ .../core/api/CoreDisputeAgentsService.java    |  20 ++
+ .../java/haveno/core/app/HavenoSetup.java     |   4 +
+ .../core/cairnport/admin/AdminRecordType.java |  27 ++-
+ .../core/cairnport/admin/AdminRole.java       |   8 +-
+ .../admin/CairnportAdminAdmission.java        |   3 +-
+ .../cairnport/admin/CairnportAdminRecord.java |   4 +
+ .../cairnport/admin/CairnportAdminRules.java  |  31 +++
+ .../cairnport/admin/CairnportAdminState.java  |  48 ++++
+ .../cairnport/admin/CairnportGovernance.java  | 220 ++++++++++++++++++
+ .../main/java/haveno/core/filter/Filter.java  |   2 +-
+ .../haveno/core/filter/FilterManager.java     |  72 +++++-
+ .../dispute/agent/DisputeAgentManager.java    |  20 ++
+ .../arbitrator/ArbitratorManager.java         |  15 +-
+ .../trade/cairnport/CairnportSettings.java    |  10 +-
+ .../cairnport/admin/CairnportAdminTest.java   | 135 +++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  |   5 +-
+ 18 files changed, 638 insertions(+), 23 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java
+
+diff --git a/core/src/main/java/haveno/core/alert/AlertManager.java b/core/src/main/java/haveno/core/alert/AlertManager.java
+index f7cec1d39..2bfc34ad6 100644
+--- a/core/src/main/java/haveno/core/alert/AlertManager.java
++++ b/core/src/main/java/haveno/core/alert/AlertManager.java
+@@ -23,6 +23,8 @@ import com.google.inject.name.Named;
+ import haveno.common.app.DevEnv;
+ import haveno.common.config.Config;
+ import haveno.common.crypto.KeyRing;
++import haveno.core.cairnport.admin.CairnportAdminRules;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.user.User;
+ import haveno.network.p2p.P2PService;
+ import haveno.network.p2p.storage.HashMapChangedListener;
+@@ -96,7 +98,8 @@ public class AlertManager {
+ 
+     protected List<String> getPubKeyList() {
+         // security pass (SEC-A4 M1): Cairnport's own keys only, whatever --useDevPrivilegeKeys says
+-        if (Config.baseCurrencyNetwork() == haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET) return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
++        // second sweep P-1: no key signs alerts on a Cairnport network; a co-signed ALERT_APPROVE does (verifySignature)
++        if (CairnportGovernance.isCairnportNetwork()) return List.of();
+         if (useDevPrivilegeKeys) return List.of(DevEnv.DEV_PRIVILEGE_PUB_KEY);
+         switch (Config.baseCurrencyNetwork()) {
+         case XMR_LOCAL:
+@@ -154,6 +157,27 @@ public class AlertManager {
+         alertMessageCreationTimeStamp = creationTimeStamp;
+     }
+ 
++    /**
++     * Second sweep P-1: on a Cairnport network an alert needs no private key. The node publishes it as it is; every node
++     * shows it only once a co-signed ALERT_APPROVE carries its exact text, kind, version and date (logged here for the admins).
++     */
++    public void addCairnportAlert(Alert alert) {
++        if (!CairnportGovernance.isCairnportNetwork()) throw new IllegalStateException("only on a Cairnport network");
++        if (CairnportAdminRules.hasLink(alert.getMessage())) throw new IllegalArgumentException("an alert may not carry a link or address");
++        if (user.getDevelopersAlert() != null && p2PService.removeData(user.getDevelopersAlert())) user.setDevelopersAlert(null);
++        alert.setSigAndPubKey("cairnport-approved-by-admin-record", keyRing.getSignatureKeyPair().getPublic());
++        alert.setCreationTimeStamp(System.currentTimeMillis());
++        user.setDevelopersAlert(alert);
++        p2PService.addProtectedStorageEntry(alert);
++        log.info("Cairnport: alert published; it shows once ALERT_APPROVE is co-signed with message=[{}] kind={} version={} alertAt={}",
++                alert.getMessage(), CairnportGovernance.alertKind(alert), alert.getVersion(), alert.getCreationTimeStamp());
++    }
++
++    /** Second sweep P-1: shows an alert that arrived before its approval once the approval applies. */
++    public void recheckCairnportAlerts() {
++        p2PService.getP2PDataStorage().getMap().values().forEach(this::onAlertAdded);
++    }
++
+     public boolean addAlertMessageIfKeyIsValid(Alert alert, String privKeyString) {
+         // if there is a previous message we remove that first
+         if (user.getDevelopersAlert() != null)
+@@ -186,6 +210,7 @@ public class AlertManager {
+     }
+ 
+     private boolean isKeyValid(String privKeyString) {
++        if (CairnportGovernance.isCairnportNetwork()) return false; // second sweep P-1: never a pasted private key
+         try {
+             alertSigningKey = ECKey.fromPrivate(new BigInteger(1, HEX.decode(privKeyString)));
+             return getPubKeyList().contains(Utils.HEX.encode(alertSigningKey.getPubKey()));
+@@ -203,6 +228,11 @@ public class AlertManager {
+     }
+ 
+     private boolean verifySignature(Alert alert) {
++        if (CairnportGovernance.isCairnportNetwork()) {
++            boolean approved = CairnportGovernance.isAlertApproved(alert, CairnportGovernance.currentState());
++            if (!approved) log.warn("Cairnport: alert ignored, no co-signed ALERT_APPROVE carries it (second sweep P-1)");
++            return approved;
++        }
+         String signature = alert.getMetadataSignature();
+         if (signature == null) return false;
+         String signaturePayload = alert.getMetadataSignaturePayload();
+diff --git a/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java b/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java
+index 21dc38158..f9255d400 100644
+--- a/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java
++++ b/core/src/main/java/haveno/core/alert/PrivateNotificationManager.java
+@@ -98,8 +98,9 @@ public class PrivateNotificationManager implements MessageListener {
+     }
+ 
+     protected List<String> getPubKeyList() {
+-        // security pass (SEC-A4 M1): Cairnport's own keys only, whatever --useDevPrivilegeKeys says
+-        if (Config.baseCurrencyNetwork() == haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET) return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
++        // second sweep P-1: no private notifications on a Cairnport network (a signed private message is the strongest
++        // phishing channel); no key is trusted for them
++        if (haveno.core.cairnport.admin.CairnportGovernance.isCairnportNetwork()) return List.of();
+         if (useDevPrivilegeKeys) return List.of(DevEnv.DEV_PRIVILEGE_PUB_KEY);
+         switch (Config.baseCurrencyNetwork()) {
+         case XMR_LOCAL:
+diff --git a/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java b/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java
+index a133ac735..246827659 100644
+--- a/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java
++++ b/core/src/main/java/haveno/core/api/CoreDisputeAgentsService.java
+@@ -24,6 +24,7 @@ import haveno.common.config.Config;
+ import haveno.common.crypto.KeyRing;
+ import haveno.common.handlers.ErrorMessageHandler;
+ import haveno.common.handlers.ResultHandler;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.support.SupportType;
+ import static haveno.core.support.SupportType.ARBITRATION;
+ import static haveno.core.support.SupportType.MEDIATION;
+@@ -91,6 +92,25 @@ class CoreDisputeAgentsService {
+             throw new IllegalStateException("p2p service is not bootstrapped yet");
+ 
+         Optional<SupportType> supportType = getSupportType(disputeAgentType);
++        // second sweep P-1 / EP-1: on a Cairnport network a private key is never sent to a node. Only an arbitrator
++        // registers, with no key; it counts once pinned in the build and admitted by a co-signed ARBITRATOR_ADD.
++        if (supportType.isPresent() && CairnportGovernance.isCairnportNetwork()) {
++            if (registrationKey != null && !registrationKey.isEmpty())
++                throw new IllegalArgumentException("never send a private key to a node: on this network an arbitrator registers without a key and is admitted by co-signed admin records");
++            if (supportType.get() != SupportType.ARBITRATION) throw new IllegalArgumentException("only arbitrators register on this network");
++            if (user.getRegisteredArbitrator() != null) {
++                log.warn("ignoring request to re-register as arbitrator");
++                resultHandler.handleResult();
++                return;
++            }
++            log.warn("Cairnport: registering as arbitrator; admit with ARBITRATOR_ADD nodeAddress={} keyHash={} (co-signed) and the build pin {}",
++                    p2PService.getAddress().getFullAddress(), CairnportGovernance.keyHash(keyRing.getPubKeyRing()),
++                    CairnportGovernance.arbitratorId(p2PService.getAddress(), keyRing.getPubKeyRing()));
++            Arbitrator arbitrator = new Arbitrator(p2PService.getAddress(), keyRing.getPubKeyRing(), new ArrayList<>(languageCodes),
++                    new Date().getTime(), new byte[0], "", "", null, null);
++            runOnUserThread(() -> arbitratorManager.addDisputeAgent(arbitrator, resultHandler::handleResult, errorMessageHandler), errorMessageHandler);
++            return;
++        }
+         if (supportType.isPresent()) {
+             ECKey ecKey;
+             String signature;
+diff --git a/core/src/main/java/haveno/core/app/HavenoSetup.java b/core/src/main/java/haveno/core/app/HavenoSetup.java
+index fcf8acfa7..8e837c4f3 100644
+--- a/core/src/main/java/haveno/core/app/HavenoSetup.java
++++ b/core/src/main/java/haveno/core/app/HavenoSetup.java
+@@ -490,6 +490,10 @@ public class HavenoSetup {
+         alertManager.alertMessageProperty().addListener((observable, oldValue, newValue) ->
+                 displayAlertIfPresent(newValue, false));
+         displayAlertIfPresent(alertManager.alertMessageProperty().get(), false);
++        // second sweep P-1: an alert shows once its co-signed ALERT_APPROVE applies, whichever arrived first
++        haveno.core.cairnport.admin.CairnportAdminService cairnportAdmin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        if (cairnportAdmin != null && haveno.core.cairnport.admin.CairnportGovernance.isCairnportNetwork())
++            cairnportAdmin.addListener(state -> UserThread.execute(alertManager::recheckCairnportAlerts));
+ 
+         allBasicServicesInitialized = true;
+ 
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+index 1cecacb69..d6170abf1 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+@@ -70,7 +70,32 @@ public enum AdminRecordType {
+     /** Ends a pause early. Body: scope, reason. */
+     RESUME(AdminRole.SAFETY, Set.of("scope", "reason"), Set.of("scope", "reason")),
+     /** Confirmations needed before an automatic release, by trade size. Body: market, tiers ("upTo:conf,...,*:conf"), note. */
+-    SET_CONFIRMATION_TIERS(AdminRole.SAFETY, Set.of("market", "tiers", "note"), Set.of("market", "tiers"));
++    SET_CONFIRMATION_TIERS(AdminRole.SAFETY, Set.of("market", "tiers", "note"), Set.of("market", "tiers")),
++    /**
++     * Second sweep P-1: admit an arbitrator. Body: nodeAddress (host:port), keyHash (sha256 of the arbitrator's signature
++     * public key, hex), name, reason. Always needs a second admin with the role, both on hardware keys; the arbitrator
++     * must also be pinned in the build ({@link CairnportGovernance}).
++     */
++    ARBITRATOR_ADD(AdminRole.ARBITRATORS, Set.of("nodeAddress", "keyHash", "name", "reason"), Set.of("nodeAddress", "keyHash", "reason")),
++    /** Second sweep P-1: remove an arbitrator (the safe direction: one admin may do it alone). Body: nodeAddress, keyHash, reason. */
++    ARBITRATOR_REMOVE(AdminRole.ARBITRATORS, Set.of("nodeAddress", "keyHash", "reason"), Set.of("nodeAddress", "keyHash", "reason")),
++    /**
++     * Second sweep P-1: approve one network filter. Body: filterHash (sha256 of the unsigned filter, hex), content (the
++     * filter's readable description, {@link CairnportGovernance#describeFilter}, so a device shows what is approved),
++     * reason. Always needs a second admin with the role, both on hardware keys.
++     */
++    FILTER_APPROVE(AdminRole.FILTERS, Set.of("filterHash", "content", "reason"), Set.of("filterHash", "content", "reason")),
++    /**
++     * Second sweep P-1: approve one in-app alert. Body: message (the exact text, no links), kind (INFO, UPDATE or
++     * PRERELEASE), version, alertAt (the alert's creation time, ms), reason. Always needs a second admin with the role,
++     * both on hardware keys.
++     */
++    ALERT_APPROVE(AdminRole.ANNOUNCEMENTS, Set.of("message", "kind", "version", "alertAt", "reason"), Set.of("message", "kind", "alertAt", "reason"));
++
++    /** Second sweep P-1: types that replace the old single privilege key; each signature on them must come from a hardware key. */
++    public boolean isGovernance() {
++        return this == ARBITRATOR_ADD || this == ARBITRATOR_REMOVE || this == FILTER_APPROVE || this == ALERT_APPROVE;
++    }
+ 
+     public final AdminRole requiredRole;
+     public final Set<String> allowedKeys;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+index b68ae6103..4fd698a21 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRole.java
+@@ -34,7 +34,13 @@ public enum AdminRole {
+     /** Read-only: may sign notes only. */
+     AUDITOR,
+     /** Emergency pause and resume, and the payment confirmation tiers (stage 3). */
+-    SAFETY;
++    SAFETY,
++    /** Second sweep P-1: admit and remove arbitrators (adding one always needs a second admin with this role). */
++    ARBITRATORS,
++    /** Second sweep P-1: approve a network filter (always with a second admin with this role). */
++    FILTERS,
++    /** Second sweep P-1: approve an in-app alert (always with a second admin with this role). */
++    ANNOUNCEMENTS;
+ 
+     public static AdminRole parse(String name) {
+         for (AdminRole r : values()) if (r.name().equals(name)) return r;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index b1b898c9d..d3a7a1997 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -117,7 +117,8 @@ final class CairnportAdminAdmission {
+ 
+         static Refetch of(CairnportAdminRecord r) {
+             boolean critical = r.isRootRecord() || r.getCert().getRoleSet().stream()
+-                    .anyMatch(role -> role == AdminRole.SAFETY || role == AdminRole.PRICING || role == AdminRole.FEES);
++                    .anyMatch(role -> role == AdminRole.SAFETY || role == AdminRole.PRICING || role == AdminRole.FEES
++                            || role == AdminRole.ARBITRATORS || role == AdminRole.FILTERS); // second sweep P-1
+             return new Refetch(r.getSignerHex(), critical, r.isRootRecord());
+         }
+     }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index d77b77f65..249de9533 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -216,6 +216,10 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         byte[] bytes = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
+         String v2 = AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes);
+         if (!AdminCrypto.verify(signerPubKey, bytes, signature, v2)) return "bad signature";
++        // second sweep P-1: arbitrator admission, filters and alerts replace a single software key, so every signature on
++        // them comes from a hardware key that shows the action (only the isolated testnet harness may use software keys)
++        if (t.isGovernance() && !AdminCrypto.isMessageSignature(signature) && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
++            return t + " must be signed on a hardware key";
+         if (AdminCrypto.isMessageSignature(signature)) {
+             // review R-8: a device signature must have been over a text the device shows, and over what it co-signs or approves
+             if (v2.length() > AdminCrypto.MAX_DEVICE_TEXT) return "the text for the device is too long to be shown";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index 272f5ca34..b9c498673 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -26,6 +26,7 @@ import java.math.BigDecimal;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Set;
+ import lombok.extern.slf4j.Slf4j;
+ 
+ /**
+@@ -346,6 +347,25 @@ public final class CairnportAdminRules {
+                 return body.get("nodeAddress").matches("[A-Za-z0-9.\\-]{1,100}:[0-9]{1,5}") ? null : "node address must be host:port";
+             case BAN_PAYMENT_ADDRESS: case UNBAN_PAYMENT_ADDRESS:
+                 return body.get("address").matches("[A-Za-z0-9]{20,120}") ? null : "bad payment address";
++            case ARBITRATOR_ADD: case ARBITRATOR_REMOVE: {
++                if (!body.get("nodeAddress").matches("[A-Za-z0-9.\\-]{1,100}:[0-9]{1,5}")) return "node address must be host:port";
++                if (!body.get("keyHash").matches("[0-9a-f]{64}")) return "keyHash must be 64 lower-case hex characters";
++                String name = body.get("name");
++                return name != null && name.length() > MAX_GOVERNANCE_NAME ? "name too long" : null;
++            }
++            case FILTER_APPROVE: {
++                if (!body.get("filterHash").matches("[0-9a-f]{64}")) return "filterHash must be 64 lower-case hex characters";
++                return body.get("content").length() > MAX_GOVERNANCE_TEXT ? "filter content longer than " + MAX_GOVERNANCE_TEXT + " characters (a device must show all of it)" : null;
++            }
++            case ALERT_APPROVE: {
++                String m = body.get("message");
++                if (m.length() > MAX_GOVERNANCE_TEXT) return "alert longer than " + MAX_GOVERNANCE_TEXT + " characters (a device must show all of it)";
++                if (hasLink(m)) return "an alert may not carry a link or address (official channels are listed in the app)";
++                if (!Set.of("INFO", "UPDATE", "PRERELEASE").contains(body.get("kind"))) return "kind must be INFO, UPDATE or PRERELEASE";
++                String v = body.get("version");
++                if (v != null && !v.matches("[0-9]{1,4}(\\.[0-9]{1,4}){0,3}")) return "version must look like 1.2.3";
++                return body.get("alertAt").matches("[1-9][0-9]{0,15}") ? null : "alertAt must be a time in ms";
++            }
+             case DISPUTE_DECISION: {
+                 String w = body.get("winner");
+                 if (!("BUYER".equals(w) || "SELLER".equals(w) || "SPLIT".equals(w))) return "winner must be BUYER, SELLER or SPLIT";
+@@ -356,6 +376,17 @@ public final class CairnportAdminRules {
+         }
+     }
+ 
++    /** Second sweep P-1: longest filter description or alert text a governance record carries (a co-signer's device shows it whole). */
++    public static final int MAX_GOVERNANCE_TEXT = 200;
++    public static final int MAX_GOVERNANCE_NAME = 40;
++    private static final java.util.regex.Pattern LINK = java.util.regex.Pattern.compile(
++            "(?i)([a-z][a-z0-9+.-]*://|www\\.|\\.onion\\b|@|\\b[a-z0-9-]+\\.(com|org|net|io|app|exchange|xyz|co|me|info|dev|link|site|top|ru|cc|to|gg|sh)\\b)");
++
++    /** True if the text holds something that reads as a link, a domain or a contact address (phishing in a signed alert). */
++    public static boolean hasLink(String text) {
++        return text != null && LINK.matcher(text).find();
++    }
++
+     public static String validateUsdPrice(String s) {
+         if (s == null) return "missing usdPrice";
+         if (!s.matches("[0-9]{1,10}(\\.[0-9]{1," + MAX_USD_DECIMALS + "})?")) return "usdPrice must be a plain decimal with at most " + MAX_USD_DECIMALS + " decimals";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 0a169dbba..27e9d9c73 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -180,6 +180,12 @@ public final class CairnportAdminState {
+     private final Map<String, PendingRecord> pending = new TreeMap<>();
+     /** Root approvals by certificate hash. */
+     private final Map<String, CertApproval> certApprovals = new HashMap<>();
++    /** Second sweep P-1: admitted arbitrators ("nodeAddress|keyHash") with the hash of the admitting record. */
++    private final Map<String, String> admittedArbitrators = new TreeMap<>();
++    /** Second sweep P-1: approved filters, filter hash to the approved readable content. */
++    private final Map<String, String> approvedFilters = new TreeMap<>();
++    /** Second sweep P-1: approved alerts (the approving records' bodies). */
++    private final List<Map<String, String>> approvedAlerts = new ArrayList<>();
+     private final transient Map<String, Long> lastPauseBySigner = new HashMap<>();
+     private final transient Map<String, CairnportAdminRecord> pendingRecords = new HashMap<>();
+     private final transient Map<String, List<String>> pendingSigners = new HashMap<>();
+@@ -418,6 +424,7 @@ public final class CairnportAdminState {
+     private static boolean survivesFork(AdminRecordType t) {
+         switch (t) {
+             case COSIGN: case SET_FEE_POLICY: case SET_MARKET_POLICY: case SET_CONFIRMATION_TIERS: case PAUSE: case RESUME:
++            case ARBITRATOR_ADD: case FILTER_APPROVE: case ALERT_APPROVE:
+                 return true;
+             default:
+                 return false;
+@@ -506,6 +513,7 @@ public final class CairnportAdminState {
+             case SET_MARKET_POLICY: case SET_FEE_POLICY: case BAN_OFFER: case UNBAN_OFFER: case BAN_NODE: case UNBAN_NODE:
+             case BAN_PAYMENT_ADDRESS: case UNBAN_PAYMENT_ADDRESS: case ROOT_REVOKE: case ROOT_APPROVE_CERT:
+             case PAUSE: case RESUME: case SET_CONFIRMATION_TIERS:
++            case ARBITRATOR_ADD: case ARBITRATOR_REMOVE: case FILTER_APPROVE: case ALERT_APPROVE:
+                 return true;
+             default:
+                 return false;
+@@ -597,6 +605,12 @@ public final class CairnportAdminState {
+                 for (ConfirmationTier t : next) if (t.getConfirmations() > max) return "more than " + max + " confirmations";
+                 return null;
+             }
++            case ARBITRATOR_ADD:
++                return "admitting an arbitrator";
++            case FILTER_APPROVE:
++                return "approving a network filter";
++            case ALERT_APPROVE:
++                return "approving an in-app alert";
+             case PAUSE:
+                 return Integer.parseInt(b.get("minutes")) > CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES
+                         ? "pause longer than " + (CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES / 60) + " hours" : null;
+@@ -625,6 +639,9 @@ public final class CairnportAdminState {
+             refused = "co-signature not within 72 hours after the record";
+         else if (pendingSigners.get(target).contains(c.getSignerHex())) refused = "this admin already signed it";
+         else if (!c.getCert().getRoleSet().contains(t.getRecordType().requiredRole)) refused = "co-signer lacks the " + t.getRecordType().requiredRole + " role";
++        else if (t.getRecordType().isGovernance() && !AdminCrypto.isMessageSignature(c.getSignature())
++                && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
++            refused = "a co-signature of " + t.getRecordType() + " must come from a hardware key (second sweep P-1)";
+         if (refused != null) { status.put(c, Status.REFUSED); detail.put(c, refused); return; }
+         List<String> signers = pendingSigners.get(target);
+         signers.add(c.getSignerHex());
+@@ -727,6 +744,17 @@ public final class CairnportAdminState {
+                 tierPolicies.put(b.get("market"), new TierPolicy(b.get("market"), List.copyOf(tiers), at, r.getHashHex(), label));
+                 return null;
+             }
++            case ARBITRATOR_ADD:
++                admittedArbitrators.put(arbitratorId(b.get("nodeAddress"), b.get("keyHash")), r.getHashHex());
++                return null;
++            case ARBITRATOR_REMOVE:
++                return admittedArbitrators.remove(arbitratorId(b.get("nodeAddress"), b.get("keyHash"))) == null ? "this arbitrator is not admitted" : null;
++            case FILTER_APPROVE:
++                approvedFilters.put(b.get("filterHash"), b.get("content"));
++                return null;
++            case ALERT_APPROVE:
++                approvedAlerts.add(Map.copyOf(b));
++                return null;
+             case PAUSE: {
+                 long until = at + Integer.parseInt(b.get("minutes")) * 60_000L;
+                 pauses.add(new Pause(b.get("scope"), b.get("reason"), at, until, List.copyOf(signers), r.getHashHex(), signers.size() > 1));
+@@ -846,6 +874,26 @@ public final class CairnportAdminState {
+         return certApprovals.get(cert.getCertHashHex());
+     }
+ 
++    static String arbitratorId(String nodeAddress, String keyHash) {
++        return nodeAddress.toLowerCase() + "|" + keyHash.toLowerCase();
++    }
++
++    /** Second sweep P-1: true if a co-signed ARBITRATOR_ADD admits this arbitrator and no later ARBITRATOR_REMOVE removed it. */
++    public boolean isArbitratorAdmitted(String nodeAddress, String keyHash) {
++        return nodeAddress != null && keyHash != null && admittedArbitrators.containsKey(arbitratorId(nodeAddress, keyHash));
++    }
++
++    /** Second sweep P-1: the approved readable content of a filter with this hash, or null if no co-signed approval names it. */
++    @Nullable
++    public String getFilterApproval(String filterHash) {
++        return filterHash == null ? null : approvedFilters.get(filterHash.toLowerCase());
++    }
++
++    /** Second sweep P-1: the bodies of the co-signed alert approvals in force. */
++    public List<Map<String, String>> getAlertApprovals() {
++        return List.copyOf(approvedAlerts);
++    }
++
+     /** True if the admin key has been revoked by the root key (its new records never count). */
+     public boolean isRevoked(String adminPubKeyHex) {
+         return revocations.containsKey(adminPubKeyHex.toLowerCase());
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java
+new file mode 100644
+index 000000000..d77c17bfe
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportGovernance.java
+@@ -0,0 +1,220 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.admin;
++
++import haveno.common.config.BaseCurrencyNetwork;
++import haveno.common.config.Config;
++import haveno.common.crypto.PubKeyRing;
++import haveno.core.alert.Alert;
++import haveno.core.filter.Filter;
++import haveno.core.filter.PaymentAccountFilter;
++import haveno.core.trade.cairnport.CairnportSettings;
++import haveno.network.p2p.NodeAddress;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeMap;
++import javax.annotation.Nullable;
++import lombok.extern.slf4j.Slf4j;
++
++/**
++ * Second sweep P-1 / EP-1 / N-3: on Cairnport networks the old single privilege key no longer admits arbitrators, signs
++ * filters, alerts or private notifications. Instead:
++ * <ul>
++ *   <li>an arbitrator counts only if it is pinned in the build ({@link #PINNED_ARBITRATORS}) and a co-signed
++ *       {@link AdminRecordType#ARBITRATOR_ADD} admits it; either a new build or one {@link AdminRecordType#ARBITRATOR_REMOVE}
++ *       removes it, adding always needs both;</li>
++ *   <li>a filter counts only if a co-signed {@link AdminRecordType#FILTER_APPROVE} names its hash and its readable content;</li>
++ *   <li>an alert counts only if a co-signed {@link AdminRecordType#ALERT_APPROVE} carries its exact text, kind, version and
++ *       date (and alerts carry no links);</li>
++ *   <li>private notifications are not accepted at all (a signed private message is the strongest phishing channel).</li>
++ * </ul>
++ * Each function has its own role (ARBITRATORS, FILTERS, ANNOUNCEMENTS), and every signature on these records comes from
++ * a hardware key that shows the action.
++ */
++@Slf4j
++public final class CairnportGovernance {
++
++    private CairnportGovernance() {}
++
++    /**
++     * Arbitrators pinned in the build, per network, as "host:port|keyHash" ({@link #arbitratorId}). An arbitrator outside
++     * this list never counts, whatever records say. None are pinned yet: the operator adds the real arbitrators'
++     * identities (printed by the arbitrator node at registration) here and rebuilds.
++     */
++    public static final Map<BaseCurrencyNetwork, List<String>> PINNED_ARBITRATORS = Map.of(
++            BaseCurrencyNetwork.VEY_TESTNET, List.of());
++
++    private static volatile Boolean testCairnportNetwork;
++    private static volatile List<String> testPinned;
++
++    /** Unit tests only (with the unit-test flag): treat the network as a Cairnport network or not, and pin these arbitrators. */
++    public static void setTestOverrides(@Nullable Boolean cairnportNetwork, @Nullable List<String> pinned) {
++        testCairnportNetwork = cairnportNetwork;
++        testPinned = pinned == null ? null : List.copyOf(pinned);
++    }
++
++    private static boolean unitTest() {
++        return "true".equals(System.getProperty("cairnport.unitTest"));
++    }
++
++    /** True on a Cairnport (VEY) network, where the rules above replace the old privilege key. */
++    public static boolean isCairnportNetwork() {
++        if (testCairnportNetwork != null && unitTest()) return testCairnportNetwork;
++        try {
++            return Config.baseCurrencyNetwork().isVeyTestnet();
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    /** The sha256 (hex) of an arbitrator's signature public key, as ARBITRATOR_ADD names it. */
++    public static String keyHash(PubKeyRing pubKeyRing) {
++        return AdminCrypto.hex(AdminCrypto.sha256(pubKeyRing.getSignaturePubKeyBytes()));
++    }
++
++    public static String arbitratorId(NodeAddress nodeAddress, PubKeyRing pubKeyRing) {
++        return CairnportAdminState.arbitratorId(nodeAddress.getFullAddress(), keyHash(pubKeyRing));
++    }
++
++    public static List<String> pinnedArbitrators() {
++        if (testPinned != null && unitTest()) return testPinned;
++        List<String> out = new ArrayList<>();
++        try {
++            out.addAll(PINNED_ARBITRATORS.getOrDefault(Config.baseCurrencyNetwork(), List.of()));
++        } catch (Exception e) {
++            // no network yet: nothing pinned (fail closed)
++        }
++        return out;
++    }
++
++    /** The isolated testnet harness only: admit every registered arbitrator (its arbitrator keys are made at run time). */
++    static boolean harnessAdmitsAnyArbitrator() {
++        return CairnportSettings.looseningAllowed() && "true".equals(System.getProperty("cairnport.testAdmitAnyArbitrator"));
++    }
++
++    /** True if this arbitrator may arbitrate on a Cairnport network: pinned in the build and admitted by a co-signed record. */
++    public static boolean isArbitratorAdmitted(NodeAddress nodeAddress, PubKeyRing pubKeyRing, @Nullable CairnportAdminState state) {
++        if (nodeAddress == null || pubKeyRing == null) return false;
++        if (harnessAdmitsAnyArbitrator()) return true;
++        return isArbitratorAdmitted(nodeAddress.getFullAddress(), keyHash(pubKeyRing), state);
++    }
++
++    /** Same, by node address ("host:port") and key hash. */
++    public static boolean isArbitratorAdmitted(String nodeAddress, String keyHash, @Nullable CairnportAdminState state) {
++        String id = CairnportAdminState.arbitratorId(nodeAddress, keyHash);
++        if (pinnedArbitrators().stream().noneMatch(p -> p.equalsIgnoreCase(id))) return false;
++        return state != null && state.isArbitratorAdmitted(nodeAddress, keyHash);
++    }
++
++    @Nullable
++    public static CairnportAdminState currentState() {
++        CairnportAdminService s = CairnportAdminService.getInstance();
++        return s == null ? null : s.getState();
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Filters
++    // -------------------------------------------------------------------------------------------------------------
++
++    /** The sha256 (hex) of the filter without its signature, as FILTER_APPROVE names it (binds every field and the signer). */
++    public static String filterHash(Filter filter) {
++        return AdminCrypto.hex(AdminCrypto.sha256(Filter.cloneWithoutSig(filter).toProtoMessage().toByteArray()));
++    }
++
++    /**
++     * The readable content of a filter: every field that is set, in a fixed order, as "name=a,b" joined by "; ". This is
++     * what FILTER_APPROVE carries and a co-signer's device shows; a node refuses a filter whose content differs.
++     */
++    public static String describeFilter(Filter f) {
++        Map<String, String> m = new TreeMap<>();
++        list(m, "arbitrators", f.getArbitrators());
++        list(m, "autoConfExplorers", f.getBannedAutoConfExplorers());
++        list(m, "currencies", f.getBannedCurrencies());
++        list(m, "offerIds", f.getBannedOfferIds());
++        list(m, "paymentMethods", f.getBannedPaymentMethods());
++        list(m, "devKeys", f.getBannedPrivilegedDevPubKeys());
++        list(m, "witnessSigners", f.getBannedAccountWitnessSignerPubKeys());
++        list(m, "mediators", f.getMediators());
++        list(m, "refundAgents", f.getRefundAgents());
++        list(m, "netBanned", f.getNodeAddressesBannedFromNetwork());
++        list(m, "tradeBanned", f.getNodeAddressesBannedFromTrading());
++        list(m, "priceNodes", f.getPriceRelayNodes());
++        list(m, "seedNodes", f.getSeedNodes());
++        list(m, "xmrNodes", f.getXmrNodes());
++        list(m, "feeAddresses", f.getXmrFeeReceiverAddresses());
++        if (f.getBannedPaymentAccounts() != null && !f.getBannedPaymentAccounts().isEmpty()) {
++            List<String> accounts = new ArrayList<>();
++            for (PaymentAccountFilter a : f.getBannedPaymentAccounts()) accounts.add(a.getPaymentMethodId() + ":" + a.getGetMethodName() + ":" + a.getValue());
++            list(m, "accounts", accounts);
++        }
++        if (f.getExtraDataMap() != null && !f.getExtraDataMap().isEmpty()) {
++            List<String> extra = new ArrayList<>();
++            new TreeMap<>(f.getExtraDataMap()).forEach((k, v) -> extra.add(k + "=" + v));
++            list(m, "extra", extra);
++        }
++        if (f.getDisableTradeBelowVersion() != null && !f.getDisableTradeBelowVersion().isEmpty()) m.put("minVersion", f.getDisableTradeBelowVersion());
++        if (f.isPreventPublicXmrNetwork()) m.put("noPublicNodes", "yes");
++        if (f.isDisableAutoConf()) m.put("noAutoConf", "yes");
++        if (f.isDisableApi()) m.put("noApi", "yes");
++        if (f.isDisableMempoolValidation()) m.put("noMempoolCheck", "yes");
++        StringBuilder sb = new StringBuilder();
++        m.forEach((k, v) -> sb.append(sb.length() == 0 ? "" : "; ").append(k).append('=').append(v));
++        return sb.length() == 0 ? "empty" : sb.toString();
++    }
++
++    private static void list(Map<String, String> m, String name, @Nullable Collection<String> values) {
++        if (values == null || values.isEmpty()) return;
++        m.put(name, String.join(",", new java.util.TreeSet<>(values)));
++    }
++
++    /** Null if a co-signed FILTER_APPROVE in {@code state} covers this exact filter, else why not. */
++    @Nullable
++    public static String filterRefusal(Filter filter, @Nullable CairnportAdminState state) {
++        if (state == null) return "admin records not loaded yet";
++        String approved = state.getFilterApproval(filterHash(filter));
++        if (approved == null) return "no co-signed FILTER_APPROVE names this filter (hash " + filterHash(filter) + ")";
++        if (!approved.equals(describeFilter(filter))) return "the approved content does not match the filter";
++        return null;
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Alerts
++    // -------------------------------------------------------------------------------------------------------------
++
++    public static String alertKind(Alert alert) {
++        return alert.isUpdateInfo() ? "UPDATE" : alert.isPreReleaseInfo() ? "PRERELEASE" : "INFO";
++    }
++
++    /** True if a co-signed ALERT_APPROVE in {@code state} carries exactly this alert's text, kind, version and date. */
++    public static boolean isAlertApproved(Alert alert, @Nullable CairnportAdminState state) {
++        if (state == null || alert.getMessage() == null || CairnportAdminRules.hasLink(alert.getMessage())) return false;
++        String version = alert.getVersion() == null ? "" : alert.getVersion();
++        for (Map<String, String> b : state.getAlertApprovals()) {
++            if (!alert.getMessage().equals(b.get("message"))) continue;
++            if (!alertKind(alert).equals(b.get("kind"))) continue;
++            if (!version.equals(b.getOrDefault("version", ""))) continue;
++            if (!Long.toString(alert.getCreationTimeStamp()).equals(b.get("alertAt"))) continue;
++            return true;
++        }
++        return false;
++    }
++}
+diff --git a/core/src/main/java/haveno/core/filter/Filter.java b/core/src/main/java/haveno/core/filter/Filter.java
+index 3b930f42e..77a66a978 100644
+--- a/core/src/main/java/haveno/core/filter/Filter.java
++++ b/core/src/main/java/haveno/core/filter/Filter.java
+@@ -124,7 +124,7 @@ public final class Filter implements ProtectedStoragePayload, ExpirablePayload {
+     }
+ 
+     // Used for signature verification as we created the sig without the signatureAsBase64 field we set it to null again
+-    static Filter cloneWithoutSig(Filter filter) {
++    public static Filter cloneWithoutSig(Filter filter) {
+         return new Filter(filter.getBannedOfferIds(),
+                 filter.getNodeAddressesBannedFromTrading(),
+                 filter.getBannedPaymentAccounts(),
+diff --git a/core/src/main/java/haveno/core/filter/FilterManager.java b/core/src/main/java/haveno/core/filter/FilterManager.java
+index d76752010..6a537767d 100644
+--- a/core/src/main/java/haveno/core/filter/FilterManager.java
++++ b/core/src/main/java/haveno/core/filter/FilterManager.java
+@@ -21,11 +21,14 @@ import static com.google.common.base.Preconditions.checkNotNull;
+ import com.google.common.annotations.VisibleForTesting;
+ import com.google.inject.Inject;
+ import com.google.inject.name.Named;
++import haveno.common.UserThread;
+ import haveno.common.app.DevEnv;
+ import haveno.common.app.Version;
+ import haveno.common.config.Config;
+ import haveno.common.config.ConfigFileEditor;
+ import haveno.common.crypto.KeyRing;
++import haveno.core.cairnport.admin.CairnportAdminService;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.locale.Res;
+ import haveno.core.payment.payload.PaymentAccountPayload;
+ import haveno.core.payment.payload.PaymentMethod;
+@@ -123,7 +126,8 @@ public class FilterManager {
+ 
+     protected List<String> getPubKeyList() {
+         // security pass (SEC-A4 M1): Cairnport's own keys only, whatever --useDevPrivilegeKeys says
+-        if (Config.baseCurrencyNetwork() == haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET) return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
++        // second sweep P-1: on a Cairnport network no key signs filters; a co-signed FILTER_APPROVE does (isFilterApproved)
++        if (CairnportGovernance.isCairnportNetwork()) return List.of();
+         switch (Config.baseCurrencyNetwork()) {
+         case XMR_LOCAL:
+             if (useDevPrivilegeKeys) return Collections.singletonList(DevEnv.DEV_PRIVILEGE_PUB_KEY);
+@@ -158,6 +162,10 @@ public class FilterManager {
+                 .filter(protectedStoragePayload -> protectedStoragePayload instanceof Filter)
+                 .map(protectedStoragePayload -> (Filter) protectedStoragePayload)
+                 .forEach(this::onFilterAddedFromNetwork);
++        // second sweep P-1: filter approvals are admin records, which can arrive before or after the filter
++        CairnportAdminService cairnportAdmin = CairnportAdminService.getInstance();
++        if (cairnportAdmin != null && CairnportGovernance.isCairnportNetwork())
++            cairnportAdmin.addListener(state -> UserThread.execute(this::recheckCairnportFilters));
+ 
+         // On mainNet we expect to have received a filter object, if not show a popup to the user to inform the
+         // Haveno devs.
+@@ -508,7 +516,7 @@ public class FilterManager {
+     private void onFilterAddedFromNetwork(Filter newFilter) {
+         Filter currentFilter = getFilter();
+ 
+-        if (!isFilterPublicKeyInList(newFilter)) {
++        if (!isFilterApproved(newFilter)) {
+             if (newFilter.getSignerPubKeyAsHex() != null && !newFilter.getSignerPubKeyAsHex().isEmpty()) {
+                 log.warn("isFilterPublicKeyInList failed. Filter.getSignerPubKeyAsHex={}", newFilter.getSignerPubKeyAsHex());
+             } else {
+@@ -576,7 +584,7 @@ public class FilterManager {
+     }
+ 
+     private void onFilterRemovedFromNetwork(Filter filter) {
+-        if (!isFilterPublicKeyInList(filter)) {
++        if (!isFilterApproved(filter)) {
+             log.warn("isFilterPublicKeyInList failed. Filter={}", filter);
+             return;
+         }
+@@ -641,6 +649,7 @@ public class FilterManager {
+     }
+ 
+     private boolean isValidDevPrivilegeKey(String privKeyString) {
++        if (CairnportGovernance.isCairnportNetwork()) return false; // second sweep P-1: never a pasted private key
+         try {
+             ECKey filterSigningKey = toECKey(privKeyString);
+             String pubKeyAsHex = getPubKeyAsHex(filterSigningKey);
+@@ -661,6 +670,63 @@ public class FilterManager {
+         return new String(Base64.encode(encodeToDER), StandardCharsets.UTF_8);
+     }
+ 
++    /**
++     * Second sweep P-1 / N-3: on a Cairnport network a filter counts only if a co-signed FILTER_APPROVE names its hash and
++     * its readable content (and its own signature is valid); elsewhere the upstream privilege key list decides.
++     */
++    private boolean isFilterApproved(Filter filter) {
++        if (!CairnportGovernance.isCairnportNetwork()) return isFilterPublicKeyInList(filter);
++        String refusal = CairnportGovernance.filterRefusal(filter, CairnportGovernance.currentState());
++        if (refusal != null) {
++            log.warn("Cairnport: filter ignored: {}", refusal);
++            return false;
++        }
++        return true;
++    }
++
++    /**
++     * Second sweep P-1: re-reads the filters in storage after the admin records changed, so a filter applies once its
++     * approval does, and the filter in force is dropped (with its persisted node bans) if its approval no longer counts.
++     */
++    public void recheckCairnportFilters() {
++        if (!CairnportGovernance.isCairnportNetwork()) return;
++        Filter current = getFilter();
++        if (current != null && CairnportGovernance.filterRefusal(current, CairnportGovernance.currentState()) != null) {
++            log.warn("Cairnport: the filter in force lost its approval; dropping it");
++            clearBannedNodes();
++            preferences.setPublicMoneroNodesBlocked(false);
++            filterProperty.set(null);
++        }
++        p2PService.getP2PDataStorage().getMap().values().stream()
++                .map(ProtectedStorageEntry::getProtectedStoragePayload)
++                .filter(payload -> payload instanceof Filter && !payload.equals(getFilter()))
++                .map(payload -> (Filter) payload)
++                .forEach(this::onFilterAddedFromNetwork);
++    }
++
++    /**
++     * Second sweep P-1: publishes a filter on a Cairnport network without any privilege key. The node signs it with a
++     * one-time key (worth nothing: the approval is what counts) and returns the FILTER_APPROVE body the FILTERS admins
++     * must sign and co-sign on their hardware keys.
++     */
++    public java.util.Map<String, String> addCairnportFilter(java.util.function.Function<String, Filter> draftForSignerKey) {
++        if (!CairnportGovernance.isCairnportNetwork()) throw new IllegalStateException("only on a Cairnport network");
++        ECKey oneTime = new ECKey();
++        Filter filterWithoutSig = draftForSignerKey.apply(getPubKeyAsHex(oneTime));
++        if (!arePersistedNodeListsValid(filterWithoutSig)) throw new IllegalArgumentException("Filter contains node list values unsafe to persist to the config file");
++        String content = CairnportGovernance.describeFilter(filterWithoutSig);
++        if (content.length() > haveno.core.cairnport.admin.CairnportAdminRules.MAX_GOVERNANCE_TEXT)
++            throw new IllegalArgumentException("filter too large for a device to show; use admin ban records or a smaller filter");
++        filterSigningKey = oneTime;
++        Filter filterWithSig = Filter.cloneWithSig(filterWithoutSig, getSignature(filterWithoutSig));
++        filterSigningKey = null;
++        user.setDevelopersFilter(filterWithSig);
++        p2PService.addProtectedStorageEntry(filterWithSig);
++        java.util.Map<String, String> body = java.util.Map.of("filterHash", CairnportGovernance.filterHash(filterWithSig), "content", content);
++        log.info("Cairnport: filter published; it applies once FILTER_APPROVE {} is co-signed", body);
++        return body;
++    }
++
+     private boolean isFilterPublicKeyInList(Filter filter) {
+         String signerPubKeyAsHex = filter.getSignerPubKeyAsHex();
+         if (!isPublicKeyInList(signerPubKeyAsHex)) {
+diff --git a/core/src/main/java/haveno/core/support/dispute/agent/DisputeAgentManager.java b/core/src/main/java/haveno/core/support/dispute/agent/DisputeAgentManager.java
+index f78902abf..c24965d24 100644
+--- a/core/src/main/java/haveno/core/support/dispute/agent/DisputeAgentManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/agent/DisputeAgentManager.java
+@@ -26,6 +26,9 @@ import haveno.common.crypto.KeyRing;
+ import haveno.common.handlers.ErrorMessageHandler;
+ import haveno.common.handlers.ResultHandler;
+ import haveno.common.util.Utilities;
++import haveno.core.cairnport.admin.CairnportAdminService;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import haveno.core.filter.FilterManager;
+ import haveno.core.user.User;
+ import haveno.network.p2p.BootstrapListener;
+@@ -176,6 +179,9 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
+         }
+ 
+         filterManager.filterProperty().addListener((observable, oldValue, newValue) -> UserThread.execute(this::updateMap));
++        // second sweep P-1: admission and removal by admin record take effect as the records arrive
++        CairnportAdminService adminService = CairnportAdminService.getInstance();
++        if (adminService != null && CairnportGovernance.isCairnportNetwork()) adminService.addListener(state -> UserThread.execute(this::updateMap));
+ 
+         updateMap();
+     }
+@@ -206,6 +212,15 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
+ 
+     // Registered dispute agents with a listed registration key and a valid signature, leaving the user's accepted list untouched.
+     public Map<NodeAddress, T> getVerifiedDisputeAgents() {
++        // second sweep P-1: on Cairnport networks no privilege key admits an agent; the build pin and co-signed admin
++        // records decide (see CairnportGovernance)
++        if (CairnportGovernance.isCairnportNetwork()) {
++            CairnportAdminState state = CairnportGovernance.currentState();
++            return disputeAgentService.getDisputeAgentSet().stream()
++                    .filter(e -> isAdmittedOnCairnport(e, state))
++                    .collect(Collectors.toMap(DisputeAgent::getNodeAddress, Function.identity(),
++                            (a, b) -> a.getRegistrationDate() >= b.getRegistrationDate() ? a : b));
++        }
+         return disputeAgentService.getDisputeAgentSet().stream()
+                 .filter(e -> {
+                     String pubKeyAsHex = Utils.HEX.encode(e.getRegistrationPubKey());
+@@ -238,6 +253,11 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
+     }
+ 
+ 
++    /** Second sweep P-1: whether a Cairnport network admits this agent; only arbitrators can be admitted (EP-10). */
++    protected boolean isAdmittedOnCairnport(T disputeAgent, @Nullable CairnportAdminState state) {
++        return false;
++    }
++
+     public void addDisputeAgent(T disputeAgent,
+                                 ResultHandler resultHandler,
+                                 ErrorMessageHandler errorMessageHandler) {
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java
+index 7e3b5de15..f9887fe0c 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/arbitrator/ArbitratorManager.java
+@@ -42,7 +42,10 @@ import haveno.core.filter.FilterManager;
+ import haveno.core.support.dispute.agent.DisputeAgentManager;
+ import haveno.core.user.User;
+ import haveno.network.p2p.storage.payload.ProtectedStorageEntry;
++import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.cairnport.admin.CairnportGovernance;
+ import java.util.List;
++import javax.annotation.Nullable;
+ import lombok.extern.slf4j.Slf4j;
+ 
+ @Slf4j
+@@ -60,8 +63,8 @@ public class ArbitratorManager extends DisputeAgentManager<Arbitrator> {
+     @Override
+     protected List<String> getPubKeyList() {
+         switch (Config.baseCurrencyNetwork()) {
+-        case VEY_TESTNET: // security pass (SEC-A4 M1): Cairnport's own keys, never Haveno's public dev key
+-            return haveno.core.trade.cairnport.CairnportSettings.PRIVILEGE_PUB_KEYS;
++        case VEY_TESTNET: // second sweep P-1: no privilege key; admission is by build pin and co-signed admin record
++            return List.of();
+         case XMR_LOCAL:
+             return List.of(
+                     "027a381b5333a56e1cc3d90d3a7d07f26509adf7029ed06fc997c656621f8da1ee",
+@@ -86,6 +89,14 @@ public class ArbitratorManager extends DisputeAgentManager<Arbitrator> {
+         }
+     }
+ 
++    @Override
++    protected boolean isAdmittedOnCairnport(Arbitrator arbitrator, @Nullable CairnportAdminState state) {
++        boolean admitted = CairnportGovernance.isArbitratorAdmitted(arbitrator.getNodeAddress(), arbitrator.getPubKeyRing(), state);
++        if (!admitted) log.debug("Arbitrator {} is not admitted (needs the build pin and a co-signed ARBITRATOR_ADD for {})",
++                arbitrator.getNodeAddress(), CairnportGovernance.arbitratorId(arbitrator.getNodeAddress(), arbitrator.getPubKeyRing()));
++        return admitted;
++    }
++
+     @Override
+     protected boolean isExpectedInstance(ProtectedStorageEntry data) {
+         return data.getProtectedStoragePayload() instanceof Arbitrator;
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+index e5809e955..56cf7c651 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportSettings.java
+@@ -33,14 +33,8 @@ public final class CairnportSettings {
+ 
+     private CairnportSettings() {}
+ 
+-    /**
+-     * Security pass (SEC-A4 M1): the keys that may register arbitrators and sign filters, alerts and private
+-     * notifications on VEY_TESTNET. Haveno's dev key is public (its private key is in DevEnv), so it is never trusted
+-     * here, and --useDevPrivilegeKeys is ignored on this network. The private key is kept outside the repository by
+-     * the operator (docs/PRIVILEGE-KEYS.md); to rotate, replace this list and rebuild.
+-     */
+-    public static final java.util.List<String> PRIVILEGE_PUB_KEYS = java.util.List.of(
+-            "02a38b52e975f0a14b544f86bcb2c41cca9b0097c81a1a65f69924a05696825967");
++    // second sweep P-1: the single privilege key (arbitrators, filters, alerts, private notifications) is gone; see
++    // haveno.core.cairnport.admin.CairnportGovernance for what replaces it
+ 
+     /** True only on the isolated VEY testnet with -Dcairnport.testHarness=true, where the test harness may loosen settings. */
+     public static boolean looseningAllowed() {
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 1683797cb..39247720e 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -97,6 +97,15 @@ public class CairnportAdminTest {
+             cert = CairnportAdminCert.issue(root, key.getPubKey(), "admin " + roles[0], set, T0 - DAY, T0 + 30 * DAY);
+         }
+ 
++        /** Second sweep P-1: the same record signed as a hardware key signs it (the v2 text the device shows). */
++        CairnportAdminRecord signHw(AdminRecordType t, Map<String, String> body) {
++            time += 1000;
++            String text = CairnportAdminRecord.hardwareMessageFor(key.getPubKey(), cert, ++seq, prev, time, t, body);
++            CairnportAdminRecord r = new CairnportAdminRecord(key.getPubKey(), cert, seq, prev, time, t.name(), body, AdminCrypto.signTextAsHardware(key, text));
++            prev = r.getHash();
++            return r;
++        }
++
+         CairnportAdminRecord sign(AdminRecordType t, Map<String, String> body) {
+             time += 1000;
+             CairnportAdminRecord r = CairnportAdminRecord.create(key, cert, ++seq, prev, time, t, body);
+@@ -2191,4 +2200,130 @@ public class CairnportAdminTest {
+         assertFalse(adm.isHeld(v1.getHashHex()));
+     }
+ 
++
++    // second sweep P-1 / EP-1 / N-3: arbitrators, filters and alerts need two admins on hardware keys, by role
++
++    static final String ARB_ADDR = "arbitratorx.onion:9999";
++    static final String ARB_KEY = "ab".repeat(32);
++
++    static Map<String, String> arbitrator(String reason) {
++        return Map.of("nodeAddress", ARB_ADDR, "keyHash", ARB_KEY, "name", "arb one", "reason", reason);
++    }
++
++    static CairnportAdminRecord cosignHw(Admin by, CairnportAdminRecord target) {
++        by.time = Math.max(by.time, target.getCreatedAt());
++        return by.signHw(AdminRecordType.COSIGN, Map.of("target", target.getHashHex(), "targetSummary", target.summary(), "reason", "checked"));
++    }
++
++    @Test
++    public void p1ArbitratorNeedsCosignedHardwareRecordAndBuildPin() {
++        Admin a1 = new Admin(AdminRole.ARBITRATORS);
++        Admin a2 = new Admin(AdminRole.ARBITRATORS);
++        CairnportAdminRecord add = a1.signHw(AdminRecordType.ARBITRATOR_ADD, arbitrator("vetted in person"));
++        assertNull(add.validate());
++        // one admin alone: pending, not admitted
++        CairnportAdminState s = CairnportAdminState.compute(List.of(add), a1.time + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, add));
++        assertFalse(s.isArbitratorAdmitted(ARB_ADDR, ARB_KEY));
++        // a software co-signature does not count for an arbitrator admission
++        CairnportAdminRecord soft = a2.sign(AdminRecordType.COSIGN, Map.of("target", add.getHashHex(), "targetSummary", add.summary(), "reason", "ok"));
++        s = CairnportAdminState.compute(List.of(add, soft), a2.time + 1000);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, soft));
++        assertFalse(s.isArbitratorAdmitted(ARB_ADDR, ARB_KEY));
++        // a co-signer with another role does not count either
++        Admin other = new Admin(AdminRole.FILTERS);
++        CairnportAdminRecord wrongRole = cosignHw(other, add);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(CairnportAdminState.compute(List.of(add, wrongRole), other.time + 1000), wrongRole));
++        // two ARBITRATORS admins on hardware keys admit it
++        Admin a3 = new Admin(AdminRole.ARBITRATORS);
++        CairnportAdminRecord co = cosignHw(a3, add);
++        s = CairnportAdminState.compute(List.of(add, co), a3.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, add));
++        assertTrue(s.isArbitratorAdmitted(ARB_ADDR, ARB_KEY));
++        // the build pin is needed as well: admitted by records but not pinned counts for nothing
++        try {
++            CairnportGovernance.setTestOverrides(true, List.of());
++            assertFalse(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, s));
++            CairnportGovernance.setTestOverrides(true, List.of(ARB_ADDR + "|" + ARB_KEY));
++            assertTrue(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, s));
++            // pinned but without the co-signed record: not admitted
++            assertFalse(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, CairnportAdminState.compute(List.of(add), a3.time + 1000)));
++            // one admin may remove it alone (the safe direction)
++            a1.time = a3.time;
++            CairnportAdminRecord remove = a1.signHw(AdminRecordType.ARBITRATOR_REMOVE, Map.of("nodeAddress", ARB_ADDR, "keyHash", ARB_KEY, "reason", "stopped answering"));
++            s = CairnportAdminState.compute(List.of(add, co, remove), a1.time + 1000);
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, remove));
++            assertFalse(CairnportGovernance.isArbitratorAdmitted(ARB_ADDR, ARB_KEY, s));
++        } finally {
++            CairnportGovernance.setTestOverrides(null, null);
++        }
++    }
++
++    @Test
++    public void p1GovernanceRecordsMustComeFromHardwareKeys() {
++        Admin a = new Admin(AdminRole.ARBITRATORS, AdminRole.FILTERS, AdminRole.ANNOUNCEMENTS);
++        assertEquals("ARBITRATOR_ADD must be signed on a hardware key", a.sign(AdminRecordType.ARBITRATOR_ADD, arbitrator("x")).validate());
++        assertEquals("FILTER_APPROVE must be signed on a hardware key",
++                a.sign(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", ARB_KEY, "content", "seedNodes=a.onion:1", "reason", "x")).validate());
++        // the roles are separate: an ARBITRATORS admin cannot approve a filter or an alert
++        Admin arbOnly = new Admin(AdminRole.ARBITRATORS);
++        assertEquals("certificate does not grant FILTER_APPROVE",
++                arbOnly.signHw(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", ARB_KEY, "content", "x", "reason", "x")).validate());
++        assertEquals("certificate does not grant ALERT_APPROVE",
++                arbOnly.signHw(AdminRecordType.ALERT_APPROVE, Map.of("message", "Maintenance tonight", "kind", "INFO", "alertAt", "1", "reason", "x")).validate());
++    }
++
++    @Test
++    public void p1AlertsCarryNoLinksAndFiltersMustMatchTheirApproval() {
++        Admin n1 = new Admin(AdminRole.ANNOUNCEMENTS);
++        for (String bad : List.of("Update now at https://cairnport-update.example", "see www.example.org", "write to help@example.com",
++                "download from cairnportxyz.onion", "visit cairnport-support.io today"))
++            assertNotNull(n1.signHw(AdminRecordType.ALERT_APPROVE, Map.of("message", bad, "kind", "INFO", "alertAt", "1", "reason", "x")).validate(), bad);
++        n1 = new Admin(AdminRole.ANNOUNCEMENTS);
++        CairnportAdminRecord ok = n1.signHw(AdminRecordType.ALERT_APPROVE, Map.of("message", "Version 1.2.0 is out. Update from the official channels page in the app.",
++                "kind", "UPDATE", "version", "1.2.0", "alertAt", "1796000000000", "reason", "release"));
++        assertNull(ok.validate());
++        Admin n2 = new Admin(AdminRole.ANNOUNCEMENTS);
++        CairnportAdminState s = CairnportAdminState.compute(List.of(ok), n1.time + 1000);
++        assertTrue(s.getAlertApprovals().isEmpty()); // one admin alone is not enough
++        CairnportAdminRecord okCo = cosignHw(n2, ok);
++        s = CairnportAdminState.compute(List.of(ok, okCo), n2.time + 1000);
++        assertEquals(1, s.getAlertApprovals().size());
++        // filters: the approval names the hash and the readable content, and both must match
++        Admin f1 = new Admin(AdminRole.FILTERS);
++        Admin f2 = new Admin(AdminRole.FILTERS);
++        CairnportAdminRecord fa = f1.signHw(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", ARB_KEY, "content", "seedNodes=bad.onion:2002", "reason", "seed misbehaves"));
++        s = CairnportAdminState.compute(List.of(fa), f1.time + 1000);
++        assertNull(s.getFilterApproval(ARB_KEY));
++        s = CairnportAdminState.compute(List.of(fa, cosignHw(f2, fa)), f2.time + 1000);
++        assertEquals("seedNodes=bad.onion:2002", s.getFilterApproval(ARB_KEY));
++        assertNotNull(f1.signHw(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", ARB_KEY, "content", "x".repeat(201), "reason", "x")).validate());
++    }
++
++    @Test
++    public void p1FilterAppliesOnlyWithItsExactCosignedApproval() {
++        java.security.PublicKey owner = haveno.common.crypto.Sig.generateKeyPair().getPublic();
++        haveno.core.filter.Filter seedBan = new haveno.core.filter.Filter(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
++                List.of("bad.onion:2002"), List.of(), false, List.of(), "", List.of(), List.of(), List.of(), List.of(), owner,
++                new ECKey().getPublicKeyAsHex(), List.of(), false, List.of(), Set.of(), false, false);
++        assertEquals("seedNodes=bad.onion:2002", CairnportGovernance.describeFilter(seedBan));
++        String hash = CairnportGovernance.filterHash(seedBan);
++        Admin f1 = new Admin(AdminRole.FILTERS);
++        Admin f2 = new Admin(AdminRole.FILTERS);
++        CairnportAdminRecord fa = f1.signHw(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", hash, "content", CairnportGovernance.describeFilter(seedBan), "reason", "x"));
++        // one signature (as with the old privilege key) is not enough: the seed ban never applies or persists
++        assertNotNull(CairnportGovernance.filterRefusal(seedBan, CairnportAdminState.compute(List.of(fa), f1.time + 1000)));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(fa, cosignHw(f2, fa)), f2.time + 1000);
++        assertNull(CairnportGovernance.filterRefusal(seedBan, s));
++        // another filter (e.g. one that also bans the arbitrators) is not covered by that approval
++        haveno.core.filter.Filter wider = new haveno.core.filter.Filter(List.of(), List.of(), List.of(), List.of(), List.of(), List.of("honest.onion:9999"),
++                List.of("bad.onion:2002"), List.of(), false, List.of(), "", List.of(), List.of(), List.of(), List.of(), owner,
++                seedBan.getSignerPubKeyAsHex(), List.of(), false, List.of(), Set.of(), false, false);
++        assertNotNull(CairnportGovernance.filterRefusal(wider, s));
++        // an approval whose shown content differs from the filter does not count
++        Admin f3 = new Admin(AdminRole.FILTERS);
++        Admin f4 = new Admin(AdminRole.FILTERS);
++        CairnportAdminRecord lying = f3.signHw(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", CairnportGovernance.filterHash(wider), "content", "seedNodes=bad.onion:2002", "reason", "x"));
++        assertNotNull(CairnportGovernance.filterRefusal(wider, CairnportAdminState.compute(List.of(lying, cosignHw(f4, lying)), f4.time + 1000)));
++    }
+ }
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index f4202963e..eb85781c0 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -65,9 +65,8 @@ public class CairnportSecurityPassTest {
+     }
+ 
+     @Test
+-    public void privilegeKeysAreNotHavenosPublicDevKey() { // SEC-A4 M1
+-        assertFalse(CairnportSettings.PRIVILEGE_PUB_KEYS.isEmpty());
+-        assertFalse(CairnportSettings.PRIVILEGE_PUB_KEYS.contains(haveno.common.app.DevEnv.DEV_PRIVILEGE_PUB_KEY));
++    public void noSinglePrivilegeKeyOnCairnportNetworks() { // SEC-A4 M1, second sweep P-1: the single key is gone altogether
++        assertThrows(NoSuchFieldException.class, () -> CairnportSettings.class.getField("PRIVILEGE_PUB_KEYS"));
+     }
+ 
+     @Test
+-- 
+2.43.0
+

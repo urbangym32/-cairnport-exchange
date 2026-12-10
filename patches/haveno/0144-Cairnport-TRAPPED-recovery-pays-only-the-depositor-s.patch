@@ -1,0 +1,101 @@
+From a687d80905bce67c8cd2bebd88180e058c4a31e2 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:53:45 +0000
+Subject: [PATCH 144/183] Cairnport: TRAPPED recovery pays only the depositor's
+ contract address (second sweep P-6)
+
+Recovering a TRAPPED late deposit took the payout address from whoever asked. The other trader of
+the escrow holds the third key and knows the trade id, so it could ask the arbitrator for the
+deposit with its own address; tools/recover_trapped.py only checked the outputs against that
+address.
+
+Trades.GetCairnportStatus now includes recovery_destinations: each trader's deposit transaction
+hash mapped to that trader's payout address in the signed contract this node holds. The
+arbitrator gives its own node's answer to the tool (--binding, repository change), which signs a
+recovery only of a deposit to its own trader's address.
+
+Test (CairnportSecurityPassTest): destinations from a contract, malformed entries and no contract.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/CairnportDepositRecovery.java   | 20 +++++++++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  | 17 ++++++++++++++++
+ .../haveno/daemon/grpc/GrpcTradesService.java |  3 ++-
+ 3 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+index 3303130c2..3e73188c9 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDepositRecovery.java
+@@ -349,6 +349,26 @@ public final class CairnportDepositRecovery {
+     }
+ 
+     /** JSON status for Trades.GetCairnportStatus. */
++    /**
++     * Second sweep P-6: where a TRAPPED late deposit may be paid back to, from the signed contract this node holds: each
++     * trader's deposit transaction hash to that trader's payout address. The arbitrator saves its own node's status and
++     * gives it to tools/recover_trapped.py (--binding), which signs only a payout of a deposit to its own trader's
++     * address, so the other trader of the escrow, or anyone else who asks, cannot claim it. Empty without a contract.
++     */
++    public static String recoveryDestinationsJson(@javax.annotation.Nullable haveno.core.trade.Contract contract) {
++        StringBuilder sb = new StringBuilder("{");
++        if (contract != null) {
++            int i = 0;
++            String[][] pairs = {{contract.getMakerDepositTxHash(), contract.getMakerPayoutAddressString()},
++                    {contract.getTakerDepositTxHash(), contract.getTakerPayoutAddressString()}};
++            for (String[] pair : pairs) {
++                if (pair[0] == null || pair[1] == null || !pair[0].matches("[0-9a-f]{64}") || !pair[1].matches("[0-9A-Za-z]{1,200}")) continue;
++                sb.append(i++ > 0 ? "," : "").append('"').append(pair[0]).append("\":\"").append(pair[1]).append('"');
++            }
++        }
++        return sb.append('}').toString();
++    }
++
+     public static String statusJson(String tradeId) {
+         ensureLoaded();
+         Record r = RECORDS.get(tradeId);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 5ed3ff0f3..f666427a2 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -227,6 +227,23 @@ public class CairnportSecurityPassTest {
+         assertFalse(CairnportPaymentWatcher.btcSignatureMatchesScript(message, "not base64", wpkh));
+     }
+ 
++    @Test
++    public void trappedRecoveryPaysOnlyTheDepositorsContractAddress() { // second sweep P-6
++        haveno.core.trade.Contract contract = org.mockito.Mockito.mock(haveno.core.trade.Contract.class);
++        org.mockito.Mockito.when(contract.getMakerDepositTxHash()).thenReturn("aa".repeat(32));
++        org.mockito.Mockito.when(contract.getMakerPayoutAddressString()).thenReturn("MakerAddr1");
++        org.mockito.Mockito.when(contract.getTakerDepositTxHash()).thenReturn("bb".repeat(32));
++        org.mockito.Mockito.when(contract.getTakerPayoutAddressString()).thenReturn("TakerAddr2");
++        JsonObject d = JsonParser.parseString(CairnportDepositRecovery.recoveryDestinationsJson(contract)).getAsJsonObject();
++        assertEquals("MakerAddr1", d.get("aa".repeat(32)).getAsString());
++        assertEquals("TakerAddr2", d.get("bb".repeat(32)).getAsString());
++        assertEquals(2, d.size());
++        org.mockito.Mockito.when(contract.getTakerDepositTxHash()).thenReturn(null); // no taker deposit
++        org.mockito.Mockito.when(contract.getMakerPayoutAddressString()).thenReturn("bad\"address");
++        assertEquals("{}", CairnportDepositRecovery.recoveryDestinationsJson(contract));
++        assertEquals("{}", CairnportDepositRecovery.recoveryDestinationsJson(null));
++    }
++
+     @Test
+     public void fcmpWeightMatchesRealPayouts() { // payout fee rule (Dave 2026-12-07)
+         assertEquals(7650, CairnportPayoutFee.fcmpTxWeight(1, 2)); // one-sided refund, test network trade 48
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
+index 7caa79121..027e02359 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcTradesService.java
+@@ -199,7 +199,8 @@ class GrpcTradesService extends TradesImplBase {
+         haveno.core.trade.Trade trade = coreApi.getTrade(tradeId);
+         String rec = haveno.core.trade.cairnport.CairnportDepositRecovery.statusJson(tradeId);
+         String settle = trade.getCairnportSettlementStatus().replace("\\", "\\\\").replace("\"", "'");
+-        return rec.substring(0, rec.length() - 1) + ",\"settlement_status\":\"" + settle + "\",\"one_sided_escrow_kept\":" + trade.isCairnportOneSidedEscrow() + "}";
++        return rec.substring(0, rec.length() - 1) + ",\"settlement_status\":\"" + settle + "\",\"one_sided_escrow_kept\":" + trade.isCairnportOneSidedEscrow()
++                + ",\"recovery_destinations\":" + haveno.core.trade.cairnport.CairnportDepositRecovery.recoveryDestinationsJson(trade.getContract()) + "}"; // second sweep P-6
+     }
+ 
+     @Override
+-- 
+2.43.0
+
