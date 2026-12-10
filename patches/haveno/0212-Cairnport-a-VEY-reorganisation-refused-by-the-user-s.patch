@@ -1,0 +1,445 @@
+From d5506514a293d3da9b88c21accbfc954dbe2c48d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 18:29:34 +0000
+Subject: [PATCH 212/215] Cairnport: a VEY reorganisation refused by the user's
+ own node holds only deposits from the split height, for an hour after the
+ latest refusal and six hours at most; a remote node's report only warns
+ (review R6-6, R6-14)
+
+Gap G-REORG held all new trades and every deposit unlock for 6 hours after
+each refusal the VEY node reported, by the node's own clock. About an hour
+of majority hashrate could therefore halt trading on every node for 6
+hours, renewably; a malicious remote node could report a refusal forever;
+and a node clock behind by more than 6 hours skipped the hold.
+
+Now:
+- each refusal (time, height, depth as reported) is acted on once, when
+  this node first sees it; whether it is recent is judged by heights (split
+  height within depth + 60 blocks of the tip), not by the node's clock;
+- the hold covers new trades and only the deposits at or above the split
+  height (or not yet in a block) and lasts 1 hour after the latest new
+  refusal this node saw (cairnport.refusedReorgHoldMinutes, can only be
+  raised);
+- a competing chain that keeps growing renews it for at most 6 hours in all
+  (cairnport.refusedReorgMaxHoldMinutes); then the hold ends and the user is
+  told that the admins decide with a pause or a checkpoint;
+- only the user's own VEY node holds anything: the node this app started
+  and runs, or one the user named with -Dcairnport.ownLocalVeyNode=<uri>
+  (a loopback URI). A loopback URI alone may be an SSH tunnel to someone
+  else's node. A refusal reported by any other node is shown as a warning.
+
+Review R6-14: the signed checkpoint push (gap G-CKPUSH) uses the same test,
+so it goes only to the node this app runs or the one the user confirmed,
+not to any loopback URI.
+
+Tests: CairnportRound6Test.refusedReorganisationHoldsTrading,
+signedCheckpointsArePushedToALocalNodeOnly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../haveno/core/api/XmrConnectionService.java |  14 +++
+ .../trade/cairnport/CairnportChainGuard.java  | 116 +++++++++++++++---
+ .../cairnport/CairnportCheckpointPush.java    |  40 +++++-
+ .../trade/cairnport/CairnportRound6Test.java  |  98 ++++++++++-----
+ 4 files changed, 217 insertions(+), 51 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/api/XmrConnectionService.java b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+index cbad186b6..a176b682b 100644
+--- a/core/src/main/java/haveno/core/api/XmrConnectionService.java
++++ b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+@@ -1175,6 +1175,20 @@ public final class XmrConnectionService {
+         downloadListener.doneDownload();
+     }
+ 
++    /**
++     * Review R6-6, R6-14: true only if {@code connection} is the local VEY node this app started and still runs (its own
++     * process, on the local node's URI). A loopback URI alone may be a tunnel to a node elsewhere.
++     */
++    public boolean isManagedLocalNode(MoneroRpcConnection connection) {
++        try {
++            if (connection == null || connection.getUri() == null || !xmrLocalNode.equalsUri(connection.getUri())) return false;
++            MoneroDaemonRpc daemon = xmrLocalNode.getDaemon();
++            return daemon != null && daemon.getProcess() != null && daemon.getProcess().isAlive();
++        } catch (RuntimeException e) {
++            return false;
++        }
++    }
++
+     private boolean isConnectionLocalHost(MoneroRpcConnection connection) {
+         return connection != null && NetworkUtils.isLocalHost(connection.getUri());
+     }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
+index 42b47200b..c0271367b 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
+@@ -95,6 +95,19 @@ public final class CairnportChainGuard {
+     public static final long MAX_REORG_DEPTH = CairnportSettings.atMost("cairnport.maxReorgDepth", 3);
+     /** How long a deep reorganisation holds new trades and deposits that have not unlocked yet. */
+     public static final long REORG_PAUSE_MINUTES = CairnportSettings.atLeast("cairnport.chainPauseMinutes", 6 * 60);
++    /**
++     * Review R6-6: how long a refusal by the user's own VEY node holds new trades and the unlock of deposits at or above
++     * the refused chain's split height, after this node last saw a new refusal.
++     */
++    public static final long REFUSED_REORG_HOLD_MINUTES = CairnportSettings.atLeast("cairnport.refusedReorgHoldMinutes", 60);
++    /**
++     * Review R6-6: a competing chain the node keeps refusing renews the hold at most this long in all; then the hold ends
++     * and the user is told that the admins decide (a pause or a checkpoint), so a rented hashrate cannot halt trading for
++     * as long as it pays.
++     */
++    public static final long REFUSED_REORG_MAX_HOLD_MINUTES = CairnportSettings.atLeast("cairnport.refusedReorgMaxHoldMinutes", 6 * 60);
++    /** Review R6-6: a refusal whose split is more than this many blocks (plus its depth) below the tip is old. */
++    static final long REFUSED_REORG_RECENT_BLOCKS = 60;
+     /** Hashrate test: the recent rate must be this many times the day's rate (or its inverse), in percent. */
+     public static final long HASHRATE_ALARM_PCT = Math.max(200, CairnportSettings.atMost("cairnport.hashrateAlarmPct", 250));
+     /** Hashrate test: the change must be seen at this many consecutive tips. */
+@@ -160,8 +173,15 @@ public final class CairnportChainGuard {
+         TreeMap<Long, String> seen = new TreeMap<>();
+         /** "height:hash" of a mismatching checkpoint to when this node first saw the mismatch (bounds the hold, never extends it) */
+         TreeMap<String, Long> mismatchSeenAt = new TreeMap<>();
+-        /** gap G-REORG: the VEY node's time (ms) of the latest refused reorganisation this node has acted on */
+-        long refusedReorgTime;
++        /** gap G-REORG, review R6-6: the latest refusal the VEY node reported ("time:height:depth"), acted on or not */
++        String refusedReorgSeen;
++        /** review R6-6: end of the hold for a refused reorganisation (this node's clock), the lowest split height it covers */
++        long refusedHoldUntil;
++        long refusedSplitHeight;
++        String refusedReason;
++        /** review R6-6: this node's clock when the current run of refusals began, and when it last saw a new one */
++        long refusedEpisodeStart;
++        long refusedLastAt;
+     }
+ 
+     @Nullable private final File file;
+@@ -317,8 +337,13 @@ public final class CairnportChainGuard {
+                 Map<String, Object> resp = ((monero.daemon.MoneroDaemonRpc) monerod).getRpcConnection().sendJsonRequest("get_info");
+                 @SuppressWarnings("unchecked")
+                 Map<String, Object> result = resp == null ? null : (Map<String, Object>) resp.get("result");
++                long tip;
++                synchronized (this) {
++                    tip = tipHeight;
++                }
+                 if (result != null) observeRefusedReorg(number(result.get("refused_reorg_time")), number(result.get("refused_reorg_height")),
+-                        number(result.get("refused_reorg_depth")), System.currentTimeMillis());
++                        number(result.get("refused_reorg_depth")), tip, CairnportCheckpointPush.isOwnLocalNode(((monero.daemon.MoneroDaemonRpc) monerod).getRpcConnection()),
++                        System.currentTimeMillis());
+             } catch (Exception e) {
+                 log.warn("Cairnport: chain guard could not read the VEY node's refused reorganisations: {}", e.getMessage());
+             }
+@@ -330,31 +355,76 @@ public final class CairnportChainGuard {
+     }
+ 
+     /**
+-     * Gap G-REORG: the latest reorganisation the VEY node refused ({@code timeSec} on the node's clock, 0 if none). A refusal
+-     * at most {@link #REORG_PAUSE_MINUTES} old holds new trades and deposit unlocks until that long after it (never dated
+-     * after this node's own time), and is shown to the user. A node that keeps refusing a growing competing chain reports
+-     * newer times, so the hold lasts while the competing chain grows.
++     * Gap G-REORG, review R6-6: the latest reorganisation the VEY node refused ({@code timeSec} on the node's clock, 0 if
++     * none; split at {@code splitHeight}, {@code depth} blocks), with this node's tip height ({@code -1} if unknown).
++     * <ul>
++     * <li>A refusal is acted on once, when this node first sees it; how recent it is comes from heights, not from the
++     * node's clock, so a node clock behind cannot skip it nor one ahead prolong it.</li>
++     * <li>Only a refusal by the user's own VEY node ({@code ownNode}: the node this app runs, or one the user confirmed)
++     * holds anything; a remote node could report one forever. A remote node's refusal is shown, not acted on.</li>
++     * <li>The hold covers new trades and the unlock of deposits at or above the split height, for
++     * {@link #REFUSED_REORG_HOLD_MINUTES} after the latest refusal this node saw. A competing chain that keeps growing
++     * renews it for at most {@link #REFUSED_REORG_MAX_HOLD_MINUTES} in all; then the hold ends and the user is told that
++     * the admins decide with a pause or a checkpoint.</li>
++     * </ul>
+      *
+      * @return whether a hold was started or extended
+      */
+-    synchronized boolean observeRefusedReorg(long timeSec, long splitHeight, long depth, long now) {
++    synchronized boolean observeRefusedReorg(long timeSec, long splitHeight, long depth, long tipHeight, boolean ownNode, long now) {
+         if (!ENABLED || timeSec <= 0 || depth <= 0) return false;
+-        long at = Math.min(timeSec * 1000, now);
+-        if (at <= state.refusedReorgTime) return false;
+-        state.refusedReorgTime = at;
+-        long until = at + REORG_PAUSE_MINUTES * 60_000L;
+-        if (until <= now) { save(); return false; }
++        String key = timeSec + ":" + splitHeight + ":" + depth;
++        if (key.equals(state.refusedReorgSeen)) return false;
++        state.refusedReorgSeen = key;
++        if (tipHeight >= 0 && tipHeight - splitHeight > depth + REFUSED_REORG_RECENT_BLOCKS) {
++            save();
++            return false; // an old refusal (seen first after a restart or an upgrade)
++        }
+         String reason = "the VEY node refused a reorganisation of " + depth + " blocks from height " + splitHeight
+                 + " (a competing chain with more work exists)";
+-        pauseUntil(reason, until);
+-        String shown = "VEY chain safety hold: " + reason + ". New trades and deposits that have not unlocked yet wait until "
+-                + new java.util.Date(state.reorgPausedUntil) + ". Check your VEY node and the network's announcements.";
++        if (!ownNode) {
++            save();
++            log.warn("Cairnport: the remote VEY node reports that {}; not holding trades on a remote node's report", reason);
++            showTopError("Warning: " + reason + ", says the remote VEY node this app uses. Trades are not held on a remote node's report; "
++                    + "check the network's announcements, or use your own VEY node.");
++            return false;
++        }
++        boolean continuing = state.refusedLastAt > 0 && now - state.refusedLastAt < REFUSED_REORG_HOLD_MINUTES * 60_000L;
++        if (!continuing) {
++            state.refusedEpisodeStart = now;
++            state.refusedSplitHeight = splitHeight;
++        } else {
++            state.refusedSplitHeight = Math.min(state.refusedSplitHeight, splitHeight);
++        }
++        state.refusedLastAt = now;
++        long until = Math.min(now + REFUSED_REORG_HOLD_MINUTES * 60_000L, state.refusedEpisodeStart + REFUSED_REORG_MAX_HOLD_MINUTES * 60_000L);
++        if (until <= now) {
++            save();
++            log.error("Cairnport: the VEY node has refused a competing chain for {} minutes; the automatic hold has ended: {}", (now - state.refusedEpisodeStart) / 60_000, reason);
++            showTopError("VEY chain warning: " + reason + ". The node has refused this competing chain for over " + REFUSED_REORG_MAX_HOLD_MINUTES / 60
++                    + " hours, so the automatic hold has ended; the admins decide with a pause or a checkpoint. Check the network's announcements.");
++            return false;
++        }
++        state.refusedHoldUntil = Math.max(state.refusedHoldUntil, until);
++        state.refusedReason = reason;
++        log.error("Cairnport: chain guard holds new trades and deposits from height {} that have not unlocked yet until {}: {}",
++                state.refusedSplitHeight, new java.util.Date(state.refusedHoldUntil), reason);
++        save();
++        showTopError("VEY chain safety hold: " + reason + ". New trades, and deposits from height " + state.refusedSplitHeight
++                + " that have not unlocked yet, wait until " + new java.util.Date(state.refusedHoldUntil) + ". Check your VEY node and the network's announcements.");
++        return true;
++    }
++
++    private static void showTopError(String shown) {
+         try {
+             haveno.common.UserThread.execute(() -> haveno.core.trade.HavenoUtils.setTopError(shown));
+         } catch (Throwable t) {
+             log.warn("Cairnport: could not show the chain hold: {}", t.toString());
+         }
+-        return true;
++    }
++
++    @Nullable
++    private String refusedHold(long now) {
++        return now < state.refusedHoldUntil ? "VEY chain safety hold until " + new java.util.Date(state.refusedHoldUntil) + ": " + state.refusedReason : null;
+     }
+ 
+     /**
+@@ -559,6 +629,13 @@ public final class CairnportChainGuard {
+     @Nullable
+     public synchronized String newTradeRefusal(long now) {
+         if (!ENABLED) return null;
++        String general = generalHold(now);
++        return general != null ? general : refusedHold(now);
++    }
++
++    /** Holds of new trades and of every deposit that has not unlocked yet. */
++    @Nullable
++    private String generalHold(long now) {
+         if (now < state.reorgPausedUntil) return "VEY chain safety pause until " + new java.util.Date(state.reorgPausedUntil) + ": " + state.pauseReason;
+         String mismatch = activeMismatch(now);
+         if (mismatch != null) return mismatch;
+@@ -583,8 +660,11 @@ public final class CairnportChainGuard {
+     @Nullable
+     public synchronized String depositHoldReason(@Nullable Long maxDepositHeight, int required, long now) {
+         if (!ENABLED) return null;
+-        String refusal = newTradeRefusal(now);
++        String refusal = generalHold(now);
+         if (refusal != null) return refusal;
++        // review R6-6: a refused reorganisation holds only deposits at or above its split height (or not yet in a block)
++        String refused = refusedHold(now);
++        if (refused != null && (maxDepositHeight == null || maxDepositHeight >= state.refusedSplitHeight)) return refused;
+         if (verifiedCheckpointHeight < 0 || tipHeight < 0) return null; // no checkpoints in use: confirmations decide
+         if (tipHeight - verifiedCheckpointHeight > CHECKPOINT_LIVE_BLOCKS) return null; // the operator stopped: confirmations decide
+         if (maxDepositHeight == null) return "deposits are not yet in a block";
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java
+index c0bf0e2b0..7f500644d 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java
+@@ -35,7 +35,8 @@ import monero.daemon.MoneroDaemonRpc;
+ /**
+  * Gap G-CKPUSH: signed VEY checkpoints reach the user's own VEY node, not only the nodes Cairnport runs. When the latest
+  * applied VEY_CHECKPOINT record carries the checkpoint signers' signed file, it is given to the VEY node this app uses if
+- * that node runs on this computer (set_signed_checkpoints, an RPC a node offers only to unrestricted, local callers).
++ * that node runs on this computer (set_signed_checkpoints, an RPC a node offers only to unrestricted, local callers), and
++ * only if it is the node this app runs or the one the user confirmed as their own (review R6-14: not just any loopback URI).
+  * The node checks the file's own signatures against the signer keys built into it, so a file can never make it trust
+  * anything else; a remote node is never sent anything.
+  */
+@@ -56,7 +57,7 @@ public final class CairnportCheckpointPush {
+     public static boolean maybePush(@Nullable MoneroDaemon monerod) {
+         if (!(monerod instanceof MoneroDaemonRpc)) return false;
+         MoneroRpcConnection connection = ((MoneroDaemonRpc) monerod).getRpcConnection();
+-        if (connection == null || connection.getUri() == null || !NetworkUtils.isLocalHost(connection.getUri())) return false;
++        if (!isOwnLocalNode(connection)) return false;
+         String file;
+         try {
+             file = fileSource.get();
+@@ -84,6 +85,41 @@ public final class CairnportCheckpointPush {
+         }
+     }
+ 
++    /** Review R6-14: the system property naming the URI of the user's own VEY node on this computer (explicit confirmation). */
++    public static final String OWN_NODE_PROPERTY = "cairnport.ownLocalVeyNode";
++
++    /** For tests: whether a loopback connection is the app's own managed node. */
++    static volatile java.util.function.Predicate<MoneroRpcConnection> managedNode = c -> {
++        haveno.core.api.XmrConnectionService s = haveno.core.trade.HavenoUtils.xmrConnectionService;
++        return s != null && s.isManagedLocalNode(c);
++    };
++
++    /**
++     * Review R6-6, R6-14: true only for the user's own VEY node on this computer: a loopback URI that is either the node
++     * this app started and runs, or the URI the user confirmed with {@value #OWN_NODE_PROPERTY}. A loopback URI alone may be
++     * an SSH tunnel to a node elsewhere, which must not count as the user's own.
++     */
++    public static boolean isOwnLocalNode(@Nullable MoneroRpcConnection connection) {
++        if (connection == null || connection.getUri() == null || !NetworkUtils.isLocalHost(connection.getUri())) return false;
++        String confirmed = System.getProperty(OWN_NODE_PROPERTY, "").trim();
++        if (!confirmed.isEmpty() && NetworkUtils.isLocalHost(confirmed) && sameEndpoint(confirmed, connection.getUri())) return true;
++        try {
++            return managedNode.test(connection);
++        } catch (RuntimeException e) {
++            return false;
++        }
++    }
++
++    private static boolean sameEndpoint(String a, String b) {
++        try {
++            java.net.URI x = NetworkUtils.parseUri(a);
++            java.net.URI y = NetworkUtils.parseUri(b);
++            return x.getPort() == y.getPort() && x.getHost() != null && x.getHost().equalsIgnoreCase(y.getHost());
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
+     /** For tests. */
+     static void reset() {
+         done.clear();
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+index 8afee3bf2..f66092188 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+@@ -4,6 +4,7 @@ import haveno.common.crypto.Encryption;
+ import haveno.common.crypto.PubKeyRing;
+ import haveno.common.crypto.Sig;
+ import haveno.core.trade.Trade;
++import org.junit.jupiter.api.Assertions;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.security.KeyPair;
+@@ -196,39 +197,65 @@ public class CairnportRound6Test {
+     @Test
+     public void refusedReorganisationHoldsTrading() throws Exception {
+         long now = 1_800_000_000_000L;
+-        long pause = CairnportChainGuard.REORG_PAUSE_MINUTES * 60_000L;
++        long hold = CairnportChainGuard.REFUSED_REORG_HOLD_MINUTES * 60_000L;
++        long sec = now / 1000;
+         CairnportChainGuard guard = new CairnportChainGuard(null);
+-        org.junit.jupiter.api.Assertions.assertFalse(guard.observeRefusedReorg(0, 0, 0, now)); // none refused
+-        org.junit.jupiter.api.Assertions.assertNull(guard.newTradeRefusal(now));
+-        // refused long ago: nothing to hold
+-        org.junit.jupiter.api.Assertions.assertFalse(guard.observeRefusedReorg((now - pause - 1000) / 1000, 100, 40, now));
+-        org.junit.jupiter.api.Assertions.assertNull(guard.newTradeRefusal(now));
+-        // refused a minute ago
+-        org.junit.jupiter.api.Assertions.assertTrue(guard.observeRefusedReorg((now - 60_000) / 1000, 1000, 45, now));
+-        String hold = guard.newTradeRefusal(now);
+-        org.junit.jupiter.api.Assertions.assertNotNull(hold);
+-        assertTrue(hold.contains("refused a reorganisation of 45 blocks from height 1000"), hold);
+-        org.junit.jupiter.api.Assertions.assertNotNull(guard.depositHoldReason(5L, 10, now));
+-        org.junit.jupiter.api.Assertions.assertNull(guard.newTradeRefusal(now - 60_000 + pause + 1));
+-        // the same refusal again does not extend the hold; a newer one does; a node clock ahead counts as now
+-        org.junit.jupiter.api.Assertions.assertFalse(guard.observeRefusedReorg((now - 60_000) / 1000, 1000, 45, now + 1000));
+-        org.junit.jupiter.api.Assertions.assertTrue(guard.observeRefusedReorg((now + 10 * pause) / 1000, 1000, 46, now + 1000));
+-        org.junit.jupiter.api.Assertions.assertNotNull(guard.newTradeRefusal(now + pause));
+-        org.junit.jupiter.api.Assertions.assertNull(guard.newTradeRefusal(now + 1000 + pause + 1));
++        Assertions.assertFalse(guard.observeRefusedReorg(0, 0, 0, 1100, true, now)); // none refused
++        Assertions.assertNull(guard.newTradeRefusal(now));
++        // refused long ago (by height): nothing to hold, whatever the node's clock says
++        Assertions.assertFalse(guard.observeRefusedReorg(sec, 100, 40, 1100, true, now));
++        Assertions.assertNull(guard.newTradeRefusal(now));
++        // review R6-6: a recent refusal reported by a remote node holds nothing
++        Assertions.assertFalse(guard.observeRefusedReorg(sec, 1000, 45, 1050, false, now));
++        Assertions.assertNull(guard.newTradeRefusal(now));
++        // a recent refusal by the user's own node, dated by a node clock 7 hours behind: held from now
++        Assertions.assertTrue(guard.observeRefusedReorg(sec - 7 * 3600, 1000, 46, 1050, true, now));
++        String h = guard.newTradeRefusal(now);
++        Assertions.assertNotNull(h);
++        assertTrue(h.contains("refused a reorganisation of 46 blocks from height 1000"), h);
++        // only deposits at or above the split height wait
++        Assertions.assertNotNull(guard.depositHoldReason(1000L, 10, now));
++        Assertions.assertNotNull(guard.depositHoldReason(null, 10, now));
++        Assertions.assertNull(guard.depositHoldReason(999L, 10, now));
++        Assertions.assertNull(guard.newTradeRefusal(now + hold + 1));
++        // the same report again does not extend the hold
++        Assertions.assertFalse(guard.observeRefusedReorg(sec - 7 * 3600, 1000, 46, 1050, true, now + 1000));
++        // a growing competing chain renews it, at most REFUSED_REORG_MAX_HOLD_MINUTES in all
++        long t = now;
++        int renewed = 0;
++        for (int k = 1; k < 100; k++) {
++            t = now + k * 30 * 60_000L;
++            if (guard.observeRefusedReorg(sec + k, 1000, 46 + k, 1050 + k, true, t)) renewed++;
++        }
++        long max = CairnportChainGuard.REFUSED_REORG_MAX_HOLD_MINUTES * 60_000L;
++        assertTrue(renewed > 0 && renewed <= max / (30 * 60_000L), "renewed " + renewed);
++        Assertions.assertNull(guard.newTradeRefusal(now + max + 1));
++        Assertions.assertNull(guard.newTradeRefusal(t));
++        // after the refusals stop for a hold's length, a new one holds again
++        long later = t + hold + 1;
++        Assertions.assertTrue(guard.observeRefusedReorg(sec + 500, 2000, 31, 2040, true, later));
++        Assertions.assertNotNull(guard.newTradeRefusal(later));
+ 
+-        // read from the node's get_info
+-        CairnportChainGuard read = new CairnportChainGuard(null);
+-        monero.daemon.MoneroDaemonRpc daemon = org.mockito.Mockito.mock(monero.daemon.MoneroDaemonRpc.class);
+-        monero.common.MoneroRpcConnection rpc = org.mockito.Mockito.mock(monero.common.MoneroRpcConnection.class);
+-        org.mockito.Mockito.when(daemon.getLastBlockHeader()).thenThrow(new RuntimeException("offline"));
+-        org.mockito.Mockito.when(daemon.getRpcConnection()).thenReturn(rpc);
+-        long t = System.currentTimeMillis() / 1000 - 30;
+-        org.mockito.Mockito.when(rpc.sendJsonRequest("get_info")).thenReturn(java.util.Map.of("result", java.util.Map.of(
+-                "refused_reorg_time", java.math.BigInteger.valueOf(t), "refused_reorg_height", java.math.BigInteger.valueOf(500), "refused_reorg_depth", java.math.BigInteger.valueOf(31))));
+-        read.refresh(daemon);
+-        String r = read.newTradeRefusal(System.currentTimeMillis());
+-        org.junit.jupiter.api.Assertions.assertNotNull(r);
+-        assertTrue(r.contains("31 blocks from height 500"), r);
++        // read from the node's get_info: the node this app runs
++        java.util.function.Predicate<monero.common.MoneroRpcConnection> before = CairnportCheckpointPush.managedNode;
++        try {
++            CairnportCheckpointPush.managedNode = c -> true;
++            CairnportChainGuard read = new CairnportChainGuard(null);
++            monero.daemon.MoneroDaemonRpc daemon = org.mockito.Mockito.mock(monero.daemon.MoneroDaemonRpc.class);
++            monero.common.MoneroRpcConnection rpc = org.mockito.Mockito.mock(monero.common.MoneroRpcConnection.class);
++            org.mockito.Mockito.when(daemon.getLastBlockHeader()).thenThrow(new RuntimeException("offline"));
++            org.mockito.Mockito.when(daemon.getRpcConnection()).thenReturn(rpc);
++            org.mockito.Mockito.when(rpc.getUri()).thenReturn("http://127.0.0.1:38081");
++            long ts = System.currentTimeMillis() / 1000 - 30;
++            org.mockito.Mockito.when(rpc.sendJsonRequest("get_info")).thenReturn(java.util.Map.of("result", java.util.Map.of(
++                    "refused_reorg_time", java.math.BigInteger.valueOf(ts), "refused_reorg_height", java.math.BigInteger.valueOf(500), "refused_reorg_depth", java.math.BigInteger.valueOf(31))));
++            read.refresh(daemon);
++            String r = read.newTradeRefusal(System.currentTimeMillis());
++            Assertions.assertNotNull(r);
++            assertTrue(r.contains("31 blocks from height 500"), r);
++        } finally {
++            CairnportCheckpointPush.managedNode = before;
++        }
+     }
+     // gap G-CKPUSH: the signed checkpoint file goes to a local VEY node once, never to a remote one
+     @Test
+@@ -249,6 +276,14 @@ public class CairnportRound6Test {
+             org.mockito.Mockito.when(remote.getRpcConnection()).thenReturn(remoteRpc);
+             org.mockito.Mockito.when(remoteRpc.getUri()).thenReturn("http://node.example.org:38081");
+ 
++            // review R6-14: a loopback node that is neither the app's own nor confirmed (a tunnel) gets nothing
++            java.util.function.Predicate<monero.common.MoneroRpcConnection> managedBefore = CairnportCheckpointPush.managedNode;
++            CairnportCheckpointPush.managedNode = c -> false;
++            org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(local));
++            System.setProperty(CairnportCheckpointPush.OWN_NODE_PROPERTY, "http://localhost:38082");
++            org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(local)); // another port
++            System.setProperty(CairnportCheckpointPush.OWN_NODE_PROPERTY, "http://127.0.0.1:38081");
++            CairnportCheckpointPush.managedNode = managedBefore;
+             org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(remote));
+             org.mockito.Mockito.verify(remoteRpc, org.mockito.Mockito.never()).sendJsonRequest(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
+             org.junit.jupiter.api.Assertions.assertTrue(CairnportCheckpointPush.maybePush(local));
+@@ -267,6 +302,7 @@ public class CairnportRound6Test {
+             org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(local));
+         } finally {
+             CairnportCheckpointPush.fileSource = before;
++            System.clearProperty(CairnportCheckpointPush.OWN_NODE_PROPERTY);
+             CairnportCheckpointPush.reset();
+         }
+     }
+-- 
+2.43.0
+

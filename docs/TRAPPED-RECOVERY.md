@@ -107,6 +107,10 @@ holds even when one deposit never reached the chain). For any other escrow, pass
 
 If the trader's `create` is stopped before the file arrives, nothing was signed by the trader: run `create` again
 and the arbitrator co-signs the new set (the operator drill of 7 Dec 2026 did exactly this after a container restart). `sign-submit` refuses an FCMP++ set, and `cosign` refuses an older set.
+VEY is an FCMP++ coin: once rule set 17 (where FCMP++ starts) is active on the daemon's chain, `create`, `sign-submit`
+and `cosign` all refuse an older (CLSAG, ring member) set before anything is signed or written, and they also refuse
+it when the daemon does not answer `hard_fork_info` (gap G-TRAP). The two-message flow above is only for an escrow
+recovered before the fork.
 On FCMP++ the description reports ring size 0 (no ring members), and the inputs are checked by their one-time
 addresses against the deposit's `carrot_v1` output keys. Drill: `tests/phase5/drill_trapped.py`.
 

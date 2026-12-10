@@ -32,6 +32,9 @@ between them. Nothing here prints keys, seeds or passwords.
                      back from wallet storage is refused), so the same process waits for the arbitrator's file, checks
                      the set still pays only TRADER_ADDRESS with no change and a fee within --max-fee, adds the second
                      signature and submits. If it is stopped, run create again and the arbitrator cosigns the new set.
+                     VEY is an FCMP++ coin: once rule set 17 (FCMP++) is active on the daemon's chain, create, sign-submit
+                     and cosign refuse an older (CLSAG, ring member) set, and also when the daemon cannot say which rule
+                     set is active (gap G-TRAP).
 
 The private wallet-rpc requires a login: a random user and password are made for each run, handed to wallet-rpc in a
 0600 config file that is deleted once it has started, and used with HTTP digest authentication.
@@ -170,6 +173,32 @@ def is_fcmp_set(txset_hex):
         return bytes.fromhex(txset_hex[:2 * len(FCMP_SET_MAGIC)]) == FCMP_SET_MAGIC
     except ValueError:
         return False
+
+
+HF_VERSION_FCMP_PLUS_PLUS = 17  # Veylorah cryptonote_config.h: FCMP++ and Carrot from rule set 17 (only FCMP++ from 18)
+
+
+def daemon_hf_version(daemon):
+    """The daemon's current hard-fork (rule set) version, from hard_fork_info."""
+    req = urllib.request.Request(daemon.rstrip("/") + "/json_rpc", data=json.dumps({"jsonrpc": "2.0", "id": 0, "method": "hard_fork_info"}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r:
+        out = json.loads(r.read())
+    return int((out.get("result") or {})["version"])
+
+
+def refuse_ring_set_after_fcmp(daemon):
+    """Gap G-TRAP: VEY is an FCMP++ coin. Once rule set 17 is active, a recovery set must be an FCMP++ set; an older
+    (CLSAG, ring member) set is refused before anything is signed or written. If the daemon cannot say which rule set is
+    active, an older set is refused too (fail closed)."""
+    try:
+        version = daemon_hf_version(daemon)
+    except Exception as e:
+        raise SystemExit(f"refusing: an older-format (ring) set, and the daemon did not say which rule set is active ({e})")
+    if version >= HF_VERSION_FCMP_PLUS_PLUS:
+        raise SystemExit(f"refusing: an older-format (ring) set, but FCMP++ is active on this chain (rule set {version}); "
+                         "a recovery after the FCMP++ fork must be an FCMP++ set")
+    return version
 MIN_DEPOSIT_CONFIRMATIONS = 10
 
 
@@ -450,6 +479,8 @@ def cmd_create(a):
         if not txset:
             raise SystemExit("no multisig tx set returned")
         fcmp = is_fcmp_set(txset)
+        if not fcmp:
+            refuse_ring_set_after_fcmp(a.daemon)  # gap G-TRAP: nothing is written for a ring set once FCMP++ is active
         if fcmp and a.cosigned and os.path.exists(a.cosigned):
             raise SystemExit(f"refusing: {a.cosigned} already exists (from an earlier attempt?); remove it or pick a new name "
                              "(nothing was written; the unused nonce is discarded)")
@@ -695,6 +726,8 @@ def cmd_sign_submit(a, submit=True):
             raise SystemExit("refusing: this is an FCMP++ set; it needs three messages (arbitrator: cosign; the trader's create then submits)")
         if not fcmp and not submit:
             raise SystemExit("refusing: cosign is for FCMP++ sets; this older-format set is signed and submitted with sign-submit")
+        if not fcmp:
+            refuse_ring_set_after_fcmp(a.daemon)  # gap G-TRAP: no ring set is signed once FCMP++ is active
         desc = w.call("describe_transfer", {"multisig_txset": txset})["desc"]
         amount, fee = check_policy(desc, a, int(bal["unlocked_balance"]), deposit_in, deposit_output_keys(a.daemon, a.expect_deposit), fcmp)
         if fcmp:

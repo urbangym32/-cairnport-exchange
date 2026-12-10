@@ -1,0 +1,208 @@
+From a223ee77ba588717d46a12914841080756defb41 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:48:37 +0000
+Subject: [PATCH 193/207] Cairnport: FCMP++ co-signatures are re-checked right
+ before sending, and a normal one is superseded once a dispute opens (gap
+ G-A3)
+
+A kept FCMP++ co-signature could still be sent after a dispute had opened, after
+settlement had been suspended, or for a proposal that was no longer the
+outstanding one.
+
+Now every send re-checks, immediately before the message leaves this node:
+- the payout is not already published;
+- for a normal payout: no dispute is open for the trade (the arbitrator's ruling
+  settles it);
+- settlement is not suspended and no recovery is required (with the external
+  witness in sync);
+- the proposal is still the outstanding one: the seller's latest
+  PaymentReceivedMessage for a normal payout, the arbitrator's
+  DisputeClosedMessage for a dispute payout.
+
+When a dispute opens, a normal co-signature this node kept (as buyer or
+arbitrator) is superseded: it is dropped and never sent again. Neither the
+buyer nor the arbitrator co-signs a new normal FCMP++ proposal while a dispute is
+open; the proposal is neither co-signed nor nacked. A dispute co-signature is
+kept. A trade that was in a dispute when it was loaded keeps the stored
+co-signature, but every send of it is refused by the check above.
+
+Test: CairnportFcmpTest.coSignatureIsRecheckedBeforeSending.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/core/trade/Trade.java    | 47 ++++++++++++++++++-
+ .../core/trade/cairnport/CairnportFcmp.java   | 18 +++++++
+ .../tasks/ProcessPaymentReceivedMessage.java  |  9 ++--
+ .../trade/cairnport/CairnportFcmpTest.java    | 16 +++++++
+ 4 files changed, 84 insertions(+), 6 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index db36034f6..5152ecfd2 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -70,6 +70,8 @@ import haveno.core.trade.protocol.SellerProtocol;
+ import haveno.core.trade.protocol.TradeListener;
+ import haveno.core.trade.protocol.TradePeer;
+ import haveno.core.trade.messages.PayoutPartialSignatureMessage;
++import haveno.core.trade.messages.PaymentReceivedMessage;
++import haveno.core.support.dispute.messages.DisputeClosedMessage;
+ import haveno.network.p2p.SendMailboxMessageListener;
+ import java.util.UUID;
+ import haveno.core.trade.protocol.TradeProtocol;
+@@ -1696,7 +1698,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+         // cairnport phase 5: an FCMP++ proposal this node already co-signed is answered with the kept co-signature
+         if (fcmp && sign && getPayoutTxHex() == null && CairnportFcmp.proposalHash(payoutTxHex).equals(processModel.getFcmpPartialProposalHash()) && processModel.getFcmpPartialPayoutTxHex() != null) {
+-            if (isArbitrator() && getDisputeState().isDisputed()) throw new IllegalStateException("Arbitrator does not resend a normal FCMP++ co-signature while a dispute is open for " + getClass().getSimpleName() + " " + getId());
++            if (!isSeller() && getDisputeState().isDisputed()) throw new IllegalStateException("No normal FCMP++ co-signature is resent while a dispute is open for " + getClass().getSimpleName() + " " + getId() + " (gap G-A3)");
+             getCairnportSafety().requireNotStoppedNow("resend an FCMP++ co-signature"); // review L1: same stops as signing
+             log.info("Cairnport: already co-signed this FCMP++ payout proposal for {} {}; the kept co-signature is resent", getClass().getSimpleName(), getShortId());
+             return;
+@@ -1739,7 +1741,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+             // cairnport: fee cap, one allocation per escrow, fresh nonces (CLSAG only; FCMP++ nonces are the wallet's)
+             CairnportTradeSafety.checkPayoutFee(payoutTx.getFee(), fcmp);
+-            if (fcmp && isArbitrator() && getDisputeState().isDisputed()) throw new IllegalStateException("Arbitrator does not co-sign a normal FCMP++ payout while a dispute is open for " + getClass().getSimpleName() + " " + getId());
++            // gap G-A3: neither the arbitrator nor the buyer co-signs a normal FCMP++ payout while a dispute is open
++            if (fcmp && !isSeller() && getDisputeState().isDisputed()) throw new IllegalStateException("No normal FCMP++ payout is co-signed while a dispute is open for " + getClass().getSimpleName() + " " + getId());
+             if (fcmp) {
+                 // phase 5: a proposal must not already be complete (describe_transfer does not verify complete sets),
+                 // and its fee is checked before signing, without building an estimate payout (it changes trade state)
+@@ -2119,6 +2122,19 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         if (partial == null || !proposalHash.equals(processModel.getFcmpPartialProposalHash())) {
+             throw new IllegalStateException("No kept co-signature of FCMP++ proposal " + proposalHash.substring(0, 16) + " for " + getClass().getSimpleName() + " " + getId());
+         }
++        // gap G-A3: re-checked immediately before the co-signature leaves this node
++        String stopped = null;
++        try {
++            getCairnportSafety().requireNotStoppedNow("send an FCMP++ co-signature");
++        } catch (RuntimeException e) {
++            stopped = e.getMessage() == null ? e.toString() : e.getMessage();
++        }
++        String refusal = CairnportFcmp.coSignatureRefusal(isPayoutPublished(), dispute, getDisputeState().isDisputed(), stopped, proposalHash, getOutstandingFcmpProposalHex(dispute));
++        if (refusal != null) {
++            if (!dispute && getDisputeState().isDisputed()) supersedeNormalFcmpCoSignature();
++            log.warn("Cairnport: not sending the FCMP++ co-signature of proposal {} for {} {}: {}", proposalHash.substring(0, 16), getClass().getSimpleName(), getId(), refusal);
++            return;
++        }
+         PayoutPartialSignatureMessage message = new PayoutPartialSignatureMessage(getId(), processModel.getMyNodeAddress(), UUID.randomUUID().toString(), partial, proposalHash, dispute);
+         log.info("Cairnport: sending FCMP++ co-signature of proposal {} to {} for {} {}", proposalHash.substring(0, 16), proposer == getArbitrator() ? "the arbitrator" : "the seller", getClass().getSimpleName(), getId());
+         processModel.getP2PService().getMailboxMessageService().sendEncryptedMailboxMessage(
+@@ -2143,6 +2159,32 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+                 });
+     }
+ 
++    /** Gap G-A3: the proposal a co-signature may still answer: the seller's latest normal proposal, or the arbitrator's dispute proposal. */
++    @Nullable
++    private String getOutstandingFcmpProposalHex(boolean dispute) {
++        if (dispute) {
++            DisputeClosedMessage closed = getArbitrator() == null ? null : getArbitrator().getDisputeClosedMessage();
++            return closed == null ? null : closed.getUnsignedPayoutTxHex();
++        }
++        PaymentReceivedMessage received = getSeller() == null ? null : getSeller().getPaymentReceivedMessage();
++        return received == null ? null : received.getUnsignedPayoutTxHex();
++    }
++
++    /**
++     * Gap G-A3: once a dispute is open, a normal FCMP++ co-signature this node kept is superseded: it is dropped, so it is
++     * never sent again (the arbitrator's ruling settles the trade). A dispute co-signature is kept.
++     */
++    public void supersedeNormalFcmpCoSignature() {
++        if (processModel == null || processModel.getFcmpPartialPayoutTxHex() == null || processModel.getFcmpPartialProposalHash() == null) return;
++        String disputeProposal = getOutstandingFcmpProposalHex(true);
++        if (disputeProposal != null && CairnportFcmp.isFcmpSet(disputeProposal) && processModel.getFcmpPartialProposalHash().equals(CairnportFcmp.proposalHash(disputeProposal))) return;
++        log.warn("Cairnport: a dispute is open for {} {}; the kept normal FCMP++ co-signature of proposal {} is superseded and never sent again",
++                getClass().getSimpleName(), getShortId(), processModel.getFcmpPartialProposalHash().substring(0, Math.min(16, processModel.getFcmpPartialProposalHash().length())));
++        processModel.setFcmpPartialPayoutTxHex(null);
++        processModel.setFcmpPartialProposalHash(null);
++        requestPersistence();
++    }
++
+     /**
+      * Cairnport phase 5: the FCMP++ proposal this wallet process made and has not yet tried to complete (only then does
+      * the wallet hold its nonce), with the chain height it was made at. Cleared when the wallet is opened or closed and
+@@ -3159,6 +3201,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         }
+ 
+         this.disputeState = disputeState;
++        if (isInitialized && disputeState.isDisputed() && !isSeller()) supersedeNormalFcmpCoSignature(); // gap G-A3 (trades loaded in a dispute: sends are refused)
+         persistNow(null);
+         UserThread.execute(() -> {
+             disputeStateProperty.set(disputeState);
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+index d11aac117..11cd7eea1 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+@@ -31,6 +31,24 @@ public final class CairnportFcmp {
+ 
+     private CairnportFcmp() {}
+ 
++    /**
++     * Gap G-A3: why a kept FCMP++ co-signature must not be sent now, or null. Re-checked immediately before every send:
++     * the payout is not already published; a normal co-signature (to the seller) is never sent while a dispute is open
++     * for the trade (the arbitrator's ruling settles it; the sent one counts as superseded); settlement is not
++     * suspended and no recovery is required; and the proposal is still the one outstanding ({@code liveProposalHex}:
++     * the seller's latest PaymentReceivedMessage for a normal payout, the arbitrator's DisputeClosedMessage for a
++     * dispute payout).
++     */
++    public static String coSignatureRefusal(boolean payoutPublished, boolean dispute, boolean disputeOpen, String stopped,
++                                            String proposalHash, String liveProposalHex) {
++        if (payoutPublished) return "the payout is already published";
++        if (!dispute && disputeOpen) return "a dispute is open for this trade, so the normal payout co-signature is superseded";
++        if (stopped != null) return stopped;
++        if (proposalHash == null || liveProposalHex == null || !isFcmpSet(liveProposalHex) || !proposalHash.equals(proposalHash(liveProposalHex)))
++            return "the proposal is no longer the outstanding one";
++        return null;
++    }
++
+     /** True for an FCMP++ multisig tx set (proposal, partial or complete). */
+     public static boolean isFcmpSet(String multisigTxHex) {
+         return multisigTxHex != null && multisigTxHex.toLowerCase(Locale.ROOT).startsWith(SET_MAGIC_HEX);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
+index da4235e3e..463343599 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
+@@ -97,10 +97,11 @@ public class ProcessPaymentReceivedMessage extends TradeTask {
+             }
+             trade.requestPersistence();
+ 
+-            // cairnport phase 5: during a dispute the arbitrator leaves a normal FCMP++ proposal to the buyer (it does not
+-            // co-sign it, and does not nack it either, which would make the seller replace a proposal the buyer can sign)
+-            boolean skipFcmpCoSign = trade.isArbitrator() && trade.getDisputeState().isDisputed() && CairnportFcmp.isFcmpSet(message.getUnsignedPayoutTxHex()) && message.getSignedPayoutTxHex() == null;
+-            if (skipFcmpCoSign) log.info("Cairnport: arbitrator does not co-sign the seller's FCMP++ proposal while a dispute is open for {} {}", trade.getClass().getSimpleName(), trade.getId());
++            // cairnport phase 5, gap G-A3: while a dispute is open neither the arbitrator nor the buyer co-signs a normal
++            // FCMP++ proposal (the ruling settles the trade); neither nacks it either, which would only make the seller
++            // replace the proposal
++            boolean skipFcmpCoSign = !trade.isSeller() && trade.getDisputeState().isDisputed() && CairnportFcmp.isFcmpSet(message.getUnsignedPayoutTxHex()) && message.getSignedPayoutTxHex() == null;
++            if (skipFcmpCoSign) log.info("Cairnport: no co-signature of the seller's FCMP++ proposal while a dispute is open for {} {}", trade.getClass().getSimpleName(), trade.getId());
+ 
+             // process payout tx if not confirmed
+             if (!trade.isPayoutConfirmed() && !skipFcmpCoSign) processPayoutTx(message);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+index 9abd01d6a..009c633b3 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -331,4 +331,20 @@ public class CairnportFcmpTest {
+         p.setCairnportFcmpPeerShareSha256("ab");
+         assertEquals("ab", TradePeer.fromProto((protobuf.TradePeer) p.toProtoMessage(), null).getCairnportFcmpPeerShareSha256());
+     }
++
++    // gap G-A3: a kept co-signature leaves only while no dispute is open (normal payouts), settlement is not stopped and
++    // the proposal is still the outstanding one
++    @Test
++    public void coSignatureIsRecheckedBeforeSending() {
++        String hash = CairnportFcmp.proposalHash(SET);
++        String other = SET + "01";
++        assertEquals(null, CairnportFcmp.coSignatureRefusal(false, false, false, null, hash, SET));
++        assertEquals(null, CairnportFcmp.coSignatureRefusal(false, true, true, null, hash, SET)); // a dispute co-signature during the dispute
++        assertTrue(CairnportFcmp.coSignatureRefusal(false, false, true, null, hash, SET).contains("superseded"));
++        assertTrue(CairnportFcmp.coSignatureRefusal(true, false, false, null, hash, SET).contains("published"));
++        assertEquals("settlement suspended: x", CairnportFcmp.coSignatureRefusal(false, false, false, "settlement suspended: x", hash, SET));
++        assertTrue(CairnportFcmp.coSignatureRefusal(false, false, false, null, hash, other).contains("no longer"));
++        assertTrue(CairnportFcmp.coSignatureRefusal(false, true, true, null, hash, null).contains("no longer"));
++        assertTrue(CairnportFcmp.coSignatureRefusal(false, false, false, null, hash, "00").contains("no longer"));
++    }
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,194 @@
+From 77ca296c4c2ecaa65a9c0e71e8a350dde6c867ea Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:19:33 +0000
+Subject: [PATCH 73/79] Cairnport: the webview reaches only its own settings
+ file, not any file through the store plugin (deeper pass DT-9, red-team D-5)
+
+Red-team D-5 (reported, not fixed until now): the capability gave the
+webview store:default. The store plugin's commands take any path, and
+an absolute path replaces the app data folder, so any script running in
+the webview could read every JSON file the user can read and write JSON
+into a shell start-up file (~/.bashrc: the quoted key undergoes command
+substitution) or a Windows Startup script. No cross-site scripting was
+found, so this is defence in depth, but it turns any future script
+injection into code execution outside the app.
+
+The webview loses the store plugin's permissions. Three app commands
+(gui_store_get, gui_store_set, gui_store_delete) reach only settings.bin
+and only the three keys redux-persist writes there. The GUI's persist
+adapter uses them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src-gui/src/renderer/store/storeRenderer.ts | 16 ++----
+ src-tauri/capabilities/default.json         |  1 -
+ src-tauri/src/commands.rs                   |  5 +-
+ src-tauri/src/gui_store.rs                  | 61 +++++++++++++++++++++
+ src-tauri/src/lib.rs                        |  2 +
+ 5 files changed, 73 insertions(+), 12 deletions(-)
+ create mode 100644 src-tauri/src/gui_store.rs
+
+diff --git a/src-gui/src/renderer/store/storeRenderer.ts b/src-gui/src/renderer/store/storeRenderer.ts
+index 460e879..4f7afe1 100644
+--- a/src-gui/src/renderer/store/storeRenderer.ts
++++ b/src-gui/src/renderer/store/storeRenderer.ts
+@@ -7,7 +7,7 @@ import { persistReducer, persistStore } from "redux-persist";
+ import sessionStorage from "redux-persist/lib/storage/session";
+ import { reducers } from "store/combinedReducer";
+ import { createMainListeners } from "store/middleware/storeListener";
+-import { LazyStore } from "@tauri-apps/plugin-store";
++import { invoke } from "@tauri-apps/api/core";
+ 
+ // Goal: Maintain application state across page reloads while allowing a clean slate on application restart
+ // Settings are persisted across application restarts, while the rest of the state is cleared
+@@ -20,19 +20,16 @@ const rootPersistConfig = {
+   blacklist: ["settings", "conversations", "alerts", "logs"],
+ };
+ 
+-// Use Tauri's store plugin for persistent settings
+-const tauriStore = new LazyStore("settings.bin");
+-
+-// Helper to adapt Tauri storage to redux-persist (expects stringified JSON)
++// Cairnport: settings live in settings.bin through the app's own commands, which reach only
++// that file and these keys (the store plugin's commands take any path).
+ const createTauriStorage = () => ({
+   getItem: async (key: string): Promise<string | null> => {
+-    const value = await tauriStore.get<unknown>(key); // Use generic get
++    const value = await invoke<unknown>("gui_store_get", { key });
+     return value == null ? null : JSON.stringify(value);
+   },
+   setItem: async (key: string, value: string): Promise<void> => {
+     try {
+-      await tauriStore.set(key, JSON.parse(value));
+-      await tauriStore.save();
++      await invoke("gui_store_set", { key, value: JSON.parse(value) });
+     } catch (err) {
+       console.error(
+         `Error parsing or setting item "${key}" in Tauri store:`,
+@@ -41,8 +38,7 @@ const createTauriStorage = () => ({
+     }
+   },
+   removeItem: async (key: string): Promise<void> => {
+-    await tauriStore.delete(key);
+-    await tauriStore.save();
++    await invoke("gui_store_delete", { key });
+   },
+ });
+ 
+diff --git a/src-tauri/capabilities/default.json b/src-tauri/capabilities/default.json
+index 7adc644..535bd76 100644
+--- a/src-tauri/capabilities/default.json
++++ b/src-tauri/capabilities/default.json
+@@ -11,7 +11,6 @@
+     "core:app:allow-version",
+     "core:webview:allow-set-webview-zoom",
+     "clipboard-manager:allow-write-text",
+-    "store:default",
+     "process:default",
+     "process:allow-restart",
+     "opener:default",
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index d57609b..cf1aea0 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -89,7 +89,10 @@ macro_rules! generate_command_handlers {
+             get_monero_subaddresses,
+             create_monero_subaddress,
+             set_monero_subaddress_label,
+-            refresh_p2p
++            refresh_p2p,
++            gui_store_get,
++            gui_store_set,
++            gui_store_delete
+         ]
+     };
+ }
+diff --git a/src-tauri/src/gui_store.rs b/src-tauri/src/gui_store.rs
+new file mode 100644
+index 0000000..5f35b9c
+--- /dev/null
++++ b/src-tauri/src/gui_store.rs
+@@ -0,0 +1,61 @@
++//! Cairnport (red-team D-5, still open until now): the GUI's settings store, limited to the
++//! one file and the keys the GUI uses.
++//!
++//! The store plugin's own commands take any path (`plugin:store|load` with an absolute path
++//! replaces the base folder), so any script in the webview could read every JSON file the user
++//! can read and write JSON into a shell start-up file. The webview no longer has the plugin's
++//! permissions; these commands only reach `settings.bin` and the redux-persist keys in it.
++
++use tauri::AppHandle;
++use tauri_plugin_store::StoreExt;
++
++const GUI_STORE: &str = "settings.bin";
++
++/// The keys redux-persist writes (see src-gui storeRenderer.ts).
++const GUI_STORE_KEYS: &[&str] = &["persist:settings", "persist:conversations", "persist:alerts"];
++
++fn check_key(key: &str) -> Result<(), String> {
++    if GUI_STORE_KEYS.contains(&key) {
++        Ok(())
++    } else {
++        Err(format!("unknown settings key {key:?}"))
++    }
++}
++
++#[tauri::command]
++pub fn gui_store_get(app: AppHandle, key: String) -> Result<Option<serde_json::Value>, String> {
++    check_key(&key)?;
++    let store = app.store(GUI_STORE).map_err(|e| e.to_string())?;
++    Ok(store.get(&key))
++}
++
++#[tauri::command]
++pub fn gui_store_set(app: AppHandle, key: String, value: serde_json::Value) -> Result<(), String> {
++    check_key(&key)?;
++    let store = app.store(GUI_STORE).map_err(|e| e.to_string())?;
++    store.set(key, value);
++    store.save().map_err(|e| e.to_string())
++}
++
++#[tauri::command]
++pub fn gui_store_delete(app: AppHandle, key: String) -> Result<(), String> {
++    check_key(&key)?;
++    let store = app.store(GUI_STORE).map_err(|e| e.to_string())?;
++    store.delete(&key);
++    store.save().map_err(|e| e.to_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::check_key;
++
++    #[test]
++    fn only_the_gui_keys_are_reachable() {
++        assert!(check_key("persist:settings").is_ok());
++        assert!(check_key("persist:alerts").is_ok());
++        assert!(check_key("persist:conversations").is_ok());
++        assert!(check_key("enableTor").is_err());
++        assert!(check_key("../../.bashrc").is_err());
++        assert!(check_key("").is_err());
++    }
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index e3b052e..771c486 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -6,12 +6,14 @@ use tokio::sync::Mutex;
+ 
+ pub mod builtin_tor;
+ mod clipboard_secret;
++mod gui_store;
+ mod commands;
+ pub mod own_tor;
+ pub mod release_notice;
+ pub mod tor_bridges;
+ 
+ use commands::*;
++use gui_store::*;
+ 
+ const THREAD_STACK_SIZE: usize = 40 * 1024 * 1024;
+ 
+-- 
+2.43.0
+

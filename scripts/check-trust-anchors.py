@@ -65,7 +65,7 @@ WHOLE_HUNK_FILES = re.compile(r'\.seednodes$|cairnport_vey_network\.h$|veylorah_
 PATCH_GLOBS = ['patches/*/*.patch', 'swap/patches/*/*.patch']
 FILE_GLOBS = [
     '.github/workflows/*.yml', 'scripts/*.sh', 'scripts/*.py', 'scripts/lib/*.sh', 'swap/portwallet/*.sh',
-    'deploy/electrum/Dockerfile*', 'docker/Dockerfile*', 'docker/*.yml',
+    'deploy/electrum/Dockerfile*', 'deploy/electrum/*.sh', 'deploy/electrum/compose.yml', 'docker/Dockerfile*', 'docker/*.yml',
 ]
 # Files whose whole content is an anchor.
 WHOLE_FILES = [

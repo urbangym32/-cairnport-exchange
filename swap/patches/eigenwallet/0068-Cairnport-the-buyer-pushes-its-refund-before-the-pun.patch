@@ -1,0 +1,218 @@
+From dcdd4e8e66abf7d3e5861804f7a1bf2dd2e2db15 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:22:31 +0000
+Subject: [PATCH 68/79] Cairnport: the buyer pushes its refund before the
+ punish timelock and checks the seller's lock again right before the encrypted
+ signature goes out (deeper pass D-4, D-5)
+
+D-4. The buyer's refund pays the fee agreed at setup (the seller may
+propose a rate down to a quarter of the buyer's estimate), and the
+punish pays the same. If fees rise, the refund can sit unconfirmed until
+the punish timelock (144 blocks) expires; from then on the seller's
+punish, pushed by a child of its own (package replacement) or sent to a
+pool, can take the buyer's BTC. The refund output is the buyer's, so the
+buyer can push it: BtcRefundPublished and BtcPartialRefundPublished now
+keep the refund published and push it with a child (swap::protocol::payout,
+deadline: the punish timelock, discounted for a stale header chain)
+while it pays less than confirming in time needs. If a punish is proven
+three blocks deep instead, the buyer goes to BtcPunished (and asks the
+seller for the Monero there) rather than waiting for its refund for
+ever.
+
+D-5. The encrypted signature was sent as soon as the lock had its depth
+once. A swap resumed from XmrLocked/EncSigReadyToBeSent after a restart
+or a long Hermes wait sent it without looking again, and the VEY node's
+report of a deep reorganization it refuses (another chain with more
+work, review M-2) only stopped new swaps. Right before the signature
+goes out (p2p or Hermes) the buyer now checks that the lock still has
+the depth the swap needs on its node and that the node is not holding
+off a heavier chain; otherwise it waits (the cancel timelock still
+applies).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap-machine/src/bob/mod.rs   |  10 +++
+ swap/src/protocol/bob/swap.rs | 111 ++++++++++++++++++++++++++++++++--
+ 2 files changed, 116 insertions(+), 5 deletions(-)
+
+diff --git a/swap-machine/src/bob/mod.rs b/swap-machine/src/bob/mod.rs
+index d834916..70c0277 100644
+--- a/swap-machine/src/bob/mod.rs
++++ b/swap-machine/src/bob/mod.rs
+@@ -1267,6 +1267,16 @@ impl State4 {
+         self.b.encsign(self.S_a_bitcoin, tx_redeem.digest())
+     }
+ 
++    /// Cairnport (deeper pass D-5): the amount the seller locks.
++    pub fn xmr_amount(&self) -> monero::Amount {
++        self.xmr
++    }
++
++    /// Cairnport (deeper pass D-5): the VEY height recorded before the Bitcoin was locked.
++    pub fn monero_wallet_restore_blockheight(&self) -> BlockHeight {
++        self.monero_wallet_restore_blockheight
++    }
++
+     pub fn lock_transfer_proof(&self) -> TransferProofMaybeWithTxKey {
+         self.lock_transfer_proof.clone()
+     }
+diff --git a/swap/src/protocol/bob/swap.rs b/swap/src/protocol/bob/swap.rs
+index 45283e8..aacb101 100644
+--- a/swap/src/protocol/bob/swap.rs
++++ b/swap/src/protocol/bob/swap.rs
+@@ -14,7 +14,7 @@ use crate::protocol::bob::common::{
+     keep_bitcoin_tx_published,
+ };
+ use crate::protocol::bob::*;
+-use crate::protocol::{Database, bob};
++use crate::protocol::{Database, bob, payout};
+ use anyhow::{Context as AnyContext, Result};
+ use bitcoin_wallet::Watchable;
+ use monero_interface::PublishTransaction;
+@@ -104,6 +104,90 @@ async fn wait_for_tx_redeem_and_xmr_lock(
+     }
+ }
+ 
++/// Cairnport (deeper pass D-4): keeps our refund published and pushes it with a child (the
++/// refund output is ours) while it is unconfirmed and pays less than confirming before the punish
++/// timelock needs. Never returns.
++async fn keep_refund_published_and_pushed(
++    bitcoin_wallet: &dyn BitcoinWallet,
++    swap_id: Uuid,
++    state: &bob::State6,
++    env_config: &env::Config,
++    kind: &'static str,
++    tx: bitcoin::Transaction,
++) -> std::convert::Infallible {
++    let fee = match state
++        .construct_tx_cancel()
++        .and_then(|cancel| payout::fee_of(&tx, cancel.amount()))
++    {
++        Ok(fee) => fee,
++        Err(error) => {
++            tracing::warn!(%swap_id, error = %format!("{error:#}"), "Cannot work out the refund fee; it is kept published but not pushed");
++            return keep_bitcoin_tx_published(bitcoin_wallet, swap_id, kind, tx, BTC_REFUND_REPUBLISH_INTERVAL).await;
++        }
++    };
++    let blocks_left = || async {
++        let blocks_left = match state.expired_timelock(bitcoin_wallet).await.ok()? {
++            ExpiredTimelocks::Cancel { blocks_left } => blocks_left,
++            ExpiredTimelocks::Punish => 0,
++            _ => return None,
++        };
++        Some(payout::discounted_blocks_left(
++            blocks_left,
++            payout::tip_age(bitcoin_wallet).await,
++            env_config.bitcoin_avg_block_time,
++        ))
++    };
++    payout::keep_published_and_pushed(
++        bitcoin_wallet,
++        swap_id,
++        payout::Payout { kind, tx, vout: 0, fee },
++        blocks_left,
++    )
++    .await
++}
++
++/// Cairnport (deeper pass D-5): resolves once the seller's lock still has the depth this swap
++/// needs on our VEY node, and the node is not holding off a deep reorganization (another chain
++/// with more work, on which the lock may not exist). Runs right before the encrypted signature
++/// goes out, so a swap resumed after a restart or a long wait checks again.
++async fn wait_until_lock_still_final(
++    monero_wallet: &monero::Wallets,
++    state: &bob::State4,
++    env_config: &env::Config,
++) {
++    let required = env_config.monero_lock_confirmations(
++        state.xmr_amount().as_pico(),
++        state.monero_wallet_restore_blockheight().height,
++    );
++    let tx_hash = state.lock_transfer_proof().tx_hash();
++    loop {
++        if let Err(error) = monero_wallet
++            .wait_until_confirmed(&tx_hash, required, None::<fn((monero::TxHash, u64, u64))>)
++            .await
++        {
++            tracing::warn!(error = %format!("{error:#}"), "Failed to check the depth of the seller's lock");
++            tokio::time::sleep(Duration::from_secs(30)).await;
++            continue;
++        }
++        let Err(error) = monero_wallet.ensure_no_refused_reorg().await else {
++            return;
++        };
++        tracing::warn!(error = %format!("{error:#}"), "Holding back the encrypted signature");
++        tokio::time::sleep(Duration::from_secs(60)).await;
++    }
++}
++
++/// Cairnport (deeper pass D-4): resolves once Alice's punish is proven deep in the checked chain.
++async fn wait_until_punish_proven(bitcoin_wallet: &dyn BitcoinWallet, state: &bob::State6) {
++    loop {
++        if let Ok(true) = state.is_tx_punish_proven(bitcoin_wallet).await {
++            tracing::warn!("Alice's punish transaction was mined instead of our refund");
++            return;
++        }
++        tokio::time::sleep(BTC_REFUND_REPUBLISH_INTERVAL).await;
++    }
++}
++
+ /// Identifies states that have already processed the transfer proof.
+ /// This is used to be able to acknowledge the transfer proof multiple times (if it was already processed).
+ /// This is necessary because sometimes our acknowledgement might not reach Alice.
+@@ -913,7 +997,10 @@ async fn advance_state(
+ 
+             select! {
+                 // Advance the on-chain Hermes channel.
+-                next_hermes = advance_hermes(&monero_wallet, swap_id, &state, &env_config, &hermes), if state.hermes_funding_sufficient() => {
++                next_hermes = async {
++                    wait_until_lock_still_final(&monero_wallet, &state, &env_config).await;
++                    advance_hermes(&monero_wallet, swap_id, &state, &env_config, &hermes).await
++                }, if state.hermes_funding_sufficient() => {
+                     BobState::EncSigReadyToBeSent {
+                         state: state.clone(),
+                         hermes: next_hermes,
+@@ -921,7 +1008,12 @@ async fn advance_state(
+                     }
+                 },
+                 // Send the encrypted signature over p2p.
+-                _ = event_loop_handle.send_encrypted_signature(state.tx_redeem_encsig()), if !p2p_sent => {
++                // Cairnport (deeper pass D-5): only while the seller's lock is still at its depth
++                // and our VEY node sees no heavier competing chain (checked again after a restart).
++                _ = async {
++                    wait_until_lock_still_final(&monero_wallet, &state, &env_config).await;
++                    event_loop_handle.send_encrypted_signature(state.tx_redeem_encsig()).await
++                }, if !p2p_sent => {
+                     tracing::info!("Sent encrypted signature over p2p");
+ 
+                     BobState::EncSigReadyToBeSent {
+@@ -1506,7 +1598,13 @@ async fn advance_state(
+ 
+                     BobState::BtcEarlyRefunded(state)
+                 },
+-                infallible = keep_bitcoin_tx_published(&*bitcoin_wallet, swap_id, "full btc refund", signed_tx_refund, BTC_REFUND_REPUBLISH_INTERVAL) => match infallible {},
++                // Cairnport (deeper pass D-4): the refund pays the fee agreed at setup. Push it with
++                // a child while the punish timelock comes closer, and stop waiting for it if a
++                // punish is proven instead (then we can still ask Alice for the Monero).
++                infallible = keep_refund_published_and_pushed(&*bitcoin_wallet, swap_id, &state, &env_config, "full btc refund", signed_tx_refund) => match infallible {},
++                _ = wait_until_punish_proven(&*bitcoin_wallet, &state) => {
++                    BobState::BtcPunished { tx_lock_id: state.tx_lock_id(), state }
++                },
+             }
+         }
+         BobState::BtcEarlyRefundPublished(state) => {
+@@ -1586,7 +1684,10 @@ async fn advance_state(
+                     tracing::info!("TxEarlyRefund has been confirmed");
+                     BobState::BtcEarlyRefunded(state)
+                 }
+-                infallible = keep_bitcoin_tx_published(&*bitcoin_wallet, swap_id, "partial btc refund", signed_tx_partial_refund, BTC_REFUND_REPUBLISH_INTERVAL) => match infallible {},
++                infallible = keep_refund_published_and_pushed(&*bitcoin_wallet, swap_id, &state, &env_config, "partial btc refund", signed_tx_partial_refund) => match infallible {},
++                _ = wait_until_punish_proven(&*bitcoin_wallet, &state) => {
++                    BobState::BtcPunished { tx_lock_id: state.tx_lock_id(), state }
++                },
+             }
+         }
+         BobState::BtcPartiallyRefunded(state) => {
+-- 
+2.43.0
+

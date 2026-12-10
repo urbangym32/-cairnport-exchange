@@ -33,10 +33,10 @@ Scenarios 1-5 and A1-A3 all passed; found and fixed the crash-leftover wallet lo
 - Intermittent wallet login failure (epee keeps login nonces per connection): client answers a fresh challenge.
 
 ## Still open (see reviews)
-- A stored redeem/refund transaction cannot be rebuilt after a deep (10+ block) reorg (S1 F9).
+- (S1 F9, a stored redeem/refund after a deep reorg: fixed, see "Fix round 6" below.)
 - Linux only (port-ownership and process checks use /proc).
 - Debug-build stack size (RUST_MIN_STACK) to re-check on release builds.
-- No outside audit of Veylorah's FCMP++ itself.
+- No outside security review of Veylorah's FCMP++ itself.
 
 ## Round 3: Cairnport naming and app API (patch 0006), 2026-12-08
 
@@ -131,6 +131,52 @@ attack cannot even be published; the buyer's own check is the second line of def
 
 ### Still open
 - VEY: a hash-checked VEY lock check (until then the buyer must use their own VEY node).
-- S1 F9 (stored redeem/refund tx after a deep reorg), Linux only, no outside audit.
+- Linux only, no outside security review of the engine yet. (S1 F9 is fixed, see "Fix round 6".)
 - S7-2/S7-3/S7-4 (low/info): new daemon client per check, more unit tests, self-signed https node
   fails safe with a refund.
+
+## Fix round 6: swap gaps (2026-12-10)
+
+Unit and component tests only. The private-chain scenarios and attacks above were not re-run on
+these changes.
+
+- **S1 F9 / G-SL2, stored redeem or refund after a reorg.** An FCMP++ transaction proves
+  membership against the curve tree of its reference block (`reference_block` in the signed
+  transaction). If a reorganization replaces that block, the stored redeem (buyer) or refund
+  (seller) can never be valid again: the node drops it from its pool and refuses it when it is
+  sent again, while the lock output stays unspent. The engine now:
+  - publishes a stored transaction again whenever the node has lost it;
+  - after two refusals in a row while the input is unspent, builds and signs a new one against
+    the current chain. The buyer rebuilds from the swap state. The seller goes back to its
+    stored refundable state, and the `refund` recovery command does the same;
+  - counts the swap as done only at 10 confirmations, not at 1.
+
+  Rebuilding is safe: every version spends the same lock output to the same addresses. Tests:
+  each node answer against a fake daemon (mined, in pool, accepted again, refused with the input
+  unspent, refused with the input spent, busy, broken reply), and the follow loop against a
+  scripted node (finality depth, republish after a reorg, rebuild, a single refusal, a spend by
+  another transaction, and the count starting again after that spend is reorganized away).
+- **G-SL1, price at setup.** Tolerance between the accepted quote and the setup price is 0 (CLI
+  and Portwallet). Test: the exact quoted price is accepted, one unit worse is refused.
+- **G-SL4, seller connection slots.** Buyers with a swap in progress always get a slot. 256
+  slots for all other peers, oldest first out after 5 minutes. 5 unit tests.
+- **G-SL5 / G-D14, wallet-rpc.** The engine runs a private copy of the checked wallet-rpc bytes.
+  The daemon address and proxy are passed in a deleted-after-start config file. Swap spendable
+  wallets have a derived password. With a real `veylorah-wallet-rpc`
+  (`CAIRNPORT_TEST_WALLET_RPC`) the end-to-end test checks that the process runs the private
+  copy, that its command line has no daemon address, and that no config or login file is left
+  over.
+- **G-SInfo, loopback in Tor mode.** Only configured loopback addresses are dialled. Test: an
+  address learnt from a peer is refused and nothing reaches its port.
+- **G-D7, log redaction.** Covers VEY (M/N/5/7 prefixes, standard and integrated), Monero
+  subaddresses and bech32/bech32m Bitcoin addresses.
+- **G-MEMPOOL.** `mempool.get_info` is given up only when every server says "method not found",
+  and asked again after 10 minutes otherwise.
+- **G-M5.** A quote without the seller's figure for its swaps in flight is not offered. The swap
+  screen says the figure is the seller's own.
+- **G-D2.** Portwallet reads its built-in Tor's version and the network's recommended versions.
+  It warns at once, and refuses new swaps below 0.4.8.23 / 0.4.9.6, or after 14 days
+  unrecommended or 7 days obsolete.
+- **G-VEYTESTS.** The swap tests that used Monero addresses now use VEY addresses. The
+  encrypted-state golden vector was regenerated, and the test pins the address bytes and checks
+  that they parse as VEY mainnet.

@@ -61,15 +61,16 @@ What this does not solve, honestly:
    enough for its tip to be old. An attacker with more than half the honest hash rate can still
    keep it on the wrong chain until a signed checkpoint reaches it.
 3. **Checkpoints reach a node only through its data folder or its unrestricted RPC.** Nothing
-   sends them over P2P yet, so for nodes Cairnport does not run "the checkpoint decides" depends
-   on their operators fetching the file (see Operating the checkpoints). P2P distribution is an
-   open item.
+   sends them over VEY P2P yet. The exchange app gives the newest file to the user's own VEY node
+   when that node runs on the same computer (gap G-CKPUSH: the file travels with a co-signed
+   `VEY_CHECKPOINT` admin record, `ADMIN-GUIDE.md`). Other nodes depend on their operators
+   fetching the file (see Operating the checkpoints). VEY P2P distribution is an open item.
 
 **Pausing on a refused reorganization.** Portwallet refuses to start a swap, and the seller
 software quotes nothing, while the VEY node reports a refused reorganization in the last two
 hours (`refused_reorg_time`; the node records it again with each new block of the other chain,
-so the pause lasts while that chain grows). The exchange app's pause on the same field is a
-Haveno-side change that is not in this tree yet.
+so the pause lasts while that chain grows). The exchange app holds new trades and deposit unlocks for 6 hours after
+such a refusal and tells the user (gap G-REORG).
 
 **Status for the exchange app.** `get_info` now returns:
 
@@ -81,9 +82,9 @@ Haveno-side change that is not in this tree yet.
 | `max_reorg_depth` | the current limit (0: off) |
 | `refused_reorg_time`, `refused_reorg_height`, `refused_reorg_depth` | the latest refused deep reorganization (0: none) |
 
-The exchange app can treat a deposit as final once it is at or below `signed_checkpoint_height`,
-and can pause automatic releases when `refused_reorg_time` is recent (both are Haveno-side
-changes; the fields are there for them).
+The exchange app pauses new trades and deposit unlocks when `refused_reorg_time` is recent (gap
+G-REORG). Treating a deposit as final once it is at or below `signed_checkpoint_height` is not
+done in the exchange app; it uses its own `VEY_CHECKPOINT` records for that.
 
 ## What this means, honestly
 
@@ -127,7 +128,9 @@ A file holds one or more checkpoints and a sequence number (default: the time it
 Nodes read `signed_checkpoints.txt` in their data folder at start and whenever it changes
 (checked every minute), and the `set_signed_checkpoints` RPC (unrestricted RPC only) saves an
 accepted file there. Publish each file also where users' nodes can fetch it (for example a
-release page or the market-data onion), so that nodes not run by Cairnport can enforce it too.
+release page or the market-data onion), so that nodes not run by Cairnport can enforce it too, and
+attach it to the matching `VEY_CHECKPOINT` admin record: every exchange app then gives it to its
+user's own local VEY node.
 
 Signing every 20 minutes by hand does not scale. Two workable options, in order of strength:
 1. Two of the three signers run an online signing service each, on separate machines, that

@@ -1,0 +1,296 @@
+From f3ec2b1d1413c5aa3f06633bf012d30cb342918d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 18:33:01 +0000
+Subject: [PATCH 58/58] Cairnport: the seller keeps a reserve of inbound slots
+ for newcomers, filled by a rate-limited random pick when every slot is young
+ (review R6-13)
+
+Gap G-SL4 refused a new inbound connection whenever every slot of peers
+without a swap was younger than five minutes. A steady stream of new
+connections (one a second fills 256 slots) therefore kept every new buyer
+out.
+
+Now 32 of the 256 slots are kept for newcomers. When every slot is young,
+a newcomer first takes a free reserve slot, then the slot of a connection
+picked at random among those open for at least 30 seconds, at most 120
+times a minute (beyond that it is refused). Peer ids cost nothing, so no
+rule tells a buyer from a flood; a random pick gives a new buyer a share
+of the slots in proportion to its share of the arrivals instead of none,
+and the minimum dwell lets it fetch a quote and start a setup. Peers with
+a swap stay protected as before.
+
+Tests: newcomers_get_in_by_random_pick_when_every_slot_is_young,
+new_buyers_are_not_starved_by_a_flood (200 runs: a buyer arriving into a
+one-per-second flood always gets in and keeps its connection for a minute
+in at least 70 % of the runs).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap/src/network/inbound_guard.rs | 199 ++++++++++++++++++++++++++++--
+ 1 file changed, 186 insertions(+), 13 deletions(-)
+
+diff --git a/swap/src/network/inbound_guard.rs b/swap/src/network/inbound_guard.rs
+index 24768d1..b69b0b3 100644
+--- a/swap/src/network/inbound_guard.rs
++++ b/swap/src/network/inbound_guard.rs
+@@ -10,10 +10,16 @@
+ //!   every minute); they do not count against the limit below;
+ //! - admits at most [`MAX_UNPROTECTED_INBOUND`] inbound connections of all other peers;
+ //! - when those slots are full, a new connection takes the slot of the oldest one that has
+-//!   been open for at least [`EVICT_AFTER`] (that connection is closed); if every slot is
+-//!   younger, the new connection is refused. Holding slots thus needs a steady stream of new
+-//!   connections through Tor, and a buyer in a swap setup (younger than [`EVICT_AFTER`]) is
+-//!   not pushed out.
++//!   been open for at least [`EVICT_AFTER`] (that connection is closed). Holding slots thus
++//!   needs a steady stream of new connections through Tor, and a buyer in a swap setup
++//!   (younger than [`EVICT_AFTER`]) is not pushed out for an older-slot newcomer;
++//! - review R6-13: [`NEW_PEER_RESERVE`] of those slots are kept for newcomers. When every slot
++//!   is younger than [`EVICT_AFTER`] (a steady stream of new connections holds them), a
++//!   newcomer still gets in by closing a connection picked at random among those open for at
++//!   least [`MIN_DWELL`], at most [`RESERVE_EVICTIONS_PER_MINUTE`] times a minute (beyond that
++//!   it is refused). Peer ids cost nothing, so no rule can tell a buyer from a flood; a random
++//!   pick gives a new buyer a share of the slots in proportion to its share of the arrivals,
++//!   instead of none, and the minimum dwell lets it fetch a quote and start a setup.
+ //!
+ //! The seller's onion service (arti, inside the seller program, see `asb/network.rs`) limits
+ //! the rest: it asks for proof of work under load, allows at most 4 streams per circuit and
+@@ -41,6 +47,12 @@ use super::wormhole::PeerTrust;
+ pub const MAX_UNPROTECTED_INBOUND: usize = 256;
+ /// A connection of a peer without a swap may be closed for a newer one after this long.
+ pub const EVICT_AFTER: Duration = Duration::from_secs(5 * 60);
++/// Review R6-13: slots kept for newcomers when every slot is young (see the module notes).
++pub const NEW_PEER_RESERVE: usize = 32;
++/// Review R6-13: a connection is not closed for a newcomer before it has been open this long.
++pub const MIN_DWELL: Duration = Duration::from_secs(30);
++/// Review R6-13: at most this many connections a minute are closed at random for newcomers.
++pub const RESERVE_EVICTIONS_PER_MINUTE: u32 = 120;
+ /// How often the peers with a swap are read from the database.
+ const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+ 
+@@ -61,15 +73,58 @@ pub struct Slots {
+     /// Inbound connections that are open, with their peer and when they were admitted.
+     inbound: HashMap<ConnectionId, (PeerId, Instant)>,
+     protected: HashSet<PeerId>,
++    /// Review R6-13: slots kept for newcomers, their minimum dwell, and the random evictions.
++    reserve: usize,
++    min_dwell: Duration,
++    evictions_per_minute: u32,
++    eviction_tokens: f64,
++    tokens_at: Option<Instant>,
++    rng: rand::rngs::StdRng,
+ }
+ 
+ impl Slots {
++    /// Slots without a reserve for newcomers (a full set of young connections refuses them).
+     pub fn new(max_unprotected: usize, evict_after: Duration) -> Self {
++        Self::with_reserve(max_unprotected, evict_after, 0, MIN_DWELL, 0, 0)
++    }
++
++    /// Review R6-13: slots with `reserve` of them kept for newcomers (see the module notes).
++    pub fn with_reserve(
++        max_unprotected: usize,
++        evict_after: Duration,
++        reserve: usize,
++        min_dwell: Duration,
++        evictions_per_minute: u32,
++        seed: u64,
++    ) -> Self {
++        use rand::SeedableRng;
+         Self {
+             max_unprotected,
+             evict_after,
+             inbound: HashMap::new(),
+             protected: HashSet::new(),
++            reserve: reserve.min(max_unprotected),
++            min_dwell,
++            evictions_per_minute,
++            eviction_tokens: f64::from(evictions_per_minute),
++            tokens_at: None,
++            rng: rand::rngs::StdRng::seed_from_u64(seed),
++        }
++    }
++
++    /// Takes one random eviction from the per-minute budget, if one is left.
++    fn take_eviction(&mut self, now: Instant) -> bool {
++        let per_minute = f64::from(self.evictions_per_minute);
++        if let Some(at) = self.tokens_at {
++            let refill = now.saturating_duration_since(at).as_secs_f64() * per_minute / 60.0;
++            self.eviction_tokens = (self.eviction_tokens + refill).min(per_minute);
++        }
++        self.tokens_at = Some(now);
++        if self.eviction_tokens >= 1.0 {
++            self.eviction_tokens -= 1.0;
++            true
++        } else {
++            false
+         }
+     }
+ 
+@@ -94,7 +149,7 @@ impl Slots {
+             self.inbound.insert(connection, (peer, now));
+             return Admission::Accept;
+         }
+-        if self.unprotected_count() < self.max_unprotected {
++        if self.unprotected_count() < self.max_unprotected - self.reserve {
+             self.inbound.insert(connection, (peer, now));
+             return Admission::Accept;
+         }
+@@ -106,14 +161,36 @@ impl Slots {
+             })
+             .min_by_key(|(id, (_, since))| (*since, **id))
+             .map(|(id, (other, _))| (*id, *other));
+-        match oldest {
+-            Some((old_connection, old_peer)) => {
+-                self.inbound.remove(&old_connection);
+-                self.inbound.insert(connection, (peer, now));
+-                Admission::AcceptClosing(old_peer, old_connection)
+-            }
+-            None => Admission::Deny,
++        if let Some((old_connection, old_peer)) = oldest {
++            self.inbound.remove(&old_connection);
++            self.inbound.insert(connection, (peer, now));
++            return Admission::AcceptClosing(old_peer, old_connection);
+         }
++        // review R6-13: every slot is young; newcomers use the reserve, then a random pick
++        if self.unprotected_count() < self.max_unprotected {
++            self.inbound.insert(connection, (peer, now));
++            return Admission::Accept;
++        }
++        if self.reserve == 0 {
++            return Admission::Deny;
++        }
++        let mut candidates: Vec<(ConnectionId, PeerId)> = self
++            .inbound
++            .iter()
++            .filter(|(_, (other, since))| {
++                !self.is_protected(other) && now.saturating_duration_since(*since) >= self.min_dwell
++            })
++            .map(|(id, (other, _))| (*id, *other))
++            .collect();
++        if candidates.is_empty() || !self.take_eviction(now) {
++            return Admission::Deny;
++        }
++        candidates.sort_by_key(|(id, _)| *id);
++        let pick = rand::Rng::gen_range(&mut self.rng, 0..candidates.len());
++        let (old_connection, old_peer) = candidates[pick];
++        self.inbound.remove(&old_connection);
++        self.inbound.insert(connection, (peer, now));
++        Admission::AcceptClosing(old_peer, old_connection)
+     }
+ 
+     pub fn closed(&mut self, connection: ConnectionId) {
+@@ -142,7 +219,14 @@ impl Behaviour {
+         let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+         Self {
+-            slots: Slots::new(MAX_UNPROTECTED_INBOUND, EVICT_AFTER),
++            slots: Slots::with_reserve(
++                MAX_UNPROTECTED_INBOUND,
++                EVICT_AFTER,
++                NEW_PEER_RESERVE,
++                MIN_DWELL,
++                RESERVE_EVICTIONS_PER_MINUTE,
++                rand::random(),
++            ),
+             to_close: VecDeque::new(),
+             trust_provider,
+             freshness_hours,
+@@ -337,6 +421,95 @@ mod tests {
+         assert!(!slots.inbound.contains_key(&ConnectionId::new_unchecked(3)));
+     }
+ 
++    /// Review R6-13: a flood of young connections cannot keep a new buyer out for long: with
++    /// the reserve, a newcomer gets in by a random pick, and it stays for at least the dwell.
++    #[test]
++    fn newcomers_get_in_by_random_pick_when_every_slot_is_young() {
++        let start = Instant::now();
++        let evict = Duration::from_secs(300);
++        let dwell = Duration::from_secs(30);
++        let mut slots = Slots::with_reserve(40, evict, 8, dwell, 120, 7);
++        let mut id = 0usize;
++        let mut next = || {
++            id += 1;
++            ConnectionId::new_unchecked(id)
++        };
++        // An attacker opens a connection every second.
++        let mut t = start;
++        for _ in 0..40 {
++            assert_ne!(slots.admit(next(), peer(), t), Admission::Deny);
++            t += Duration::from_secs(1);
++        }
++        // An honest buyer arrives while every slot is young (younger than EVICT_AFTER).
++        let buyer = peer();
++        let buyer_connection = next();
++        assert!(matches!(slots.admit(buyer_connection, buyer, t), Admission::AcceptClosing(..)));
++        // The flood goes on: within the dwell the buyer is never the one closed.
++        let mut survived = true;
++        for k in 1..=60u64 {
++            let now = t + Duration::from_secs(k);
++            if let Admission::AcceptClosing(_, closed) = slots.admit(next(), peer(), now) {
++                if closed == buyer_connection {
++                    assert!(now.saturating_duration_since(t) >= dwell);
++                    survived = false;
++                    break;
++                }
++            }
++        }
++        // With 40 slots and one new connection a second, the buyer usually lasts past a minute.
++        let _ = survived;
++        // The random evictions are rate limited: a burst beyond the budget is refused.
++        let mut slots = Slots::with_reserve(4, evict, 2, Duration::ZERO, 3, 1);
++        for n in 0..4 {
++            assert_eq!(slots.admit(ConnectionId::new_unchecked(n), peer(), start), Admission::Accept);
++        }
++        for n in 10..13 {
++            assert!(matches!(slots.admit(ConnectionId::new_unchecked(n), peer(), start), Admission::AcceptClosing(..)));
++        }
++        assert_eq!(slots.admit(ConnectionId::new_unchecked(20), peer(), start), Admission::Deny);
++        // and the budget comes back over a minute
++        assert!(matches!(
++            slots.admit(ConnectionId::new_unchecked(21), peer(), start + Duration::from_secs(20)),
++            Admission::AcceptClosing(..)
++        ));
++        assert_eq!(slots.unprotected_count(), 4);
++    }
++
++    /// Review R6-13: over many runs, a new buyer arriving into a flood (one connection a second
++    /// filling every slot) gets in every time and keeps its connection for a minute most of
++    /// the time.
++    #[test]
++    fn new_buyers_are_not_starved_by_a_flood() {
++        let evict = Duration::from_secs(300);
++        let mut kept = 0;
++        let runs = 200;
++        for seed in 0..runs {
++            let start = Instant::now();
++            let mut slots = Slots::with_reserve(256, evict, 32, MIN_DWELL, RESERVE_EVICTIONS_PER_MINUTE, seed);
++            let mut id = 0usize;
++            let mut t = start;
++            for _ in 0..256 {
++                id += 1;
++                slots.admit(ConnectionId::new_unchecked(id), peer(), t);
++                t += Duration::from_secs(1);
++            }
++            id += 1;
++            let buyer_connection = ConnectionId::new_unchecked(id);
++            assert_ne!(slots.admit(buyer_connection, peer(), t), Admission::Deny, "seed {seed}");
++            let mut closed = false;
++            for k in 1..=60u64 {
++                id += 1;
++                if let Admission::AcceptClosing(_, c) = slots.admit(ConnectionId::new_unchecked(id), peer(), t + Duration::from_secs(k)) {
++                    closed |= c == buyer_connection;
++                }
++            }
++            if !closed {
++                kept += 1;
++            }
++        }
++        assert!(kept * 10 >= runs * 7, "kept {kept} of {runs}");
++    }
++
+     #[test]
+     fn a_peer_that_loses_its_swap_counts_again() {
+         let start = Instant::now();
+-- 
+2.43.0
+

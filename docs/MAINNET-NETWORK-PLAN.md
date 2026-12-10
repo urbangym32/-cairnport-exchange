@@ -43,7 +43,9 @@ transaction out.
 
 **Operator nodes.** The exchange's own VEY nodes (for arbitrators, the payment watcher, the
 market API) run at two or more providers, with `--add-priority-node` links to each other, signed
-checkpoints enforced and the deep-reorg limit on (`VEY-CHECKPOINTS.md`).
+checkpoints enforced and the deep-reorg limit on (`VEY-CHECKPOINTS.md`). A node that serves wallets
+through an RPC onion also needs `--rpc-access-control-origins http://<its RPC onion>.onion:18089`, or
+its loopback RPC refuses every request sent to the onion name (gap G-HOST, `TOR.md`).
 
 ## Exchange network seed nodes
 

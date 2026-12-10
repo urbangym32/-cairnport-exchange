@@ -1,0 +1,183 @@
+From 302b4b2501be6cda3a5566e01ce73d4c3eeda59b Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 17:14:44 +0000
+Subject: [PATCH 202/207] Cairnport: offers of banned makers leave the offer
+ book and the market data API (gap G-B13)
+
+An admin's BAN_NODE record stopped trades with the node, but its offers stayed in every offer book and in the public market data API. The API also served offers by offer id ban only through the book.
+
+The offer book now refuses an offer whose id is banned or whose maker's node is banned, by an admin record or by the filter. It rechecks the listed offers whenever the admin bans or the filter change: the admin listener's change signature now covers the banned offer ids and nodes. An offer that is unbanned comes back on the next rescan of the network's offers. The market data API checks each offer again before serving it.
+
+Payment address bans cannot be applied to offers: an offer carries no payment address. They are enforced when a trade starts (FilterManager.arePeersPaymentAccountDataBanned), as before.
+
+Test: bannedOffersAndMakersStayOutOfTheBook.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../haveno/core/offer/OfferBookService.java   | 40 ++++++++++++++--
+ .../cairnport/CairnportMarketDataApi.java     |  1 +
+ .../cairnport/CairnportPolicyPricing.java     |  4 +-
+ .../trade/cairnport/CairnportRound6Test.java  | 46 +++++++++++++++++++
+ 4 files changed, 85 insertions(+), 6 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/offer/OfferBookService.java b/core/src/main/java/haveno/core/offer/OfferBookService.java
+index 2ed856d8e..1ac106f99 100644
+--- a/core/src/main/java/haveno/core/offer/OfferBookService.java
++++ b/core/src/main/java/haveno/core/offer/OfferBookService.java
+@@ -218,6 +218,7 @@ public class OfferBookService {
+         filterManager.filterProperty().addListener((observable, oldValue, newValue) -> ThreadUtils.execute(() -> {
+             Map<NodeAddress, Arbitrator> arbitrators = arbitratorManager.getVerifiedDisputeAgents();
+             verifiedArbitrators = arbitrators;
++            recheckCairnportOffers(); // review B-13: offers banned by the new filter leave the book
+             p2PService.getDataMap().values().forEach(entry -> addStoredOffer(entry, arbitrators, true));
+         }, OfferBookService.class.getSimpleName()));
+ 
+@@ -411,11 +412,39 @@ public class OfferBookService {
+         }
+     }
+ 
+-    /** Cairnport: moves listed offers that no longer fit their market's price policy aside (they can come back). */
++    /**
++     * Review B-13: why an offer may not be listed because of a ban, or null. The offer id and the maker's node are checked
++     * against the admins' signed bans and the filter. Payment address bans cannot be checked here: an offer carries no
++     * payment address; they are enforced when a trade starts (FilterManager.arePeersPaymentAccountDataBanned).
++     */
++    @Nullable
++    public static String bannedFromBook(OfferPayload offerPayload, @Nullable FilterManager filterManager) {
++        if (filterManager == null) return null;
++        if (filterManager.isOfferIdBanned(offerPayload.getId())) return "Offer is banned";
++        if (offerPayload.getOwnerNodeAddress() != null && filterManager.isNodeAddressBanned(offerPayload.getOwnerNodeAddress()))
++            return "Offer maker's node is banned";
++        return null;
++    }
++
++    /** Review B-13: whether an offer in the book is banned now (the market data API leaves such offers out). */
++    public boolean isBannedFromBook(Offer offer) {
++        return bannedFromBook(offer.getOfferPayload(), filterManager) != null;
++    }
++
++    /**
++     * Cairnport: moves listed offers that no longer fit their market's price policy aside (they can come back), and takes
++     * out offers that are banned now (review B-13; a rescan brings them back once unbanned).
++     */
+     private void recheckCairnportOffers() {
+         List<Offer> expired = new ArrayList<>();
+         synchronized (validOffers) {
+             for (Offer offer : new ArrayList<>(validOffers)) {
++                String banned = bannedFromBook(offer.getOfferPayload(), filterManager);
++                if (banned != null) {
++                    removeValidOffer(offer.getId());
++                    expired.add(offer);
++                    continue;
++                }
+                 try {
+                     haveno.core.trade.cairnport.CairnportMarkets.checkOfferForBook(offer);
+                 } catch (RuntimeException e) {
+@@ -426,7 +455,7 @@ public class OfferBookService {
+             }
+         }
+         for (Offer offer : expired) {
+-            log.info("Cairnport: offer {} left the book because its market's price policy changed", offer.getId());
++            log.info("Cairnport: offer {} left the book because its market's price policy changed or it is banned", offer.getId());
+             announceOfferRemoved(offer);
+         }
+     }
+@@ -551,9 +580,10 @@ public class OfferBookService {
+             throw new IllegalArgumentException("Offer arbitrator signature is invalid");
+         }
+ 
+-        // validate offer is not banned
+-        if (filterManager.isOfferIdBanned(offerPayload.getId())) {
+-            throw new IllegalArgumentException("Offer is banned with offerId=" + offerPayload.getId());
++        // validate offer is not banned (review B-13: nor its maker's node, by an admin record or the filter)
++        String banned = bannedFromBook(offerPayload, filterManager);
++        if (banned != null) {
++            throw new IllegalArgumentException(banned + " with offerId=" + offerPayload.getId());
+         }
+ 
+         // remove private offers with a buyer deposit if disabled
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index 6ff7678cc..446412a77 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -401,6 +401,7 @@ public class CairnportMarketDataApi {
+         for (Offer o : offerBookService.getOffers()) {
+             if (!market.equals(o.getCounterCurrencyCode())) continue;
+             try {
++                if (offerBookService.isBannedFromBook(o)) continue; // review B-13: banned offers and makers are never served
+                 Price p = o.getPrice();
+                 if (p == null || p.getValue() <= 0) continue; // a fixed-price offer the feed can't price right now
+                 out.add(new Priced(o.getDirection(), p.getValue(), o.getAmount()));
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+index 725c66029..628f1af72 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+@@ -100,7 +100,9 @@ public final class CairnportPolicyPricing {
+                     .map(m -> {
+                         CairnportAdminState.MarketPolicy p = state.getMarketPolicy(m);
+                         return m + "=" + (p == null ? "-" : p.getRecordHash());
+-                    }).collect(java.util.stream.Collectors.joining(","));
++                    }).collect(java.util.stream.Collectors.joining(","))
++                    // review B-13: and when a ban changes, so the offer book takes banned offers out at once
++                    + "|bans=" + String.join(",", new java.util.TreeSet<>(state.getBannedOfferIds())) + "|" + String.join(",", new java.util.TreeSet<>(state.getBannedNodes()));
+             if (signature.equals(lastSignature)) return;
+             lastSignature = signature;
+             policyListeners.forEach(l -> {
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+index 5240668a9..29cd1cb54 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+@@ -105,4 +105,50 @@ public class CairnportRound6Test {
+         org.junit.jupiter.api.Assertions.assertEquals(5000L, com.google.gson.JsonParser.parseString(state).getAsJsonObject()
+                 .getAsJsonObject("buyerNetworkOpen").get("t1").getAsLong(), state);
+     }
++
++    // gap G-B13: admin node bans and offer bans keep offers out of the book and out of the market data API
++    @Test
++    public void bannedOffersAndMakersStayOutOfTheBook() {
++        haveno.core.filter.FilterManager fm = org.mockito.Mockito.mock(haveno.core.filter.FilterManager.class);
++        haveno.network.p2p.NodeAddress bad = new haveno.network.p2p.NodeAddress("bad.onion", 9999);
++        haveno.network.p2p.NodeAddress good = new haveno.network.p2p.NodeAddress("good.onion", 9999);
++        org.mockito.Mockito.when(fm.isNodeAddressBanned(bad)).thenReturn(true);
++        org.mockito.Mockito.when(fm.isOfferIdBanned("banned-id")).thenReturn(true);
++        haveno.core.offer.OfferPayload p1 = org.mockito.Mockito.mock(haveno.core.offer.OfferPayload.class);
++        org.mockito.Mockito.when(p1.getId()).thenReturn("o1");
++        org.mockito.Mockito.when(p1.getOwnerNodeAddress()).thenReturn(bad);
++        haveno.core.offer.OfferPayload p2 = org.mockito.Mockito.mock(haveno.core.offer.OfferPayload.class);
++        org.mockito.Mockito.when(p2.getId()).thenReturn("banned-id");
++        org.mockito.Mockito.when(p2.getOwnerNodeAddress()).thenReturn(good);
++        haveno.core.offer.OfferPayload p3 = org.mockito.Mockito.mock(haveno.core.offer.OfferPayload.class);
++        org.mockito.Mockito.when(p3.getId()).thenReturn("o3");
++        org.mockito.Mockito.when(p3.getOwnerNodeAddress()).thenReturn(good);
++        org.junit.jupiter.api.Assertions.assertEquals("Offer maker's node is banned", haveno.core.offer.OfferBookService.bannedFromBook(p1, fm));
++        org.junit.jupiter.api.Assertions.assertEquals("Offer is banned", haveno.core.offer.OfferBookService.bannedFromBook(p2, fm));
++        org.junit.jupiter.api.Assertions.assertNull(haveno.core.offer.OfferBookService.bannedFromBook(p3, fm));
++
++        // the market data API leaves out offers the book reports as banned
++        haveno.core.offer.OfferBookService book = org.mockito.Mockito.mock(haveno.core.offer.OfferBookService.class);
++        haveno.core.trade.statistics.TradeStatisticsManager stats = org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatisticsManager.class);
++        haveno.core.offer.Offer ok = askOffer(10_000L);
++        haveno.core.offer.Offer banned = askOffer(9_000L);
++        org.mockito.Mockito.when(book.getOffers()).thenReturn(java.util.List.of(ok, banned));
++        org.mockito.Mockito.when(book.isBannedFromBook(banned)).thenReturn(true);
++        org.mockito.Mockito.when(stats.getTradeStatisticsListCopy()).thenReturn(java.util.List.of());
++        CairnportMarketDataApi api = new CairnportMarketDataApi(book, stats);
++        String base = haveno.common.config.Config.baseCurrencyNetwork().getDisplayCode();
++        com.google.gson.JsonObject ob = com.google.gson.JsonParser.parseString(api.route("/api/v1/orderbook",
++                CairnportMarketDataApi.query("ticker_id=" + base + "_BTC&depth=5"), System.currentTimeMillis())).getAsJsonObject();
++        org.junit.jupiter.api.Assertions.assertEquals(1, ob.getAsJsonArray("asks").size());
++        org.junit.jupiter.api.Assertions.assertEquals("0.00010000", ob.getAsJsonArray("asks").get(0).getAsJsonArray().get(0).getAsString());
++    }
++
++    private static haveno.core.offer.Offer askOffer(long price) {
++        haveno.core.offer.Offer o = org.mockito.Mockito.mock(haveno.core.offer.Offer.class);
++        org.mockito.Mockito.when(o.getCounterCurrencyCode()).thenReturn("BTC");
++        org.mockito.Mockito.when(o.getDirection()).thenReturn(haveno.core.offer.OfferDirection.SELL);
++        org.mockito.Mockito.when(o.getPrice()).thenReturn(haveno.core.monetary.Price.valueOf("BTC", price));
++        org.mockito.Mockito.when(o.getAmount()).thenReturn(new java.math.BigInteger("50250000000000"));
++        return o;
++    }
+ }
+-- 
+2.43.0
+

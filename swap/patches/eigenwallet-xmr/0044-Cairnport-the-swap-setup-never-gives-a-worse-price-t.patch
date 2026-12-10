@@ -1,0 +1,146 @@
+From b59866b44fc8f0b01597213c3fc418ab5442590f Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:49:33 +0000
+Subject: [PATCH 44/56] Cairnport: the swap setup never gives a worse price
+ than the accepted quote (gap G-SL1)
+
+--max-price was checked only against the seller's quote. The swap
+setup then accepted an offer up to 1 % below the amount the quote
+implies (5 % in Portwallet), so the price actually paid could be about
+1 % above --max-price, or about 5 % above the quote the user selected.
+
+The tolerance between the accepted quote and the setup offer is now 0
+on the command line and in Portwallet, and buy_xmr refuses any other
+value. The quote's price is checked against --max-price (command line)
+or against the displayed price (Portwallet, at most 1 % above it), so
+the setup price is bounded by the same number. The seller computes its
+offer with the same price and rounding (Rate::sell_quote), so an honest
+seller whose price did not move is always accepted; a seller that
+raised its price after the quote is refused and the user can pick the
+offer again.
+
+Test: for many prices and amounts the offer from Rate::sell_quote
+passes with no tolerance and one piconero less is refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src-gui/src/renderer/rpc.ts              |  6 +++--
+ swap-p2p/src/protocols/swap_setup/bob.rs | 29 ++++++++++++++++++++++++
+ swap/src/cli/api/request.rs              | 14 +++++++++++-
+ swap/src/cli/command.rs                  |  4 +++-
+ 4 files changed, 49 insertions(+), 4 deletions(-)
+
+diff --git a/src-gui/src/renderer/rpc.ts b/src-gui/src/renderer/rpc.ts
+index d55a7a6..9d88b43 100644
+--- a/src-gui/src/renderer/rpc.ts
++++ b/src-gui/src/renderer/rpc.ts
+@@ -170,8 +170,10 @@ export async function checkBitcoinBalance() {
+ }
+ 
+ // The swap setup is aborted if the maker offers more than this many percent
+-// less Monero than the quote the user accepted implies
+-const MAX_OFFER_DIFFERENCE_TO_QUOTE_PERCENT = 5;
++// less Monero than the quote the user accepted implies.
++// Cairnport (gap G-SL1): 0, so the setup never gives a worse price than the
++// quote the user selected (itself at most 1 % above the displayed price).
++const MAX_OFFER_DIFFERENCE_TO_QUOTE_PERCENT = 0;
+ 
+ export async function buyXmr() {
+   const state = store.getState();
+diff --git a/swap-p2p/src/protocols/swap_setup/bob.rs b/swap-p2p/src/protocols/swap_setup/bob.rs
+index d1ed971..0f5dec3 100644
+--- a/swap-p2p/src/protocols/swap_setup/bob.rs
++++ b/swap-p2p/src/protocols/swap_setup/bob.rs
+@@ -1264,6 +1264,35 @@ mod tests {
+         assert_eq!(result, Err(OfferedXmrError::ZeroQuotedPrice));
+     }
+ 
++    /// Gap G-SL1: with no tolerance, an honest seller whose offer comes from the same price
++    /// as the quote (`Rate::sell_quote`) is always accepted, and one piconero less is not:
++    /// the setup price can never be above the quoted price (and so above `--max-price`).
++    #[test]
++    fn zero_tolerance_accepts_the_quoted_price_exactly_and_nothing_worse() {
++        let prices = [1, 3, 7, 999, 100_000, 783_820, 1_234_567, 2_500_000, 99_999_989];
++        let amounts = [1, 2, 1_000, 99_999, 1_544_125, 10_000_000, 123_456_789, 2_100_000_000_000];
++        for price in prices {
++            let rate = swap_feed::Rate::new(bitcoin::Amount::from_sat(price), rust_decimal::Decimal::ZERO);
++            assert_eq!(rate.ask().unwrap(), bitcoin::Amount::from_sat(price));
++            for btc in amounts {
++                let Ok(offered) = rate.sell_quote(bitcoin::Amount::from_sat(btc)) else {
++                    continue;
++                };
++                let offered = offered.as_pico();
++                assert_eq!(check(btc, offered, price, 0), Ok(()), "btc {btc} price {price}");
++                if offered > 0 {
++                    assert!(
++                        matches!(
++                            check(btc, offered - 1, price, 0),
++                            Err(OfferedXmrError::TooLittleXmr { .. })
++                        ),
++                        "btc {btc} price {price}"
++                    );
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn rounds_expected_xmr_down_when_the_price_does_not_divide_evenly() {
+         assert_eq!(check(1, 333_333_333_333, 3, 0), Ok(()));
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 51f0ec0..dbe284d 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -16,7 +16,7 @@ use crate::{cli, monero};
+ use ::bitcoin::Txid;
+ use ::bitcoin::address::NetworkUnchecked;
+ use ::monero_address::Network;
+-use anyhow::{Context as AnyContext, Result, bail};
++use anyhow::{Context as AnyContext, Result, bail, ensure};
+ use futures::StreamExt;
+ use futures::future::BoxFuture;
+ use futures::stream::FuturesUnordered;
+@@ -67,6 +67,10 @@ pub struct BuyXmrArgs {
+     pub enable_apollo: bool,
+     /// The swap setup is aborted if the maker offers more than this many percent
+     /// less Monero than the quote the user accepted implies.
++    ///
++    /// Cairnport (gap G-SL1): must be 0. The price the user accepted (the quote, checked
++    /// against `--max-price` on the command line and against the displayed price in
++    /// Portwallet) is then also the highest price of the swap setup.
+     pub max_offer_difference_to_quote_percent: u32,
+ }
+ 
+@@ -1190,6 +1194,14 @@ pub async fn buy_xmr(
+         max_offer_difference_to_quote_percent,
+     } = buy_xmr;
+ 
++    // Cairnport (gap G-SL1): no tolerance between the accepted quote and the swap setup, so
++    // the setup can never give a worse price than the one the user (or --max-price) accepted.
++    ensure!(
++        max_offer_difference_to_quote_percent == 0,
++        "The swap setup must give at least the amount of the accepted quote \
++         (max_offer_difference_to_quote_percent must be 0, not {max_offer_difference_to_quote_percent})"
++    );
++
+     let config = context.try_get_config().await?;
+     let db = context.try_get_db().await?;
+ 
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index a7f6bb0..9af31d5 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -143,7 +143,9 @@ async fn apply_defaults(
+                 bitcoin_change_address: change_address,
+                 monero_receive_pool: receive.into(),
+                 enable_apollo: false,
+-                max_offer_difference_to_quote_percent: 1,
++                // Cairnport (gap G-SL1): the setup must give at least the XMR of the quote,
++                // whose price was checked against --max-price; no tolerance below it.
++                max_offer_difference_to_quote_percent: 0,
+             }
+             .request(context)
+             .await?;
+-- 
+2.43.0
+

@@ -1,0 +1,280 @@
+From 6e2e42b639816015790c1c4e81e386b630ba4499 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 18:29:45 +0000
+Subject: [PATCH 213/215] Cairnport: a buyer's open payments move sellers to
+ manual release instead of refusing trades, and two Bitcoin node endpoints
+ must be two different nodes (review R6-10, R6-11)
+
+R6-10 (gap G-B8): the arbitrator refused a new trade once one buyer's open
+payments in a coin would exceed the automatic release limit (15 BTC /
+30 XMR). That also capped trades the seller releases by hand, refused a
+single trade above the limit with an error the user could not act on, and
+let a seller fill a victim buyer's figure. The arbitrator no longer refuses
+the trade; it still counts the buyer's open payments and sends the figure
+with the DepositResponse, and a seller whose figure is above the automatic
+release limit releases only by hand, with a status that says why. The
+count is per signature key at one arbitrator: a buyer with new identities
+or another arbitrator is counted apart, so it is a speed bump, which the
+code now says.
+
+R6-11 (gap G-B5): two Bitcoin nodes were told apart by their host:port
+text, so 127.0.0.1:8332 and 127.0.0.2:8332 (or two names of one node)
+counted twice and "agree" was trivial. Now:
+- every loopback address (127.0.0.0/8, ::1, localhost) is one host, so
+  nodes on this machine differ only by port;
+- with two or more endpoints, each node is asked about itself (getrpcinfo
+  logpath, getpeerinfo addresses); two endpoints with the same data
+  directory and mostly the same peers at once are one node reached twice,
+  and automatic releases stay off until there are two different nodes.
+
+Tests: CairnportRound6Test.arbitratorCountsBuyersOpenPayments and the
+Bitcoin node count test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../java/haveno/core/trade/TradeManager.java  | 17 +---
+ .../cairnport/CairnportPaymentWatcher.java    | 90 ++++++++++++++-----
+ .../trade/cairnport/CairnportRound6Test.java  | 21 ++++-
+ 3 files changed, 86 insertions(+), 42 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index 36a9f5c5e..500362f60 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -1017,11 +1017,8 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                     throw new IllegalStateException("the arbitrator has no account password and takes no new trades");
+                 haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit(), java.util.List.of(offer.getPubKeyRing(), request.getTakerPubKeyRing()));
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
+-                // gap G-B8: one buyer's unreleased payments across this arbitrator's trades stay within a cap
+-                String buyerCap = haveno.core.trade.cairnport.CairnportPaymentWatcher.buyerOpenPaymentRefusal(offer.getCounterCurrencyCode(),
+-                        (offer.isBuyOffer() ? offer.getPubKeyRing() : request.getTakerPubKeyRing()).getSignaturePubKeyBytes(),
+-                        cairnportPaymentAtomic(offer, request.getTradePrice(), BigInteger.valueOf(request.getTradeAmount())), getObservableList());
+-                if (buyerCap != null) throw new IllegalStateException(buyerCap);
++                // gap G-B8, review R6-10: one buyer's unreleased payments are counted (DepositResponse) and move sellers to
++                // release by hand above the automatic release limit; they no longer refuse the trade
+                 haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+             } catch (Exception e) {
+                 log.warn("Rejecting InitTradeRequest to arbitrator, tradeId={}, error={}", request.getOfferId(), e.getMessage());
+@@ -1618,16 +1615,6 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+     }
+ 
+ 
+-    /** Gap G-B8: a new trade's payment in atomic units of its payment coin (sat or piconero), 0 if not a watched coin. */
+-    private static long cairnportPaymentAtomic(Offer offer, long tradePrice, BigInteger tradeAmount) {
+-        String market = offer.getCounterCurrencyCode();
+-        boolean btc = haveno.core.trade.cairnport.CairnportPaymentWatcher.BTC.equals(market);
+-        if (!btc && !haveno.core.trade.cairnport.CairnportPaymentWatcher.XMR.equals(market)) return 0;
+-        haveno.core.monetary.Volume volume = haveno.core.monetary.Price.valueOf(market, tradePrice).getVolumeByAmount(tradeAmount);
+-        volume = haveno.core.util.VolumeUtil.getAdjustedVolume(volume, offer.getPaymentMethod().getId());
+-        return btc ? volume.getValue() : Math.multiplyExact(volume.getValue(), 10_000L);
+-    }
+-
+     ///////////////////////////////////////////////////////////////////////////////////////////
+     // Getters, Utils
+     ///////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index f489d6cb6..0e94db154 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -217,14 +217,6 @@ public final class CairnportPaymentWatcher {
+         return (int) Math.max(minimum, confirmationsFor(tiers, amount));
+     }
+ 
+-    /**
+-     * Gap G-B8: the most a buyer may have open (paid or due, not yet released) in one payment coin across the trades one
+-     * arbitrator signs; above it the arbitrator takes no new trade from that buyer. Default: the automatic release limit
+-     * (beyond it no seller releases automatically anyway); it can only be lowered outside the test harness.
+-     */
+-    static final long ARBITRATOR_BUYER_OPEN_CAP_BTC = CairnportSettings.atMost("cairnport.arbitratorBuyerOpenCapSat", BTC_MAX_AUTO_RELEASE);
+-    static final long ARBITRATOR_BUYER_OPEN_CAP_XMR = CairnportSettings.atMost("cairnport.arbitratorBuyerOpenCapPico", XMR_MAX_AUTO_RELEASE);
+-
+     /** A trade's payment in atomic units of its payment coin (sat or piconero), 0 if unknown or not a watched coin. */
+     static long paymentAtomic(Trade trade) {
+         haveno.core.monetary.Volume v = trade.getVolume();
+@@ -237,7 +229,13 @@ public final class CairnportPaymentWatcher {
+     /**
+      * Gap G-B8, arbitrator: what the buyer with this signature key has open in this payment coin across the arbitrator's
+      * trades (not released and not paid out), in atomic units. Sellers raise their confirmations with it, because one
+-     * reorganisation could take back every payment the buyer made, to every seller.
++     * reorganisation could take back every payment the buyer made, to every seller; above the automatic release limit the
++     * seller releases only by hand.
++     *
++     * <p>Review R6-10: this is a speed bump, not a bound. It counts one signature key at one arbitrator: a buyer with new
++     * identities, or trading through another arbitrator, is counted apart. It no longer refuses trades: it only moves a
++     * seller from automatic to manual release, so trades a seller releases by hand are never capped, a single large trade
++     * is not refused, and trades taken to fill another buyer's figure only cost that buyer automatic releases.
+      */
+     public static long buyerOpenPayment(String market, byte[] buyerSignatureKey, java.util.Collection<Trade> trades) {
+         long total = 0;
+@@ -251,17 +249,6 @@ public final class CairnportPaymentWatcher {
+         return total;
+     }
+ 
+-    /** Gap G-B8, arbitrator: null if a new trade paying {@code newPayment} keeps the buyer within the cap, else why not. */
+-    @Nullable
+-    public static String buyerOpenPaymentRefusal(String market, byte[] buyerSignatureKey, long newPayment, java.util.Collection<Trade> trades) {
+-        if (!BTC.equals(market) && !XMR.equals(market)) return null;
+-        long cap = XMR.equals(market) ? ARBITRATOR_BUYER_OPEN_CAP_XMR : ARBITRATOR_BUYER_OPEN_CAP_BTC;
+-        long open = buyerOpenPayment(market, buyerSignatureKey, trades);
+-        if (Math.addExact(open, Math.max(0, newPayment)) <= cap) return null;
+-        return "the buyer already has " + open + " (atomic units of " + market + ") open in trades with this arbitrator; with this trade it would exceed the "
+-                + cap + " cap on one buyer's unreleased payments";
+-    }
+-
+     /** Gap G-B8, seller: keeps the arbitrator's figure of the buyer's open payments for this trade (the largest seen). */
+     public synchronized void recordBuyerNetworkPayment(String tradeId, long amount) {
+         if (amount <= 0) return;
+@@ -273,6 +260,14 @@ public final class CairnportPaymentWatcher {
+         writeState(state);
+     }
+ 
++    /** Review R6-10: why this trade is released only by hand, for the seller. */
++    private String manualReleaseStatus(Trade trade) {
++        long network = buyerNetworkPayment(trade.getId());
++        return Status.PAUSED.name() + ": above the automatic release limit" + (network > 0 ? " (the arbitrator reports that this buyer has "
++                + network + " atomic units unreleased across their trades, which one chain reorganisation could take back from every seller)" : "")
++                + "; check the payment in your own wallet and confirm it by hand";
++    }
++
+     private synchronized long buyerNetworkPayment(String tradeId) {
+         JsonObject state = readState();
+         if (!state.has("buyerNetworkOpen")) return 0;
+@@ -517,7 +512,10 @@ public final class CairnportPaymentWatcher {
+         for (String url : urls) {
+             URI u = URI.create(url.trim());
+             String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT);
+-            if (host.equals("localhost") || host.equals("::1") || host.equals("[::1]")) host = "127.0.0.1";
++            // review R6-11: every loopback address (127.0.0.0/8, ::1, localhost) is this one machine, so 127.0.0.1:8332 and
++            // 127.0.0.2:8332 are one node; nodes on this machine differ only by port, and the running check
++            // (btcNodesProblem) then also tells apart one node reached through two ports or two onion names
++            if (isLoopbackHost(host)) host = "loopback";
+             int port = u.getPort() >= 0 ? u.getPort() : "https".equalsIgnoreCase(u.getScheme()) ? 443 : 80;
+             nodes.add(host + ":" + port);
+         }
+@@ -525,6 +523,28 @@ public final class CairnportPaymentWatcher {
+         return "only one own Bitcoin node; automatic releases need two of your own Bitcoin nodes that agree (list both in cairnport.btcRpc)";
+     }
+ 
++    /** Review R6-11: a loopback host name or address. */
++    static boolean isLoopbackHost(String host) {
++        String h = host == null ? "" : host.toLowerCase(java.util.Locale.ROOT);
++        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
++        if (h.equals("localhost") || h.equals("::1") || h.equals("0:0:0:0:0:0:0:1")) return true;
++        return h.matches("127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}");
++    }
++
++    /**
++     * Review R6-11: true if two Bitcoin node RPC endpoints are one node, judged by what each node says about itself: the
++     * same debug log path (getrpcinfo logpath, one data directory) and mostly the same peers at once (getpeerinfo addr;
++     * two nodes rarely share half their peers, one node reached twice shows the same ones).
++     */
++    static boolean sameBtcNode(String logPathA, Set<String> peersA, String logPathB, Set<String> peersB) {
++        if (!java.util.Objects.equals(logPathA, logPathB)) return false;
++        if (peersA.isEmpty() || peersB.isEmpty()) return peersA.isEmpty() && peersB.isEmpty();
++        Set<String> union = new HashSet<>(peersA);
++        union.addAll(peersB);
++        long common = peersA.stream().filter(peersB::contains).count();
++        return common * 2 >= union.size();
++    }
++
+     /** Bitcoin node RPC goes over HTTPS, or plain HTTP only on this machine (review 3 M-4). */
+     static void requireSafeTransport(String url) {
+         URI uri = URI.create(url);
+@@ -619,6 +639,30 @@ public final class CairnportPaymentWatcher {
+             minHeight = Math.min(minHeight, info.get("blocks").getAsLong());
+         }
+         if (sources.size() > 1) {
++            // review R6-11: the configured endpoints must be different nodes, not one node reached twice
++            List<String> logPaths = new ArrayList<>();
++            List<Set<String>> peers = new ArrayList<>();
++            for (CairnportBtcRpc source : sources) {
++                String logPath = "";
++                try {
++                    JsonObject rpcInfo = source.call("getrpcinfo", null).getAsJsonObject();
++                    if (rpcInfo.has("logpath")) logPath = rpcInfo.get("logpath").getAsString();
++                } catch (RuntimeException e) {
++                    log.debug("Cairnport: getrpcinfo not available on {}: {}", source.getUrl(), e.getMessage());
++                }
++                Set<String> addrs = new HashSet<>();
++                for (com.google.gson.JsonElement p : source.call("getpeerinfo", null).getAsJsonArray())
++                    if (p.getAsJsonObject().has("addr")) addrs.add(p.getAsJsonObject().get("addr").getAsString());
++                logPaths.add(logPath);
++                peers.add(addrs);
++            }
++            int distinct = 0;
++            for (int i = 0; i < sources.size(); i++) {
++                boolean seenBefore = false;
++                for (int j = 0; j < i && !seenBefore; j++) seenBefore = sameBtcNode(logPaths.get(i), peers.get(i), logPaths.get(j), peers.get(j));
++                if (!seenBefore) distinct++;
++            }
++            if (distinct < 2) return "the configured Bitcoin nodes are one node reached twice (same data directory and peers); automatic releases need two different nodes of yours";
+             String hash = null;
+             for (CairnportBtcRpc source : sources) {
+                 String h = source.call("getblockhash", null, minHeight).getAsString();
+@@ -1246,7 +1290,7 @@ public final class CairnportPaymentWatcher {
+         long due = trade.getVolume().getValue();
+         int required = requiredConfirmations(tradeManager, trade, BTC, due, seen.largestTransaction(), releaseConfirmations);
+         if (required == MANUAL_RELEASE_ONLY) {
+-            statusByTrade.put(trade.getId(), Status.PAUSED.name() + ": above the automatic release limit; check the payment in your own wallet and confirm it by hand");
++            statusByTrade.put(trade.getId(), manualReleaseStatus(trade));
+             return;
+         }
+         statusByTrade.put(trade.getId(), describe(seen, due, required));
+@@ -1791,7 +1835,7 @@ public final class CairnportPaymentWatcher {
+         long due = Math.multiplyExact(trade.getVolume().getValue(), PICO_PER_VOLUME_UNIT);
+         int required = requiredConfirmations(tradeManager, trade, XMR, due, 0, xmrReleaseConfirmations);
+         if (required == MANUAL_RELEASE_ONLY) {
+-            statusByTrade.put(trade.getId(), Status.PAUSED.name() + ": above the automatic release limit; check the payment in your own wallet and confirm it by hand");
++            statusByTrade.put(trade.getId(), manualReleaseStatus(trade));
+             return;
+         }
+         statusByTrade.put(trade.getId(), describeXmr(seen, due, required));
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+index f66092188..6111daa50 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+@@ -56,6 +56,17 @@ public class CairnportRound6Test {
+         org.junit.jupiter.api.Assertions.assertNotNull(CairnportPaymentWatcher.btcNodeCountProblem(java.util.List.of("http://127.0.0.1:8332", "http://localhost:8332"), false));
+         org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.btcNodeCountProblem(java.util.List.of("http://127.0.0.1:8332", "http://127.0.0.1:18332"), false));
+         org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.btcNodeCountProblem(java.util.List.of("http://127.0.0.1:8332"), true));
++        // review R6-11: any loopback address is this one machine
++        org.junit.jupiter.api.Assertions.assertNotNull(CairnportPaymentWatcher.btcNodeCountProblem(java.util.List.of("http://127.0.0.1:8332", "http://127.0.0.2:8332"), false));
++        org.junit.jupiter.api.Assertions.assertNotNull(CairnportPaymentWatcher.btcNodeCountProblem(java.util.List.of("http://[::1]:8332", "http://127.1.2.3:8332"), false));
++        // and one node reached twice (two ports or two onion names) is told apart by what it says about itself
++        java.util.Set<String> peers = java.util.Set.of("1.2.3.4:8333", "5.6.7.8:8333", "9.9.9.9:8333", "8.8.4.4:8333");
++        java.util.Set<String> almost = java.util.Set.of("1.2.3.4:8333", "5.6.7.8:8333", "9.9.9.9:8333", "4.4.4.4:8333");
++        java.util.Set<String> others = java.util.Set.of("10.0.0.1:8333", "11.0.0.1:8333", "9.9.9.9:8333", "12.0.0.1:8333");
++        assertTrue(CairnportPaymentWatcher.sameBtcNode("/data/a/debug.log", peers, "/data/a/debug.log", almost));
++        org.junit.jupiter.api.Assertions.assertFalse(CairnportPaymentWatcher.sameBtcNode("/data/a/debug.log", peers, "/data/b/debug.log", peers));
++        org.junit.jupiter.api.Assertions.assertFalse(CairnportPaymentWatcher.sameBtcNode("/home/b/.bitcoin/debug.log", peers, "/home/b/.bitcoin/debug.log", others));
++        assertTrue(CairnportPaymentWatcher.sameBtcNode("", java.util.Set.of(), "", java.util.Set.of()));
+     }
+ 
+     private static Trade arbitratorTrade(String coin, PubKeyRing buyer, long volume, boolean released) {
+@@ -74,7 +85,7 @@ public class CairnportRound6Test {
+         return t;
+     }
+ 
+-    // gap G-B8: the arbitrator counts one buyer's open payments across sellers and caps them
++    // gap G-B8: the arbitrator counts one buyer's open payments across sellers (review R6-10: sellers go to manual release above the limit)
+     @Test
+     public void arbitratorCountsBuyersOpenPayments() {
+         PubKeyRing buyer = ring(Sig.generateKeyPair(), Encryption.generateKeyPair());
+@@ -88,9 +99,11 @@ public class CairnportRound6Test {
+         byte[] key = buyer.getSignaturePubKeyBytes();
+         org.junit.jupiter.api.Assertions.assertEquals(8_000_000L, CairnportPaymentWatcher.buyerOpenPayment("BTC", key, trades));
+         org.junit.jupiter.api.Assertions.assertEquals(100_000_000L * 10_000L, CairnportPaymentWatcher.buyerOpenPayment("XMRM", key, trades));
+-        org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.buyerOpenPaymentRefusal("BTC", key, 1_000_000L, trades));
+-        org.junit.jupiter.api.Assertions.assertNotNull(CairnportPaymentWatcher.buyerOpenPaymentRefusal("BTC", key, CairnportPaymentWatcher.ARBITRATOR_BUYER_OPEN_CAP_BTC, trades));
+-        org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.buyerOpenPaymentRefusal("BTC", other.getSignaturePubKeyBytes(), CairnportPaymentWatcher.ARBITRATOR_BUYER_OPEN_CAP_BTC - 7_000_000L, trades));
++        // review R6-10: no trade is refused for it; above the automatic release limit the seller releases by hand
++        org.junit.jupiter.api.Assertions.assertEquals(CairnportPaymentWatcher.MANUAL_RELEASE_ONLY,
++                CairnportPaymentWatcher.tierConfirmations("BTC", CairnportPaymentWatcher.BTC_MAX_AUTO_RELEASE + 1, 3));
++        org.junit.jupiter.api.Assertions.assertNotEquals(CairnportPaymentWatcher.MANUAL_RELEASE_ONLY,
++                CairnportPaymentWatcher.tierConfirmations("BTC", 8_000_000L, 3));
+     }
+ 
+     // gap G-B8: the seller keeps the largest figure the arbitrator gave
+-- 
+2.43.0
+
