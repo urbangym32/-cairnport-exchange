@@ -8,8 +8,10 @@
 # Network: osv-scanner, cargo-audit and semgrep download their advisory / rule databases.
 set -uo pipefail
 W=$(cd "${1:?usage: run-static.sh WORKDIR [OUTDIR]}" && pwd)
-R=$(cd "$(dirname "$0")/.." && pwd)
-OUT=${2:-$R/audit/results/$(date -u +%Y%m%d-%H%M%S)}
+KIT=$(cd "$(dirname "$0")/.." && pwd)
+# The Cairnport code under test: the branch prepare-sources.sh checked out, else this checkout.
+R=$KIT; [[ -d $W/cairnport-code ]] && R=$W/cairnport-code
+OUT=${2:-$KIT/audit/results/$(date -u +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 SUM=$OUT/SUMMARY.md
 TREES=(haveno monero-java veylorah swap/core swap-xmr/core)
@@ -37,7 +39,7 @@ need() { command -v "$1" >/dev/null || { row "$2" FAIL "tool '$1' not installed 
 
 # 1. Secrets in the Cairnport repository history (keys, passwords, seeds).
 if need gitleaks "Secrets in git history"; then
-  gitleaks git --no-banner --redact --config "$R/audit/gitleaks.toml" --report-format json --report-path "$OUT/gitleaks.json" "$R" > "$OUT/gitleaks.log" 2>&1
+  gitleaks git --no-banner --redact --config "$KIT/audit/gitleaks.toml" --report-format json --report-path "$OUT/gitleaks.json" "$R" > "$OUT/gitleaks.log" 2>&1
   n=$(jq length "$OUT/gitleaks.json" 2>/dev/null || echo "?")
   if [[ $n == 0 ]]; then row "Secrets in git history" PASS "gitleaks: 0 findings"
   else row "Secrets in git history" FAIL "gitleaks: $n findings, see gitleaks.json (each must be removed or shown to be test-only)"; fi

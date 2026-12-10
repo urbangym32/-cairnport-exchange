@@ -9,8 +9,11 @@
 set -uo pipefail
 A=$(cd "${1:?usage: compare-builds.sh A B [OUT]}" && pwd); B=$(cd "${2:?}" && pwd)
 OUT=${3:-repro-$(date -u +%Y%m%d-%H%M%S)}; mkdir -p "$OUT"
-(cd "$A" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$OUT/A.sha256"
-(cd "$B" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$OUT/B.sha256"
+(cd "$A" && find . -type f -print0 | sort -z | xargs -0 --no-run-if-empty sha256sum) > "$OUT/A.sha256"
+(cd "$B" && find . -type f -print0 | sort -z | xargs -0 --no-run-if-empty sha256sum) > "$OUT/B.sha256"
+if [[ ! -s $OUT/A.sha256 || ! -s $OUT/B.sha256 ]]; then
+  echo "FAIL: a build folder is empty; put the installers from each build in its folder"; exit 1
+fi
 if diff -u "$OUT/A.sha256" "$OUT/B.sha256" > "$OUT/hash-diff.txt"; then
   echo "PASS: $(wc -l < "$OUT/A.sha256") files identical"; exit 0
 fi

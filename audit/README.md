@@ -26,10 +26,11 @@ Most tools are Linux tools, so they run in WSL2 (free, built into Windows 10/11)
 In the Ubuntu window:
 
     cd ~/cairnport
-    bash audit/prepare-sources.sh ~/cairnport-audit-src
+    bash audit/prepare-sources.sh ~/cairnport-audit-src security-hardening
     bash audit/run-static.sh ~/cairnport-audit-src
 
-`prepare-sources.sh` downloads each upstream project at the pinned commit and applies our patches,
+The last word of the first command is the branch to check (leave it out to check this
+branch's own patches). `prepare-sources.sh` downloads each upstream project at the pinned commit and applies our patches,
 so the scan covers exactly what we ship. `run-static.sh` prints one line per check and writes
 `audit/results/<time>/SUMMARY.md` plus the raw tool output.
 

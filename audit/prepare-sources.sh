@@ -2,7 +2,11 @@
 # Build the exact source trees the audit scans: each upstream project at its pinned commit with
 # Cairnport's patches applied in number order. Nothing is built or run here.
 #
-#   audit/prepare-sources.sh WORKDIR
+#   audit/prepare-sources.sh WORKDIR [BRANCH]
+#
+# BRANCH (optional) is the Cairnport branch whose patches to check, e.g. security-hardening.
+# It is checked out from this clone's origin into WORKDIR/cairnport-code. Without it, the
+# patches in this checkout are used.
 #
 # Result:
 #   WORKDIR/haveno        Haveno v1.13.0 + patches/haveno (exchange)
@@ -11,8 +15,19 @@
 #   WORKDIR/swap/core     eigenwallet 93839a2 + swap/patches/eigenwallet (BTC<->VEY swaps + Portwallet)
 #   WORKDIR/swap-xmr/core same, plus swap/patches/eigenwallet-xmr (BTC<->XMR swaps)
 set -euo pipefail
-W=$(mkdir -p "${1:?usage: prepare-sources.sh WORKDIR}" && cd "$1" && pwd)
-R=$(cd "$(dirname "$0")/.." && pwd)
+W=$(mkdir -p "${1:?usage: prepare-sources.sh WORKDIR [BRANCH]}" && cd "$1" && pwd)
+KIT=$(cd "$(dirname "$0")/.." && pwd)
+R=$KIT
+if [[ -n ${2:-} ]]; then
+  echo "== Cairnport code: branch $2"
+  git -C "$KIT" fetch -q origin "+refs/heads/$2:refs/remotes/origin/$2"
+  if [[ -d $W/cairnport-code ]]; then
+    git -C "$W/cairnport-code" -c advice.detachedHead=false checkout -q --detach "origin/$2"
+  else
+    git -C "$KIT" worktree add -q --detach "$W/cairnport-code" "origin/$2"
+  fi
+  R=$W/cairnport-code
+fi
 GIT_ID=(-c user.name=cairnport-audit -c user.email=audit@cairnport.invalid)
 
 fetch() { # repo commit-or-tag dir
@@ -53,7 +68,7 @@ if [[ ! -d $W/swap-xmr/core/.git ]]; then
 fi
 
 cat > "$W/SOURCES.txt" <<TXT
-Prepared $(date -u +%FT%TZ) from cairnport-exchange $(git -C "$R" rev-parse --short HEAD)
+Prepared $(date -u +%FT%TZ) from cairnport-exchange ${2:-this checkout} $(git -C "$R" rev-parse --short HEAD)
 haveno       $(git -C "$W/haveno" rev-parse --short HEAD)  (v1.13.0 + $(ls "$R"/patches/haveno/0*.patch | wc -l) patches)
 monero-java  6cdb4efd + $(ls "$R"/patches/monero-java/0*.patch | wc -l) patches
 veylorah     806e8a8 + $(ls "$R"/patches/veylorah-fcmp/0*.patch | wc -l) patches
