@@ -1,0 +1,178 @@
+From ccf1c88f41f3821c5fe4233c5c10e3614fe58fac Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:17:13 +0000
+Subject: [PATCH 11/11] Cairnport: fresh libp2p identity per app session for
+ the buyer (review L-3/M-16)
+
+The buyer's libp2p identity was derived from the wallet seed and never
+changed, so every seller (and anyone watching a rendezvous point) could
+link all swaps of one wallet.
+
+Each app session now starts with a fresh random identity, stored in the
+wallet's data directory (libp2p-session-identity, mode 0600). The seller
+knows the buyer by its peer id for the whole swap: it sends the transfer
+proof to that peer, and checks the peer of the encrypted signature and of
+a cooperative redeem request. So while any buyer swap is unfinished, the
+stored identity of the session it started in is kept. Swaps that started
+before this change used the seed-derived identity; if no identity is
+stored and a swap is unfinished, that identity is kept for them.
+
+The seller's identity is unchanged (its peer id is its address).
+
+Test: no swap -> a new identity each session; a swap in progress -> the
+stored one; no stored file -> the seed's; swap finished -> new again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap/src/cli/api.rs | 128 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 127 insertions(+), 1 deletion(-)
+
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index 4a6c2f3..960c720 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -959,7 +959,9 @@ mod builder {
+                 let rendezvous_peer_ids: Vec<PeerId> =
+                     rendezvous_points.iter().map(|(p, _)| *p).collect();
+ 
+-                let identity = seed.derive_libp2p_identity();
++                let db_for_identity: Arc<dyn Database + Send + Sync> = db.clone();
++                let identity =
++                    wallet::session_libp2p_identity(&data_dir, &seed, &db_for_identity).await?;
+                 let (mut swarm, tor_priority_tracker) = crate::network::swarm::cli(
+                     identity.clone(),
+                     tor_client_for_swarm,
+@@ -1032,6 +1034,130 @@ pub use builder::ContextBuilder;
+ mod wallet {
+     use super::*;
+ 
++    /// File with the buyer's libp2p identity of the current app session.
++    const SESSION_IDENTITY_FILE: &str = "libp2p-session-identity";
++
++    /// The buyer's libp2p identity (review M-16).
++    ///
++    /// A seed-derived identity never changes, so sellers (and anyone watching the
++    /// rendezvous points) could link all swaps of a wallet. Instead every app session
++    /// starts with a fresh random identity, unless a swap is in progress: the seller
++    /// knows the buyer by its peer id for the whole swap (transfer proof, encrypted
++    /// signature, cooperative redeem), so the identity the swap started with is kept
++    /// until no swap is in progress. Swaps started before this change used the
++    /// seed-derived identity, which is kept for them in the same way.
++    pub(super) async fn session_libp2p_identity(
++        data_dir: &Path,
++        seed: &Seed,
++        db: &Arc<dyn Database + Send + Sync>,
++    ) -> Result<libp2p::identity::Keypair> {
++        let path = data_dir.join(SESSION_IDENTITY_FILE);
++        let swap_in_progress = db
++            .all()
++            .await
++            .context("Failed to read the swaps from the database")?
++            .into_iter()
++            .any(|(_, _, state)| {
++                matches!(state, crate::protocol::State::Bob(_)) && !state.swap_finished()
++            });
++
++        if swap_in_progress {
++            return match tokio::fs::read(&path).await {
++                Ok(bytes) => libp2p::identity::Keypair::from_protobuf_encoding(&bytes)
++                    .context("Failed to read the libp2p session identity"),
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++                    Ok(seed.derive_libp2p_identity())
++                }
++                Err(e) => Err(e).context("Failed to read the libp2p session identity"),
++            };
++        }
++
++        let identity = libp2p::identity::Keypair::generate_ed25519();
++        let bytes = identity
++            .to_protobuf_encoding()
++            .context("Failed to encode the libp2p session identity")?;
++        write_private_file(&path, &bytes)
++            .await
++            .context("Failed to store the libp2p session identity")?;
++        tracing::debug!(peer_id = %identity.public().to_peer_id(), "Fresh libp2p identity for this session");
++        Ok(identity)
++    }
++
++    async fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
++        let tmp = path.with_extension("tmp");
++        let mut options = tokio::fs::OpenOptions::new();
++        options.write(true).create(true).truncate(true);
++        #[cfg(unix)]
++        options.mode(0o600);
++        let mut file = options.open(&tmp).await?;
++        tokio::io::AsyncWriteExt::write_all(&mut file, bytes).await?;
++        file.sync_all().await?;
++        drop(file);
++        tokio::fs::rename(&tmp, path).await
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++        use crate::database::{AccessMode, SqliteDatabase};
++        use crate::protocol::State;
++        use swap_machine::bob::BobState;
++
++        async fn test_db(dir: &Path) -> Arc<dyn Database + Send + Sync> {
++            let path = dir.join("db");
++            std::fs::File::create(&path).unwrap();
++            Arc::new(SqliteDatabase::open(path, AccessMode::ReadWrite).await.unwrap())
++        }
++
++        #[tokio::test]
++        async fn fresh_identity_per_session_but_kept_while_a_swap_runs() {
++            let dir = tempfile::tempdir().unwrap();
++            let db = test_db(dir.path()).await;
++            let seed = Seed::random().unwrap();
++            let peer = |k: &libp2p::identity::Keypair| k.public().to_peer_id();
++
++            // No swap: every session gets a new identity, never the seed's.
++            let first = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
++            let second = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
++            assert_ne!(peer(&first), peer(&second));
++            assert_ne!(peer(&first), peer(&seed.derive_libp2p_identity()));
++
++            // A swap in progress keeps the identity of the session it started in.
++            let swap_id = Uuid::new_v4();
++            db.insert_peer_id(swap_id, PeerId::random()).await.unwrap();
++            db.insert_latest_state(
++                swap_id,
++                State::Bob(BobState::Started {
++                    btc_amount: bitcoin::Amount::from_sat(100_000),
++                    tx_lock_fee: bitcoin::Amount::from_sat(1_000),
++                    tx_apollo_fee: None,
++                    change_address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
++                        .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
++                        .unwrap()
++                        .assume_checked(),
++                    accepted_quote_terms: None,
++                }),
++            )
++            .await
++            .unwrap();
++            let resumed = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
++            assert_eq!(peer(&resumed), peer(&second));
++
++            // Swaps from before this change keep the seed's identity.
++            std::fs::remove_file(dir.path().join(SESSION_IDENTITY_FILE)).unwrap();
++            let legacy = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
++            assert_eq!(peer(&legacy), peer(&seed.derive_libp2p_identity()));
++
++            // Once the swap is finished, the next session is fresh again.
++            db.insert_latest_state(swap_id, State::Bob(BobState::SafelyAborted))
++                .await
++                .unwrap();
++            let after = session_libp2p_identity(dir.path(), &seed, &db).await.unwrap();
++            assert_ne!(peer(&after), peer(&seed.derive_libp2p_identity()));
++            assert_ne!(peer(&after), peer(&second));
++        }
++    }
++
+     pub(super) async fn init_bitcoin_wallet(
+         electrum_rpc_urls: Vec<String>,
+         seed: &Seed,
+-- 
+2.43.0
+

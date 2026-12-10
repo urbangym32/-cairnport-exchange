@@ -1,0 +1,86 @@
+From 696c0e294ab89d1228ee871c51ac38fbc0572b89 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:44:29 +0000
+Subject: [PATCH 37/43] Cairnport: electrum-pool sends one request at a time to
+ each server (review R-2)
+
+Status checks now ask a server for several Merkle proofs at the same
+time. electrum-client lets threads that share a connection take turns
+reading the answers; when the reading thread gets its own answer it
+wakes another one while it still holds the reader, and the woken thread
+can then wait forever for an answer that nobody reads. The lying-server
+tests hit this in about half of the runs. Requests to one server now run
+one at a time; a request that hangs is covered by the deadlines and the
+stuck-server rule of the previous change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ electrum-pool/src/lib.rs | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/electrum-pool/src/lib.rs b/electrum-pool/src/lib.rs
+index d15bfe1..764d03b 100644
+--- a/electrum-pool/src/lib.rs
++++ b/electrum-pool/src/lib.rs
+@@ -34,10 +34,15 @@ pub const MAX_WAIT_REQUEST_TIMEOUTS: u32 = 2;
+ ///
+ /// A node whose request a caller gave up on (see [`ElectrumBalancer::give_up_on`])
+ /// also gets no new requests until its running requests end.
++///
++/// Requests to one node run one at a time (`serial`): electrum-client's handover of
++/// the reading of answers between threads that share a connection can lose a wake-up,
++/// and then a request waits forever for an answer that was already read.
+ #[derive(Default)]
+ struct InFlight {
+     calls: Mutex<HashMap<u64, Instant>>,
+     abandoned: std::sync::atomic::AtomicBool,
++    serial: Mutex<()>,
+ }
+ 
+ /// Marks a request as running on a node until it is dropped.
+@@ -47,6 +52,15 @@ struct CallToken {
+     id: u64,
+ }
+ 
++impl CallToken {
++    /// Runs `f` as the only request on this node at the moment.
++    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
++        let slot = &self.inflight[self.idx];
++        let _serial = slot.serial.lock().unwrap_or_else(|e| e.into_inner());
++        f()
++    }
++}
++
+ impl Drop for CallToken {
+     fn drop(&mut self) {
+         if let Some(slot) = self.inflight.get(self.idx) {
+@@ -367,7 +381,7 @@ where
+                 }
+             };
+             let start = Instant::now();
+-            let result = f(&client);
++            let result = token.run(|| f(&client));
+             drop(token);
+             match result {
+                 Ok(res) => {
+@@ -473,7 +487,7 @@ where
+                     };
+                     match balancer.get_or_init_client_async(idx).await {
+                         Ok(client) => tokio::task::spawn_blocking(move || {
+-                            let result = f(&client);
++                            let result = token.run(|| f(&client));
+                             drop(token);
+                             result
+                         })
+@@ -628,7 +642,7 @@ where
+         let token = self.begin_call(idx)?;
+         let client = self.get_or_init_client_async(idx).await?;
+         spawn_blocking(move || {
+-            let result = f(&client);
++            let result = token.run(|| f(&client));
+             drop(token);
+             result
+         })
+-- 
+2.43.0
+

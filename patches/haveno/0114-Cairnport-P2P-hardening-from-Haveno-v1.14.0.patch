@@ -1,0 +1,812 @@
+From f452cbdd7ad77983a3f0108a76b448de5db9211f Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 22:33:48 +0000
+Subject: [PATCH 114/123] Cairnport: P2P hardening from Haveno v1.14.0
+
+Takes four upstream Haveno fixes that any reachable peer could abuse to
+knock out seed nodes and arbitrators:
+
+- bc270acf2 bound the memory held by a received message: unknown fields
+  are dropped, the frame is buffered before parsing, and large frames are
+  parsed one at a time.
+- cc74b6442 check the type and network of each element of a bundle, so a
+  relay cannot be made to forward messages its peers close the connection
+  for.
+- 83ada7f29 leave an item above the size limit out of a data response
+  instead of ending the response at its position.
+- ad9b588ad bound DSA keys at signature verification, so an oversized
+  modulus cannot make one verification arbitrarily slow.
+
+CairnportP2pChecksTest checks that Cairnport's own P2P data still passes:
+admin records bundled as AddPersistableNetworkPayloadMessage keep every
+element, and the FCMP++ payout co-signature message and share fields
+survive the parser that drops unknown fields byte for byte.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/common/crypto/Sig.java   |  31 ++-
+ .../common/proto/network/NetworkEnvelope.java |   5 +
+ .../haveno/common/crypto/EncryptionTest.java  |  58 ++++++
+ .../admin/CairnportP2pChecksTest.java         | 104 ++++++++++
+ .../network/crypto/EncryptionService.java     |   2 +-
+ .../haveno/network/p2p/BundleOfEnvelopes.java |   2 +
+ .../network/p2p/network/Connection.java       |  38 ++--
+ .../network/p2p/storage/P2PDataStorage.java   |  39 ++--
+ .../network/p2p/network/ConnectionTest.java   | 179 ++++++++++++++++++
+ .../p2p/peers/BroadcastHandlerTest.java       |  13 ++
+ ...2PDataStorageBuildGetDataResponseTest.java |  27 +++
+ 11 files changed, 462 insertions(+), 36 deletions(-)
+ create mode 100644 core/src/test/java/haveno/core/cairnport/admin/CairnportP2pChecksTest.java
+ create mode 100644 p2p/src/test/java/haveno/network/p2p/network/ConnectionTest.java
+
+diff --git a/common/src/main/java/haveno/common/crypto/Sig.java b/common/src/main/java/haveno/common/crypto/Sig.java
+index 6cb662bda..0e8dbe3f5 100644
+--- a/common/src/main/java/haveno/common/crypto/Sig.java
++++ b/common/src/main/java/haveno/common/crypto/Sig.java
+@@ -23,6 +23,7 @@ import haveno.common.util.Utilities;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
++import java.math.BigInteger;
+ import java.security.InvalidKeyException;
+ import java.security.KeyFactory;
+ import java.security.KeyPair;
+@@ -32,6 +33,7 @@ import java.security.PrivateKey;
+ import java.security.PublicKey;
+ import java.security.Signature;
+ import java.security.SignatureException;
++import java.security.interfaces.DSAPublicKey;
+ import java.security.spec.InvalidKeySpecException;
+ import java.security.spec.X509EncodedKeySpec;
+ 
+@@ -49,6 +51,11 @@ public class Sig {
+     public static final String KEY_ALGO = "DSA";
+     private static final String ALGO = "SHA256withDSA";
+ 
++    // verification cost grows with the square of the modulus size and with the subgroup size, which the JDK does not bound
++    private static final int MAX_MODULUS_BIT_LENGTH = 2048;
++    private static final int MAX_SUBGROUP_BIT_LENGTH = 256;
++    private static final int MAX_PUB_KEY_BYTES = 1024;
++
+ 
+     /**
+      * @return keyPair
+@@ -99,13 +106,14 @@ public class Sig {
+      * @return
+      */
+     public static boolean verify(PublicKey publicKey, byte[] data, byte[] signature) throws CryptoException {
++        checkKeyForVerification(publicKey);
+         try {
+             Signature sig = Signature.getInstance(ALGO);
+             sig.initVerify(publicKey);
+             sig.update(data);
+             return sig.verify(signature);
+-        } catch (SignatureException | InvalidKeyException | NoSuchAlgorithmException e) {
+-            throw new CryptoException("Signature verification failed", e);
++        } catch (SignatureException | InvalidKeyException | NoSuchAlgorithmException | ArithmeticException e) {
++            throw new CryptoException("Signature verification failed", e); // key parameters are unchecked, so the arithmetic can fail
+         }
+     }
+ 
+@@ -136,4 +144,23 @@ public class Sig {
+     public static byte[] getPublicKeyBytes(PublicKey sigPublicKey) {
+         return new X509EncodedKeySpec(sigPublicKey.getEncoded()).getEncoded();
+     }
++
++    // checked at verification and not at parsing, so relayed and persisted data with such a key stays readable
++    private static void checkKeyForVerification(PublicKey publicKey) throws CryptoException {
++        if (!(publicKey instanceof DSAPublicKey) || ((DSAPublicKey) publicKey).getParams() == null) {
++            throw new CryptoException("Signature public key is not a DSA key with parameters");
++        }
++        BigInteger modulus = ((DSAPublicKey) publicKey).getParams().getP();
++        if (modulus.signum() <= 0 || modulus.bitLength() > MAX_MODULUS_BIT_LENGTH) {
++            throw new CryptoException("Signature public key modulus is not within the permitted size, bitLength=" + modulus.bitLength());
++        }
++        BigInteger subgroup = ((DSAPublicKey) publicKey).getParams().getQ();
++        if (subgroup.bitLength() > MAX_SUBGROUP_BIT_LENGTH) {
++            throw new CryptoException("Signature public key subgroup is not within the permitted size, bitLength=" + subgroup.bitLength());
++        }
++        byte[] encoded = publicKey.getEncoded();
++        if (encoded == null || encoded.length > MAX_PUB_KEY_BYTES) {
++            throw new CryptoException("Signature public key exceeds the permitted size of " + MAX_PUB_KEY_BYTES + " bytes");
++        }
++    }
+ }
+diff --git a/common/src/main/java/haveno/common/proto/network/NetworkEnvelope.java b/common/src/main/java/haveno/common/proto/network/NetworkEnvelope.java
+index ef7038af9..76ee7ad9e 100644
+--- a/common/src/main/java/haveno/common/proto/network/NetworkEnvelope.java
++++ b/common/src/main/java/haveno/common/proto/network/NetworkEnvelope.java
+@@ -17,7 +17,9 @@
+ 
+ package haveno.common.proto.network;
+ 
++import com.google.protobuf.DiscardUnknownFieldsParser;
+ import com.google.protobuf.Message;
++import com.google.protobuf.Parser;
+ import haveno.common.Envelope;
+ import lombok.EqualsAndHashCode;
+ 
+@@ -26,6 +28,9 @@ import static com.google.common.base.Preconditions.checkArgument;
+ @EqualsAndHashCode
+ public abstract class NetworkEnvelope implements Envelope {
+ 
++    // parses an envelope of a peer without its unknown fields, which are never read and need many times their size in memory
++    public static final Parser<protobuf.NetworkEnvelope> PROTO_PARSER = DiscardUnknownFieldsParser.wrap(protobuf.NetworkEnvelope.parser());
++
+     protected final String messageVersion;
+ 
+ 
+diff --git a/common/src/test/java/haveno/common/crypto/EncryptionTest.java b/common/src/test/java/haveno/common/crypto/EncryptionTest.java
+index 6851694be..c8ab86f14 100644
+--- a/common/src/test/java/haveno/common/crypto/EncryptionTest.java
++++ b/common/src/test/java/haveno/common/crypto/EncryptionTest.java
+@@ -19,10 +19,18 @@ package haveno.common.crypto;
+ 
+ import haveno.common.file.FileUtil;
+ import java.io.ByteArrayOutputStream;
++import java.math.BigInteger;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.nio.file.attribute.PosixFileAttributeView;
+ import java.nio.file.attribute.PosixFilePermissions;
++import java.security.KeyFactory;
++import java.security.KeyPair;
++import java.security.KeyPairGenerator;
++import java.security.PublicKey;
++import java.security.interfaces.DSAPublicKey;
++import java.security.spec.DSAPublicKeySpec;
++import java.security.spec.X509EncodedKeySpec;
+ import java.util.Arrays;
+ import java.util.Random;
+ import java.util.List;
+@@ -41,6 +49,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
+ 
+ public class EncryptionTest {
+ 
++    private static final byte[] SIGNATURE_DATA = new byte[32];
++
+     @TempDir
+     Path keyDir;
+ 
+@@ -371,4 +381,52 @@ public class EncryptionTest {
+             closed = true;
+         }
+     }
++
++    @Test
++    public void testVerifiesGeneratedSignatureKeys() throws Exception {
++        KeyPair keyPair = Sig.generateKeyPair();
++        byte[] signature = Sig.sign(keyPair.getPrivate(), SIGNATURE_DATA);
++        assertTrue(Sig.verify(parsed(keyPair.getPublic()), SIGNATURE_DATA, signature));
++        assertFalse(Sig.verify(parsed(keyPair.getPublic()), new byte[31], signature));
++
++        // keys of 1024 bits remain accepted
++        KeyPairGenerator generator = KeyPairGenerator.getInstance(Sig.KEY_ALGO);
++        generator.initialize(1024);
++        KeyPair smallKeyPair = generator.genKeyPair();
++        assertTrue(Sig.verify(parsed(smallKeyPair.getPublic()), SIGNATURE_DATA, Sig.sign(smallKeyPair.getPrivate(), SIGNATURE_DATA)));
++    }
++
++    @Test
++    public void testRejectsOversizedSignatureKeys() throws Exception {
++        KeyPair keyPair = Sig.generateKeyPair();
++        byte[] signature = Sig.sign(keyPair.getPrivate(), SIGNATURE_DATA);
++        DSAPublicKey publicKey = (DSAPublicKey) keyPair.getPublic();
++        BigInteger p = publicKey.getParams().getP();
++        BigInteger q = publicKey.getParams().getQ();
++        BigInteger g = publicKey.getParams().getG();
++
++        // modulus above the permitted size
++        BigInteger oversizedModulus = BigInteger.ONE.shiftLeft(4096).add(BigInteger.ONE);
++        assertThrows(CryptoException.class, () -> Sig.verify(parsed(dsaKey(publicKey.getY(), oversizedModulus, q, g)), SIGNATURE_DATA, signature));
++
++        // encoding above the permitted size with a permitted modulus
++        BigInteger oversizedY = BigInteger.ONE.shiftLeft(8 * 1024);
++        assertThrows(CryptoException.class, () -> Sig.verify(parsed(dsaKey(oversizedY, p, q, g)), SIGNATURE_DATA, signature));
++
++        // subgroup above the permitted size with a permitted modulus and encoding
++        BigInteger oversizedSubgroup = BigInteger.ONE.shiftLeft(4096);
++        assertThrows(CryptoException.class, () -> Sig.verify(parsed(dsaKey(BigInteger.TWO, p, oversizedSubgroup, BigInteger.TWO)), SIGNATURE_DATA, signature));
++
++        // modulus which is not positive
++        assertThrows(CryptoException.class, () -> Sig.verify(parsed(dsaKey(publicKey.getY(), p.negate(), q, g)), SIGNATURE_DATA, signature));
++    }
++
++    private static PublicKey dsaKey(BigInteger y, BigInteger p, BigInteger q, BigInteger g) throws Exception {
++        return KeyFactory.getInstance(Sig.KEY_ALGO).generatePublic(new DSAPublicKeySpec(y, p, q, g));
++    }
++
++    // round trips the key through its encoding as received from a peer
++    private static PublicKey parsed(PublicKey publicKey) throws Exception {
++        return Sig.getPublicKeyFromBytes(new X509EncodedKeySpec(publicKey.getEncoded()).getEncoded());
++    }
+ }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportP2pChecksTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportP2pChecksTest.java
+new file mode 100644
+index 000000000..f0fe3411d
+--- /dev/null
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportP2pChecksTest.java
+@@ -0,0 +1,104 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.admin;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertInstanceOf;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import haveno.common.app.Version;
++import haveno.common.proto.network.NetworkEnvelope;
++import haveno.core.proto.network.CoreNetworkProtoResolver;
++import haveno.core.trade.messages.PayoutPartialSignatureMessage;
++import haveno.network.p2p.BundleOfEnvelopes;
++import haveno.network.p2p.NodeAddress;
++import haveno.network.p2p.storage.messages.AddPersistableNetworkPayloadMessage;
++import haveno.network.p2p.storage.messages.BroadcastMessage;
++import java.time.Clock;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.AfterAll;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++/**
++ * Cairnport's own P2P data still passes the received-message checks taken from Haveno v1.14.0: the parser that drops
++ * unknown fields keeps every Cairnport field, and a bundle of admin records passes the bundle element checks.
++ */
++public class CairnportP2pChecksTest {
++
++    @BeforeAll
++    static void setUp() {
++        Version.setBaseCryptoNetworkId(1);
++        CairnportAdminTest.setUp();
++    }
++
++    @AfterAll
++    static void tearDown() {
++        CairnportAdminTest.tearDown();
++    }
++
++    private static protobuf.NetworkEnvelope reparse(protobuf.NetworkEnvelope proto) throws Exception {
++        protobuf.NetworkEnvelope parsed = NetworkEnvelope.PROTO_PARSER.parseFrom(proto.toByteArray());
++        assertEquals(proto, parsed);
++        assertEquals(proto.toByteString(), parsed.toByteString());
++        return parsed;
++    }
++
++    @Test
++    public void bundledAdminRecordsPassTheBundleChecks() throws Exception {
++        CairnportAdminTest.Admin a = new CairnportAdminTest.Admin(AdminRole.PRICING);
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.SET_MARKET_POLICY, CairnportAdminTest.price("BTC", "10.00"));
++        CairnportAdminRecord r2 = a.sign(AdminRecordType.SET_MARKET_POLICY, CairnportAdminTest.price("BTC", "11.00"));
++        BundleOfEnvelopes bundle = new BundleOfEnvelopes(List.of(new AddPersistableNetworkPayloadMessage(r1),
++                new AddPersistableNetworkPayloadMessage(r2)));
++
++        protobuf.NetworkEnvelope parsed = reparse(bundle.toProtoNetworkEnvelope());
++        NetworkEnvelope resolved = new CoreNetworkProtoResolver(Clock.systemDefaultZone()).fromProto(parsed);
++
++        BundleOfEnvelopes received = assertInstanceOf(BundleOfEnvelopes.class, resolved);
++        assertEquals(2, received.getEnvelopes().size()); // same network: no element dropped
++        List<CairnportAdminRecord> records = List.of(r1, r2);
++        for (int i = 0; i < 2; i++) {
++            NetworkEnvelope element = received.getEnvelopes().get(i);
++            // Connection accepts only broadcast messages (and no nested bundle) as elements of a bundle
++            assertTrue(element instanceof BroadcastMessage && !(element instanceof BundleOfEnvelopes));
++            AddPersistableNetworkPayloadMessage add = assertInstanceOf(AddPersistableNetworkPayloadMessage.class, element);
++            assertEquals(records.get(i), add.getPersistableNetworkPayload());
++            assertEquals(records.get(i).getHashHex(), ((CairnportAdminRecord) add.getPersistableNetworkPayload()).getHashHex());
++        }
++    }
++
++    @Test
++    public void cairnportMessageFieldsSurviveTheParser() throws Exception {
++        PayoutPartialSignatureMessage partial = new PayoutPartialSignatureMessage("trade-1",
++                new NodeAddress("localhost", 5555), "uid-1", "abcd", "0123", true);
++        protobuf.NetworkEnvelope parsed = reparse(partial.toProtoNetworkEnvelope());
++        assertEquals("abcd", parsed.getPayoutPartialSignatureMessage().getPartialPayoutTxHex());
++
++        // FCMP++ share announcements ride in existing trade messages
++        reparse(protobuf.NetworkEnvelope.newBuilder().setMessageVersion("X")
++                .setDepositRequest(protobuf.DepositRequest.newBuilder().setTradeId("t").setCairnportFcmpShareHex("aa")).build());
++        reparse(protobuf.NetworkEnvelope.newBuilder().setMessageVersion("X")
++                .setDepositResponse(protobuf.DepositResponse.newBuilder().setTradeId("t")
++                        .setCairnportFcmpMakerShareHex("bb").setCairnportFcmpTakerShareHex("cc").setCairnportFcmpArbitratorShareHex("dd")).build());
++        assertEquals(Map.of(), Map.copyOf(NetworkEnvelope.PROTO_PARSER.parseFrom(partial.toProtoNetworkEnvelope().toByteArray()).getUnknownFields().asMap()));
++    }
++}
+diff --git a/p2p/src/main/java/haveno/network/crypto/EncryptionService.java b/p2p/src/main/java/haveno/network/crypto/EncryptionService.java
+index ab652fd2c..1588a86fe 100644
+--- a/p2p/src/main/java/haveno/network/crypto/EncryptionService.java
++++ b/p2p/src/main/java/haveno/network/crypto/EncryptionService.java
+@@ -70,7 +70,7 @@ public class EncryptionService {
+ 
+         try {
+             final byte[] bytes = Encryption.decryptPayloadWithHmac(sealedAndSigned.getEncryptedPayloadWithHmac(), secretKey);
+-            final protobuf.NetworkEnvelope envelope = protobuf.NetworkEnvelope.parseFrom(bytes);
++            final protobuf.NetworkEnvelope envelope = NetworkEnvelope.PROTO_PARSER.parseFrom(bytes);
+             NetworkEnvelope decryptedPayload = networkProtoResolver.fromProto(envelope);
+             return new DecryptedDataTuple(decryptedPayload, sealedAndSigned.getSigPublicKey());
+         } catch (InvalidProtocolBufferException e) {
+diff --git a/p2p/src/main/java/haveno/network/p2p/BundleOfEnvelopes.java b/p2p/src/main/java/haveno/network/p2p/BundleOfEnvelopes.java
+index 8efc91d4b..63dd07d3f 100644
+--- a/p2p/src/main/java/haveno/network/p2p/BundleOfEnvelopes.java
++++ b/p2p/src/main/java/haveno/network/p2p/BundleOfEnvelopes.java
+@@ -77,6 +77,8 @@ public final class BundleOfEnvelopes extends BroadcastMessage implements Extende
+         List<NetworkEnvelope> envelopes = proto.getEnvelopesList()
+                 .stream()
+                 .map(envelope -> {
++                    // drop an element of another network, since a relay of an earlier version forwards it unchecked
++                    if (!envelope.getMessageVersion().equals(messageVersion)) return null;
+                     try {
+                         return resolver.fromProto(envelope);
+                     } catch (ProtobufferException | InvalidPersistableNetworkPayloadException e) {
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/Connection.java b/p2p/src/main/java/haveno/network/p2p/network/Connection.java
+index dc6a92489..40392abf1 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/Connection.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/Connection.java
+@@ -36,7 +36,6 @@ package haveno.network.p2p.network;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+ import static com.google.common.base.Preconditions.checkNotNull;
+-import com.google.common.io.ByteStreams;
+ import com.google.common.util.concurrent.Uninterruptibles;
+ import com.google.inject.Inject;
+ import com.google.protobuf.CodedInputStream;
+@@ -64,6 +63,7 @@ import haveno.network.p2p.peers.peerexchange.messages.GetPeersRequest;
+ import haveno.network.p2p.storage.P2PDataStorage;
+ import haveno.network.p2p.storage.messages.AddDataMessage;
+ import haveno.network.p2p.storage.messages.AddPersistableNetworkPayloadMessage;
++import haveno.network.p2p.storage.messages.BroadcastMessage;
+ import haveno.network.p2p.storage.messages.RefreshOfferMessage;
+ import haveno.network.p2p.storage.messages.RemoveDataMessage;
+ import haveno.network.p2p.storage.payload.CapabilityRequiringPayload;
+@@ -98,6 +98,7 @@ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.TimeoutException;
+ import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.locks.ReentrantLock;
+ import java.util.stream.Collectors;
+ import javafx.beans.property.ObjectProperty;
+ import javafx.beans.property.SimpleObjectProperty;
+@@ -127,6 +128,8 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+     //TODO decrease limits again after testing
+     private static final int SOCKET_TIMEOUT = (int) TimeUnit.SECONDS.toMillis(240);
+     private static final int SHUTDOWN_TIMEOUT = 100;
++    // the objects of a parsed frame need many times its size, so frames above the standard limit are parsed one at a time
++    private static final ReentrantLock LARGE_FRAME_LOCK = new ReentrantLock(true);
+     public static final String THREAD_ID = Connection.class.getSimpleName();
+     public static final long LOG_THROTTLE_INTERVAL_MS = 180000; // throttle logging rule violations and warnings to once every 3 mins
+     public static final int POSSIBLE_DOS_THRESHOLD = 60;
+@@ -191,7 +194,7 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+     private final CopyOnWriteArraySet<WeakReference<SupportedCapabilitiesListener>> capabilitiesListeners = new CopyOnWriteArraySet<>();
+ 
+     @Getter
+-    private RuleViolation ruleViolation;
++    private volatile RuleViolation ruleViolation;
+     // ensures the peer failure counter is adjusted at most once, as onDisconnect can fire more than once
+     private final AtomicBoolean peerFaultAccounted = new AtomicBoolean();
+     private final ConcurrentHashMap<RuleViolation, Integer> ruleViolations = new ConcurrentHashMap<>();
+@@ -552,13 +555,11 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+         for (NetworkEnvelope networkEnvelope : networkEnvelopes) {
+             if (Thread.currentThread().isInterrupted()) return; // skip if thread is interrupted
+ 
+-            // If SendersNodeAddressMessage we do some verifications and apply if successful, otherwise we return false.
+-            if (networkEnvelope instanceof SendersNodeAddressMessage) {
+-                boolean isValid = processSendersNodeAddressMessage((SendersNodeAddressMessage) networkEnvelope);
+-                if (!isValid) {
+-                    throttleWarn("Received an invalid " + networkEnvelope.getClass().getSimpleName() + " at processing BundleOfEnvelopes");
+-                    continue;
+-                }
++            // only broadcast messages are bundled, any other element would skip the handling of a single message
++            if (!(networkEnvelope instanceof BroadcastMessage) || networkEnvelope instanceof BundleOfEnvelopes) {
++                if (reportInvalidRequest(RuleViolation.INVALID_DATA_TYPE, "Received a " + networkEnvelope.getClass().getSimpleName() + " in a BundleOfEnvelopes"))
++                    return;
++                continue;
+             }
+ 
+             if (networkEnvelope instanceof AddPersistableNetworkPayloadMessage) {
+@@ -1007,16 +1008,19 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+                                 closeOnFrameViolation(RuleViolation.MAX_MSG_SIZE_EXCEEDED, "size > MAX_MSG_SIZE before parsing. size=" + envelopeSize);
+                                 return;
+                             }
+-                            proto = protobuf.NetworkEnvelope.parseFrom(ByteStreams.limit(protoInputStream, envelopeSize));
++                            // buffered before parsing, so a peer sending slowly holds only the bytes it sent
++                            byte[] frame = protoInputStream.readNBytes(envelopeSize);
++                            if (frame.length == envelopeSize) { // else the stream ended inside the frame, which is a disconnect
++                                if (envelopeSize > PERMITTED_MESSAGE_SIZE) LARGE_FRAME_LOCK.lockInterruptibly();
++                                proto = NetworkEnvelope.PROTO_PARSER.parseFrom(frame);
++                            }
+                         } catch (InvalidProtocolBufferException e) {
+-                            // a malformed frame may be partially consumed, so the stream cannot be resynchronized
++                            // a malformed size prefix or frame closes the connection, an end of stream inside the prefix is a disconnect
+                             if (!protoInputStream.eof) {
+                                 closeOnFrameViolation(RuleViolation.INVALID_DATA_TYPE, e.getMessage());
+                                 return;
+                             }
+                         }
+-                        // a frame cut short by end of stream is a disconnect, whether or not its prefix parsed
+-                        if (protoInputStream.eof) proto = null;
+                     }
+ 
+                     long ts = System.currentTimeMillis();
+@@ -1076,6 +1080,7 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+                     }
+ 
+                     NetworkEnvelope networkEnvelope = networkProtoResolver.fromProto(proto);
++                    releaseLargeFrameLock();
+                     log.debug("<< Received networkEnvelope of type: {}", networkEnvelope.getClass().getSimpleName());
+ 
+                     // We want to track the network_messages also before the checks, so do it early...
+@@ -1153,6 +1158,7 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+ 
+                         statistic.updateLastReceivedMessageTimestamp();
+                         onMessage(networkEnvelope, this);
++                        if (ruleViolation != null) return; // an element of a bundle closed the connection
+                         ThreadUtils.execute(() -> connectionStatistics.addReceivedMsgMetrics(System.currentTimeMillis() - ts, size), THREAD_ID);
+                     }
+                 } catch (InvalidClassException e) {
+@@ -1170,6 +1176,8 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+                     reportInvalidRequest(RuleViolation.INVALID_DATA_TYPE, e.getMessage());
+                 } catch (Throwable t) {
+                     handleException(t);
++                } finally {
++                    releaseLargeFrameLock(); // a frame which was not converted ends here
+                 }
+             }
+         } catch (Throwable t) {
+@@ -1177,6 +1185,10 @@ public class Connection implements HasCapabilities, Runnable, MessageListener {
+         }
+     }
+ 
++    private static void releaseLargeFrameLock() {
++        if (LARGE_FRAME_LOCK.isHeldByCurrentThread()) LARGE_FRAME_LOCK.unlock();
++    }
++
+     public boolean maybeHandleSupportedCapabilitiesMessage(NetworkEnvelope networkEnvelope) {
+         if (!(networkEnvelope instanceof SupportedCapabilitiesMessage)) {
+             return false;
+diff --git a/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java b/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java
+index 6c7ad2be1..d01e5e3bc 100644
+--- a/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java
++++ b/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java
+@@ -467,16 +467,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
+         List<T> lowPrioItems = filteredItems.stream()
+                 .filter(item -> item.getGetDataResponsePriority() == GetDataResponsePriority.LOW)
+                 .filter(item -> !(asPayload.apply(item) instanceof DateSortedTruncatablePayload))
+-                .filter(item -> {
+-                    if (exceededSizeLimit.get()) {
+-                        return false;
+-                    }
+-                    if (totalSize.addAndGet(item.toProtoMessage().getSerializedSize()) > limit) {
+-                        exceededSizeLimit.set(true);
+-                        return false;
+-                    }
+-                    return true;
+-                })
++                .filter(item -> fitsIntoSizeLimit(item, limit, totalSize, exceededSizeLimit))
+                 .collect(Collectors.toList());
+         resultItems.addAll(lowPrioItems);
+         log.info("Number of items with GetDataResponsePriority.LOW and !DateSortedTruncatablePayload: {}. Exceeded size limit: {}", lowPrioItems.size(), exceededSizeLimit.get());
+@@ -488,16 +479,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
+             List<T> dateSortedItems = filteredItems.stream()
+                     .filter(item -> item.getGetDataResponsePriority() == GetDataResponsePriority.LOW)
+                     .filter(item -> asPayload.apply(item) instanceof DateSortedTruncatablePayload)
+-                    .filter(item -> {
+-                        if (exceededSizeLimit.get()) {
+-                            return false;
+-                        }
+-                        if (totalSize.addAndGet(item.toProtoMessage().getSerializedSize()) > limit) {
+-                            exceededSizeLimit.set(true);
+-                            return false;
+-                        }
+-                        return true;
+-                    })
++                    .filter(item -> fitsIntoSizeLimit(item, limit, totalSize, exceededSizeLimit))
+                     .sorted(Comparator.comparing(item -> ((DateSortedTruncatablePayload) asPayload.apply(item)).getDate()))
+                     .collect(Collectors.toList());
+             if (!dateSortedItems.isEmpty()) {
+@@ -541,6 +523,23 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
+         return new HashSet<>(resultItems);
+     }
+ 
++    // an item which alone is above the limit is left out without ending the response, else no requester ever gets past it
++    private static boolean fitsIntoSizeLimit(NetworkPayload item, long limit, AtomicLong totalSize, AtomicBoolean exceededSizeLimit) {
++        if (exceededSizeLimit.get()) {
++            return false;
++        }
++        int size = item.toProtoMessage().getSerializedSize();
++        if (size > limit) {
++            log.warn("Leaving an item of {} bytes out of the GetDataResponse as it is above the size limit of {} bytes", size, limit);
++            return false;
++        }
++        if (totalSize.addAndGet(size) > limit) {
++            exceededSizeLimit.set(true);
++            return false;
++        }
++        return true;
++    }
++
+     public Collection<PersistableNetworkPayload> getPersistableNetworkPayloadCollection() {
+         return getMapForDataRequest().values();
+     }
+diff --git a/p2p/src/test/java/haveno/network/p2p/network/ConnectionTest.java b/p2p/src/test/java/haveno/network/p2p/network/ConnectionTest.java
+new file mode 100644
+index 000000000..bb34633f8
+--- /dev/null
++++ b/p2p/src/test/java/haveno/network/p2p/network/ConnectionTest.java
+@@ -0,0 +1,179 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.network.p2p.network;
++
++import com.google.common.util.concurrent.Uninterruptibles;
++import com.google.protobuf.ByteString;
++import com.google.protobuf.CodedOutputStream;
++import com.google.protobuf.UnknownFieldSet;
++import haveno.common.app.Version;
++import haveno.common.config.Config;
++import haveno.common.proto.ProtobufferException;
++import haveno.common.proto.network.NetworkEnvelope;
++import haveno.common.proto.network.NetworkProtoResolver;
++import haveno.network.p2p.ExtendedDataSizePermission;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.SequenceInputStream;
++import java.lang.reflect.Field;
++import java.net.Socket;
++import java.util.concurrent.CountDownLatch;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.ArgumentMatchers.same;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.timeout;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++import static org.mockito.Mockito.withSettings;
++
++public class ConnectionTest {
++
++    private static final int TIMEOUT_MS = 10_000;
++    private static final int LARGE = Connection.getPermittedMessageSize() + 1;
++
++    private final MessageListener messageListener = mock(MessageListener.class);
++    private final ConnectionListener connectionListener = mock(ConnectionListener.class);
++    private final NetworkProtoResolver resolver = mock(NetworkProtoResolver.class);
++    private final NetworkEnvelope envelope = mock(NetworkEnvelope.class, withSettings().extraInterfaces(ExtendedDataSizePermission.class));
++    private final CountDownLatch endOfTest = new CountDownLatch(1);
++
++    @BeforeEach
++    public void setUp() throws Exception {
++        Version.setBaseCryptoNetworkId(1);
++
++        // the connection throttlers read a config which the app injects statically
++        Field config = Connection.class.getDeclaredField("config");
++        config.setAccessible(true);
++        if (config.get(null) == null) config.set(null, new Config());
++
++        when(resolver.fromProto(any(protobuf.NetworkEnvelope.class))).thenReturn(envelope);
++    }
++
++    @AfterEach
++    public void tearDown() {
++        endOfTest.countDown();
++    }
++
++    @Test
++    public void testDeliversFramesWithoutUnknownFields() throws Exception {
++        Connection connection = openConnection(frame(1, 10), frame(2, 0));
++
++        verify(messageListener, timeout(TIMEOUT_MS).times(2)).onMessage(same(envelope), same(connection));
++        verify(resolver).fromProto(ping(1));
++        verify(resolver).fromProto(ping(2));
++        assertNull(connection.getRuleViolation());
++    }
++
++    @Test
++    public void testEndOfStreamInsideFrameIsDisconnect() throws Exception {
++        Connection connection = connection(new ByteArrayInputStream(concat(varint(100), new byte[10])));
++
++        verify(connectionListener, timeout(TIMEOUT_MS)).onDisconnect(eq(CloseConnectionReason.NO_PROTO_BUFFER_ENV), same(connection));
++        assertNull(connection.getRuleViolation());
++        verify(resolver, never()).fromProto(any(protobuf.NetworkEnvelope.class));
++    }
++
++    @Test
++    public void testMalformedFrameClosesConnection() throws Exception {
++        Connection connection = openConnection(varint(10), new byte[10], frame(1, 0));
++
++        verify(connectionListener, timeout(TIMEOUT_MS)).onDisconnect(eq(CloseConnectionReason.RULE_VIOLATION), same(connection));
++        assertEquals(RuleViolation.INVALID_DATA_TYPE, connection.getRuleViolation());
++        verify(resolver, never()).fromProto(any(protobuf.NetworkEnvelope.class));
++    }
++
++    @Test
++    public void testLargeFramesAreDeliveredAfterFailedOnes() throws Exception {
++        when(resolver.fromProto(ping(2))).thenThrow(new ProtobufferException("invalid"));
++
++        // a large frame which cannot be parsed
++        Connection malformed = openConnection(varint(LARGE), new byte[LARGE]);
++        verify(connectionListener, timeout(TIMEOUT_MS)).onDisconnect(eq(CloseConnectionReason.RULE_VIOLATION), same(malformed));
++
++        // a large frame which cannot be converted, then valid ones on this and on another connection
++        Connection first = openConnection(frame(2, LARGE), frame(1, LARGE));
++        Connection second = openConnection(frame(1, LARGE));
++        verify(messageListener, timeout(TIMEOUT_MS)).onMessage(same(envelope), same(first));
++        verify(messageListener, timeout(TIMEOUT_MS)).onMessage(same(envelope), same(second));
++    }
++
++    // stays open after the frames until the test ends, since a closing connection can drop a delivery
++    private Connection openConnection(byte[]... frames) throws IOException {
++        InputStream open = new InputStream() {
++            @Override
++            public int read() {
++                Uninterruptibles.awaitUninterruptibly(endOfTest);
++                return -1;
++            }
++        };
++        return connection(new SequenceInputStream(new ByteArrayInputStream(concat(frames)), open));
++    }
++
++    private Connection connection(InputStream inputStream) throws IOException {
++        Socket socket = mock(Socket.class);
++        when(socket.getInputStream()).thenReturn(inputStream);
++        when(socket.getOutputStream()).thenReturn(new ByteArrayOutputStream());
++        return new Connection(socket, messageListener, connectionListener, null, resolver, null);
++    }
++
++    private static protobuf.NetworkEnvelope ping(int nonce) {
++        return protobuf.NetworkEnvelope.newBuilder()
++                .setMessageVersion(Version.getP2PMessageVersion())
++                .setPing(protobuf.Ping.newBuilder().setNonce(nonce))
++                .build();
++    }
++
++    // a ping with unknown fields of the given size in the envelope and in the ping
++    private static byte[] frame(int nonce, int unknownBytes) throws IOException {
++        UnknownFieldSet unknownFields = UnknownFieldSet.newBuilder()
++                .addField(999, UnknownFieldSet.Field.newBuilder().addLengthDelimited(ByteString.copyFrom(new byte[unknownBytes])).build())
++                .build();
++        protobuf.NetworkEnvelope proto = ping(nonce);
++        if (unknownBytes > 0) proto = proto.toBuilder()
++                .setPing(proto.getPing().toBuilder().setUnknownFields(unknownFields))
++                .setUnknownFields(unknownFields)
++                .build();
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        proto.writeDelimitedTo(out);
++        return out.toByteArray();
++    }
++
++    private static byte[] varint(int value) throws IOException {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        CodedOutputStream codedOut = CodedOutputStream.newInstance(out);
++        codedOut.writeUInt32NoTag(value);
++        codedOut.flush();
++        return out.toByteArray();
++    }
++
++    private static byte[] concat(byte[]... arrays) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        for (byte[] array : arrays) out.writeBytes(array);
++        return out.toByteArray();
++    }
++}
+diff --git a/p2p/src/test/java/haveno/network/p2p/peers/BroadcastHandlerTest.java b/p2p/src/test/java/haveno/network/p2p/peers/BroadcastHandlerTest.java
+index 57580e240..d9faa4363 100644
+--- a/p2p/src/test/java/haveno/network/p2p/peers/BroadcastHandlerTest.java
++++ b/p2p/src/test/java/haveno/network/p2p/peers/BroadcastHandlerTest.java
+@@ -22,6 +22,8 @@ import com.google.common.util.concurrent.SettableFuture;
+ import haveno.common.Timer;
+ import haveno.common.UserThread;
+ import haveno.common.proto.network.NetworkEnvelope;
++import haveno.common.proto.network.NetworkProtoResolver;
++import haveno.network.p2p.BundleOfEnvelopes;
+ import haveno.network.p2p.NodeAddress;
+ import haveno.network.p2p.network.Connection;
+ import haveno.network.p2p.network.NetworkNode;
+@@ -52,6 +54,17 @@ import static org.mockito.Mockito.when;
+ 
+ public class BroadcastHandlerTest {
+ 
++    @Test
++    public void testBundleDropsElementsOfAnotherNetwork() throws Exception {
++        NetworkProtoResolver resolver = mock(NetworkProtoResolver.class);
++        when(resolver.fromProto(any(protobuf.NetworkEnvelope.class))).thenReturn(mock(NetworkEnvelope.class));
++        protobuf.BundleOfEnvelopes proto = protobuf.BundleOfEnvelopes.newBuilder()
++                .addEnvelopes(protobuf.NetworkEnvelope.newBuilder().setMessageVersion("1X"))
++                .addEnvelopes(protobuf.NetworkEnvelope.newBuilder().setMessageVersion("0X"))
++                .build();
++        assertEquals(1, BundleOfEnvelopes.fromProto(proto, resolver, "1X").getEnvelopes().size());
++    }
++
+     @Test
+     public void testSufficientlyBroadcastAfterThreeSuccessfulSends() {
+         try (BroadcastFixture fixture = new BroadcastFixture(4)) {
+diff --git a/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java b/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java
+index 1af568550..7d36edd76 100644
+--- a/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java
++++ b/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java
+@@ -23,6 +23,7 @@ import haveno.common.app.Capability;
+ import haveno.common.crypto.Sig;
+ import haveno.network.p2p.NodeAddress;
+ import haveno.network.p2p.TestUtils;
++import haveno.network.p2p.network.Connection;
+ import haveno.network.p2p.network.NetworkNode;
+ import haveno.network.p2p.peers.getdata.messages.GetDataRequest;
+ import haveno.network.p2p.peers.getdata.messages.GetDataResponse;
+@@ -247,6 +248,32 @@ public class P2PDataStorageBuildGetDataResponseTest {
+             assertTrue(getDataResponse.getDataSet().isEmpty());
+         }
+ 
++        // TESTCASE: Given a GetDataRequest w/o known PNP, a PNP above the size limit is left out without truncating the rest
++        @Test
++        public void buildGetDataResponse_unknownPNPAboveSizeLimitLeftOut() {
++            PersistableNetworkPayload oversized = new PersistableNetworkPayloadStub(new byte[]{1});
++            when(oversized.toProtoMessage().getSerializedSize()).thenReturn(Connection.getMaxPermittedMessageSize());
++            PersistableNetworkPayload onlyLocal = new PersistableNetworkPayloadStub(new byte[]{2});
++
++            this.testState.mockedStorage.addPersistableNetworkPayload(
++                    oversized, this.localNodeAddress, false);
++            this.testState.mockedStorage.addPersistableNetworkPayload(
++                    onlyLocal, this.localNodeAddress, false);
++
++            GetDataRequest getDataRequest =
++                    this.buildGetDataRequest(1, new HashSet<>());
++
++            AtomicBoolean outPNPTruncated = new AtomicBoolean(false);
++            AtomicBoolean outPSETruncated = new AtomicBoolean(false);
++            Capabilities peerCapabilities = new Capabilities();
++            GetDataResponse getDataResponse = this.testState.mockedStorage.buildGetDataResponse(
++                    getDataRequest, 2, outPNPTruncated, outPSETruncated, peerCapabilities);
++
++            assertFalse(outPNPTruncated.get());
++            assertFalse(outPSETruncated.get());
++            assertEquals(Set.of(onlyLocal), getDataResponse.getPersistableNetworkPayloadSet());
++        }
++
+         // TESTCASE: Given a GetDataRequest w/o known PNP, but missing required capabilities, nothing is sent back
+         @Test
+         public void buildGetDataResponse_unknownPNPCapabilitiesMismatchDontSendBack() {
+-- 
+2.43.0
+

@@ -1,0 +1,636 @@
+From 7d6b3e388b662162dca8d94190d6b1cefee950ac Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:16:47 +0000
+Subject: [PATCH 30/34] Cairnport: Portwallet: own Tor must belong to this
+ user; no node checks before the Tor check
+
+With "Which Tor" set to the user's own Tor (Tor Browser on 127.0.0.1:9150, the Tor service on
+127.0.0.1:9050) the app only checked that the port answered. Loopback ports are shared by every
+account on the computer: while that Tor is not running, another account can bind the port, pose
+as Tor, and answer as the user's VEY node and Electrum servers (review D-1).
+
+- monero-sys listener_owner: who holds the listening socket a connection to an address would
+  reach (the address itself, the wildcard, a dual-stack IPv6 wildcard or the IPv4-mapped address).
+  Linux reads the socket's owner from /proc/net/tcp and tcp6; macOS and Windows use the owning
+  process (netstat2) and its user (sysinfo), the same sources as the wallet-rpc port check.
+  Trusted: the app's own user, root, the Tor service accounts (debian-tor, tor, _tor, toranon),
+  and on Windows LocalSystem/LocalService/NetworkService. A port that answers although no
+  listener is visible (macOS hides other users' sockets) is refused too.
+- initialize_context refuses an own-Tor port held by anyone else, with a clear message.
+- The node status checks (check_monero_node, check_electrum_node), which the GUI runs before the
+  wallet starts, pass through the same check first.
+- While the app runs with its own Tor, a thread checks the port every 10 s; if another account
+  has taken it, the wallets are stored and the app closes (as when the built-in Tor stops).
+- main.rs refuses a SOCKS address that is not on this computer before anything can use it
+  (review D-9: the node status checks used a LAN SOCKS address before initialize_context refused
+  it, sending every node and Electrum host name across the LAN in plain text). Nothing connects;
+  the start screen says why.
+
+Tests: listener matching rules, own listener trusted and found by both the Linux and the
+portable code, a listener started as another account (nobody, when run as root) refused by both,
+/proc table parsing including tcp6 wildcards.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ monero-sys/src/lib.rs            |   1 +
+ monero-sys/src/listener_owner.rs | 349 +++++++++++++++++++++++++++++++
+ src-tauri/src/commands.rs        |  15 ++
+ src-tauri/src/lib.rs             |   4 +
+ src-tauri/src/main.rs            |  14 ++
+ src-tauri/src/own_tor.rs         | 121 +++++++++++
+ 6 files changed, 504 insertions(+)
+ create mode 100644 monero-sys/src/listener_owner.rs
+ create mode 100644 src-tauri/src/own_tor.rs
+
+diff --git a/monero-sys/src/lib.rs b/monero-sys/src/lib.rs
+index 138e73b..6a6f25f 100644
+--- a/monero-sys/src/lib.rs
++++ b/monero-sys/src/lib.rs
+@@ -15,6 +15,7 @@
+ //! own its port before any secret is sent, and dies with this program (PR_SET_PDEATHSIG).
+ 
+ pub mod database;
++pub mod listener_owner;
+ 
+ pub use database::{Database, RecentWallet};
+ 
+diff --git a/monero-sys/src/listener_owner.rs b/monero-sys/src/listener_owner.rs
+new file mode 100644
+index 0000000..aa2c8ca
+--- /dev/null
++++ b/monero-sys/src/listener_owner.rs
+@@ -0,0 +1,349 @@
++//! Cairnport: who holds a TCP listening socket on this computer.
++//!
++//! Used for the user's own Tor (Tor Browser on 127.0.0.1:9150, the Tor service on
++//! 127.0.0.1:9050). Loopback ports are shared by every account on the computer: when that Tor is
++//! not running, another account can take its port and pose as Tor. Before the app sends anything
++//! to such a port it checks that the listener belongs to the same OS user as the app, or to a
++//! system account that only an administrator can run programs as (the Tor service accounts, root,
++//! Windows service accounts).
++
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
++
++/// User names of the Tor service on common systems (Debian/Ubuntu, Fedora/Arch, OpenBSD, Gentoo).
++/// Only an administrator can create these accounts or run programs as them.
++pub const TOR_SERVICE_USERS: &[&str] = &["debian-tor", "tor", "_tor", "toranon"];
++
++/// One process (or account) that holds a listener the app would connect to.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Holder {
++    /// Process id, if the OS tells (Linux reports the account only).
++    pub pid: Option<u32>,
++    /// Account that owns the socket or the process, if visible.
++    pub user: Option<String>,
++    /// True if the account is the app's own user or a system account.
++    pub trusted: bool,
++}
++
++/// Result of `listener_holders`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Listener {
++    /// No listener this check can see.
++    NotFound,
++    /// Every listener a connection to the address could reach, with its holder.
++    Found(Vec<Holder>),
++}
++
++impl Listener {
++    /// True if a listener was found and every holder is trusted.
++    pub fn all_trusted(&self) -> bool {
++        matches!(self, Listener::Found(h) if !h.is_empty() && h.iter().all(|h| h.trusted))
++    }
++}
++
++/// True if a listening socket bound to `local` would receive a connection made to `target`
++/// (the same address, or a wildcard of the same family, or a dual-stack IPv6 wildcard or
++/// IPv4-mapped address for an IPv4 target).
++pub fn listener_matches(local: IpAddr, target: IpAddr) -> bool {
++    if local == target || local.is_unspecified() && local.is_ipv4() == target.is_ipv4() {
++        return true;
++    }
++    match (local, target) {
++        (IpAddr::V6(l), IpAddr::V4(t)) => {
++            l == Ipv6Addr::UNSPECIFIED || l.to_ipv4_mapped() == Some(t)
++        }
++        _ => false,
++    }
++}
++
++/// The listeners a TCP connection to `target` could reach, and who holds them.
++pub fn listener_holders(target: SocketAddr) -> Listener {
++    imp::listener_holders(target)
++}
++
++/// Clear check for the user's own Tor: Ok if every listener on `target` is held by the app's own
++/// user or a system account. `connect_ok` tells whether a TCP connection to `target` succeeded:
++/// a port that answers although no listener is visible (macOS hides other users' sockets) is
++/// refused too.
++pub fn check_socks_listener(target: SocketAddr, connect_ok: bool) -> Result<(), String> {
++    match listener_holders(target) {
++        Listener::Found(holders) if !holders.is_empty() => {
++            if let Some(bad) = holders.iter().find(|h| !h.trusted) {
++                let who = match (&bad.user, bad.pid) {
++                    (Some(u), _) => format!("the account \"{u}\""),
++                    (None, Some(p)) => format!("process {p}, whose account cannot be checked"),
++                    (None, None) => "an account that cannot be checked".to_string(),
++                };
++                return Err(format!(
++                    "The program at {target} belongs to {who}, not to you or the Tor service. \
++                     Another account on this computer may be posing as Tor, so Portwallet will not \
++                     use it. Start your own Tor (Tor Browser or the Tor service) first, or use the \
++                     built-in Tor."
++                ));
++            }
++            Ok(())
++        }
++        _ if connect_ok => Err(format!(
++            "Something answers at {target}, but Portwallet cannot see which program it is. \
++             Another account on this computer may be posing as Tor, so Portwallet will not use it. \
++             Use the built-in Tor, or your own Tor running as your user."
++        )),
++        _ => Err(format!("Tor is not running at {target}.")),
++    }
++}
++
++#[cfg(target_os = "linux")]
++mod imp {
++    use super::*;
++
++    /// Name of the account `uid` (getpwuid_r).
++    fn user_name(uid: u32) -> Option<String> {
++        let mut buf = vec![0u8; 4096];
++        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
++        let mut out: *mut libc::passwd = std::ptr::null_mut();
++        let rc = unsafe {
++            libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut out)
++        };
++        if rc != 0 || out.is_null() || pwd.pw_name.is_null() {
++            return None;
++        }
++        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
++        Some(name.to_string_lossy().into_owned())
++    }
++
++    /// Parses the address column of /proc/net/tcp ("0100007F:2406") or tcp6.
++    pub(super) fn parse_proc_addr(s: &str) -> Option<(IpAddr, u16)> {
++        let (ip, port) = s.split_once(':')?;
++        let port = u16::from_str_radix(port, 16).ok()?;
++        let ip = match ip.len() {
++            8 => IpAddr::V4(Ipv4Addr::from(u32::from_str_radix(ip, 16).ok()?.to_le_bytes())),
++            32 => {
++                // Four 32-bit words, each in host (little-endian) order.
++                let mut b = [0u8; 16];
++                for i in 0..4 {
++                    let w = u32::from_str_radix(&ip[i * 8..i * 8 + 8], 16).ok()?;
++                    b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
++                }
++                IpAddr::V6(Ipv6Addr::from(b))
++            }
++            _ => return None,
++        };
++        Some((ip, port))
++    }
++
++    /// (uid) of every listener in a /proc/net/tcp-style table that `target` could reach.
++    pub(super) fn listener_uids(table: &str, target: SocketAddr) -> Vec<u32> {
++        let mut out = Vec::new();
++        for line in table.lines().skip(1) {
++            let f: Vec<&str> = line.split_whitespace().collect();
++            // 0A = TCP_LISTEN
++            if f.len() <= 7 || f[3] != "0A" {
++                continue;
++            }
++            let Some((ip, port)) = parse_proc_addr(f[1]) else { continue };
++            if port == target.port() && listener_matches(ip, target.ip()) {
++                if let Ok(uid) = f[7].parse::<u32>() {
++                    out.push(uid);
++                }
++            }
++        }
++        out
++    }
++
++    pub(super) fn trusted_uid(uid: u32) -> (bool, Option<String>) {
++        let me = unsafe { libc::geteuid() };
++        let name = user_name(uid);
++        let trusted = uid == me
++            || uid == 0
++            || name.as_deref().is_some_and(|n| TOR_SERVICE_USERS.contains(&n));
++        (trusted, name.or_else(|| Some(format!("uid {uid}"))))
++    }
++
++    pub fn listener_holders(target: SocketAddr) -> Listener {
++        let mut uids = Vec::new();
++        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
++            if let Ok(t) = std::fs::read_to_string(table) {
++                uids.extend(listener_uids(&t, target));
++            }
++        }
++        if uids.is_empty() {
++            return Listener::NotFound;
++        }
++        Listener::Found(
++            uids.into_iter()
++                .map(|uid| {
++                    let (trusted, user) = trusted_uid(uid);
++                    Holder { pid: None, user, trusted }
++                })
++                .collect(),
++        )
++    }
++}
++
++#[cfg(not(target_os = "linux"))]
++mod imp {
++    pub use super::portable_imp::listener_holders;
++}
++
++/// macOS and Windows (built on Linux too, so the Linux test run covers it).
++#[cfg_attr(target_os = "linux", allow(dead_code))]
++mod portable_imp {
++    use super::*;
++    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
++
++    /// Windows well-known service accounts: LocalSystem, LocalService, NetworkService.
++    const WINDOWS_SYSTEM_SIDS: &[&str] = &["S-1-5-18", "S-1-5-19", "S-1-5-20"];
++
++    fn user_of(pid: u32) -> Option<String> {
++        let mut sys = System::new();
++        let p = Pid::from_u32(pid);
++        sys.refresh_processes_specifics(
++            ProcessesToUpdate::Some(&[p]),
++            true,
++            ProcessRefreshKind::nothing().with_user(UpdateKind::Always),
++        );
++        sys.process(p)?.user_id().map(|u| format!("{}", &**u))
++    }
++
++    pub fn listener_holders(target: SocketAddr) -> Listener {
++        use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
++        let Some(sockets) = (0..3).find_map(|attempt| {
++            if attempt > 0 {
++                std::thread::sleep(std::time::Duration::from_millis(20));
++            }
++            netstat2::get_sockets_info(
++                AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
++                ProtocolFlags::TCP,
++            )
++            .ok()
++        }) else {
++            return Listener::NotFound;
++        };
++        let me = user_of(std::process::id());
++        let mut holders = Vec::new();
++        for s in sockets {
++            let ProtocolSocketInfo::Tcp(t) = &s.protocol_socket_info else { continue };
++            if t.state != TcpState::Listen
++                || t.local_port != target.port()
++                || !listener_matches(t.local_addr, target.ip())
++            {
++                continue;
++            }
++            if s.associated_pids.is_empty() {
++                holders.push(Holder { pid: None, user: None, trusted: false });
++            }
++            for pid in &s.associated_pids {
++                let user = user_of(*pid);
++                let trusted = match (&user, &me) {
++                    (Some(u), Some(m)) => u == m || u == "0" || WINDOWS_SYSTEM_SIDS.contains(&u.as_str()),
++                    _ => false,
++                };
++                holders.push(Holder { pid: Some(*pid), user, trusted });
++            }
++        }
++        if holders.is_empty() { Listener::NotFound } else { Listener::Found(holders) }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn listener_address_matching() {
++        let lo: IpAddr = "127.0.0.1".parse().unwrap();
++        assert!(listener_matches(lo, lo));
++        assert!(listener_matches("0.0.0.0".parse().unwrap(), lo));
++        assert!(listener_matches("::".parse().unwrap(), lo));
++        assert!(listener_matches("::ffff:127.0.0.1".parse().unwrap(), lo));
++        assert!(!listener_matches("127.0.0.2".parse().unwrap(), lo));
++        assert!(!listener_matches("::1".parse().unwrap(), lo));
++        assert!(!listener_matches("192.168.1.2".parse().unwrap(), lo));
++    }
++
++    /// A listener of this process is ours; after it closes nothing is found; a port that
++    /// answers with no visible listener is refused.
++    #[test]
++    fn own_listener_is_trusted() {
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = l.local_addr().unwrap();
++        let found = listener_holders(addr);
++        assert!(found.all_trusted(), "{found:?}");
++        assert!(check_socks_listener(addr, true).is_ok());
++        drop(l);
++        assert_eq!(listener_holders(addr), Listener::NotFound);
++        assert!(check_socks_listener(addr, false).unwrap_err().contains("not running"));
++        assert!(check_socks_listener(addr, true).unwrap_err().contains("cannot see"));
++    }
++
++    #[test]
++    fn portable_finds_own_listener() {
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = l.local_addr().unwrap();
++        assert!(portable_imp::listener_holders(addr).all_trusted());
++    }
++
++    /// A real listener of another account (nobody) is refused. Needs root to start a program
++    /// as another user; skipped otherwise.
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn other_account_listener_is_refused() {
++        if unsafe { libc::geteuid() } != 0 {
++            return;
++        }
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = l.local_addr().unwrap();
++        drop(l);
++        let mut child = std::process::Command::new("setpriv")
++            .args(["--reuid=65534", "--regid=65534", "--clear-groups", "python3", "-c"])
++            .arg(format!(
++                "import socket,time\ns=socket.socket()\ns.bind(('127.0.0.1',{}))\ns.listen()\nprint('ok',flush=True)\ntime.sleep(10)",
++                addr.port()
++            ))
++            .stdout(std::process::Stdio::piped())
++            .spawn()
++            .unwrap();
++        use std::io::BufRead;
++        let mut line = String::new();
++        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
++        assert_eq!(line.trim(), "ok");
++        let found = listener_holders(addr);
++        let portable = portable_imp::listener_holders(addr);
++        let refused = check_socks_listener(addr, true);
++        let _ = child.kill();
++        let _ = child.wait();
++        assert!(!found.all_trusted(), "{found:?}");
++        // The macOS/Windows code (process owner) on the same listener.
++        assert!(!portable.all_trusted(), "{portable:?}");
++        assert!(refused.unwrap_err().contains("not to you"));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn proc_table_owners() {
++        let me = unsafe { libc::geteuid() };
++        let other = if me == 4242 { 4243 } else { 4242 };
++        // 127.0.0.1:9150 by `other`, [::]:9050 by us, 127.0.0.1:9150 non-listening by `other`.
++        let tcp = format!(
++            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
++             0: 0100007F:23BE 00000000:0000 0A 00000000:00000000 00:00000000 00000000  {other}  0 1 1\n\
++             1: 0100007F:23BE 0100007F:9999 01 00000000:00000000 00:00000000 00000000  {other}  0 2 1\n"
++        );
++        let tcp6 = format!(
++            "  sl  local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
++             0: 00000000000000000000000000000000:235A 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  {me}  0 3 1\n"
++        );
++        let t9150: SocketAddr = "127.0.0.1:9150".parse().unwrap();
++        let t9050: SocketAddr = "127.0.0.1:9050".parse().unwrap();
++        assert_eq!(imp::listener_uids(&tcp, t9150), vec![other]);
++        assert_eq!(imp::listener_uids(&tcp6, t9050), vec![me]);
++        assert!(imp::listener_uids(&tcp, t9050).is_empty());
++        assert!(imp::trusted_uid(me).0);
++        assert!(imp::trusted_uid(0).0);
++        // An account that is neither us, root nor a Tor service account.
++        assert!(!imp::trusted_uid(other).0);
++        assert_eq!(
++            imp::parse_proc_addr("0000000000000000FFFF00000100007F:23C6"),
++            Some(("::ffff:127.0.0.1".parse().unwrap(), 9158))
++        );
++    }
++}
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 15f8581..c48b0c4 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -200,6 +200,10 @@ pub async fn initialize_context(
+             ));
+         }
+     }
++    // The configured Tor address was refused at start (not on this computer, review D-9).
++    if let Some(reason) = crate::own_tor::refused() {
++        return Err(format!("{TOR_SETUP_MARKER}: {reason}"));
++    }
+     match cairnport_net::check_mode() {
+         Err(e) => return Err(format!("{TOR_SETUP_MARKER}: {e}")),
+         Ok(cairnport_net::Mode::Tor(socks)) => {
+@@ -213,7 +217,14 @@ pub async fn initialize_context(
+             }
+             if crate::builtin_tor::status().wanted {
+                 wait_for_builtin_tor(&state.handle).await?;
++            } else {
++                // The user's own Tor: its port must answer and belong to this user or the Tor
++                // service, not to another account posing as Tor (review D-1).
++                crate::own_tor::check(socks)
++                    .await
++                    .map_err(|e| format!("{TOR_SETUP_MARKER}: {e}"))?;
+             }
++            // The built-in Tor is our own child on a port it picked; check it answers.
+             let reachable = tokio::time::timeout(
+                 std::time::Duration::from_secs(5),
+                 tokio::net::TcpStream::connect(socks),
+@@ -341,6 +352,8 @@ pub async fn check_monero_node(
+     args: CheckMoneroNodeArgs,
+     _: tauri::State<'_, State>,
+ ) -> Result<CheckMoneroNodeResponse, String> {
++    // Cairnport: no node check goes out before the Tor address passed its checks (D-1, D-9).
++    crate::own_tor::gate().await?;
+     args.request().await.to_string_result()
+ }
+ 
+@@ -349,6 +362,8 @@ pub async fn check_electrum_node(
+     args: CheckElectrumNodeArgs,
+     _: tauri::State<'_, State>,
+ ) -> Result<CheckElectrumNodeResponse, String> {
++    // Cairnport: no node check goes out before the Tor address passed its checks (D-1, D-9).
++    crate::own_tor::gate().await?;
+     args.request().await.to_string_result()
+ }
+ 
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 1baea65..d033b01 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -6,6 +6,7 @@ use tokio::sync::Mutex;
+ 
+ pub mod builtin_tor;
+ mod commands;
++pub mod own_tor;
+ 
+ use commands::*;
+ 
+@@ -85,6 +86,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+     let state = State::new(handle);
+     app_handle.manage::<State>(state);
+ 
++    // Cairnport: with the user's own Tor, keep checking who holds its port (review D-1).
++    own_tor::start_watch();
++
+     Ok(())
+ }
+ 
+diff --git a/src-tauri/src/main.rs b/src-tauri/src/main.rs
+index 5bf43aa..a895d40 100644
+--- a/src-tauri/src/main.rs
++++ b/src-tauri/src/main.rs
+@@ -139,6 +139,20 @@ fn apply_network_setting() {
+         }
+         None => Some(saved_socks),
+     };
++    // The link from the app to Tor is plain text: a SOCKS address off this computer is refused
++    // here, before anything (node status checks included) can use it (review D-9). Nothing
++    // connects then; the start screen says why.
++    let socks = socks.filter(|s| {
++        let local = s.trim().parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback());
++        if !local && use_tor {
++            portwallet_lib::own_tor::record_refused(format!(
++                "The Tor address {} is not on this computer. Use Tor on this computer \
++                 (127.0.0.1:9050, or 127.0.0.1:9150 for Tor Browser).",
++                s.trim()
++            ));
++        }
++        local
++    });
+     // SAFETY: called first thing in `main`, before the async runtime starts. The only other
+     // thread (the built-in Tor's log reader) never reads or writes the environment.
+     unsafe {
+diff --git a/src-tauri/src/own_tor.rs b/src-tauri/src/own_tor.rs
+new file mode 100644
+index 0000000..6161342
+--- /dev/null
++++ b/src-tauri/src/own_tor.rs
+@@ -0,0 +1,121 @@
++//! Cairnport: checks for the user's own Tor ("Which Tor" set to Tor Browser or the Tor service).
++//!
++//! The built-in Tor is a child of the app on a port Tor picks. The user's own Tor listens on a
++//! well-known loopback port (127.0.0.1:9150 or 9050) that any account on this computer can take
++//! while that Tor is not running, and then pose as Tor (review D-1). So before anything is sent
++//! to it, and again every few seconds while the app runs, the listener must belong to the app's
++//! own OS user or to a system account (the Tor service). A SOCKS address off this computer is
++//! refused before anything uses it (review D-9).
++
++use std::net::SocketAddr;
++use std::sync::Mutex;
++use std::time::Duration;
++
++/// Why the configured Tor address was refused at start (main.rs); nothing connects then.
++static REFUSED: Mutex<Option<String>> = Mutex::new(None);
++
++/// How often the running app checks who holds the user's own Tor port.
++const WATCH_INTERVAL: Duration = Duration::from_secs(10);
++
++/// Records that the configured SOCKS address was refused at start, and why.
++pub fn record_refused(reason: String) {
++    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
++}
++
++/// Why the configured SOCKS address was refused at start, if it was.
++pub fn refused() -> Option<String> {
++    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
++}
++
++/// The SOCKS address of the user's own Tor, or None (Tor off, or the built-in Tor).
++fn own_tor_socks() -> Option<SocketAddr> {
++    let Ok(cairnport_net::Mode::Tor(socks)) = cairnport_net::check_mode() else { return None };
++    if crate::builtin_tor::status().running_builtin {
++        return None;
++    }
++    Some(socks)
++}
++
++/// Checks that `socks` is a Tor on this computer held by this user or a system account.
++pub async fn check(socks: SocketAddr) -> Result<(), String> {
++    if !socks.ip().is_loopback() {
++        return Err(format!(
++            "The Tor address {socks} is not on this computer. Use Tor on this computer \
++             (127.0.0.1:9050, or 127.0.0.1:9150 for Tor Browser)."
++        ));
++    }
++    let connect_ok = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(socks))
++        .await
++        .map(|r| r.is_ok())
++        .unwrap_or(false);
++    tokio::task::spawn_blocking(move || {
++        monero_sys::listener_owner::check_socks_listener(socks, connect_ok)
++    })
++    .await
++    .map_err(|e| format!("Could not check the Tor port: {e}"))?
++    .map_err(|e| {
++        if connect_ok {
++            e
++        } else {
++            format!(
++                "Tor is not running at {socks}. Start Tor, or set the Tor address \
++                 (Tor Browser uses 127.0.0.1:9150), or turn Tor off to connect directly."
++            )
++        }
++    })
++}
++
++/// For commands that connect before the wallet is started (node status checks): refuses while
++/// the configured Tor has not passed the checks above. Built-in Tor and clearnet pass.
++pub async fn gate() -> Result<(), String> {
++    if let Some(reason) = refused() {
++        return Err(reason);
++    }
++    match own_tor_socks() {
++        Some(socks) => check(socks).await,
++        None => Ok(()),
++    }
++}
++
++/// While the app runs with the user's own Tor: if the port is taken over by a program of
++/// another account (the user's Tor stopped and something else took the port), close the app
++/// so nothing more is sent to it, the same way the app closes when the built-in Tor stops.
++pub fn start_watch() {
++    let Some(socks) = own_tor_socks() else { return };
++    if !socks.ip().is_loopback() {
++        return;
++    }
++    let spawned = std::thread::Builder::new()
++        .name("portwallet-own-tor-watch".into())
++        .spawn(move || {
++            loop {
++                std::thread::sleep(WATCH_INTERVAL);
++                use monero_sys::listener_owner::{Listener, check_socks_listener, listener_holders};
++                let found = listener_holders(socks);
++                if found.all_trusted() {
++                    continue;
++                }
++                // No listener visible: fine if nothing answers either (Tor stopped). Something
++                // that answers without a visible listener is another account's (macOS hides
++                // those); look once more in case Tor just started.
++                if found == Listener::NotFound
++                    && (std::net::TcpStream::connect_timeout(&socks, Duration::from_secs(2)).is_err()
++                        || listener_holders(socks).all_trusted())
++                {
++                    continue;
++                }
++                let why = check_socks_listener(socks, true).err().unwrap_or_default();
++                if why.is_empty() {
++                    continue;
++                }
++                // Not tracing alone: this must reach the log even if the subscriber is not set up.
++                eprintln!("Portwallet: {why} Closing the app so nothing more is sent to it.");
++                tracing::error!("{why} Closing the app so nothing more is sent to it.");
++                monero_sys::stop_all_blocking();
++                std::process::exit(4);
++            }
++        });
++    if let Err(e) = spawned {
++        tracing::error!("Could not start the Tor port check: {e}");
++    }
++}
+-- 
+2.43.0
+

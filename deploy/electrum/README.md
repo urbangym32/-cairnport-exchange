@@ -3,8 +3,16 @@
 Portwallet asks a Bitcoin "Electrum" server about its own addresses and sends its Bitcoin
 transactions through it. Out of the box it uses public servers run by other people, who can see
 which addresses a wallet asks about (over Tor they do not see the user's IP address, but they can
-still link the addresses of one wallet). Running Cairnport's own servers removes those outside
-parties for fresh installs: Cairnport's servers are then the only ones that see those requests.
+still link the addresses of one wallet). Cairnport's own servers are added to that list, in
+front of the public servers; they do not replace them. A swap needs Electrum servers of at least
+two independent operators (or the user's own node): servers that all belong to the swap
+partner's operator could hide the partner's transactions, for example the seller's redeem, from
+the wallet (swap review H-3). The swap engine refuses to start a swap unless servers of at least
+two operators answer with the same Bitcoin chain as the wallet's own (swap review R-7). A server
+that does not answer, or that follows another chain, does not count. All servers in
+`VITE_CAIRNPORT_ELECTRUM_MAINNET`, and all hosts in `CAIRNPORT_OPERATOR_ELECTRUM` (below), count
+as one operator. The user's own node counts on its own: on the same computer always, on the
+local network only with Tor off.
 
 This folder runs one such server: **Bitcoin Core 30.2 + electrs 0.11.1**, reachable only as a
 **Tor onion service** (`tcp://<onion>.onion:50001`). An optional public TLS port
@@ -54,8 +62,9 @@ someone else impersonate the server.
 
 ## Put the servers into Portwallet
 
-Build the app with the server addresses (comma separated) so fresh installs use only Cairnport's
-servers for mainnet (existing installs get them added at the top of their list). Plain `tcp://`
+Build the app with the server addresses (comma separated) so fresh installs ask Cairnport's
+servers first for mainnet, next to the public servers (existing installs get them added at the
+top of their list). Plain `tcp://`
 entries are accepted only for `.onion` addresses; include at least one `ssl://` (TLS port)
 entry too, or users who turn Tor off cannot reach any Bitcoin server:
 
@@ -67,6 +76,18 @@ In the installer workflow (`.github/workflows/portwallet-installers.yml`) this i
 variable `CAIRNPORT_ELECTRUM_MAINNET` (Settings > Secrets and variables > Actions > Variables).
 Users can still edit the list in Settings. Swap sellers can point their own config
 (`electrum_rpc_urls`) at the same servers.
+
+`VITE_CAIRNPORT_ELECTRUM_MAINNET` only reaches the Portwallet app build. The command-line swap
+client and the seller (`asb`) are built without it, so they do not know which servers are
+Cairnport's. Set this at run time wherever they run next to Cairnport's servers:
+
+```sh
+CAIRNPORT_OPERATOR_ELECTRUM="<onion1>.onion,<onion2>.onion,electrum1.example.org"
+```
+
+Host names (or URLs) separated by commas; they count as one operator together with the built-in
+list. The seller checks the operators when a swap starts, not at wallet start, so `withdraw`,
+`balance` and similar commands work with any server list.
 
 ## Testing without mainnet
 

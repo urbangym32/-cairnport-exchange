@@ -44,6 +44,26 @@ On top of the swap engine series (`swap/patches/eigenwallet` 0001-0012) and the 
 | 0021 | Windows and macOS: wallet-rpc stop over authenticated RPC, port ownership and orphan checks (netstat2/sysinfo), Windows job object |
 | 0022 | Built-in Tor (Tor Expert Bundle in the installer), installer config `tauri.release.conf.json`, build-time Cairnport Electrum servers |
 | 0023 | Fixes from review P4 |
+| 0024 | Dependency security updates (Rust advisories) |
+| 0025 | Swap review C-1/C-2: Bitcoin headers checked for proof of work (most-work chain), confirmations only with Merkle proofs |
+| 0026 | Swap review C-1: the buyer keeps refunding until the punish transaction is proven; cancel re-published; every TxRedeem copy tried |
+| 0027 | Swap review H-3: Electrum servers of independent operators for swaps; Cairnport's servers next to the public ones |
+| 0028 | Swap review M-10: a swap's VEY node must be on this computer or `.onion` |
+| 0029 | Swap review L-3/M-16: buyer p2p identity new per app session while no swap runs |
+| 0030 | Portwallet review M-11/L-18: your own Tor must belong to your OS user or the Tor service account; no node checks before the Tor check |
+| 0031 | Portwallet review M-12: the built-in Tor is started again when it stops (port held meanwhile) |
+| 0032 | Portwallet review L-16: copied seed or private descriptor wiped from the clipboard after 60 s |
+| 0033 | Portwallet review M-15: Yarn pinned by hash; native packages without a yarn.lock checksum checked against `native-packages.json` |
+| 0034 | Portwallet review L-19/H-3: Cairnport's Electrum servers plus a fixed list of independent servers by default |
+| 0035 | Swap review R-1/R-2/R-9/R-12: only header chains that connect to ours (fork point, more work), checkpoints, header times; no lock across network calls, deadlines, slow servers skipped; old transactions proven with headers fetched back; retarget bound 4x |
+| 0036 | Swap review R-3/R-4: seller tries every refund copy, publishes TxCancel until it is proven; early refund only ends on a proven TxCancel; buyer needs a proof for TxWithhold |
+| 0037 | Swap review R-2: one Electrum request at a time per server |
+| 0038 | Swap review R-7: operator check counts only servers that answer with our chain; LAN node only outside Tor mode; `CAIRNPORT_OPERATOR_ELECTRUM`; seller checks at swap start |
+| 0039 | Swap review R-10: one p2p identity per swap, a fresh one per app session |
+| 0040 | Swap review R-5: owner of the Tor SOCKS port checked on every connection and every second; builtin Tor port only from this user; root only if it is tor |
+| 0041 | Swap review R-6: native package check finds every pin at its path and fails on another version; install with `--mode=skip-build`, check, `yarn rebuild` |
+| 0042 | Swap review R-8: an onion VEY node counts as the user's own only after "This onion node is my own" is ticked |
+| 0043 | Swap review R-11: recovery View/Spend Key copies wiped too; only if the clipboard still holds the secret; also at quit |
 
 ## Build
 
@@ -53,7 +73,8 @@ dmg) come from the workflow `.github/workflows/portwallet-installers.yml`; see
 
 ```
 swap/portwallet/prepare-tree.sh /tmp/pw        # eigenwallet 93839a2 + patches + arti + monero-oxide
-cd /tmp/pw/core/src-gui && yarn install && yarn build
+cd /tmp/pw/core/src-gui && yarn install --immutable --mode=skip-build \
+  && node scripts/verify-native-packages.mjs && yarn rebuild && yarn build
 cargo build -p portwallet --release --features tauri/custom-protocol
 ```
 
@@ -76,6 +97,40 @@ mainnet the engine refuses an unpinned wallet-rpc.
   connection. With Tor on, the VEY node and `tcp://` Electrum servers must be on this
   computer or `.onion`. Settings shows the mode actually in use. An outside
   `CAIRNPORT_NETWORK` can only make it stricter.
+- **Bitcoin data is checked, not trusted** (swap patches 0025-0027, 0035-0038). The engine
+  follows a Bitcoin header chain only if it connects to the one it already has and has more
+  proof of work from the fork point on (headers must link and meet their target, retargets stay
+  within 4x, times within the median-time-past and 2 hours ahead; on mainnet at least
+  difficulty 2^44 and, in release builds, a recent checkpoint; the tip height is checked against
+  the coinbase). A transaction counts as confirmed only with a Merkle proof into that chain;
+  older transactions are proven with headers fetched back on demand. A slow server cannot stall
+  the wallet: no lock is held across network calls, every request has a deadline, and a server
+  that does not answer is skipped for a while.
+  A buyer keeps trying to refund until the seller's punish transaction is proven 3 blocks deep;
+  the seller tries every copy of the refund and keeps publishing its cancel until it is proven.
+  A swap refuses an Electrum list unless servers of two operators answer with our chain, or
+  one of them is the user's own node (on this computer, or on the local network with Tor off);
+  Cairnport's servers count as one operator and come next to public ones.
+  A swap's VEY node must be on this computer or `.onion` (patch 0028), also with Tor off,
+  unless `CAIRNPORT_I_TRUST_A_REMOTE_CLEARNET_VEY_NODE=1` is set. An onion node only counts
+  once the user ticks "This onion node is my own" in Settings (patch 0042): onion protects the
+  connection, it does not say who runs the node. Each swap has its own p2p identity, and each
+  app session starts with a new one (patches 0029, 0039).
+- **Your own Tor must really be yours.** With "Which Tor" set to your own Tor, the program on
+  its port must belong to your OS user or the Tor service account; another account on the
+  same computer could otherwise take the port while Tor is closed and pose as Tor. Checked
+  before the wallet starts, before node status checks, before every connection through Tor,
+  and every second (a take-over closes the app; patch 0040). While the built-in Tor is used,
+  only a listener of your own OS user is accepted, also while it restarts. A listener of root
+  counts only if it is a tor program (not a port forwarder such as docker-proxy). A Tor address
+  on another computer is refused before anything uses it.
+- **Built-in Tor comes back.** If the built-in Tor stops, the app holds its port (nothing goes
+  out) and starts Tor again on the same port, a few times with growing pauses; swaps carry on
+  once Tor is back. Only if that fails does the app close.
+- **Secrets leave the clipboard.** A copied seed phrase, private descriptor or recovery
+  View/Spend Key is wiped from the clipboard after 60 s and when the app quits, but only if the
+  clipboard still holds it (patch 0043). Clipboard history tools (Windows clipboard history,
+  Klipper and similar) may still keep a copy.
 - **Strict CSP**, no remote content, links only `https://`.
 - **CPFP** only counts unconfirmed parents we signed, and stays inside the usual
   fee caps (20% of amount, 100 000 sat).
@@ -97,7 +152,7 @@ mainnet the engine refuses an unpinned wallet-rpc.
 
 ## Test record (private test chains)
 
-VEY: private FCMP++ testnet (veylorahd 806e8a8 + veylorah-fcmp 0001-0010). BTC: regtest + electrs.
+VEY: private FCMP++ testnet (veylorahd 806e8a8 + veylorah-fcmp 0001-0010; 0011 adds a test only). BTC: regtest + electrs.
 Seller: `cairnport-swap-seller` at 0.0001 BTC/VEY.
 
 | Test | Result |
@@ -156,5 +211,6 @@ Seller: `cairnport-swap-seller` at 0.0001 BTC/VEY.
 - Upstream BTC send/history screens (#748) to port by hand (PR too stale).
 - Electrum: Cairnport's own servers are ready to deploy (`deploy/electrum`); they need a
   server/hosting account, then their addresses go into the repository variable
-  `CAIRNPORT_ELECTRUM_MAINNET`. Until then mainnet builds use upstream's public list.
+  `CAIRNPORT_ELECTRUM_MAINNET`. They are added next to the public list, never instead of it
+  (swap review H-3). Until then mainnet builds use upstream's public list.
 - Outside audit before any mainnet release.

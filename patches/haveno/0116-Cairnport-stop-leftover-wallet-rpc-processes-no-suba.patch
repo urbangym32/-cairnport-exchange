@@ -1,0 +1,666 @@
+From 193f1bfee373f5b8afd125e3053ca348ee5d0413 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 22:33:49 +0000
+Subject: [PATCH 116/123] Cairnport: stop leftover wallet rpc processes, no
+ subaddress reuse
+
+Takes upstream Haveno 23d16c22b: wallet rpc processes still running after
+shutdown are asked to save and stop before exit or restart (forced after
+120s), so stray processes no longer keep wallets open.
+
+Takes e88a1a2bd: a force closed wallet forgets subaddresses it had not
+saved, so the next new subaddress could be one already in use, linking
+trades or mixing their funds. Cairnport force closes wallets on the deep
+reorg probe, so this applies here.
+
+Upstream da6d36e67 (stop a wallet rpc which does not start within 60s) is
+not taken: it needs the MoneroWalletRpc(cmd, timeout) constructor of
+monero-java 0.8.66, and the VEY fork is still 0.8.65.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../haveno/core/app/HavenoExecutable.java     |   7 +
+ .../xmr/setup/MoneroWalletRpcManager.java     | 131 ++++++--
+ .../core/xmr/wallet/XmrWalletService.java     |  10 +-
+ .../haveno/core/crypto/EncryptionTest.java    | 289 ++++++++++++++++++
+ .../java/haveno/core/offer/OfferTest.java     |  17 ++
+ 5 files changed, 433 insertions(+), 21 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/app/HavenoExecutable.java b/core/src/main/java/haveno/core/app/HavenoExecutable.java
+index 2cc412faf..b1d3f0811 100644
+--- a/core/src/main/java/haveno/core/app/HavenoExecutable.java
++++ b/core/src/main/java/haveno/core/app/HavenoExecutable.java
+@@ -548,6 +548,13 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
+                 return;
+             }
+ 
++            // stop wallet processes which outlived their services, else they lock the wallet files after an exit or restart
++            try {
++                XmrWalletService.stopRemainingWalletRpcInstances();
++            } catch (Throwable t) {
++                log.error("Failed to stop remaining wallet processes", t);
++            }
++
+             isShutdownComplete = true;
+             resultHandlers = List.copyOf(shutdownResultHandlers);
+             shutdownResultHandlers.clear();
+diff --git a/core/src/main/java/haveno/core/xmr/setup/MoneroWalletRpcManager.java b/core/src/main/java/haveno/core/xmr/setup/MoneroWalletRpcManager.java
+index 665bace10..f68319dde 100644
+--- a/core/src/main/java/haveno/core/xmr/setup/MoneroWalletRpcManager.java
++++ b/core/src/main/java/haveno/core/xmr/setup/MoneroWalletRpcManager.java
+@@ -17,9 +17,11 @@
+ 
+ package haveno.core.xmr.setup;
+ 
++import com.google.common.util.concurrent.Uninterruptibles;
+ import haveno.common.util.Utilities;
+ import lombok.extern.slf4j.Slf4j;
+ import monero.common.MoneroError;
++import monero.common.MoneroRpcError;
+ import monero.wallet.MoneroWalletRpc;
+ 
+ import java.io.File;
+@@ -39,6 +41,11 @@ import java.util.EnumSet;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
+ import java.util.stream.Stream;
+ 
+ /**
+@@ -47,6 +54,8 @@ import java.util.stream.Stream;
+ @Slf4j
+ public class MoneroWalletRpcManager {
+ 
++    public static final long SHUTDOWN_TIMEOUT_MS = 120000;
++    private static final long PROCESS_TIMEOUT_MS = 15000;
+     private static final String RPC_BIND_PORT_ARGUMENT = "--rpc-bind-port";
+     private static final String RPC_USERNAME = "haveno_user";
+     private static int NUM_ALLOWED_ATTEMPTS = 3; // allow this many attempts to bind to an assigned port
+@@ -136,6 +145,7 @@ public class MoneroWalletRpcManager {
+                 int portArgumentPosition = cmd.indexOf(RPC_BIND_PORT_ARGUMENT) + 1;
+                 int port = Integer.parseInt(cmd.get(portArgumentPosition));
+                 synchronized (registeredPorts) {
++                    unregisterExited(); // an interrupted stop leaves its instance registered
+                     if (registeredPorts.containsKey(port)) throw new RuntimeException("Port " + port + " is already registered");
+                     registeredPorts.put(port, null);
+                 }
+@@ -276,14 +286,101 @@ public class MoneroWalletRpcManager {
+      */
+     public void stopInstance(MoneroWalletRpc walletRpc, String path, boolean force) {
+ 
+-        // unregister port
+-        int port = unregisterPort(walletRpc);
+-
+         // stop process
+-        String pid = walletRpc.getProcess() == null ? null : String.valueOf(walletRpc.getProcess().pid());
++        int port = getPort(walletRpc);
++        Process process = walletRpc.getProcess();
++        if (port == -1 && (process == null || process.isAlive())) {
++            throw new RuntimeException("MoneroWalletRpc instance not registered with a port");
++        }
++        String pid = process == null ? null : String.valueOf(process.pid());
+         if (force) log.info("Stopping MoneroWalletRpc path={}, port={}, pid={}, force={}", path, port, pid, force);
+         else log.debug("Stopping MoneroWalletRpc path={}, port={}, pid={}, force={}", path, port, pid, force);
+-        walletRpc.stopProcess(force);
++        try {
++            walletRpc.stopProcess(force);
++        } finally {
++            unregisterExited(); // an unfinished stop stays registered so shutdown can still find and force it
++        }
++    }
++
++    /**
++     * Stop instances which are still running after shutdown, like one still opening a wallet, so they do not outlive
++     * the application or lock its wallet files. Each is asked to save and stop, then destroyed if it has not exited.
++     *
++     * @param timeoutMs the time allowed for saving and stopping before forced termination
++     */
++    public void stopRemainingInstances(long timeoutMs) {
++
++        // wait for instances still starting, since their processes cannot be stopped before they are registered
++        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(timeoutMs, PROCESS_TIMEOUT_MS));
++        while (isStarting() && System.nanoTime() - deadline < 0) Uninterruptibles.sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
++        List<MoneroWalletRpc> remaining;
++        synchronized (registeredPorts) {
++            unregisterExited();
++            remaining = registeredPorts.values().stream().filter(Objects::nonNull).filter(walletRpc -> walletRpc.getProcess() != null).toList();
++        }
++        if (remaining.isEmpty()) return;
++        log.warn("Stopping {} monero-wallet-rpc instance(s) still running after shutdown", remaining.size());
++
++        // request each instance to save and stop in parallel, since a stop request waits for a busy wallet
++        List<CompletableFuture<Process>> exits = new ArrayList<>();
++        for (MoneroWalletRpc walletRpc : remaining) {
++            Process process = walletRpc.getProcess();
++            exits.add(process.onExit());
++            Thread thread = new Thread(() -> {
++                try {
++                    walletRpc.stop();
++                } catch (MoneroRpcError e) {
++                    log.warn("monero-wallet-rpc process {} refused to save and stop: {}", process.pid(), e.getMessage());
++                    if (Integer.valueOf(-13).equals(e.getCode())) process.destroy(); // no wallet is open; other errors can mean saving failed
++                } catch (Exception e) {
++                    log.warn("Error requesting monero-wallet-rpc process {} to stop: {}", process.pid(), e.getMessage());
++                }
++            }, "StopWalletRpc-" + process.pid());
++            thread.setDaemon(true);
++            thread.start();
++        }
++
++        // halfway through the timeout, signal instances still running to terminate where the platform supports it,
++        // since a wallet too busy to serve the stop request still saves on the signal
++        CompletableFuture<Void> exited = CompletableFuture.allOf(exits.toArray(new CompletableFuture[0]));
++        if (!awaitExit(exited, timeoutMs / 2)) {
++            for (MoneroWalletRpc walletRpc : remaining) {
++                Process process = walletRpc.getProcess();
++                if (!process.isAlive() || !process.supportsNormalTermination()) continue;
++                log.info("Terminating monero-wallet-rpc process {} which has not served the stop request", process.pid());
++                process.destroy();
++            }
++        }
++
++        // wait for the instances to exit, destroying the rest
++        if (!awaitExit(exited, timeoutMs - timeoutMs / 2)) {
++            for (MoneroWalletRpc walletRpc : remaining) {
++                Process process = walletRpc.getProcess();
++                if (!process.isAlive()) continue;
++                log.warn("Forcibly stopping monero-wallet-rpc process {} which did not stop within {} ms", process.pid(), timeoutMs);
++                process.destroyForcibly();
++            }
++            awaitExit(exited, Math.min(timeoutMs, PROCESS_TIMEOUT_MS)); // a destroyed process exits asynchronously
++        }
++
++        // free the ports of the instances which exited, for a restart
++        unregisterExited();
++    }
++
++    // an interrupt must not shorten the time allowed for saving
++    private static boolean awaitExit(CompletableFuture<Void> exited, long timeoutMs) {
++        try {
++            Uninterruptibles.getUninterruptibly(exited, timeoutMs, TimeUnit.MILLISECONDS);
++            return true;
++        } catch (ExecutionException | TimeoutException e) {
++            return false;
++        }
++    }
++
++    private boolean isStarting() {
++        synchronized (registeredPorts) {
++            return registeredPorts.containsValue(null);
++        }
+     }
+ 
+     private int registerNextPort() throws IOException {
+@@ -295,24 +392,12 @@ public class MoneroWalletRpcManager {
+         }
+     }
+ 
+-    private int unregisterPort(MoneroWalletRpc walletRpc) {
++    private int getPort(MoneroWalletRpc walletRpc) {
+         synchronized (registeredPorts) {
+-            int port = -1;
+-            boolean found = false;
+             for (Map.Entry<Integer, MoneroWalletRpc> entry : registeredPorts.entrySet()) {
+-                if (walletRpc == entry.getValue()) {
+-                    found = true;
+-                    try {
+-                        port = entry.getKey();
+-                        removePort(port);
+-                    } catch (Exception e) {
+-                        throw new MoneroError(e);
+-                    }
+-                    break;
+-                }
++                if (walletRpc == entry.getValue()) return entry.getKey();
+             }
+-            if (!found) throw new RuntimeException("MoneroWalletRpc instance not registered with a port");
+-            return port;
++            return -1;
+         }
+     }
+ 
+@@ -321,4 +406,10 @@ public class MoneroWalletRpcManager {
+             registeredPorts.remove(port);
+         }
+     }
++
++    private void unregisterExited() {
++        synchronized (registeredPorts) {
++            registeredPorts.values().removeIf(walletRpc -> walletRpc != null && walletRpc.getProcess() != null && !walletRpc.getProcess().isAlive());
++        }
++    }
+ }
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 5bb0af47a..20c07bd9a 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -162,6 +162,11 @@ public class XmrWalletService extends XmrWalletBase {
+         return getMoneroBinsDir() + File.separator + MONERO_WALLET_RPC_NAME;
+     }
+ 
++    /** Stop wallet RPC instances which are still running after shutdown, so they cannot lock wallet files afterwards. */
++    public static void stopRemainingWalletRpcInstances() {
++        MONERO_WALLET_RPC_MANAGER.stopRemainingInstances(MoneroWalletRpcManager.SHUTDOWN_TIMEOUT_MS);
++    }
++
+     private final User user;
+     private final Preferences preferences;
+     private final CoreAccountService accountService;
+@@ -1522,7 +1527,9 @@ public class XmrWalletService extends XmrWalletBase {
+                 if (sourceWallet == null) throw new WalletUnavailableException("Main wallet is not available");
+                 MoneroSubaddress subaddress;
+                 try {
+-                    subaddress = sourceWallet.createSubaddress(0);
++                    do {
++                        subaddress = sourceWallet.createSubaddress(0);
++                    } while (xmrAddressEntryList.getAddressEntriesAsListImmutable().stream().map(XmrAddressEntry::getAddressString).anyMatch(subaddress.getAddress()::equals)); // a force closed wallet forgets unsaved subaddresses
+                 } catch (Exception e) {
+                     if (wallet != sourceWallet) throw new WalletUnavailableException("Main wallet changed while creating an address", e);
+                     throw e;
+@@ -2383,6 +2390,7 @@ public class XmrWalletService extends XmrWalletBase {
+         List<String> cmd = new ArrayList<>(Arrays.asList( // modifiable list
+                 getMoneroWalletRpcPath(),
+                 "--rpc-bind-ip", "127.0.0.1",
++                "--no-initial-sync",
+                 "--wallet-dir", walletDir.getAbsolutePath()));
+ 
+         // omit --mainnet flag since it does not exist
+diff --git a/core/src/test/java/haveno/core/crypto/EncryptionTest.java b/core/src/test/java/haveno/core/crypto/EncryptionTest.java
+index f5aebd47d..5c9e803d8 100644
+--- a/core/src/test/java/haveno/core/crypto/EncryptionTest.java
++++ b/core/src/test/java/haveno/core/crypto/EncryptionTest.java
+@@ -57,6 +57,7 @@ import haveno.core.xmr.wallet.WalletPasswordChange;
+ import haveno.core.xmr.wallet.WalletPasswordRecovery;
+ import haveno.core.xmr.wallet.WalletsManager;
+ import monero.common.MoneroError;
++import monero.common.MoneroRpcError;
+ import monero.common.MoneroUtils;
+ import monero.daemon.model.MoneroNetworkType;
+ import monero.wallet.MoneroWalletFull;
+@@ -80,6 +81,9 @@ import java.io.File;
+ import java.io.IOException;
+ import java.lang.reflect.Constructor;
+ import java.lang.reflect.Field;
++import java.net.InetAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.nio.file.attribute.PosixFilePermissions;
+@@ -87,6 +91,7 @@ import java.nio.file.StandardCopyOption;
+ import java.security.KeyStoreException;
+ import java.security.NoSuchAlgorithmException;
+ import java.security.cert.CertificateException;
++import java.time.Duration;
+ import java.time.LocalDate;
+ import java.time.ZoneOffset;
+ import java.util.ArrayList;
+@@ -126,6 +131,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertSame;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.junit.jupiter.api.Assertions.fail;
+ import static org.mockito.ArgumentMatchers.any;
+@@ -285,6 +291,7 @@ public class EncryptionTest {
+             assertEquals(binary.toString(), command.get(0));
+             assertFalse(command.contains("--rpc-login"));
+             assertEquals("127.0.0.1", command.get(command.indexOf("--rpc-bind-ip") + 1));
++            assertTrue(command.contains("--no-initial-sync"));
+             Path config = Path.of(command.get(command.indexOf("--config-file") + 1));
+             configs.add(config);
+             if (failStartup[0]) throw new MoneroError("startup failed");
+@@ -2123,6 +2130,25 @@ public class EncryptionTest {
+         }
+     }
+ 
++    @Test
++    public void testShutdownStopsRemainingWalletRpcInstancesBeforeCompleting() throws Exception {
++        for (boolean exit : List.of(false, true)) { // a restart shuts down without exiting
++            HavenoExecutable executable = mock(HavenoExecutable.class, withSettings().useConstructor("", "", "", "").defaultAnswer(CALLS_REAL_METHODS));
++            setField(HavenoExecutable.class, executable, "isReadOnly", true);
++            List<String> calls = new ArrayList<>();
++            try (var setup = mockStatic(CommonSetup.class); var service = mockStatic(XmrWalletService.class, CALLS_REAL_METHODS)) {
++                service.when(XmrWalletService::stopRemainingWalletRpcInstances).then(invocation -> calls.add("stop"));
++                executable.gracefulShutDown(() -> calls.add("complete"), exit);
++                assertEquals(List.of("stop", "complete"), calls);
++                setup.verify(() -> CommonSetup.exitAfter(HavenoExecutable.EXIT_SUCCESS, 100, TimeUnit.MILLISECONDS), exit ? times(1) : never());
++                Method complete = HavenoExecutable.class.getDeclaredMethod("notifyGracefulShutDownComplete");
++                complete.setAccessible(true);
++                complete.invoke(executable);
++                assertEquals(List.of("stop", "complete"), calls); // a late callback must not stop a restarted service's wallets
++            }
++        }
++    }
++
+     @Test
+     public void testRpcStartupBlocksExistingProcessesRegardlessOfParent() {
+         File executable = new File(dir, XmrWalletService.MONERO_WALLET_RPC_NAME);
+@@ -2192,6 +2218,269 @@ public class EncryptionTest {
+         }
+     }
+ 
++    @Test
++    public void testStopsRemainingWalletRpcInstances() throws Exception {
++        MoneroWalletRpcManager manager = new MoneroWalletRpcManager();
++        CountDownLatch release = new CountDownLatch(1);
++
++        // one saves and stops, one refuses to stop with no wallet open, one is busy until terminated, and one hangs until destroyed
++        Process saved = walletRpcChild();
++        MoneroWalletRpc savedRpc = walletRpc(saved);
++        doAnswer(invocation -> saved.onExit().complete(saved)).when(savedRpc).stop();
++        Process refused = walletRpcChild();
++        MoneroWalletRpc refusedRpc = walletRpc(refused);
++        doThrow(new MoneroRpcError("No wallet file", -13, "stop_wallet", null)).when(refusedRpc).stop();
++        doAnswer(invocation -> refused.onExit().complete(refused)).when(refused).destroy();
++        Process busy = walletRpcChild();
++        MoneroWalletRpc busyRpc = walletRpc(busy);
++        doAnswer(invocation -> release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).when(busyRpc).stop();
++        doReturn(true).when(busy).supportsNormalTermination();
++        doAnswer(invocation -> busy.onExit().complete(busy)).when(busy).destroy();
++        Process hung = walletRpcChild();
++        MoneroWalletRpc hungRpc = walletRpc(hung);
++        doAnswer(invocation -> release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).when(hungRpc).stop();
++
++        Field field = MoneroWalletRpcManager.class.getDeclaredField("registeredPorts");
++        field.setAccessible(true);
++        @SuppressWarnings("unchecked")
++        Map<Integer, MoneroWalletRpc> registeredPorts = (Map<Integer, MoneroWalletRpc>) field.get(manager);
++        registeredPorts.put(1, savedRpc);
++        registeredPorts.put(2, refusedRpc);
++        manager.stopRemainingInstances(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
++        verify(saved, never()).destroy();
++        verify(saved, never()).destroyForcibly();
++        verify(refused, never()).destroyForcibly();
++        assertTrue(registeredPorts.isEmpty()); // stopped instances free their ports
++        assertDoesNotThrow(() -> manager.stopInstance(savedRpc, null, true)); // a late close can follow the sweep
++        verify(savedRpc).stopProcess(true); // clears client listeners even if the process already exited
++
++        // an instance which already exited needs no stop request
++        Process exited = walletRpcChild();
++        exited.onExit().complete(exited);
++        MoneroWalletRpc exitedRpc = walletRpc(exited);
++        registeredPorts.put(1, exitedRpc);
++        manager.stopRemainingInstances(100);
++        verify(exitedRpc, never()).stop();
++        assertTrue(registeredPorts.isEmpty());
++        assertThrows(RuntimeException.class, () -> manager.stopInstance(walletRpc(walletRpcChild()), null, true));
++
++        // nor does it keep its port from a new instance, like after an interrupted stop
++        registeredPorts.put(1, exitedRpc);
++        assertThrows(MoneroError.class, () -> manager.startInstance(List.of(new File(dir, "missing").getPath(), "--rpc-bind-port", "1")));
++        assertTrue(registeredPorts.isEmpty());
++
++        registeredPorts.put(3, busyRpc);
++        registeredPorts.put(4, hungRpc);
++        try {
++            assertTimeoutPreemptively(Duration.ofSeconds(TIMEOUT_SECONDS / 2), () -> manager.stopRemainingInstances(100)); // without waiting for the stop requests
++        } finally {
++            release.countDown();
++        }
++        verify(busy).destroy();
++        verify(busy, never()).destroyForcibly();
++        verify(hung, never()).destroy();
++        verify(hung).destroyForcibly();
++        assertTrue(registeredPorts.isEmpty());
++
++        // an instance still starting is stopped once it is registered
++        Process starting = walletRpcChild();
++        MoneroWalletRpc startingRpc = walletRpc(starting);
++        doAnswer(invocation -> starting.onExit().complete(starting)).when(startingRpc).stop();
++        registeredPorts.put(4, null);
++        Thread stopper = new Thread(() -> manager.stopRemainingInstances(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS)));
++        stopper.start();
++        while (stopper.getState() != Thread.State.TIMED_WAITING) assertTrue(stopper.isAlive()); // until it waits for the start
++        synchronized (registeredPorts) {
++            registeredPorts.put(4, startingRpc);
++        }
++        stopper.join(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
++        assertFalse(stopper.isAlive());
++        verify(startingRpc).stop();
++        verify(starting, never()).destroyForcibly();
++        assertTrue(registeredPorts.isEmpty());
++
++        // an instance which survives being destroyed stays registered
++        Process stuck = walletRpcChild();
++        doReturn(stuck).when(stuck).destroyForcibly();
++        registeredPorts.put(5, walletRpc(stuck));
++        manager.stopRemainingInstances(100);
++        verify(stuck).destroyForcibly();
++        assertEquals(Set.of(5), registeredPorts.keySet());
++
++        // nothing to stop without remaining instances
++        new MoneroWalletRpcManager().stopRemainingInstances(500);
++    }
++
++    @Test
++    public void testRemainingWalletRpcInstancesIncludeUnfinishedStops() throws Exception {
++        for (boolean fail : List.of(false, true)) {
++            MoneroWalletRpcManager manager = new MoneroWalletRpcManager();
++            Process process = walletRpcChild();
++            MoneroWalletRpc rpc = walletRpc(process);
++            Field field = MoneroWalletRpcManager.class.getDeclaredField("registeredPorts");
++            field.setAccessible(true);
++            @SuppressWarnings("unchecked")
++            Map<Integer, MoneroWalletRpc> registeredPorts = (Map<Integer, MoneroWalletRpc>) field.get(manager);
++            registeredPorts.put(1, rpc);
++            CountDownLatch stopping = new CountDownLatch(1);
++            CountDownLatch release = new CountDownLatch(1);
++            doAnswer(invocation -> {
++                stopping.countDown();
++                if (fail) throw new MoneroError("stop failed");
++                assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
++                return 0;
++            }).when(rpc).stopProcess(false);
++            CompletableFuture<Void> close = CompletableFuture.runAsync(() -> {
++                if (fail) assertThrows(MoneroError.class, () -> manager.stopInstance(rpc, null, false));
++                else manager.stopInstance(rpc, null, false);
++            });
++            try {
++                assertTrue(stopping.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
++                if (fail) close.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
++                manager.stopRemainingInstances(100);
++                assertFalse(process.isAlive());
++                assertTrue(registeredPorts.isEmpty());
++            } finally {
++                release.countDown();
++                close.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
++            }
++            verify(process).destroyForcibly();
++        }
++    }
++
++    @Test
++    public void testRemainingWalletRpcInstancesPreserveGraceAfterSaveErrorAndInterrupt() throws Exception {
++        for (boolean interrupted : List.of(false, true)) {
++            MoneroWalletRpcManager manager = new MoneroWalletRpcManager();
++            Process process = walletRpcChild(); // like Windows, destroy() is not a graceful signal
++            MoneroWalletRpc rpc = walletRpc(process);
++            doThrow(new MoneroRpcError("Failed to save wallet", -1, "stop_wallet", null)).when(rpc).stop();
++            Field field = MoneroWalletRpcManager.class.getDeclaredField("registeredPorts");
++            field.setAccessible(true);
++            @SuppressWarnings("unchecked")
++            Map<Integer, MoneroWalletRpc> registeredPorts = (Map<Integer, MoneroWalletRpc>) field.get(manager);
++            registeredPorts.put(1, rpc);
++            long timeoutMs = 200;
++            long start = System.nanoTime();
++            doAnswer(invocation -> {
++                assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(timeoutMs));
++                process.onExit().complete(process);
++                return process;
++            }).when(process).destroyForcibly();
++            try {
++                if (interrupted) Thread.currentThread().interrupt();
++                manager.stopRemainingInstances(timeoutMs);
++                assertEquals(interrupted, Thread.currentThread().isInterrupted());
++            } finally {
++                Thread.interrupted();
++            }
++            verify(process, never()).destroy();
++            verify(process).destroyForcibly();
++            assertTrue(registeredPorts.isEmpty());
++        }
++    }
++
++    // a wallet rpc child process which stays alive until its exit future completes
++    private static Process walletRpcChild() {
++        Process process = mock(Process.class);
++        CompletableFuture<Process> exit = new CompletableFuture<>();
++        doReturn(exit).when(process).onExit();
++        doAnswer(invocation -> !exit.isDone()).when(process).isAlive();
++        doAnswer(invocation -> {
++            exit.complete(process);
++            return process;
++        }).when(process).destroyForcibly();
++        return process;
++    }
++
++    private static MoneroWalletRpc walletRpc(Process process) {
++        MoneroWalletRpc walletRpc = mock(MoneroWalletRpc.class);
++        doReturn(process).when(walletRpc).getProcess();
++        return walletRpc;
++    }
++
++    @Test
++    public void testRemainingWalletRpcInstancesSaveAndReleaseWalletFiles() throws Exception {
++        Path binary = Path.of("src/main/resources/bin", XmrWalletService.MONERO_WALLET_RPC_NAME).toAbsolutePath();
++        Assumptions.assumeTrue(Files.isExecutable(binary));
++        MoneroWalletRpcManager manager = new MoneroWalletRpcManager();
++        List<String> command = List.of(binary.toString(), "--offline", "--rpc-bind-ip", "127.0.0.1",
++                "--wallet-dir", walletDir.getAbsolutePath());
++        List<MoneroWalletRpc> instances = new ArrayList<>();
++        try {
++            MoneroWalletRpc saved = manager.startInstance(command);
++            instances.add(saved);
++            MoneroWalletRpc empty = manager.startInstance(command);
++            instances.add(empty);
++            saved.createWallet(new MoneroWalletConfig().setPath("remaining").setPassword("password"));
++            saved.setAttribute("shutdown-test", "saved");
++
++            manager.onShutDownStarted();
++            manager.stopRemainingInstances(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
++            assertFalse(saved.getProcess().isAlive());
++            assertFalse(empty.getProcess().isAlive());
++
++            manager.onStartUp();
++            MoneroWalletRpc reopened = manager.startInstance(command);
++            instances.add(reopened);
++            reopened.openWallet("remaining", "password");
++            assertEquals("saved", reopened.getAttribute("shutdown-test"));
++            manager.onShutDownStarted();
++            manager.stopRemainingInstances(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
++            assertFalse(reopened.getProcess().isAlive());
++        } finally {
++            for (MoneroWalletRpc rpc : instances) {
++                if (rpc.getProcess().isAlive()) rpc.stopProcess(true);
++            }
++        }
++    }
++
++    @Test
++    public void testBusyRemainingWalletRpcInstanceSavesWhenTerminated() throws Exception {
++        Path binary = Path.of("src/main/resources/bin", XmrWalletService.MONERO_WALLET_RPC_NAME).toAbsolutePath();
++        Assumptions.assumeTrue(Files.isExecutable(binary) && ProcessHandle.current().supportsNormalTermination());
++        MoneroWalletRpcManager manager = new MoneroWalletRpcManager();
++        List<String> command = List.of(binary.toString(), "--rpc-bind-ip", "127.0.0.1", "--wallet-dir", walletDir.getAbsolutePath());
++        List<String> offline = Stream.concat(command.stream(), Stream.of("--offline")).toList();
++        List<MoneroWalletRpc> instances = new ArrayList<>();
++        try (ServerSocket daemon = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) { // connects without answering
++            MoneroWalletRpc created = manager.startInstance(offline);
++            instances.add(created);
++            created.createWallet(new MoneroWalletConfig().setPath("busy").setPassword("password"));
++            manager.stopRemainingInstances(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
++
++            // a refresh waiting for the daemon keeps the wallet from serving the stop request
++            MoneroWalletRpc busy = manager.startInstance(Stream.concat(command.stream(), Stream.of("--daemon-address", "127.0.0.1:" + daemon.getLocalPort())).toList());
++            instances.add(busy);
++            busy.stopSyncing();
++            busy.openWallet("busy", "password");
++            busy.setAttribute("shutdown-test", "saved");
++            Thread refresh = new Thread(() -> {
++                try {
++                    busy.sync();
++                } catch (MoneroError e) {
++                    // fails when the instance stops
++                }
++            });
++            refresh.setDaemon(true);
++            refresh.start();
++            daemon.setSoTimeout((int) TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
++            try (Socket request = daemon.accept()) {
++                manager.stopRemainingInstances(20000); // terminated halfway through, leaving ample time to save
++            }
++            assertFalse(busy.getProcess().isAlive());
++
++            MoneroWalletRpc reopened = manager.startInstance(offline);
++            instances.add(reopened);
++            reopened.openWallet("busy", "password");
++            assertEquals("saved", reopened.getAttribute("shutdown-test"));
++        } finally {
++            for (MoneroWalletRpc rpc : instances) {
++                if (rpc.getProcess().isAlive()) rpc.stopProcess(true);
++            }
++        }
++    }
++
+     @Test
+     public void testRpcPasswordChangeKeepsPreparedMultisig() throws Exception {
+         Path binary = Path.of("src/main/resources/bin", XmrWalletService.MONERO_WALLET_RPC_NAME).toAbsolutePath();
+diff --git a/core/src/test/java/haveno/core/offer/OfferTest.java b/core/src/test/java/haveno/core/offer/OfferTest.java
+index 15b0058c2..08ee9d47e 100644
+--- a/core/src/test/java/haveno/core/offer/OfferTest.java
++++ b/core/src/test/java/haveno/core/offer/OfferTest.java
+@@ -17,6 +17,7 @@
+ 
+ package haveno.core.offer;
+ 
++import com.google.common.collect.ImmutableList;
+ import haveno.common.Timer;
+ import haveno.common.UserThread;
+ import haveno.common.crypto.KeyRing;
+@@ -41,6 +42,7 @@ import haveno.core.trade.TradeManager;
+ import haveno.core.user.User;
+ import haveno.core.xmr.exceptions.WalletUnavailableException;
+ import haveno.core.xmr.model.XmrAddressEntry;
++import haveno.core.xmr.model.XmrAddressEntryList;
+ import haveno.core.xmr.wallet.XmrWalletBase;
+ import haveno.core.xmr.wallet.XmrWalletService;
+ import haveno.network.p2p.NodeAddress;
+@@ -50,6 +52,7 @@ import haveno.network.p2p.DecryptedDirectMessageListener;
+ import haveno.network.p2p.DecryptedMessageWithPubKey;
+ import haveno.network.p2p.network.NetworkNode;
+ import monero.wallet.MoneroWallet;
++import monero.wallet.model.MoneroSubaddress;
+ import org.junit.jupiter.api.Test;
+ import org.mockito.ArgumentCaptor;
+ import org.mockito.MockedConstruction;
+@@ -299,6 +302,20 @@ public class OfferTest {
+         assertSame(reset, assertThrows(IllegalStateException.class, service::getNewAddressEntry));
+     }
+ 
++    @Test
++    public void addressCreationSkipsAssignedSubaddress() throws Exception {
++        XmrWalletService service = mock(XmrWalletService.class, CALLS_REAL_METHODS);
++        MoneroWallet wallet = mock(MoneroWallet.class);
++        XmrAddressEntryList entries = mock(XmrAddressEntryList.class);
++        setWalletField(XmrWalletBase.class, service, "walletLock", new Object());
++        setWalletField(XmrWalletBase.class, service, "wallet", wallet);
++        setWalletField(XmrWalletService.class, service, "addressEntryLock", new Object());
++        setWalletField(XmrWalletService.class, service, "xmrAddressEntryList", entries);
++        when(entries.getAddressEntriesAsListImmutable()).thenReturn(ImmutableList.of(new XmrAddressEntry(1, "assigned", XmrAddressEntry.Context.TRADE_PAYOUT, "offer", null)));
++        when(wallet.createSubaddress(0)).thenReturn(new MoneroSubaddress().setIndex(1).setAddress("assigned"), new MoneroSubaddress().setIndex(2).setAddress("new"));
++        assertEquals("new", service.getNewAddressEntry().getAddressString());
++    }
++
+     private static void setWalletField(Class<?> type, Object target, String name, Object value) throws Exception {
+         Field field = type.getDeclaredField(name);
+         field.setAccessible(true);
+-- 
+2.43.0
+

@@ -3,14 +3,19 @@
 # signed checksum list, and lay it out as Portwallet's built-in Tor folder.
 #
 #   fetch-tor.sh VERSION PLATFORM OUTDIR
-#     VERSION   Tor Browser release that carries the bundle, e.g. 15.0.3
+#     VERSION   Tor Browser release that carries the bundle, e.g. 16.0.3
 #     PLATFORM  linux-x86_64 | windows-x86_64 | macos-aarch64 | macos-x86_64
 #     OUTDIR    receives tor (or tor.exe), its libraries, geoip, geoip6 and VERSION.txt
 #
 # Trust: the checksum list must carry a good signature from the Tor Browser signing key whose
 # fingerprint is pinned below (TOR_SIGNING_KEY_FPR), and the bundle's SHA-256 must be in that
-# list. Anything else stops the build. Set TOR_DIST to use a mirror (the signature still decides).
+# list. A signature by a revoked or expired (sub)key is refused; an expired old subkey that did not
+# make the signature does not matter. Anything else stops the build.
+# Set TOR_DIST to use a mirror (the signature still decides).
 set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=SCRIPTDIR/../../scripts/lib/verify-tor-sig.sh
+. "$HERE/../../scripts/lib/verify-tor-sig.sh"
 VERSION=${1:?version}; PLATFORM=${2:?platform}; OUT=${3:?outdir}
 TOR_DIST=${TOR_DIST:-https://dist.torproject.org/torbrowser}
 # Older releases move here once dist.torproject.org drops them.
@@ -41,16 +46,11 @@ fetch() {
 }
 fetch "$SUMS"; fetch "$SUMS.asc"; fetch "$FILE"
 
-# The .asc must be a detached signature only: a signed message would make gpg check the data
-# inside it instead of the checksum file.
-if gpg --batch --list-packets "$WORK/$SUMS.asc" 2>/dev/null | grep -qE '^:(literal data|compressed|onepass_sig) packet'; then
-  echo "$SUMS.asc is not a detached signature" >&2; exit 1
-fi
-# --status-fd: accept only a VALIDSIG from the pinned primary key (or its subkey with that primary).
-gpg --batch --status-fd 3 --verify "$WORK/$SUMS.asc" "$WORK/$SUMS" 3>"$WORK/status" 2>/dev/null \
-  || { echo "signature check of $SUMS failed" >&2; exit 1; }
-awk '$2=="VALIDSIG"{print $NF}' "$WORK/status" | grep -qx "$TOR_SIGNING_KEY_FPR" \
-  || { echo "$SUMS is not signed by $TOR_SIGNING_KEY_FPR" >&2; exit 1; }
+# Accept only a detached signature with GOODSIG and VALIDSIG from the pinned primary key (or one
+# of its subkeys), made by a key that is neither revoked nor expired; the shared check is in
+# scripts/lib/verify-tor-sig.sh (also used by scripts/build-tor-binary.sh).
+verify_tor_sig "$WORK/$SUMS.asc" "$WORK/$SUMS" "$TOR_SIGNING_KEY_FPR" "$WORK/status" \
+  || { echo "$SUMS signature refused" >&2; exit 1; }
 
 want=$(awk -v f="$FILE" '$2==f || $2=="*"f {print $1}' "$WORK/$SUMS")
 [ -n "$want" ] || { echo "$FILE is not in the signed list" >&2; exit 1; }

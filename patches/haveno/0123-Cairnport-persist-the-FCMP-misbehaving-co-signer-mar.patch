@@ -1,0 +1,263 @@
+From a1aef5279e9ef74a73a73d783d860523c2a6bc3a Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:01:02 +0000
+Subject: [PATCH 123/123] Cairnport: persist the FCMP++ misbehaving co-signer
+ mark and renewal count per trade (review A-2)
+
+The SEC-A2 guards that ignore a co-signer whose co-signature the wallet refused as tampered,
+and that cap how often a proposer renews its FCMP++ payout proposal (seller: 10, arbitrator
+dispute payout: MAX_ATTEMPTS), kept their state in process memory. A proposer restart (idle
+wallet close, proxy change, deep-reorg force-close) re-admitted the ignored co-signer and reset
+the renewal budget, so a co-signer that can wait for or induce restarts could delay the payout
+well past the intended cap.
+
+The mark is now a persisted flag on the co-signer's TradePeer (cairnport_fcmp_misbehaving) and
+the counted renewals a persisted count on the trade's ProcessModel (cairnport_fcmp_renewals;
+a node is either the seller or the arbitrator of a trade, so one count serves both caps). The
+per-message temporary-retry counter stays in memory: it only retries the same co-signature and
+never renews a proposal.
+
+Tests: CairnportFcmpTest.misbehavingMarkAndRenewalCountArePersisted (proto round trip).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../arbitration/ArbitrationManager.java       |  9 ++++---
+ .../core/trade/protocol/ProcessModel.java     |  6 +++++
+ .../core/trade/protocol/SellerProtocol.java   |  8 ++++--
+ .../haveno/core/trade/protocol/TradePeer.java |  3 +++
+ .../core/trade/protocol/TradeProtocol.java    | 20 +++++++++++----
+ .../trade/cairnport/CairnportFcmpTest.java    | 25 ++++++++++++++++++-
+ proto/src/main/proto/pb.proto                 |  2 ++
+ 7 files changed, 62 insertions(+), 11 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+index cb14955d6..18e94d580 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+@@ -676,7 +676,12 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+     /** @param counted false for a renewal caused by a co-signer that is ignored from now on (security pass SEC-A2 M-1) */
+     public void reproposeFcmpDisputePayout(Trade trade, String why, boolean counted) {
+         if (!trade.isArbitrator() || trade.isPayoutPublished()) return;
+-        int count = counted ? fcmpDisputeReproposals.merge(trade.getId(), 1, Integer::sum) : fcmpDisputeReproposals.getOrDefault(trade.getId(), 0);
++        // persisted on the trade, so a restart does not reset the cap (review A-2)
++        int count = trade.getProcessModel().getCairnportFcmpRenewals() + (counted ? 1 : 0);
++        if (counted) {
++            trade.getProcessModel().setCairnportFcmpRenewals(count);
++            requestPersistence(trade);
++        }
+         if (count > TradeProtocol.MAX_ATTEMPTS) {
+             log.warn("Cairnport: not renewing the FCMP++ dispute payout proposal for trade {} again after {} renewals ({})", trade.getId(), count - 1, why);
+             return;
+@@ -693,8 +698,6 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+         }
+     }
+ 
+-    private final Map<String, Integer> fcmpDisputeReproposals = new java.util.concurrent.ConcurrentHashMap<>();
+-
+     public void maybeReprocessDisputeClosedMessage(Trade trade, boolean reprocessOnError) {
+         if (trade.isShutDownStarted()) return;
+         ThreadUtils.execute(() -> {
+diff --git a/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java b/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java
+index 998950bb8..8957a0822 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java
++++ b/core/src/main/java/haveno/core/trade/protocol/ProcessModel.java
+@@ -179,6 +179,10 @@ public class ProcessModel implements Model, PersistablePayload {
+     @Setter
+     @Nullable
+     private String fcmpPartialProposalHash;
++    // cairnport phase 5: this node's counted FCMP++ payout proposal renewals, persisted so a restart does not reset the cap (review A-2)
++    @Getter
++    @Setter
++    private int cairnportFcmpRenewals;
+     private ObjectProperty<Boolean> paymentAccountDecryptedProperty = new SimpleObjectProperty<>(false);
+     @Deprecated
+     private ObjectProperty<MessageState> paymentSentMessageStatePropertySeller = new SimpleObjectProperty<>(MessageState.UNDEFINED);
+@@ -263,6 +267,7 @@ public class ProcessModel implements Model, PersistablePayload {
+         Optional.ofNullable(multisigAddress).ifPresent(e -> builder.setMultisigAddress(multisigAddress));
+         Optional.ofNullable(fcmpPartialPayoutTxHex).ifPresent(e -> builder.setFcmpPartialPayoutTxHex(e));
+         Optional.ofNullable(fcmpPartialProposalHash).ifPresent(e -> builder.setFcmpPartialProposalHash(e));
++        builder.setCairnportFcmpRenewals(cairnportFcmpRenewals);
+         return builder.build();
+     }
+ 
+@@ -281,6 +286,7 @@ public class ProcessModel implements Model, PersistablePayload {
+         processModel.setPaymentSentPayoutTxStale(proto.getPaymentSentPayoutTxStale());
+         processModel.setFcmpPartialPayoutTxHex(ProtoUtil.stringOrNullFromProto(proto.getFcmpPartialPayoutTxHex()));
+         processModel.setFcmpPartialProposalHash(ProtoUtil.stringOrNullFromProto(proto.getFcmpPartialProposalHash()));
++        processModel.setCairnportFcmpRenewals(proto.getCairnportFcmpRenewals());
+ 
+         // nullable
+         processModel.setPayoutTxSignature(ProtoUtil.byteArrayOrNullFromProto(proto.getPayoutTxSignature()));
+diff --git a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+index 0e7b8959d..f01577e24 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/SellerProtocol.java
+@@ -114,7 +114,12 @@ public class SellerProtocol extends DisputeProtocol {
+                     if (trade.getState().ordinal() < Trade.State.SELLER_CONFIRMED_PAYMENT_RECEIPT.ordinal()) return;
+                     if (trade.isFcmpProposalLive()) return; // another path already made a live proposal
+                     if (trade.hasUnpublishedCompleteFcmpPayout()) return; // resubmitted, not replaced
+-                    if (counted && ++fcmpRenewals > MAX_FCMP_RENEWALS) {
++                    int fcmpRenewals = processModel.getCairnportFcmpRenewals();
++                    if (counted) {
++                        processModel.setCairnportFcmpRenewals(++fcmpRenewals); // persisted, so a restart does not reset the cap (review A-2)
++                        trade.requestPersistence();
++                    }
++                    if (counted && fcmpRenewals > MAX_FCMP_RENEWALS) {
+                         log.error("Cairnport: not renewing the FCMP++ payout proposal for {} {} again after {} renewals ({}); the buyer can open a dispute", trade.getClass().getSimpleName(), trade.getShortId(), MAX_FCMP_RENEWALS, why);
+                         return;
+                     }
+@@ -150,7 +155,6 @@ public class SellerProtocol extends DisputeProtocol {
+     }
+ 
+     private final java.util.concurrent.atomic.AtomicBoolean fcmpRenewing = new java.util.concurrent.atomic.AtomicBoolean();
+-    private int fcmpRenewals;
+     private static final int MAX_FCMP_RENEWALS = 10;
+     private static final long FCMP_RENEWAL_RETRY_SECONDS = 120;
+ 
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradePeer.java b/core/src/main/java/haveno/core/trade/protocol/TradePeer.java
+index 7a123d5a2..9f83fbfc9 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradePeer.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradePeer.java
+@@ -154,6 +154,7 @@ public final class TradePeer implements PersistablePayload {
+     @Nullable
+     @Setter
+     private String cairnportFcmpShareHex; // Cairnport FCMP++ (CairnportFcmpShares), persisted
++    private boolean cairnportFcmpMisbehaving; // Cairnport FCMP++: a co-signature from this peer was refused as tampered, persisted (review A-2)
+     @Deprecated
+     private boolean depositsConfirmedMessageAcked;
+     
+@@ -358,6 +359,7 @@ public final class TradePeer implements PersistablePayload {
+         Optional.ofNullable(exchangedMultisigHex).ifPresent(e -> builder.setExchangedMultisigHex(exchangedMultisigHex));
+         Optional.ofNullable(updatedMultisigHex).ifPresent(e -> builder.setUpdatedMultisigHex(updatedMultisigHex));
+         Optional.ofNullable(cairnportFcmpShareHex).ifPresent(e -> builder.setCairnportFcmpShareHex(cairnportFcmpShareHex));
++        builder.setCairnportFcmpMisbehaving(cairnportFcmpMisbehaving);
+         Optional.ofNullable(depositTxHash).ifPresent(e -> builder.setDepositTxHash(depositTxHash));
+         Optional.ofNullable(depositTxHex).ifPresent(e -> builder.setDepositTxHex(depositTxHex));
+         Optional.ofNullable(depositTxKey).ifPresent(e -> builder.setDepositTxKey(depositTxKey));
+@@ -414,6 +416,7 @@ public final class TradePeer implements PersistablePayload {
+             tradePeer.setExchangedMultisigHex(ProtoUtil.stringOrNullFromProto(proto.getExchangedMultisigHex()));
+             tradePeer.setUpdatedMultisigHex(ProtoUtil.stringOrNullFromProto(proto.getUpdatedMultisigHex()));
+             tradePeer.setCairnportFcmpShareHex(ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpShareHex()));
++            tradePeer.setCairnportFcmpMisbehaving(proto.getCairnportFcmpMisbehaving());
+             tradePeer.setDepositsConfirmedMessageAcked(proto.getDepositsConfirmedMessageAcked());
+             tradePeer.setDepositTxHash(ProtoUtil.stringOrNullFromProto(proto.getDepositTxHash()));
+             tradePeer.setDepositTxHex(ProtoUtil.stringOrNullFromProto(proto.getDepositTxHex()));
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index b4f185a78..d3ce43c75 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -182,7 +182,7 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+             return;
+         }
+         // security pass (SEC-A2 M-1): a co-signer whose share was refused as tampered cannot burn further proposals
+-        if (fcmpMisbehavingSigners.contains(sender)) {
++        if (sender.isCairnportFcmpMisbehaving()) {
+             log.warn("Ignoring PayoutPartialSignatureMessage for {} {} from {}: an earlier co-signature from it was tampered", trade.getClass().getSimpleName(), trade.getId(), peer);
+             sendAckMessage(peer, message, false, "an earlier co-signature from this party was refused as tampered; only the other co-signer's signature is completed");
+             removeMailboxMessageAfterProcessing(message);
+@@ -204,11 +204,11 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+                     // complete transaction"), so it is blamed the same way
+                     boolean incomplete = error != null && error.contains("did not produce a complete transaction");
+                     if (incomplete) log.error("Cairnport: FCMP++ co-signature from {} for {} {} did not complete the payout: {}", peer, trade.getClass().getSimpleName(), trade.getId(), error);
+-                    if (incomplete) blamed = fcmpMisbehavingSigners.add(sender);
++                    if (incomplete) blamed = markFcmpMisbehaving(sender);
+                     if (CairnportFcmp.isMisbehaviour(t)) {
+                         log.error("Cairnport: FCMP++ co-signature from {} for {} {} was refused as tampered or invalid: {}", peer, trade.getClass().getSimpleName(), trade.getId(), error);
+                         // the proposal has two signers, this node and the sender, so the wallet's blame is the sender's
+-                        blamed |= fcmpMisbehavingSigners.add(sender);
++                        blamed |= markFcmpMisbehaving(sender);
+                     }
+ 
+                     // review M3: a temporary failure before the wallet was asked to complete (daemon, connection) keeps the
+@@ -240,8 +240,18 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+     }
+ 
+     private final java.util.Map<String, Integer> fcmpPartialAttempts = new java.util.concurrent.ConcurrentHashMap<>();
+-    // security pass (SEC-A2 M-1): co-signers whose co-signature the wallet refused as tampered (this process)
+-    private final java.util.Set<TradePeer> fcmpMisbehavingSigners = java.util.concurrent.ConcurrentHashMap.newKeySet();
++
++    /**
++     * Security pass (SEC-A2 M-1): marks a co-signer whose co-signature the wallet refused as tampered. Persisted on the
++     * trade peer so a restart does not re-admit it (review A-2). Returns true if it was not marked before.
++     */
++    private boolean markFcmpMisbehaving(TradePeer sender) {
++        if (sender.isCairnportFcmpMisbehaving()) return false;
++        sender.setCairnportFcmpMisbehaving(true);
++        trade.requestPersistence();
++        return true;
++    }
++
+     /** True while onFcmpProposalLost runs for a loss caused by a co-signer that is ignored from now on. */
+     protected boolean fcmpLossBlamed;
+ 
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+index 5f238465d..44c429186 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -1,6 +1,10 @@
+ package haveno.core.trade.cairnport;
+ 
++import haveno.common.crypto.Encryption;
++import haveno.common.crypto.PubKeyRing;
++import haveno.common.crypto.Sig;
+ import haveno.core.trade.Trade;
++import haveno.core.trade.protocol.ProcessModel;
+ import haveno.core.trade.protocol.TradePeer;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -21,7 +25,7 @@ import static org.mockito.Mockito.never;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+ 
+-/** Cairnport phase 5: FCMP++ multisig set detection, proposal binding, wallet error classification and share announcement binding. */
++/** Cairnport phase 5: FCMP++ multisig set detection, proposal binding, wallet error classification, share announcement binding and persisted renewal state. */
+ public class CairnportFcmpTest {
+ 
+     private static final String SET = HexFormat.of().formatHex("Veylorah FCMP++ multisig tx set\u0001".getBytes(StandardCharsets.US_ASCII)) + "00ff";
+@@ -164,4 +168,23 @@ public class CairnportFcmpTest {
+         assertEquals(64, CairnportFcmpShares.hash(MAKER_SHARE).length());
+         assertEquals(CairnportFcmpShares.hash(MAKER_SHARE), CairnportFcmpShares.hash(MAKER_SHARE.toUpperCase()));
+     }
++
++    // review A-2: the misbehaving co-signer mark and the renewal count survive a restart (they are persisted with the trade)
++    @Test
++    public void misbehavingMarkAndRenewalCountArePersisted() {
++        PubKeyRing pubKeyRing = new PubKeyRing(Sig.generateKeyPair().getPublic(), Encryption.generateKeyPair().getPublic());
++        TradePeer buyer = new TradePeer();
++        buyer.setPubKeyRing(pubKeyRing);
++        buyer.setCairnportFcmpMisbehaving(true);
++        ProcessModel processModel = new ProcessModel("offer", "account", pubKeyRing, new TradePeer(), buyer, new TradePeer());
++        processModel.setCairnportFcmpRenewals(7);
++
++        ProcessModel restored = ProcessModel.fromProto(processModel.toProtoMessage(), null);
++        assertTrue(restored.getMaker().isCairnportFcmpMisbehaving());
++        assertEquals(7, restored.getCairnportFcmpRenewals());
++
++        TradePeer honest = new TradePeer();
++        honest.setPubKeyRing(pubKeyRing);
++        assertFalse(TradePeer.fromProto((protobuf.TradePeer) honest.toProtoMessage(), null).isCairnportFcmpMisbehaving());
++    }
+ }
+diff --git a/proto/src/main/proto/pb.proto b/proto/src/main/proto/pb.proto
+index 7ff00cf4f..73a00bba8 100644
+--- a/proto/src/main/proto/pb.proto
++++ b/proto/src/main/proto/pb.proto
+@@ -1818,6 +1818,7 @@ message ProcessModel {
+     bool payment_sent_payout_tx_stale = 21;
+     string fcmp_partial_payout_tx_hex = 23; // cairnport phase 5: this co-signer's partial signature of the proposal below
+     string fcmp_partial_proposal_hash = 24;
++    int32 cairnport_fcmp_renewals = 40; // Cairnport FCMP++: this node's counted payout proposal renewals for the trade (review A-2)
+     bool error_on_payment_received_msg = 22 [deprecated = true]; // used during debugging across clients (can be repurposed)
+ }
+ 
+@@ -1866,6 +1867,7 @@ message TradePeer {
+     string dispute_opened_message_state = 47;
+     string dispute_closed_message_state = 48;
+     string cairnport_fcmp_share_hex = 49; // Cairnport FCMP++: this peer's early multisig export (share announcement)
++    bool cairnport_fcmp_misbehaving = 60; // Cairnport FCMP++: a co-signature from this peer was refused as tampered (review A-2)
+ }
+ 
+ ///////////////////////////////////////////////////////////////////////////////////////////
+-- 
+2.43.0
+

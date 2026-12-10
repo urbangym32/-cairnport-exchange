@@ -76,7 +76,8 @@ This API lets price trackers and other exchanges list Cairnport's markets. It is
 - Prices are in coin per VEY, with 8 decimals.
 - It serves only what the P2P network already makes public. No accounts, addresses, trade parties or trade directions are exposed, so a trade's `type` is `unknown`.
 - Trade statistics are fuzzed slightly by the network for privacy (price, amount and time).
-- Any peer can publish trade statistics, so trades priced more than 3 times above or below the recent median are left out.
+- Any peer can publish trade statistics, so trades priced more than 3 times above or below a reference price are left out. Review R-7: each trade is compared with a reference for its own day, not with today's prices. A day's reference is the median over its hours, where each hour with trades gives one vote (its own median), so a burst of forged statistics counts once however many there are; it may be at most 3 times away from the next newer day's reference. The newest day starts from the median price of the open offers when there are at least 3 (an offer needs a deposit and an arbitrator's signature), else from the median of all hourly votes. A market that moves gradually is followed back in time, and trades from before a large price change are no longer dropped. Statistics dated more than 2 minutes ahead are ignored (review B-4: the network takes them up to a day ahead, and 51 forged ones dated ahead used to take over the median).
+- Review R-7: statistics that reach a node more than 7 days after their date, once the node has been synced for 30 minutes, are left out (honest ones are dated at most 2 days back for privacy and published at most a day after the trade), so forged back-dated statistics cannot rewrite past days. Residuals: forged statistics within the 3x band still count, and a node that starts afresh takes the network's statistics as they come.
 
 **Protection:**
 
@@ -84,8 +85,9 @@ This API lets price trackers and other exchanges list Cairnport's markets. It is
 - GET only.
 - 60 requests per minute per address, with IPv6 counted per /64. This can be changed with `cairnport.marketApiRatePerMinute`.
 - Answers are cached for 10 s, and the cache is a 64-entry LRU keyed on the normalised request.
-- It serves at most 2 requests at once and 64 connections.
-- A slow client is cut off after 10 s.
+- Review B-3: its own small listener, one GET per connection, each connection on its own (virtual) thread, so slow clients cannot hold up others. The request line and headers must arrive in full within 3 s (in total, not per read), and any connection is closed after 10 s. At most 256 connections at once, and at most 8 from one address (IPv6 per /64). (The JDK server used before read headers on 2 worker threads, and its connection cap was set under a property name JDK 21 does not read: 2 half-sent requests every 9 s kept the API unavailable.)
+- Review R-6: the connection count is now released exactly once per connection (it used to drift, so the 256 cap could be reached without 256 open connections). Beyond the per-address limit, at most 32 connections from one /48 (IPv6) or /24 (IPv4), and at most 120 new connections a minute in all; a refused connection is closed at once.
+- Review R-6: onion visitors have a listener of their own (at most 128 connections), so they cannot use up the clearnet or local limits, and local tools cannot be shut out by them. All onion visitors arrive from 127.0.0.1 and an onion service started by the app cannot learn the visitor's circuit, so there is no per-visitor rate: onion requests are served 4 at a time in arrival order, a request that waits more than 2 s gets HTTP 503, and onion requests do not use the per-address rate bucket. Tor limits each visitor circuit to 8 streams and closes circuits that ask for more (`MaxStreams`, `MaxStreamsCloseCircuit`), and asks visitors for proof of work when the service is under load (`PoWDefensesEnabled`, Tor 0.4.9.2 or newer; the bundled Tor is 0.4.9.17; with an older external Tor the service is published without it and a warning is logged). Residual: one visitor with many circuits can still slow the onion API for other onion visitors.
 - Errors are not cacheable.
 
 **Testnet results:**

@@ -21,8 +21,10 @@ start() { # name kind port apiport walletport
   fi
   mkdir -p $DATA/$name
   echo "$(date -u +%FT%TZ) starting $name" >> $DATA/stack.log
+  # -XX:-UseBASE64Intrinsics: CVE-2026-114938 (JDK Base64 decoder overflow on peer data); the image also sets it in
+  # JAVA_TOOL_OPTIONS, this keeps it when that is overridden
   # CAIRNPORT_JAVA_OPTS: test-only overrides of the Cairnport guard settings (e.g. -Dcairnport.maxPayoutFee=...)
-  nohup java -Xmx1g -Dcairnport.testHarness=true ${CAIRNPORT_JAVA_OPTS:-} -cp $jar $main "${args[@]}" > $DATA/$name.out 2>&1 &
+  nohup java -Xmx1g -XX:-UseBASE64Intrinsics -Dcairnport.testHarness=true ${CAIRNPORT_JAVA_OPTS:-} -cp $jar $main "${args[@]}" > $DATA/$name.out 2>&1 &
   echo $! > $DATA/$name.pid
 }
 case "${1:-all}" in

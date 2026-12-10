@@ -26,8 +26,34 @@ cairnport-swap [--testnet] --data-base-dir <app data>/swap buy-vey \
   --change-address <user's BTC address> \
   --max-price <BTC per VEY>            # required, the price the user saw
   [--max-refund-deposit <BTC>]         # default 0
-  [--electrum-rpc <url>] [--monero-node-address <VEY node host:port>]
+  --monero-node-address <VEY node URL>  # required for buy-vey and resume
+  [--electrum-rpc <url>]...            # repeat for several servers
+  [--i-trust-a-remote-clearnet-vey-node]
+  [--my-onion-vey-node-is-my-own]      # only for an onion node you run yourself
 ```
+
+Checks the engine makes before it starts a swap (swap patches 0025-0028, 0035-0042):
+- `--monero-node-address` must be the user's own VEY node: on this machine
+  (`http://127.0.0.1:<port>`) or an onion address. A remote clearnet node is refused unless
+  `--i-trust-a-remote-clearnet-vey-node` (or `CAIRNPORT_I_TRUST_A_REMOTE_CLEARNET_VEY_NODE=1`)
+  is given: that node decides whether the seller's VEY lock is real.
+- An onion address only protects the connection; it does not show who runs the node. An onion
+  node is accepted only with `--my-onion-vey-node-is-my-own` (or
+  `CAIRNPORT_MY_ONION_VEY_NODE_IS_MY_OWN=1`). Give it only for a node you run yourself, never
+  for a public node or one run by the seller.
+- On mainnet Electrum servers of at least two independent operators (guessed from the domain)
+  must answer with the same chain as ours, or one of them must be the user's own node: on this
+  machine, or on the local network when Tor is off. Servers that do not answer or that follow
+  another chain do not count. Without `--electrum-rpc` the CLI uses four servers of different
+  operators. `CAIRNPORT_OPERATOR_ELECTRUM=<host>,...` names more hosts that belong to Cairnport
+  (they count as one operator with the built-in Cairnport servers).
+  `CAIRNPORT_I_TRUST_A_SINGLE_ELECTRUM_OPERATOR=1` turns this check off. `resume` only warns.
+- Confirmations of Bitcoin transactions come from Merkle proofs against a proof-of-work
+  checked header chain, never from a server's word. A chain from a server is followed only if
+  it connects to ours and has more work from the fork point on; release builds start from a
+  recent checkpoint.
+- Each swap gets its own p2p identity (stored in the data folder under
+  `libp2p-swap-identities`); `resume` uses the swap's identity.
 
 Environment variables:
 - `CAIRNPORT_EVENTS_FILE=<path>`: the CLI appends progress events here (see below). The file is created with mode 0600.

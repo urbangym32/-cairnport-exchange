@@ -1,0 +1,193 @@
+From bd66e6642210856d8f4a8ed5ebf8169c08580a71 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:16:01 +0000
+Subject: [PATCH 28/34] Cairnport VEY: a swap's VEY node must be on this
+ machine or an onion address (review M-10)
+
+Review S7-1 made buy-vey and resume require --monero-node-address, but any
+URL passed, including a remote node over plain HTTP in clearnet mode. The
+buyer judges the seller's VEY lock with this node, so a node run by
+someone else (or a network path that changes its replies) can make the
+buyer hand over the key to its BTC for a lock that does not exist.
+
+- cairnport-net: check_swap_vey_node accepts only a loopback host or an
+  onion address, unless overridden.
+- CLI (buy-vey, resume): --monero-node-address must pass that check;
+  --i-trust-a-remote-clearnet-vey-node (or
+  CAIRNPORT_I_TRUST_A_REMOTE_CLEARNET_VEY_NODE=1) lets a remote node
+  through with a warning.
+- GUI-facing API: buy_xmr refuses to start a swap when the wallets use the
+  public node pool or a node that fails the check (same override variable);
+  resume_swap warns, so that a swap in progress can still be refunded.
+- monero-wallet: Wallets::daemon returns the node in use.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cairnport-net/src/lib.rs     | 33 +++++++++++++++++++++++++++++++++
+ monero-wallet/src/wallets.rs |  5 +++++
+ swap/src/cli/api.rs          | 17 +++++++++++++++++
+ swap/src/cli/api/request.rs  |  7 +++++++
+ swap/src/cli/command.rs      | 17 ++++++++++++++++-
+ 5 files changed, 78 insertions(+), 1 deletion(-)
+
+diff --git a/cairnport-net/src/lib.rs b/cairnport-net/src/lib.rs
+index da9b4b6..15dc6ea 100644
+--- a/cairnport-net/src/lib.rs
++++ b/cairnport-net/src/lib.rs
+@@ -231,6 +231,29 @@ pub fn check_independent_electrum_servers(urls: &[String]) -> Result<(), String>
+     ))
+ }
+ 
++/// Environment variable that lets a swap use a VEY node that is neither on this machine nor an onion
++/// address (the same as the command-line flag `--i-trust-a-remote-clearnet-vey-node`).
++pub const ALLOW_REMOTE_CLEARNET_VEY_NODE_ENV: &str = "CAIRNPORT_I_TRUST_A_REMOTE_CLEARNET_VEY_NODE";
++
++/// The VEY node a swap judges the seller's lock with must be the user's own: on this machine or an
++/// onion address (review M-10). A remote node over plain HTTP, or run by someone else, can lie about
++/// the lock, and the buyer then gives the seller the key to the BTC.
++/// `allow_remote` (the loud override) lets any node through.
++pub fn check_swap_vey_node(host: &str, allow_remote: bool) -> Result<(), String> {
++    if is_loopback_host(host) || is_onion_host(host) {
++        return Ok(());
++    }
++    if allow_remote || std::env::var(ALLOW_REMOTE_CLEARNET_VEY_NODE_ENV).as_deref() == Ok("1") {
++        return Ok(());
++    }
++    Err(format!(
++        "the VEY node {host} is neither on this machine nor an onion address. A swap checks the seller's VEY \
++         lock with this node, so it must be your own node: run it on this machine (http://127.0.0.1:<port>) or \
++         reach it as an onion service. To use a remote node anyway, pass --i-trust-a-remote-clearnet-vey-node \
++         or set {ALLOW_REMOTE_CLEARNET_VEY_NODE_ENV}=1"
++    ))
++}
++
+ /// SOCKS user name and password for Tor stream isolation: one circuit set per destination host (the password is a
+ /// random value of this process). URL-safe characters only.
+ pub fn isolation_login(host: &str) -> (String, String) {
+@@ -442,6 +465,16 @@ mod electrum_operator_tests {
+         assert!(check_independent_electrum_servers(&urls(&["tcp://[::1]:50001"])).is_ok());
+     }
+ 
++    #[test]
++    fn swap_vey_node_must_be_own() {
++        assert!(check_swap_vey_node("127.0.0.1", false).is_ok());
++        assert!(check_swap_vey_node("localhost", false).is_ok());
++        assert!(check_swap_vey_node("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion", false).is_ok());
++        assert!(check_swap_vey_node("node.example.com", false).is_err());
++        assert!(check_swap_vey_node("203.0.113.5", false).is_err());
++        assert!(check_swap_vey_node("node.example.com", true).is_ok());
++    }
++
+     #[test]
+     fn host_and_operator() {
+         assert_eq!(electrum_host("ssl://Electrum.Blockstream.info:50002"), "electrum.blockstream.info");
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index ab79f51..dc13234 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -250,6 +250,11 @@ impl Wallets {
+         Ok(wallets)
+     }
+ 
++    /// The node the wallets use.
++    pub async fn daemon(&self) -> Daemon {
++        self.daemon.read().await.clone()
++    }
++
+     pub async fn change_monero_node(&self, new_daemon: Daemon) -> Result<()> {
+         // Cairnport (review T2-4): switch the main wallet first; keep the old node if the switch is refused
+         self.main_wallet.set_daemon(&new_daemon).await?;
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index 8ff9145..4a3b377 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -414,6 +414,23 @@ mod context {
+             Ok(())
+         }
+ 
++        /// Refuses a VEY node that a swap must not trust (review M-10): the public node
++        /// pool, or a node that is neither on this machine nor an onion address (unless
++        /// overridden with `CAIRNPORT_I_TRUST_A_REMOTE_CLEARNET_VEY_NODE=1`).
++        pub async fn check_swap_vey_node(&self) -> Result<()> {
++            let daemon = self.try_get_monero_manager().await?.daemon().await;
++            if let Some(pool) = self.monero_rpc_pool_handle.read().await.as_ref() {
++                let pool_url: String = pool.server_info().clone().into();
++                let pool_daemon = monero_sys::Daemon::try_from(pool_url)?;
++                if pool_daemon.hostname == daemon.hostname && pool_daemon.port == daemon.port {
++                    anyhow::bail!(
++                        "the VEY node is the public node pool; a swap needs your own VEY node (on this machine or an onion address)"
++                    );
++                }
++            }
++            cairnport_net::check_swap_vey_node(&daemon.hostname, false).map_err(|e| anyhow::anyhow!(e))
++        }
++
+         pub async fn bitcoin_wallet(&self) -> Option<Arc<bitcoin_wallet::Wallet>> {
+             self.bitcoin_wallet.read().await.clone()
+         }
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 4fa7eaa..987fc92 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1093,6 +1093,10 @@ pub async fn buy_xmr(
+         cairnport_net::check_independent_electrum_servers(&bitcoin_wallet.electrum_urls())
+             .map_err(|e| anyhow::anyhow!("Refusing to start a swap: {e}"))?;
+     }
++    context
++        .check_swap_vey_node()
++        .await
++        .context("Refusing to start a swap")?;
+ 
+     let bitcoin_change_address = match bitcoin_change_address {
+         Some(addr) => addr
+@@ -1355,6 +1359,9 @@ pub async fn resume_swap(
+     {
+         tracing::warn!(%swap_id, "Resuming the swap, but {e}");
+     }
++    if let Err(e) = context.check_swap_vey_node().await {
++        tracing::warn!(%swap_id, "Resuming the swap, but {e:#}");
++    }
+ 
+     let seller_peer_id = db.get_peer_id(swap_id).await?;
+     let seller_addresses = db.get_addresses(seller_peer_id).await?;
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 1060bc5..5646710 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -423,10 +423,19 @@ enum CliCommand {
+ /// Cairnport VEY: buying and resuming need `--monero-node-address` (your own VEY node); the
+ /// public node pool is not used to judge the seller's lock.
+ fn require_own_vey_node(monero: &Monero) -> Result<()> {
+-    if monero.monero_node_address.is_none() {
++    let Some(url) = &monero.monero_node_address else {
+         anyhow::bail!(
+             "--monero-node-address is required: point it at your own VEY node (the seller's VEY lock is checked against it)"
+         );
++    };
++    // Cairnport (review M-10): only a node on this machine or an onion address, unless overridden.
++    let host = url
++        .host_str()
++        .ok_or_else(|| anyhow::anyhow!("--monero-node-address has no host"))?;
++    cairnport_net::check_swap_vey_node(host, monero.allow_remote_clearnet_vey_node)
++        .map_err(|e| anyhow::anyhow!("--monero-node-address: {e}"))?;
++    if monero.allow_remote_clearnet_vey_node && !cairnport_net::is_loopback_host(host) && !cairnport_net::is_onion_host(host) {
++        tracing::warn!(%host, "--i-trust-a-remote-clearnet-vey-node: the seller's VEY lock is checked with a remote node");
+     }
+     Ok(())
+ }
+@@ -438,6 +447,12 @@ pub struct Monero {
+         help = "Your own VEY node (required for buy-vey and resume): http://<host>:<port>"
+     )]
+     pub monero_node_address: Option<Url>,
++
++    #[structopt(
++        long = "i-trust-a-remote-clearnet-vey-node",
++        help = "Let a swap use a VEY node that is neither on this machine nor an onion address. That node decides whether the seller's VEY lock is real."
++    )]
++    pub allow_remote_clearnet_vey_node: bool,
+ }
+ 
+ #[derive(structopt::StructOpt, Debug, PartialEq, Default)]
+-- 
+2.43.0
+

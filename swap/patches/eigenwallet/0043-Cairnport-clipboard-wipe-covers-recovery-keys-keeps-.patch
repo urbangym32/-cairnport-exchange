@@ -1,0 +1,333 @@
+From 9ac727c761136877b9c8c79674ef062c14813f27 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:02:02 +0000
+Subject: [PATCH 43/43] Cairnport: clipboard wipe covers recovery keys, keeps
+ other copies, runs at quit (review R-11)
+
+The View Key and Spend Key copy buttons of the VEY recovery dialog now
+empty the clipboard after a minute like the seed phrase does. The wipe
+reads the clipboard first and empties it only if it still holds the
+secret, so text copied in another app since is kept. When the app
+quits, a secret copied less than a minute ago is removed as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../other/ScrollablePaperTextBox.tsx          |  7 ++-
+ .../table/SwapMoneroRecoveryButton.tsx        |  1 +
+ src-gui/src/utils/clipboard.test.ts           | 45 +++++++++++--
+ src-gui/src/utils/clipboard.ts                | 30 +++++++--
+ src-tauri/src/clipboard_secret.rs             | 63 +++++++++++++++++++
+ src-tauri/src/commands.rs                     | 14 +++++
+ src-tauri/src/lib.rs                          |  4 ++
+ 7 files changed, 155 insertions(+), 9 deletions(-)
+ create mode 100644 src-tauri/src/clipboard_secret.rs
+
+diff --git a/src-gui/src/renderer/components/other/ScrollablePaperTextBox.tsx b/src-gui/src/renderer/components/other/ScrollablePaperTextBox.tsx
+index 0afc92a..8613ff2 100644
+--- a/src-gui/src/renderer/components/other/ScrollablePaperTextBox.tsx
++++ b/src-gui/src/renderer/components/other/ScrollablePaperTextBox.tsx
+@@ -5,6 +5,7 @@ import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
+ import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+ import { VList, VListHandle } from "virtua";
+ import { ExpandableSearchBox } from "./ExpandableSearchBox";
++import { copySecretToClipboard, copyToClipboard } from "utils/clipboard";
+ 
+ const MIN_HEIGHT = "10rem";
+ const NEAR_BOTTOM_THRESHOLD = 3;
+@@ -18,6 +19,7 @@ export default function ScrollablePaperTextBox({
+   topRightButton = null,
+   minHeight = MIN_HEIGHT,
+   autoScroll = false,
++  secret = false,
+ }: {
+   rows: ReactNode[];
+   title: string;
+@@ -27,12 +29,15 @@ export default function ScrollablePaperTextBox({
+   minHeight?: string;
+   topRightButton?: ReactNode | null;
+   autoScroll?: boolean;
++  /** A private key: the clipboard is emptied again after a minute and when the app quits. */
++  secret?: boolean;
+ }) {
+   const virtuaEl = useRef<VListHandle | null>(null);
+   const [isNearBottom, setIsNearBottom] = useState(true);
+ 
+   function onCopy() {
+-    navigator.clipboard.writeText(copyValue);
++    const copy = secret ? copySecretToClipboard : copyToClipboard;
++    copy(copyValue).catch((e) => console.error("Copy failed:", e));
+   }
+ 
+   const scrollToBottom = useCallback(() => {
+diff --git a/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx b/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx
+index e09ee30..3ba3e46 100644
+--- a/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx
++++ b/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx
+@@ -83,6 +83,7 @@ function MoneroRecoveryKeysDialog({
+               copyValue={value}
+               rows={[value]}
+               key={title}
++              secret={title === "View Key" || title === "Spend Key"}
+             />
+           ))}
+         </Box>
+diff --git a/src-gui/src/utils/clipboard.test.ts b/src-gui/src/utils/clipboard.test.ts
+index b6fb9de..78a60a8 100644
+--- a/src-gui/src/utils/clipboard.test.ts
++++ b/src-gui/src/utils/clipboard.test.ts
+@@ -1,5 +1,10 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
++const invoke = vi.fn<(cmd: string, args: unknown) => Promise<void>>();
++vi.mock("@tauri-apps/api/core", () => ({
++  invoke: (cmd: string, args: unknown) => invoke(cmd, args),
++}));
++
+ const writeText = vi.fn<(text: string) => Promise<void>>();
+ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
+   writeText: (text: string) => writeText(text),
+@@ -11,13 +16,24 @@ import {
+   SECRET_CLIPBOARD_SECONDS,
+ } from "./clipboard";
+ 
++let clipboardText = "";
++
+ describe("copySecretToClipboard", () => {
+   beforeEach(() => {
+     vi.useFakeTimers();
+     writeText.mockReset();
+     writeText.mockResolvedValue(undefined);
++    invoke.mockReset();
++    invoke.mockRejectedValue(new Error("no backend"));
++    clipboardText = "";
++    writeText.mockImplementation(async (t) => {
++      clipboardText = t;
++    });
+     vi.stubGlobal("navigator", {
+-      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
++      clipboard: {
++        writeText: vi.fn().mockResolvedValue(undefined),
++        readText: vi.fn(async () => clipboardText),
++      },
+     });
+   });
+   afterEach(() => {
+@@ -28,16 +44,37 @@ describe("copySecretToClipboard", () => {
+   it("empties the clipboard after the timeout", async () => {
+     await copySecretToClipboard("seed words");
+     expect(writeText).toHaveBeenLastCalledWith("seed words");
+-    vi.advanceTimersByTime(SECRET_CLIPBOARD_SECONDS * 1000 - 1);
++    await vi.advanceTimersByTimeAsync(SECRET_CLIPBOARD_SECONDS * 1000 - 1);
+     expect(writeText).toHaveBeenCalledTimes(1);
+-    vi.advanceTimersByTime(1);
++    await vi.advanceTimersByTimeAsync(1);
+     expect(writeText).toHaveBeenLastCalledWith("");
+   });
+ 
++  it("does not wipe what another app copied since", async () => {
++    await copySecretToClipboard("spend key");
++    clipboardText = "copied in another app";
++    await vi.advanceTimersByTimeAsync(SECRET_CLIPBOARD_SECONDS * 1000);
++    expect(writeText).toHaveBeenCalledTimes(1);
++    expect(clipboardText).toBe("copied in another app");
++  });
++
++  it("leaves the check to the app backend when there is one", async () => {
++    invoke.mockResolvedValue(undefined);
++    await copySecretToClipboard("spend key");
++    expect(invoke).toHaveBeenCalledWith("clipboard_secret_copied", {
++      text: "spend key",
++    });
++    await vi.advanceTimersByTimeAsync(SECRET_CLIPBOARD_SECONDS * 1000);
++    expect(invoke).toHaveBeenLastCalledWith("wipe_clipboard_secret", {
++      text: "spend key",
++    });
++    expect(writeText).toHaveBeenCalledTimes(1);
++  });
++
+   it("does not wipe a later copy", async () => {
+     await copySecretToClipboard("seed words");
+     await copyToClipboard("an address");
+-    vi.advanceTimersByTime(SECRET_CLIPBOARD_SECONDS * 1000);
++    await vi.advanceTimersByTimeAsync(SECRET_CLIPBOARD_SECONDS * 1000);
+     expect(writeText).toHaveBeenLastCalledWith("an address");
+   });
+ });
+diff --git a/src-gui/src/utils/clipboard.ts b/src-gui/src/utils/clipboard.ts
+index afd6b8c..9164770 100644
+--- a/src-gui/src/utils/clipboard.ts
++++ b/src-gui/src/utils/clipboard.ts
+@@ -1,3 +1,4 @@
++import { invoke } from "@tauri-apps/api/core";
+ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+ 
+ /**
+@@ -17,8 +18,10 @@ export const SECRET_CLIPBOARD_SECONDS = 60;
+ let lastCopy = 0;
+ 
+ /**
+- * Cairnport: copies a secret (seed phrase, private key descriptor) and empties the clipboard
+- * again after SECRET_CLIPBOARD_SECONDS, unless the app copied something else since (review D-6).
++ * Cairnport: copies a secret (seed phrase, private key) and empties the clipboard again after
++ * SECRET_CLIPBOARD_SECONDS, and when the app quits, but only if the clipboard still holds this
++ * secret: something the user copied since, in this app or another one, is left alone (review
++ * D-6, R-11). The app backend reads the clipboard and wipes it (src-tauri clipboard_secret.rs).
+  * Uses the native clipboard first (the webview's clipboard is the same system clipboard, so it is
+  * only a fallback).
+  */
+@@ -30,8 +33,27 @@ export async function copySecretToClipboard(text: string): Promise<void> {
+   } catch {
+     await navigator.clipboard.writeText(text);
+   }
++  invoke("clipboard_secret_copied", { text }).catch(() => {});
+   setTimeout(() => {
+-    if (lastCopy !== mine) return;
+-    writeText("").catch(() => navigator.clipboard.writeText("").catch(() => {}));
++    void wipeIfStill(text, mine);
+   }, SECRET_CLIPBOARD_SECONDS * 1000);
+ }
++
++/** Empties the clipboard if it still holds `text`. */
++async function wipeIfStill(text: string, copy: number): Promise<void> {
++  try {
++    await invoke("wipe_clipboard_secret", { text });
++    return;
++  } catch {
++    // No app backend (plain browser): check through the webview clipboard.
++  }
++  let current: string | null = null;
++  try {
++    current = await navigator.clipboard.readText();
++  } catch {
++    // Cannot read: wipe unless this app copied something else since.
++    if (lastCopy !== copy) return;
++  }
++  if (current !== null && current !== text) return;
++  await writeText("").catch(() => navigator.clipboard.writeText("").catch(() => {}));
++}
+diff --git a/src-tauri/src/clipboard_secret.rs b/src-tauri/src/clipboard_secret.rs
+new file mode 100644
+index 0000000..fdbb38f
+--- /dev/null
++++ b/src-tauri/src/clipboard_secret.rs
+@@ -0,0 +1,63 @@
++//! Cairnport: empties the clipboard after a secret was copied (review D-6, R-11).
++//!
++//! The GUI tells us each secret it copies (seed phrase, private keys). After a minute, and when
++//! the app quits, the clipboard is emptied, but only if it still holds one of those secrets: a
++//! text the user copied in another app since is left alone.
++
++use std::sync::Mutex;
++use tauri::AppHandle;
++use tauri_plugin_clipboard_manager::ClipboardExt;
++
++static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
++
++fn pending() -> std::sync::MutexGuard<'static, Vec<String>> {
++    PENDING.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Remembers a secret the GUI just put into the clipboard.
++pub fn copied(text: String) {
++    let mut p = pending();
++    if !p.contains(&text) {
++        p.push(text);
++    }
++}
++
++/// True if the clipboard text is one of `secrets`.
++fn holds_secret(clipboard: Option<&str>, secrets: &[String]) -> bool {
++    clipboard.is_some_and(|c| !c.is_empty() && secrets.iter().any(|s| s == c))
++}
++
++/// Empties the clipboard if it still holds `text`, and forgets `text`.
++pub fn wipe_if_still(app: &AppHandle, text: &str) {
++    pending().retain(|s| s != text);
++    let current = app.clipboard().read_text().ok();
++    if holds_secret(current.as_deref(), &[text.to_string()]) {
++        let _ = app.clipboard().write_text(String::new());
++    }
++}
++
++/// At exit: empties the clipboard if it holds any secret copied in this session.
++pub fn wipe_at_exit(app: &AppHandle) {
++    let secrets = std::mem::take(&mut *pending());
++    if secrets.is_empty() {
++        return;
++    }
++    let current = app.clipboard().read_text().ok();
++    if holds_secret(current.as_deref(), &secrets) {
++        let _ = app.clipboard().write_text(String::new());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_a_copied_secret_is_wiped() {
++        let secrets = vec!["spend key".to_string(), "seed words".to_string()];
++        assert!(holds_secret(Some("seed words"), &secrets));
++        assert!(!holds_secret(Some("something the user copied"), &secrets));
++        assert!(!holds_secret(Some(""), &secrets));
++        assert!(!holds_secret(None, &secrets));
++    }
++}
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 2824fb6..0d83c14 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -54,6 +54,8 @@ macro_rules! generate_command_handlers {
+             initialize_context,
+             get_network_mode,
+             set_onion_node_is_own,
++            clipboard_secret_copied,
++            wipe_clipboard_secret,
+             get_builtin_tor_status,
+             check_monero_node,
+             check_electrum_node,
+@@ -583,6 +585,18 @@ async fn wait_for_builtin_tor(
+     }
+ }
+ 
++/// Cairnport: the GUI copied a secret to the clipboard (review R-11).
++#[tauri::command]
++pub fn clipboard_secret_copied(text: String) {
++    crate::clipboard_secret::copied(text);
++}
++
++/// Cairnport: empties the clipboard if it still holds this secret (review R-11).
++#[tauri::command]
++pub fn wipe_clipboard_secret(app: tauri::AppHandle, text: String) {
++    crate::clipboard_secret::wipe_if_still(&app, &text);
++}
++
+ /// Cairnport: the user ticked or cleared "This onion node is my own" (review R-8).
+ #[tauri::command]
+ pub fn set_onion_node_is_own(own: bool) {
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 98ccb6e..11dfaaf 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -5,6 +5,7 @@ use tauri::{Manager, RunEvent};
+ use tokio::sync::Mutex;
+ 
+ pub mod builtin_tor;
++mod clipboard_secret;
+ mod commands;
+ pub mod own_tor;
+ 
+@@ -136,6 +137,9 @@ pub fn run() {
+         .expect("error while building tauri application")
+         .run(|app, event| match event {
+             RunEvent::Exit | RunEvent::ExitRequested { .. } => {
++                // Cairnport (review R-11): a secret copied less than a minute ago does not
++                // stay in the clipboard after the app is closed.
++                clipboard_secret::wipe_at_exit(app);
+                 // Cairnport: the built-in Tor ends with the app (it also watches our process
+                 // id, so it ends after a crash too).
+                 if matches!(event, RunEvent::Exit) {
+-- 
+2.43.0
+

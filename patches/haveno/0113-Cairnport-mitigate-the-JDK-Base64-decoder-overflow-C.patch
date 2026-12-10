@@ -1,0 +1,246 @@
+From 3f30055dab1674232d805d8030bc536e944ca9fd Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 22:33:47 +0000
+Subject: [PATCH 113/123] Cairnport: mitigate the JDK Base64 decoder overflow
+ (CVE-2026-114938)
+
+A peer can put attacker-chosen Base64 into P2P data (for example the
+signature of a SignedWitness, which spreads to every node, or a filter
+signature). On an x86-64 host with AVX-512 VBMI, an unpatched JDK decodes
+it with an intrinsic that overflows the heap.
+
+Takes upstream Haveno 27a5a306a (disable the Base64 intrinsics in every
+Gradle launcher and the jpackage options, and decode witness signatures
+with Bouncy Castle) and d417b9b9c (bundled Liberica JDK 21.0.13.1+5, which
+carries the JDK fix).
+
+Also decodes in Bouncy Castle in haveno.common.util.Base64, which Sig and
+FilterManager use for peer supplied signatures. The input is first checked
+exactly as java.util.Base64's basic decoder does, so the accepted strings
+and the decoded bytes stay the same (Base64Test compares both decoders).
+bitcoinj's signed message check already uses Bouncy Castle.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ build.gradle                                  |  1 +
+ .../main/java/haveno/common/util/Base64.java  | 24 ++++++-
+ .../java/haveno/common/util/Base64Test.java   | 72 +++++++++++++++++++
+ .../account/sign/SignedWitnessService.java    |  7 +-
+ .../sign/SignedWitnessServiceTest.java        |  2 +
+ desktop/package/package.gradle                | 24 +++----
+ 6 files changed, 112 insertions(+), 18 deletions(-)
+ create mode 100644 common/src/test/java/haveno/common/util/Base64Test.java
+
+diff --git a/build.gradle b/build.gradle
+index 7f2550e31..869d0134f 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -44,6 +44,7 @@ configure(rootProject) {
+             '-XX:+ExitOnOutOfMemoryError',
+             '-XX:+EnableDynamicAgentLoading',
+             '-XX:-OmitStackTraceInFastThrow', // keep frames on hot repeated exceptions so logs stay diagnosable
++            '-XX:-UseBASE64Intrinsics', // CVE-2026-114938: the AVX-512 decoder overflows the heap on unpatched JDKs
+             '-Dfile.encoding=UTF-8',
+             '-Dstdout.encoding=UTF-8',
+             '-Dstderr.encoding=UTF-8',
+diff --git a/common/src/main/java/haveno/common/util/Base64.java b/common/src/main/java/haveno/common/util/Base64.java
+index 0da8bbaee..63296b2bc 100644
+--- a/common/src/main/java/haveno/common/util/Base64.java
++++ b/common/src/main/java/haveno/common/util/Base64.java
+@@ -18,13 +18,31 @@
+ package haveno.common.util;
+ 
+ /**
+- * We use Java 8 builtin Base64 because it is much faster than Guava and Apache versions:
+- * http://java-performance.info/base64-encoding-and-decoding-performance/
++ * Encoding uses the Java builtin Base64. Decoding runs in plain Java (Bouncy Castle) after the same strict input check
++ * as java.util.Base64's basic decoder: decoded strings come from peers, and the JDK decoder intrinsic overflows the heap
++ * on some CPUs with unpatched JDKs (CVE-2026-114938).
+  */
+ public class Base64 {
+ 
++    /** Decodes like {@code java.util.Base64.getDecoder().decode}, throwing IllegalArgumentException on invalid input. */
+     public static byte[] decode(String base64) {
+-        return java.util.Base64.getDecoder().decode(base64);
++        int length = base64.length();
++        int padding = 0;
++        if (length > 0 && base64.charAt(length - 1) == '=') padding = length > 1 && base64.charAt(length - 2) == '=' ? 2 : 1;
++        int dataLength = length - padding;
++        for (int i = 0; i < dataLength; i++) {
++            char c = base64.charAt(i);
++            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'))
++                throw new IllegalArgumentException("Illegal base64 character at index " + i);
++        }
++        if (dataLength % 4 == 1) throw new IllegalArgumentException("Last unit does not have enough valid bits");
++        if (padding > 0 && length % 4 != 0) throw new IllegalArgumentException("Input byte array has incorrect ending byte");
++        String padded = padding > 0 ? base64 : base64 + "==".substring(0, (4 - dataLength % 4) % 4);
++        try {
++            return org.bouncycastle.util.encoders.Base64.decode(padded);
++        } catch (RuntimeException e) {
++            throw new IllegalArgumentException("Invalid base64", e);
++        }
+     }
+ 
+     public static String encode(byte[] bytes) {
+diff --git a/common/src/test/java/haveno/common/util/Base64Test.java b/common/src/test/java/haveno/common/util/Base64Test.java
+new file mode 100644
+index 000000000..7677f079e
+--- /dev/null
++++ b/common/src/test/java/haveno/common/util/Base64Test.java
+@@ -0,0 +1,72 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.common.util;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.Random;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++public class Base64Test {
++
++    @Test
++    public void decodesLikeTheJdkDecoder() {
++        Random random = new Random(1);
++        for (int i = 0; i < 2000; i++) {
++            byte[] bytes = new byte[random.nextInt(100)];
++            random.nextBytes(bytes);
++            String encoded = Base64.encode(bytes);
++            assertArrayEquals(bytes, Base64.decode(encoded));
++            String unpadded = encoded.replace("=", "");
++            assertArrayEquals(bytes, Base64.decode(unpadded));
++        }
++    }
++
++    @Test
++    public void acceptsAndRejectsTheSameInputAsTheJdkDecoder() {
++        String alphabet = "AQgw+/=_- \n";
++        Random random = new Random(2);
++        for (int i = 0; i < 20000; i++) {
++            StringBuilder s = new StringBuilder();
++            int length = random.nextInt(10);
++            for (int j = 0; j < length; j++) s.append(alphabet.charAt(random.nextInt(random.nextInt(4) == 0 ? alphabet.length() : 6)));
++            String input = s.toString();
++            byte[] expected;
++            try {
++                expected = java.util.Base64.getDecoder().decode(input);
++            } catch (IllegalArgumentException e) {
++                assertThrows(IllegalArgumentException.class, () -> Base64.decode(input), "accepted \"" + input + "\"");
++                continue;
++            }
++            assertArrayEquals(expected, Base64.decode(input), "decoded \"" + input + "\"");
++        }
++    }
++
++    @Test
++    public void rejectsInvalidInput() {
++        for (String input : new String[]{"A", "AAAAA", "AA=", "AAAA=", "=", "====", "AA AA", "AA\nAA", "AA-_", "AQ==AQ=="}) {
++            assertThrows(IllegalArgumentException.class, () -> Base64.decode(input), input);
++        }
++        assertEquals(0, Base64.decode("").length);
++    }
++}
+diff --git a/core/src/main/java/haveno/core/account/sign/SignedWitnessService.java b/core/src/main/java/haveno/core/account/sign/SignedWitnessService.java
+index a7c90d85b..1aa54e8b7 100644
+--- a/core/src/main/java/haveno/core/account/sign/SignedWitnessService.java
++++ b/core/src/main/java/haveno/core/account/sign/SignedWitnessService.java
+@@ -46,7 +46,6 @@ import java.time.Clock;
+ import java.time.temporal.ChronoUnit;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+-import java.util.Base64;
+ import java.util.Collection;
+ import java.util.Date;
+ import java.util.HashMap;
+@@ -66,6 +65,7 @@ import org.bouncycastle.asn1.ASN1Encoding;
+ import org.bouncycastle.asn1.ASN1Integer;
+ import org.bouncycastle.asn1.ASN1Primitive;
+ import org.bouncycastle.asn1.ASN1Sequence;
++import org.bouncycastle.util.encoders.Base64;
+ 
+ @Slf4j
+ public class SignedWitnessService {
+@@ -556,9 +556,10 @@ public class SignedWitnessService {
+             ECKey key = ECKey.fromPublicOnly(signedWitness.getSignerPubKey());
+             // canonical encoding limits replays, but legacy signatures still leave the owner and date unbound
+             // full replay protection requires a coordinated signing-format migration
+-            byte[] signature = Base64.getDecoder().decode(signatureBase64);
++            // bouncycastle decodes in plain java, keeping peer input out of the JDK decoder intrinsic
++            byte[] signature = Base64.decode(signedWitness.getSignature());
+             if (signature.length != 65
+-                    || !Arrays.equals(Base64.getEncoder().encode(signature), signedWitness.getSignature())
++                    || !Arrays.equals(Base64.encode(signature), signedWitness.getSignature())
+                     || signature[0] < 27 || signature[0] > 34
+                     || (((signature[0] - 27) & 4) != 0) != key.isCompressed()
+                     || new BigInteger(1, Arrays.copyOfRange(signature, 33, 65)).compareTo(ECKey.HALF_CURVE_ORDER) > 0) {
+diff --git a/core/src/test/java/haveno/core/account/sign/SignedWitnessServiceTest.java b/core/src/test/java/haveno/core/account/sign/SignedWitnessServiceTest.java
+index 7d563cbed..c2382b91b 100644
+--- a/core/src/test/java/haveno/core/account/sign/SignedWitnessServiceTest.java
++++ b/core/src/test/java/haveno/core/account/sign/SignedWitnessServiceTest.java
+@@ -205,6 +205,8 @@ public class SignedWitnessServiceTest {
+                 new SignedWitness(ARBITRATOR, account1DataHash, signature1, new byte[0], witnessOwner1PubKey, date1, tradeAmount1),
+                 new SignedWitness(ARBITRATOR, account1DataHash, Base64.getEncoder().encode(malformedSignature),
+                         signer1PubKey, witnessOwner1PubKey, date1, tradeAmount1),
++                new SignedWitness(ARBITRATOR, account1DataHash, ("A".repeat(64) + "=").getBytes(Charsets.UTF_8),
++                        signer1PubKey, witnessOwner1PubKey, date1, tradeAmount1),
+                 new SignedWitness(TRADE, account1DataHash, signature1, new byte[0], witnessOwner1PubKey, date1, tradeAmount1),
+                 new SignedWitness(ARBITRATOR, new byte[0], signature1, signer1PubKey, witnessOwner1PubKey, date1, tradeAmount1),
+                 new SignedWitness(TRADE, account1DataHash, signature1, signer1PubKey, new byte[0], date1, tradeAmount1))) {
+diff --git a/desktop/package/package.gradle b/desktop/package/package.gradle
+index 54560e5a6..ebebbd723 100644
+--- a/desktop/package/package.gradle
++++ b/desktop/package/package.gradle
+@@ -82,18 +82,18 @@ task getJavaBinariesDownloadURLs {
+         // -- macOS   ( -> use the tar.gz JDK link)
+         // -- windows ( -> use the .zip JDK link)
+         Map jdk21Binaries = [
+-                'linux'                 : 'https://download.bell-sw.com/java/21.0.9+15/bellsoft-jdk21.0.9+15-linux-amd64-full.tar.gz',
+-                'linux-sha256'          : 'cada3343156c10dab634a7caca586941665af8f58a680664846adc2a27542968',
+-                'linux-aarch64'         : 'https://download.bell-sw.com/java/21.0.9+15/bellsoft-jdk21.0.9+15-linux-aarch64-full.tar.gz',
+-                'linux-aarch64-sha256'  : '09081d587a59f48d2900d62f3008f5a786a27932d68d64eeb4938aa715bf1ea8',
+-                'mac'                   : 'https://download.bell-sw.com/java/21.0.9+15/bellsoft-jdk21.0.9+15-macos-amd64-full.tar.gz',
+-                'mac-sha256'            : 'f7ceb9743fe96da0e3b07f64aa23c6f54c39d134af01ed56869db0864c0cd13d',
+-                'mac-aarch64'           : 'https://download.bell-sw.com/java/21.0.9+15/bellsoft-jdk21.0.9+15-macos-aarch64-full.tar.gz',
+-                'mac-aarch64-sha256'    : '6af4be6c59c2ac4e2d89ee940e26f19ec09ea86fac0405058bc3d7f1f805b78c',
+-                'windows'               : 'https://download.bell-sw.com/java/21.0.9+15/bellsoft-jdk21.0.9+15-windows-amd64-full.zip',
+-                'windows-sha256'        : 'ff1260f6c234799cebeb4df08b68da3fd066ad6e4209c67dd3de7bc4fb7e9a35',
+-                'windows-aarch64'       : 'https://download.bell-sw.com/java/21.0.9+15/bellsoft-jdk21.0.9+15-windows-aarch64-full.zip',
+-                'windows-aarch64-sha256': '5396566e494ebca5119681cb9961f69310b5b315d24ca1b4c897b71ebfc4fbed'
++                'linux'                 : 'https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-linux-amd64-full.tar.gz',
++                'linux-sha256'          : '44e6036a72dd87065e546fde967f5c5cfe0b3a58322e52f2e7a4e196416bf643',
++                'linux-aarch64'         : 'https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-linux-aarch64-full.tar.gz',
++                'linux-aarch64-sha256'  : 'e3a32d6c22570fa1abc3c69790261410c33e2c457fbf151c00de43cd4f68209c',
++                'mac'                   : 'https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-macos-amd64-full.tar.gz',
++                'mac-sha256'            : '9a2b463f4b0f228a5237ba05cd44ae1c1eacb9e7eb0a6ef3f3f9f57a676b4354',
++                'mac-aarch64'           : 'https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-macos-aarch64-full.tar.gz',
++                'mac-aarch64-sha256'    : 'd9f5a98ff84dc1bd39fa2b1f88d56acd285ed2c7c09a74abc68e8564192dd889',
++                'windows'               : 'https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-windows-amd64-full.zip',
++                'windows-sha256'        : '091ac036fd06adddeb23525cbb193fcda8944780285c8c138405463a82f289f2',
++                'windows-aarch64'       : 'https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-windows-aarch64-full.zip',
++                'windows-aarch64-sha256': '0bdd22347f701464b6f20f00d6b90f259a16079b52a4cf72111ced80a01eff21'
+         ]
+ 
+         String osKey
+-- 
+2.43.0
+
