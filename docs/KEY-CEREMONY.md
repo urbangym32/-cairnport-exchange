@@ -57,6 +57,13 @@ Write this table down, with real names, before mainnet, and keep it in the offli
   the device**. A device that arrives with a seed, a PIN or a "recovery sheet" already filled in
   is compromised: send it back.
 - Use a **dedicated device and seed for Cairnport keys only**. No personal coins, no other apps.
+- **One network per key: never reuse a key across networks.** A root, admin, device or checkpoint
+  key made for the test network is never used on mainnet (or any other network), and the other
+  way round. Make new keys, on their own seed or at least their own derivation account, for each
+  network. Admin certificates and records name their network in what is signed (gap G-B11), so a
+  testnet signature never counts on mainnet. That does not make reuse safe: test machines and
+  test procedures are looser, so a key handled there must be treated as exposed, and checkpoint
+  files of the VEY daemon name the network but other signed data may not.
 - The device only signs what its own screen shows. Never sign a request to "verify ownership",
   "sign in", "claim an airdrop" or any message you did not prepare yourself with Cairnport's
   tools. Phishing pages ask for exactly that.
@@ -178,3 +185,8 @@ Write the contact tree before mainnet and keep a printed copy:
 - Onion keys: only when exposed (an onion address change needs an app release).
 - Practise the incident steps once a year on the test network (revoke an admin, replace a root
   key, ship a checkpoint key change).
+- **Network-bound signatures (gap G-B11).** Certificates and records signed before signatures named
+  the network keep counting on `VEY_TESTNET` only. Re-issue each testnet admin certificate
+  (`CairnportAdminTool issue-cert --network VEY_TESTNET`, then `approve-cert`) at its next renewal,
+  and have admins sign new records with an updated app. On any other network only network-bound
+  signatures ever count.

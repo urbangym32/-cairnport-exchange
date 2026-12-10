@@ -1,0 +1,258 @@
+From 6a86164f974e1e2943c727e7df015f506cdc2602 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:46:22 +0000
+Subject: [PATCH 43/56] Cairnport: mempool.get_info is given up only when the
+ servers do not know it (gap G-MEMPOOL)
+
+After review R5-2 the client stopped asking the servers for their
+mempool minimum fee after the first failed call, whatever the reason.
+One timeout or dropped connection therefore turned the check off for
+the rest of the session, and the payout fee check lost the servers'
+mempool minimum.
+
+Now the method is given up only when every server answered with the
+JSON-RPC "method not found" error (code -32601, or the "unknown method"
+message ElectrumX, Fulcrum and electrs send). After any other failure
+it is not asked for ten minutes and then asked again; an answer clears
+the state.
+
+Tests: a fake server without the method is asked once and then left
+alone; a server error is retried after the interval and its later
+answer is used; only the real "method not found" error counts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs | 163 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 150 insertions(+), 13 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index 042ed1d..262ded9 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -299,9 +299,13 @@ pub struct Client {
+     /// Cairnport (review R5-3): the tip of [`Self::header_chain`] and when (by `local_clock`)
+     /// it became the tip; `None` for the tip we started with, whose arrival we did not see.
+     tip_advanced: Arc<SyncMutex<Option<(bitcoin::BlockHash, Option<u32>)>>>,
+-    /// Cairnport (review R5-2): set once the servers failed to answer `mempool.get_info`, which
+-    /// is then not asked again (a failing call counts against the servers and backs off).
+-    mempool_info_unavailable: Arc<std::sync::atomic::AtomicBool>,
++    /// Cairnport (review R5-2, gap G-MEMPOOL): whether the servers answer `mempool.get_info`.
++    /// It is not asked again once every server said it does not know the method; after any
++    /// other failure (a timeout, a dropped connection, a server error) it is asked again after
++    /// [`Self::mempool_info_retry`] (a failing call counts against the servers and backs off).
++    mempool_info: Arc<SyncMutex<MempoolInfoSupport>>,
++    /// How long after a failure other than "method not found" `mempool.get_info` is not asked.
++    mempool_info_retry: Duration,
+     /// This computer's clock (tests set another one).
+     local_clock: fn() -> u32,
+     /// Set once the user was warned that this computer's clock is behind (review N-5).
+@@ -415,6 +419,42 @@ fn not_at_fault(message: impl Into<String>) -> anyhow::Error {
+     anyhow::Error::new(NotAtFault(message.into()))
+ }
+ 
++/// Cairnport (gap G-MEMPOOL): how long `mempool.get_info` is not asked after a failure other
++/// than "method not found".
++const MEMPOOL_INFO_RETRY: Duration = Duration::from_secs(10 * 60);
++
++/// Cairnport (gap G-MEMPOOL): what is known about the servers' `mempool.get_info`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum MempoolInfoSupport {
++    /// Not asked yet, or the last call worked.
++    Unknown,
++    /// Every server answered that it does not know the method.
++    Unsupported,
++    /// The last call failed for another reason; ask again from then on.
++    RetryAfter(Instant),
++}
++
++/// Cairnport (gap G-MEMPOOL): whether `error` is a server's JSON-RPC "method not found"
++/// (code -32601, as ElectrumX, Fulcrum and electrs send it, or their message for it).
++fn is_method_not_found(error: &bdk_electrum::electrum_client::Error) -> bool {
++    use bdk_electrum::electrum_client::Error;
++    let by_message = |message: &str| {
++        let message = message.to_ascii_lowercase();
++        message.contains("unknown method") || message.contains("method not found")
++    };
++    match error {
++        Error::Protocol(value) => {
++            value.get("code").and_then(serde_json::Value::as_i64) == Some(-32601)
++                || value
++                    .get("message")
++                    .and_then(serde_json::Value::as_str)
++                    .is_some_and(by_message)
++                || value.as_str().is_some_and(by_message)
++        }
++        _ => false,
++    }
++}
++
+ /// Whether a failed check of a server's chain is the server's fault (it then waits a while).
+ fn server_at_fault(error: &anyhow::Error) -> bool {
+     error.downcast_ref::<ServerUnreachable>().is_none()
+@@ -2611,7 +2651,8 @@ impl Client {
+             local_clock: unix_time_now,
+             clock_warned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+             tip_advanced: Arc::new(SyncMutex::new(None)),
+-            mempool_info_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++            mempool_info: Arc::new(SyncMutex::new(MempoolInfoSupport::Unknown)),
++            mempool_info_retry: MEMPOOL_INFO_RETRY,
+         })
+     }
+ 
+@@ -2755,19 +2796,35 @@ impl Client {
+     /// Cairnport (review R5-2): the mempool minimum fee rate the server reports
+     /// (`mempool.get_info`, Electrum protocol 1.6). Servers without it fail.
+     pub async fn mempool_min_fee(&self) -> Result<FeeRate> {
+-        use std::sync::atomic::Ordering;
+-        if self.mempool_info_unavailable.load(Ordering::Relaxed) {
+-            bail!("The servers do not report a mempool minimum fee");
++        match *self.mempool_info.lock().expect("mempool_info mutex poisoned") {
++            MempoolInfoSupport::Unsupported => {
++                bail!("The servers do not report a mempool minimum fee")
++            }
++            MempoolInfoSupport::RetryAfter(at) if Instant::now() < at => {
++                bail!("The servers did not answer mempool.get_info a short while ago")
++            }
++            _ => {}
+         }
+         let info = match self
+             .inner
+-            .call("mempool_get_info", |client| client.inner.raw_call("mempool.get_info", vec![]))
++            .call_async_with_multi_error("mempool_get_info", |client| {
++                client.inner.raw_call("mempool.get_info", vec![])
++            })
+             .await
+         {
+-            Ok(info) => info,
+-            Err(error) => {
+-                self.mempool_info_unavailable.store(true, Ordering::Relaxed);
+-                return Err(error.into());
++            Ok(info) => {
++                *self.mempool_info.lock().expect("mempool_info mutex poisoned") =
++                    MempoolInfoSupport::Unknown;
++                info
++            }
++            Err(errors) => {
++                let unsupported = !errors.is_empty() && errors.all(is_method_not_found);
++                *self.mempool_info.lock().expect("mempool_info mutex poisoned") = if unsupported {
++                    MempoolInfoSupport::Unsupported
++                } else {
++                    MempoolInfoSupport::RetryAfter(Instant::now() + self.mempool_info_retry)
++                };
++                return Err(anyhow::Error::from(errors.into_single_error()));
+             }
+         };
+         let btc_per_kvb = info
+@@ -5742,6 +5799,10 @@ mod lying_electrum_tests {
+         subscribe_delay: Option<Duration>,
+         /// Waits this long before answering `blockchain.transaction.get_merkle`.
+         merkle_delay: Option<Duration>,
++        /// The answer to `mempool.get_info`; `None` answers "unknown method" (gap G-MEMPOOL).
++        mempool_info: Option<std::result::Result<Value, String>>,
++        /// How often `mempool.get_info` was asked.
++        mempool_info_calls: Arc<std::sync::atomic::AtomicUsize>,
+     }
+ 
+     impl FakeServer {
+@@ -5813,6 +5874,12 @@ mod lying_electrum_tests {
+                         .map(|tx| json!(serialize_hex(tx)))
+                         .ok_or("No such mempool or blockchain transaction".to_string())
+                 }
++                "mempool.get_info" => {
++                    self.mempool_info_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++                    self.mempool_info
++                        .clone()
++                        .unwrap_or_else(|| Err(format!("unknown method {method}")))
++                }
+                 _ => Err(format!("unknown method {method}")),
+             }
+         }
+@@ -5822,7 +5889,11 @@ mod lying_electrum_tests {
+             let params = request["params"].as_array().cloned().unwrap_or_default();
+             match self.answer(method, &params) {
+                 Ok(result) => json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+-                Err(message) => json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": 2, "message": message}}),
++                Err(message) => {
++                    // ElectrumX and Fulcrum answer an unknown method with JSON-RPC -32601.
++                    let code = if message.starts_with("unknown method") { -32601 } else { 2 };
++                    json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": code, "message": message}})
++                }
+             }
+         }
+ 
+@@ -6051,6 +6122,72 @@ mod lying_electrum_tests {
+         client(urls, params).await
+     }
+ 
++    /// Gap G-MEMPOOL: a server that does not know `mempool.get_info` is not asked again.
++    #[tokio::test]
++    async fn mempool_info_is_not_asked_again_after_method_not_found() {
++        let server = mine_chain(5, TEST_BITS, 1, &[]);
++        let calls = server.mempool_info_calls.clone();
++        let (url, _) = server.spawn();
++        let mut client = client(&[url], test_params()).await;
++        client.mempool_info_retry = Duration::ZERO;
++
++        assert!(client.mempool_min_fee().await.is_err());
++        let asked = calls.load(std::sync::atomic::Ordering::SeqCst);
++        assert!(asked >= 1);
++        assert_eq!(*client.mempool_info.lock().unwrap(), MempoolInfoSupport::Unsupported);
++
++        assert!(client.mempool_min_fee().await.is_err());
++        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), asked);
++    }
++
++    /// Gap G-MEMPOOL: any other failure (here a server error) is not sticky: the method is
++    /// asked again after the retry interval, and a later answer is used.
++    #[tokio::test]
++    async fn mempool_info_is_asked_again_after_another_failure() {
++        let mut server = mine_chain(5, TEST_BITS, 1, &[]);
++        server.mempool_info = Some(Err("internal error: mempool busy".to_string()));
++        let calls = server.mempool_info_calls.clone();
++        let (url, state) = server.spawn();
++        let mut client = client(&[url], test_params()).await;
++        client.mempool_info_retry = Duration::from_secs(3600);
++
++        assert!(client.mempool_min_fee().await.is_err());
++        let asked = calls.load(std::sync::atomic::Ordering::SeqCst);
++        assert!(asked >= 1);
++        assert!(matches!(
++            *client.mempool_info.lock().unwrap(),
++            MempoolInfoSupport::RetryAfter(_)
++        ));
++
++        // Within the retry interval the servers are left alone.
++        assert!(client.mempool_min_fee().await.is_err());
++        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), asked);
++
++        // After it, the method is asked again and the answer is used.
++        state.lock().unwrap().mempool_info = Some(Ok(json!({"mempoolminfee": 0.00002})));
++        client.mempool_info_retry = Duration::ZERO;
++        *client.mempool_info.lock().unwrap() = MempoolInfoSupport::RetryAfter(Instant::now());
++        let rate = client.mempool_min_fee().await.unwrap();
++        // 2000 sat/kvB = 500 sat/kwu (the float conversion may round one up).
++        assert!((500..=501).contains(&rate.to_sat_per_kwu()), "{rate:?}");
++        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > asked);
++        assert_eq!(*client.mempool_info.lock().unwrap(), MempoolInfoSupport::Unknown);
++    }
++
++    #[test]
++    fn method_not_found_is_recognised_only_for_that_error() {
++        use bdk_electrum::electrum_client::Error;
++        assert!(is_method_not_found(&Error::Protocol(
++            json!({"code": -32601, "message": "unknown method \"mempool.get_info\""})
++        )));
++        assert!(is_method_not_found(&Error::Protocol(json!({"code": 1, "message": "Method not found"}))));
++        assert!(!is_method_not_found(&Error::Protocol(json!({"code": 2, "message": "daemon error"}))));
++        assert!(!is_method_not_found(&Error::IOError(std::io::Error::other("unknown method"))));
++        assert!(!is_method_not_found(&Error::IOError(std::io::Error::from(
++            std::io::ErrorKind::TimedOut
++        ))));
++    }
++
+     #[tokio::test]
+     async fn withholding_server_does_not_hold_back_the_tip() {
+         let honest = mine_chain(20, TEST_BITS, 1, &[]);
+-- 
+2.43.0
+

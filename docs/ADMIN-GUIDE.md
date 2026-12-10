@@ -28,7 +28,7 @@ pause trading for long.
 | PRICING | Fixed USD price and the fixed-or-market switch per market (VEY/BTC, VEY/XMR) |
 | FEES | Cairnport maker and taker fee per market (0% to 2%) |
 | DISPUTES | Record dispute decisions (payouts are made in the dispute screen of an arbitrator node) |
-| MODERATION | Ban and unban offers, nodes and BTC/XMR payment addresses |
+| MODERATION | Ban and unban offers, nodes and BTC/XMR payment addresses (a node ban is by onion address, which its owner can change: see "Bans") |
 | RECOVERY | Record stuck-trade recovery approvals (`tools/recover_trapped.py`) |
 | SAFETY | Emergency pause and resume (see "Emergency pause"), confirmation tiers, VEY checkpoints (`VEY_CHECKPOINT`, always co-signed) |
 | ARBITRATORS | Admit arbitrators (`ARBITRATOR_ADD`, always co-signed) and remove them (`ARBITRATOR_REMOVE`, see "Arbitrators, filters and alerts") |
@@ -52,7 +52,7 @@ Every admin may add a note.
    password of at least 12 characters. The app shows the admin's public key.
 2. The root key holder runs, on the offline computer:
 
-       java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool issue-cert --dir ROOT_DIR \
+       java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool issue-cert --dir ROOT_DIR --network VEY_TESTNET \
             --admin-pub <ADMIN_PUBLIC_KEY> --label "Name (role)" --roles PRICING,FEES --days 90
 
    and sends the printed certificate to the admin and to a second root key holder.
@@ -60,12 +60,19 @@ Every admin may add a note.
    key) and approves it. The approval names the certificate in readable form (`label=... roles=... key=... from=...
    until=...`, review R-8), and a hardware root key shows that text on its screen: check it there.
 
-       java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --dir ROOT2_DIR --cert <CERTIFICATE>
+       java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --dir ROOT2_DIR --network VEY_TESTNET --cert <CERTIFICATE>
 
    The printed record is pasted into **Admin > Admins > Send a root record** on any node (or `RelayAdminRecord`).
    Until it arrives, nodes refuse the certificate ("1 of 2 root keys"), and only records signed after the approval count.
 4. The admin unlocks the Admin section and imports the certificate. This publishes the admin's first record
    (`ADMIN_ACTIVATED`), so the appointment is in the audit log.
+
+**Signatures name the network (gap G-B11).** Every certificate and admin record is signed for one network: the
+signature covers the network's name (`VEY_TESTNET`, later the mainnet name), so it counts on no other network, even
+where the same keys were used. `CairnportAdminTool` needs `--network` for every command except `keygen`; give the
+network the certificate or record is for. Certificates and records signed before this change name no network; they
+keep counting on `VEY_TESTNET` only, until they are signed again, and never on any other network. Never use one root
+or admin key on two networks (`KEY-CEREMONY.md`).
 
 ## Removing an admin
 
@@ -74,7 +81,7 @@ The root key holder signs a revocation. `--last-valid-hash` is the record hash (
 the admin's chain keep counting; anything else the admin signed, before or after, under any date and even as a
 second record with an old number, is ignored by every node. Use `none` to void every record of that admin.
 
-    java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool revoke --dir ROOT_DIR \
+    java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool revoke --dir ROOT_DIR --network VEY_TESTNET \
          --admin-pub <ADMIN_PUBLIC_KEY> --last-valid-hash <RECORD_HASH|none> --reason "laptop lost"
 
 A revocation counts only when two different root keys back it. The second root key holder runs the same command with
@@ -178,14 +185,20 @@ The change applies from the moment of the co-signature:
 - every governance record: `ARBITRATOR_ADD`, `FILTER_APPROVE`, `FILTER_REVOKE`, `ALERT_APPROVE`, `ALERT_REVOKE` and
   `VEY_CHECKPOINT`, both signatures from hardware keys with `DEVICE_KEY` certificates;
 - `ARBITRATOR_REMOVE` when it would leave fewer than two arbitrators, or when its admin already has a removal in force
-  that it made alone.
+  that it made alone;
+- lifting another admin's ban (`UNBAN_OFFER`, `UNBAN_NODE`, `UNBAN_PAYMENT_ADDRESS` of a ban that a different admin
+  made, gap G-B12). An admin lifts their own bans alone.
 
 **Price and mode changes wait only 6 hours (review R4, P-4).** While a fixed price or a fixed-or-market switch waits for
 its co-signature, everyone can read it, so its market is held: no new offers, no offer signing, no takes (running
 trades and releases go on). The hold lasts as long as the record can be co-signed, and that is only 6 hours for these
 records (not 72); after that the record is refused and must be signed again. One admin can put at most one such change
-up for co-signature a day, so a stolen PRICING key holds a market for at most 6 hours a day. Price, mode and fee
-records may be dated at most 60 seconds ahead of a node's clock.
+up for co-signature a day, so a stolen PRICING key holds a market for at most 6 hours a day.
+
+**Dates.** The newest record wins, so a record dated ahead could win over everything signed until its date. Every
+admin record may be dated at most 60 seconds ahead of a node's clock (gap G-B12); a later one waits, unseen, until its
+time. Two exceptions: a pause (see "Emergency pause") and root records (revocations and certificate approvals, made on
+an offline computer), which keep 10 minutes.
 
 The pending list is in **Admin > Safety** and in `GetAdminPolicies` (`pending`). Co-sign there, or with
 `AdminAction` type `COSIGN`. Read what you co-sign: your signature makes it count. The co-signature carries a readable
@@ -207,6 +220,24 @@ These used to need one privilege key, held in software. Now (second sweep P-1, r
   escrow of its trades at 90 block rewards (halved during a hashrate anomaly; one counterparty may use at most 25% of
   it, traders without a completed trade on that node together at most 50%), so the number of arbitrators also sets
   how much escrow the network can hold open at once.
+- **What a ruling can do on its own** (second sweep P-2, review R4-2). A trader's node co-signs an arbitrator's
+  dispute payout only when both of these hold:
+  - **The wait is over.** At least 12 hours have passed since this node itself first took in the dispute, by its own
+    clock (`cairnport.minRulingWaitMinutes` can only raise it, except on the isolated VEY testnet with the test
+    harness). Dates chosen by the opener or the arbitrator are never used. A ruling that arrives earlier stays
+    pending and is checked again when the wait is over. A ruling for a dispute this node never saw opened (it missed
+    the "dispute opened" message) is not dropped: the dispute is registered from the ruling, shown to the user with a
+    notice, and the 12 hours count from that moment, so the trader can still answer in the dispute chat first.
+  - **It does not contradict this node's own payment watcher.** Refused: a ruling that pays the buyer less than the
+    trade amount after this node's watcher confirmed the buyer's full payment; and, on the seller's node, a ruling that
+    gives the buyer the trade amount when the trade period is over and the watcher, still watching, saw no payment.
+
+  The other trader's signature over the dispute request is checked, but a dispute without it (opened by an older
+  node, or registered from the ruling) is accepted on the same terms; only a warning is logged. A refused ruling is
+  logged, shown to the user and answered with a NACK; this node signs nothing. The limits are per node: the other
+  trader's node can still co-sign, so an arbitrator together with one trader (2 of 3) can still pay out a ruling the
+  watchers cannot contradict, for example when the payment was never visible to them. Run at least two
+  arbitrators held by different people, and check a sample of rulings against the watchers' records.
 - **Filters.** A filter is published without a key (desktop filter window, or `FilterManager.addCairnportFilter`); the
   node prints the `FILTER_APPROVE` body: the filter's hash and its readable content (at most 200 characters, so the
   device shows all of it). It applies only once two FILTERS admins sign and co-sign that body, and stops applying,
@@ -241,6 +272,38 @@ second SAFETY admin, both on `DEVICE_KEY` hardware keys (review R4-3). Nodes use
 
 The daemon-side signed checkpoint files are a separate mechanism with their own keys (`VEY-CHECKPOINTS.md`).
 
+**Getting signed checkpoint files to users' own VEY nodes (gap G-CKPUSH).** A `VEY_CHECKPOINT` record may carry the
+checkpoint signers' signed file for its block (Admin > Safety, "signed checkpoint file", or `signedFile` in base64 over
+the API; at most 3000 characters in base64). Nodes take the record only if the file is a canonical
+`veylorah-signed-checkpoints v1` file with a `checkpoint HEIGHT HASH` line for the record's height and hash and at
+least one signature line. The hardware device shows height, hash and `signedFileSha256=`, the SHA-256 of the file
+(review R6-14): compare it with `sha256sum` of the file you meant to attach before you sign, since the file may name
+more checkpoints than the record. Once the record applies (co-signed as always), each user's Cairnport gives the
+newest such file to the VEY node it uses, with `set_signed_checkpoints`, but only if that node is the user's own node
+on this computer: the node the app started and runs, or the one the user named with
+`-Dcairnport.ownLocalVeyNode=http://127.0.0.1:<port>` (review R6-14; a loopback address alone may be an SSH tunnel to
+a node elsewhere). The node checks the file's signatures against the signer keys built into it, so a wrong file is
+simply refused. Remote nodes are never sent anything. **Compatibility:** nodes of trade protocol 4 cannot verify any
+record of this release (review R6-3); the release moves to trade protocol 5, so they no longer trade with it.
+
+**Refused reorganisations (gap G-REORG, review R6-6).** A VEY node with patch 0013 refuses a reorganisation deeper
+than its limit and reports it in `get_info` (`refused_reorg_time`, `_height`, `_depth`). The exchange app acts on each
+refusal once, when it first sees it, and only if it is recent by height (the split within its depth plus 60 blocks of
+the tip; the node's clock is not used) and comes from the user's own VEY node (as above: the node the app runs, or the
+one named with `-Dcairnport.ownLocalVeyNode`). Then it refuses new trades and holds deposits at or above the split
+height that have not unlocked, for 1 hour after the latest new refusal; a competing chain that keeps growing renews
+the hold for at most 6 hours in all. After that the hold ends and users are told that the admins decide: publish a
+pause or a checkpoint. A refusal reported by a remote node is shown as a warning and holds nothing (a remote node could
+report one forever). Investigate at once: a competing chain with more work exists.
+
+## Bans
+
+Offer, maker-node and payment-address bans (MODERATION) apply when an offer enters the offer book, at each recheck and
+in the market data API (gap G-B13). A node ban names the maker's onion address. An onion address costs nothing to
+change: a banned maker that starts with a new onion address (a new Tor key, or a new app data folder) is not covered by
+it (review R6-14). Treat a node ban as a speed bump; ban the offers and the payment addresses too, and expect to repeat
+it.
+
 ## Price nodes
 
 On Cairnport networks fixed prices are converted only with Cairnport's own price nodes, pinned in the build
@@ -257,6 +320,13 @@ An admin with the SAFETY role can pause new trading on one market (`BTC` or `XMR
 
 - alone: up to 6 hours, once in 24 hours per admin;
 - with a co-signature: up to 7 days.
+
+Pauses are judged fail closed against each node's clock (gap G-B9). A pause dated up to 2 hours ahead of a node's clock
+is taken in and is in force from when the node has it, not from its date, and runs its length from then (review R6-2:
+a date set ahead does not make it longer). A pause that a node first sees after its date (up to 1 hour late) runs its
+full length from when that node first saw it. Its end therefore differs by node by at most the delay in delivery. When
+a node first had each record is kept on disk (review R6-8), so a restart does not move a pause's end; records a node
+held from before that was kept run from their own date, as on every other node.
 
 While paused, nodes refuse to create, sign or take offers on that market. Trades already running are not stopped;
 the payments code holds automatic releases during a pause (crypto payments stage 5). A pause ends by itself; the
@@ -335,8 +405,29 @@ recovery). Changing these needs a new release.
 
 The Admin section locks itself after 15 minutes without use, and after 2 hours in any case. After 5 wrong passwords
 unlocking pauses for 5 minutes, doubling each time (at most an hour on this computer, at most a day over the API;
-the two are counted separately, so API guesses cannot lock out the desktop). Before signing, the app checks that the
-computer's clock is not behind the admin's last record.
+the two are counted separately, so API guesses cannot lock out the desktop). Over the API, failures are also counted
+per caller (gap G-B10): each remote address has its own count (IPv6 callers by /64, with a further count per /48),
+callers over Tor share one, and callers on the same computer (loopback) have their own count. All remote callers
+together also have a larger shared count, so many addresses cannot guess quickly. Wrong guesses from one place
+therefore never lock out the owner on this computer or over Tor (review R6-5).
+A caller that has used up its own count is refused until its wait ends, even with the right password, so guessing
+stays slow.
+
+Before signing, the app checks the computer's clock (gap G-B9, review R6-1). There is no peer clock to compare with
+(the VEY node's "adjusted time" is a projection of block times, capped low on purpose, so it is not used), so the
+check has only one-sided bounds:
+
+- more than 10 minutes behind the median time of the last 11 VEY blocks (which lies in the past on an honest chain);
+- more than 2 hours ahead of the newest block of a synced VEY node (a stalled chain looks the same);
+- behind, by more than 30 seconds, the time at which this computer received the newest applied record of another admin
+  (both times by this computer's clock: the clock went back).
+
+It also checks that the clock is not behind the admin's own last record. A problem does not refuse the action: the
+app asks you to check the clock against a trusted time (a phone, a radio clock). If the clock is wrong, set it right
+(NTP) and try again. If it is right (for example the VEY chain is slow or stalled), confirm it: in the admin screen
+with "The clock is right, sign", over the API with `AdminAction` type `CONFIRM_CLOCK` and the admin password. Records
+are then signed for 15 minutes without the check. A pause can therefore always be signed in an incident. Receivers
+hold a record dated more than 60 seconds ahead until their clock reaches it, so keep the clock within 30 seconds.
 
 Over the API (gRPC), every admin action (`ImportAdminCert`, `SetMarketPolicy`, `SetFeePolicy`, `AdminAction`,
 `PrepareAdminAction`, `SubmitSignedAdminAction`) must carry the admin password again in `admin_password`; for a hardware

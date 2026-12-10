@@ -9,6 +9,9 @@ Two traders (alice = buyer/taker, bob = seller/maker) and one arbitrator, each a
 patches 0001-0043), against one isolated Veylorah FCMP++ node pair on 127.0.0.1 (node A 38081, node B 38181,
 exclusive peers, fixed difficulty 1). Wallets: veylorah-wallet-rpc built from Veylorahlab/veylorah main 806e8a8 plus
 Cairnport patches veylorah-fcmp 0001-0009 (pinned tarball, `evidence/phase5/wallet-bins-SHA256SUMS`).
+That was the base for this pilot only. The current base is Veylorah 56207ef (upstream's testnet code with its
+security fixes since 806e8a8: 7a53cd2, b0586e0, bc201d6, d0d33ea, abf6a47) plus veylorah-fcmp 0001-0018, which
+apply to it unchanged (gap G-VEYBASE); the pilot was not rerun on it.
 
 Trade 1 was the compatibility gate: every deposit and payout had to be FCMP++ in the transaction data (rct type 7,
 an FCMP++ proof, no CLSAG, no ring members, Carrot outputs), else the pilot stopped (FORMAT_STOP). It never fired

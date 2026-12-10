@@ -1,0 +1,280 @@
+From 1bf36b7dcb4282c83354c65ac2c63fab61254b1f Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:59:30 +0000
+Subject: [PATCH 198/207] Cairnport: admin computers with a wrong clock do not
+ sign, and pauses are judged fail closed against each node's clock (gap G-B9)
+
+Admin records were dated by the signer's clock with no check, and pauses were
+judged against each viewer's clock: a SAFETY admin whose clock was set hours
+behind published a pause that arrived already expired (and used up the daily
+pause), one whose clock was ahead blocked their own chain, and a seller whose
+clock was behind saw a fresh pause as not started and released.
+
+Signing: before any record is dated, the admin's computer compares its clock
+with the VEY node's network-adjusted time (the median of its peers' clocks),
+the median time of the last 11 blocks, and the newest record another admin made.
+Further than 2 minutes off, it refuses to sign and says which source disagrees.
+A source that cannot be read is skipped.
+
+Viewing (pauses only, fail closed):
+- a pause dated ahead of this node's clock is taken in up to 2 hours ahead and is
+  in force from now, not from its date;
+- a pause this node first sees after its date (it arrived up to an hour late)
+  runs its full length from when this node first had it. When each pause was
+  first seen is kept in memory; after a restart pauses less than an hour old
+  count from the restart (a pause on this node can only get longer).
+The records and what they apply stay the same on every node; only how long a
+pause holds this node depends on its own sight.
+
+Test: CairnportAdminTest.pauseWindowIsFailClosedAgainstClocks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/admin/CairnportAdminRules.java  | 32 +++++++++++
+ .../admin/CairnportAdminService.java          | 55 ++++++++++++++++++-
+ .../cairnport/admin/CairnportAdminState.java  | 24 +++++++-
+ .../cairnport/admin/CairnportAdminTest.java   | 37 +++++++++++++
+ 4 files changed, 144 insertions(+), 4 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index 97fff89f7..c9d3dccf3 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -58,10 +58,42 @@ public final class CairnportAdminRules {
+     /** Second sweep P-4: price, mode and fee records may be dated ahead only by clock skew; later ones wait unseen. */
+     public static final long MAX_POLICY_FUTURE_SKEW_MS = 60 * 1000;
+ 
++    /**
++     * Review B-9: a pause dated ahead of a node's clock (the node's clock is behind, or the signer's ahead) is taken in up to
++     * this far ahead and is in force from when the node has it, not from its date (fail closed for a safety hold).
++     */
++    public static final long MAX_PAUSE_AHEAD_MS = 2 * 60 * 60 * 1000;
++    /**
++     * Review B-9: a pause this node first sees after its date (it arrived late, or the signer's clock was behind) runs its
++     * full length from when this node first saw it, if it arrived at most this long after its date.
++     */
++    public static final long MAX_PAUSE_LATE_MS = 60 * 60 * 1000;
++    /** Review B-9: an admin's computer refuses to sign while its clock is further than this from the network's time. */
++    public static final long MAX_SIGNER_CLOCK_SKEW_MS = 2 * 60 * 1000;
++
+     /** How far ahead of a node's clock a record of this type may be dated and still be taken in (else it waits, unrelayed). */
+     public static long maxFutureSkew(@javax.annotation.Nullable AdminRecordType type) {
++        if (type == AdminRecordType.PAUSE) return MAX_PAUSE_AHEAD_MS;
+         return type == AdminRecordType.SET_MARKET_POLICY || type == AdminRecordType.SET_FEE_POLICY ? MAX_POLICY_FUTURE_SKEW_MS : MAX_FUTURE_SKEW_MS;
+     }
++
++    /**
++     * Review B-9: why this computer's clock ({@code now}) is too far from the network's time to sign an admin record, or
++     * null. Each source is optional: the VEY node's network-adjusted time (the median of its peers' clocks), the median
++     * time of the last blocks (always in the past on an honest chain) and the newest record another admin made.
++     */
++    @javax.annotation.Nullable
++    public static String signerClockProblem(long now, @javax.annotation.Nullable Long adjustedTimeMs, @javax.annotation.Nullable Long chainMedianTimeMs,
++                                            @javax.annotation.Nullable Long newestOtherRecordMs) {
++        if (adjustedTimeMs != null && adjustedTimeMs > 0 && Math.abs(now - adjustedTimeMs) > MAX_SIGNER_CLOCK_SKEW_MS)
++            return "this computer's clock is " + Math.abs(now - adjustedTimeMs) / 1000 + " seconds " + (now < adjustedTimeMs ? "behind" : "ahead of")
++                    + " the network's time (VEY node peers)";
++        if (chainMedianTimeMs != null && chainMedianTimeMs > 0 && now < chainMedianTimeMs - MAX_SIGNER_CLOCK_SKEW_MS)
++            return "this computer's clock is behind the VEY chain's recent block times";
++        if (newestOtherRecordMs != null && newestOtherRecordMs > now + MAX_SIGNER_CLOCK_SKEW_MS)
++            return "this computer's clock is behind another admin's newest record (" + new java.util.Date(newestOtherRecordMs) + ")";
++        return null;
++    }
+     public static final BigDecimal MAX_USD_PRICE = new BigDecimal("1000000000");
+     public static final int MAX_USD_DECIMALS = 8;
+     /** A new fixed price may be at most this many times the previous one, or at least its inverse. */
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index e18f4ce93..4b1a92b28 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -186,6 +186,8 @@ public class CairnportAdminService {
+         }, RECOMPUTE_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+     }
+ 
++    private final Map<String, Long> pauseFirstSeen = new java.util.concurrent.ConcurrentHashMap<>();
++
+     public synchronized void recompute() {
+         List<CairnportAdminRecord> records;
+         try {
+@@ -194,7 +196,10 @@ public class CairnportAdminService {
+         } catch (NullPointerException e) {
+             return; // the record store is not read from disk yet; the listener and timer recount once it is
+         }
+-        state = CairnportAdminState.compute(records, System.currentTimeMillis());
++        long now = System.currentTimeMillis();
++        // review B-9: when this node first had each pause, so a pause that arrived late still runs its full length here
++        for (CairnportAdminRecord r : records) if (r.getRecordType() == AdminRecordType.PAUSE) pauseFirstSeen.putIfAbsent(r.getHashHex(), now);
++        state = CairnportAdminState.compute(records, now, pauseFirstSeen);
+         listeners.forEach(l -> {
+             try {
+                 l.accept(state);
+@@ -760,6 +765,10 @@ public class CairnportAdminService {
+ 
+     private long nextCreatedAt(@Nullable CairnportAdminRecord prev) {
+         long now = System.currentTimeMillis();
++        // review B-9: a record dated by a wrong clock arrives already expired (a pause) or blocks this admin's chain
++        String clock = CairnportAdminRules.signerClockProblem(now, networkAdjustedTimeMs(), chainMedianTimeMs(), newestOtherRecordMs(prev));
++        if (clock != null) throw new IllegalStateException("Not signed: " + clock + ". Set this computer's clock right (it must be within "
++                + CairnportAdminRules.MAX_SIGNER_CLOCK_SKEW_MS / 1000 + " seconds of the network's time), then try again");
+         if (prev != null && prev.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS)
+             throw new IllegalStateException("This computer's clock is behind your last admin record (" + new java.util.Date(prev.getCreatedAt())
+                     + "); fix the clock first, or the new record would be dated in the future");
+@@ -767,6 +776,50 @@ public class CairnportAdminService {
+         return prev == null ? now : Math.max(now, prev.getCreatedAt() + 1);
+     }
+ 
++    /** Review B-9: the VEY node's network-adjusted time (median of its peers' clocks), or null if it cannot be read. */
++    @Nullable
++    private static Long networkAdjustedTimeMs() {
++        try {
++            monero.daemon.MoneroDaemon d = haveno.core.trade.HavenoUtils.xmrConnectionService == null ? null : haveno.core.trade.HavenoUtils.xmrConnectionService.getMonerod();
++            Long t = d == null ? null : d.getInfo().getAdjustedTimestamp();
++            return t == null || t <= 0 ? null : t * 1000;
++        } catch (Exception e) {
++            log.warn("Cairnport: cannot read the network time from the VEY node: {}", e.getMessage());
++            return null;
++        }
++    }
++
++    /** Review B-9: the median timestamp of the last 11 VEY blocks, or null if it cannot be read. */
++    @Nullable
++    private static Long chainMedianTimeMs() {
++        try {
++            monero.daemon.MoneroDaemon d = haveno.core.trade.HavenoUtils.xmrConnectionService == null ? null : haveno.core.trade.HavenoUtils.xmrConnectionService.getMonerod();
++            if (d == null) return null;
++            long tip = d.getLastBlockHeader().getHeight();
++            List<Long> times = new ArrayList<>();
++            for (monero.daemon.model.MoneroBlockHeader h : d.getBlockHeadersByRange(Math.max(0, tip - 10), tip)) times.add(h.getTimestamp());
++            if (times.isEmpty()) return null;
++            java.util.Collections.sort(times);
++            return times.get(times.size() / 2) * 1000;
++        } catch (Exception e) {
++            log.warn("Cairnport: cannot read the VEY chain's block times: {}", e.getMessage());
++            return null;
++        }
++    }
++
++    /** Review B-9: the date of the newest record another admin made that this node holds, or null. */
++    @Nullable
++    private Long newestOtherRecordMs(@Nullable CairnportAdminRecord ownLast) {
++        long newest = 0;
++        String me = ownLast == null ? null : ownLast.getSignerHex();
++        for (CairnportAdminState.AuditEntry a : state.getAuditLog()) {
++            CairnportAdminRecord r = a.getRecord();
++            if (r.isRootRecord() || r.getSignerHex().equals(me) || a.getStatus() == CairnportAdminState.Status.FUTURE) continue;
++            newest = Math.max(newest, r.getCreatedAt());
++        }
++        return newest == 0 ? null : newest;
++    }
++
+     private CairnportAdminRecord publishLocked(AdminRecordType type, Map<String, String> body) throws IOException {
+         byte[] pub = unlockedKey.getPubKey();
+         CairnportAdminCert cert = checkCanAct(type, body, pub);
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 6cdf9cea2..67afcafa2 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -204,6 +204,8 @@ public final class CairnportAdminState {
+     /** Second sweep P-1: approved alerts (the approving records' bodies). */
+     private final List<Map<String, String>> approvedAlerts = new ArrayList<>();
+     private final transient Map<String, Long> lastPauseBySigner = new HashMap<>();
++    /** Review B-9: when this node first had each record (record hash to its clock), see {@link #compute(Collection, long, Map)}. */
++    private transient Map<String, Long> firstSeen = Map.of();
+     /** Review R4 (P-4): when each admin last put a price or mode change up for co-signature (it holds its market). */
+     private final transient Map<String, Long> lastPriceHoldBySigner = new HashMap<>();
+     /** Review R4 (P-1): arbitrators removed by one admin alone, and still removed, to that admin's key. */
+@@ -231,7 +233,16 @@ public final class CairnportAdminState {
+     }
+ 
+     public static CairnportAdminState compute(Collection<CairnportAdminRecord> records, long now) {
++        return compute(records, now, Map.of());
++    }
++
++    /**
++     * @param firstSeen when this node first had each record (by record hash), for pauses that arrived late (review B-9);
++     *                  node-local, so only the length of a pause on this node depends on it, never what applies
++     */
++    public static CairnportAdminState compute(Collection<CairnportAdminRecord> records, long now, Map<String, Long> firstSeen) {
+         CairnportAdminState s = new CairnportAdminState();
++        s.firstSeen = firstSeen == null ? Map.of() : firstSeen;
+         Map<CairnportAdminRecord, Status> status = new HashMap<>();
+         Map<CairnportAdminRecord, String> detail = new HashMap<>();
+         long horizon = now + CairnportAdminRules.MAX_FUTURE_SKEW_MS;
+@@ -303,7 +314,8 @@ public final class CairnportAdminState {
+         List<CairnportAdminRecord> ordered = new ArrayList<>(linked);
+         ordered.sort(APPLY_ORDER);
+         for (CairnportAdminRecord r : ordered) {
+-            if (r.getCreatedAt() > horizon || r.getCreatedAt() > now + CairnportAdminRules.maxFutureSkew(r.getRecordType())) {
++            boolean pauseAhead = r.getRecordType() == AdminRecordType.PAUSE; // review B-9: a pause may be dated ahead (see apply)
++            if ((!pauseAhead && r.getCreatedAt() > horizon) || r.getCreatedAt() > now + CairnportAdminRules.maxFutureSkew(r.getRecordType())) {
+                 status.put(r, Status.FUTURE); detail.put(r, "dated in the future"); continue;
+             }
+             if (r.getRecordType() == AdminRecordType.ROOT_REVOKE) {
+@@ -850,8 +862,14 @@ public final class CairnportAdminState {
+                 return null;
+             }
+             case PAUSE: {
+-                long until = at + Integer.parseInt(b.get("minutes")) * 60_000L;
+-                pauses.add(new Pause(b.get("scope"), b.get("reason"), at, until, List.copyOf(signers), r.getHashHex(), signers.size() > 1));
++                long length = Integer.parseInt(b.get("minutes")) * 60_000L;
++                // review B-9, fail closed: a pause dated ahead of this node's clock is in force from now, and one that
++                // arrived late (by at most MAX_PAUSE_LATE_MS) runs its full length from when this node first had it
++                long from = Math.min(at, computedAt);
++                long until = at + length;
++                Long seen = firstSeen.get(r.getHashHex());
++                if (seen != null && seen > at && seen - at <= CairnportAdminRules.MAX_PAUSE_LATE_MS) until = Math.max(until, seen + length);
++                pauses.add(new Pause(b.get("scope"), b.get("reason"), from, until, List.copyOf(signers), r.getHashHex(), signers.size() > 1));
+                 return null;
+             }
+             case RESUME: {
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 401f46aaa..3867590e0 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1269,6 +1269,43 @@ public class CairnportAdminTest {
+         assertTrue(CairnportAdminState.lowersAny(t, CairnportAdminRules.parseTiers("BTC", "1000000:3,20000000:6,*:12", err)));
+     }
+ 
++    // review B-9 (gap G-B9): pauses are judged fail closed against this node's clock, and an admin's computer with a
++    // wrong clock does not sign
++    @Test
++    public void pauseWindowIsFailClosedAgainstClocks() {
++        Admin a = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord pz = a.sign(AdminRecordType.PAUSE, Map.of("scope", "BTC", "minutes", "60", "reason", "bad node"));
++        long at = pz.getCreatedAt();
++        // this node's clock is 30 minutes behind: the pause is in force now, not only from its date
++        long behind = at - 30 * 60_000L;
++        CairnportAdminState s = CairnportAdminState.compute(List.of(pz), behind);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, pz));
++        assertNotNull(s.getPause("BTC", behind));
++        // more than MAX_PAUSE_AHEAD_MS ahead: waits
++        s = CairnportAdminState.compute(List.of(pz), at - CairnportAdminRules.MAX_PAUSE_AHEAD_MS - 60_000L);
++        assertEquals(CairnportAdminState.Status.FUTURE, statusOf(s, pz));
++        // it arrived 50 minutes after its date: it runs its full hour from then on this node
++        long late = at + 50 * 60_000L;
++        s = CairnportAdminState.compute(List.of(pz), late, Map.of(pz.getHashHex(), late));
++        assertNotNull(s.getPause("BTC", late + 59 * 60_000L));
++        assertNull(s.getPause("BTC", late + 61 * 60_000L));
++        // without that it would have ended at its own date plus an hour
++        s = CairnportAdminState.compute(List.of(pz), late);
++        assertNull(s.getPause("BTC", at + 61 * 60_000L));
++        // a pause first seen long after its date is history: not extended
++        long old = at + 2 * CairnportAdminRules.MAX_PAUSE_LATE_MS;
++        s = CairnportAdminState.compute(List.of(pz), old, Map.of(pz.getHashHex(), old));
++        assertNull(s.getPause("BTC", old + 1000));
++        // the signer's clock check
++        long now = 1_800_000_000_000L;
++        assertNull(CairnportAdminRules.signerClockProblem(now, now + 30_000L, now - 20 * 60_000L, now + 30_000L));
++        assertNull(CairnportAdminRules.signerClockProblem(now, null, null, null));
++        assertNotNull(CairnportAdminRules.signerClockProblem(now, now + 7 * 3_600_000L, null, null)); // 7 hours behind the peers
++        assertNotNull(CairnportAdminRules.signerClockProblem(now, now - 7 * 3_600_000L, null, null)); // 7 hours ahead
++        assertNotNull(CairnportAdminRules.signerClockProblem(now, null, now + 10 * 60_000L, null)); // behind the chain
++        assertNotNull(CairnportAdminRules.signerClockProblem(now, null, null, now + 10 * 60_000L)); // behind another admin
++    }
++
+     @Test
+     public void s3EmergencyPauseLimits() {
+         Admin a = new Admin(AdminRole.SAFETY);
+-- 
+2.43.0
+

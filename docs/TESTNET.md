@@ -130,6 +130,34 @@ series; to put it in the image, write the new jars' sums into `HAVENO-SHA256SUMS
 and build with `--build-arg HAVENO_SERIES=<number of the last patch>`. To rebuild the tested
 0036 jars instead, apply only the first 36 patches: `git -C <haveno> am $(ls <repo>/patches/haveno/*.patch | head -n 36)`.
 
+**The committed jars predate hardening rounds 4-6. Rebuild them before testing those rounds** (gap G-DOCS).
+An image built from the committed `HAVENO-SHA256SUMS` runs series 0036, so it contains none of the
+fixes of rounds 4, 5 and 6 (every patch after 0036 in `patches/haveno/`). A testnet run meant to check
+those rounds must use jars built from the whole series, with their sums regenerated:
+
+    git -C <haveno> am <repo>/patches/haveno/*.patch                 # the whole series
+    scripts/build-jitpack-deps.sh <haveno>                            # as above
+    scripts/build-monero-java.sh <haveno>                             # monero-java 0.8.65-vey7 now; it prints the
+                                                                      # expected hash, and Gradle's verification
+                                                                      # metadata refuses any other jar
+    cp <wallet-bins archive> <haveno>/.localnet/cairnport-vey-bins-linux-x86_64.tar.gz
+                                                                      # the archive whose SHA-256 the series pins
+                                                                      # (cairnportBinsSHA256 in <haveno>/build.gradle;
+                                                                      # the FCMP++ bins since patch 0037, not the
+                                                                      # scripts/build-wallet-bins.sh archive above)
+    (cd <haveno> && ./gradlew --no-daemon -PcairnportTorPlaceholder=localhost-test :daemon:shadowJar :seednode:shadowJar)
+    cp <haveno>/daemon/build/libs/daemon-all.jar build/haveno/daemon.jar
+    cp <haveno>/seednode/build/libs/seednode-all.jar build/haveno/seednode.jar
+    (cd build/haveno && sha256sum daemon.jar seednode.jar > HAVENO-SHA256SUMS)
+    last=$(ls <repo>/patches/haveno/*.patch | tail -n 1 | xargs basename | cut -c1-4)
+    docker build -f docker/Dockerfile.haveno --build-arg HAVENO_SERIES=$last -t cairnport/haveno-testnet:$last .
+
+Add a line for the new jars to `build/haveno/HAVENO-BUILDS.txt` (commit, series, both hashes, the runs that
+used them) and commit the new `HAVENO-SHA256SUMS` only after the runs. Placeholder-Tor jars are for this
+localhost network only. Once `.github/workflows/haveno-jars.yml` (two CI builds compared,
+`HAVENO-REPRODUCIBLE-BUILD.md`) has produced a matching pair, take the jars and `HAVENO-SHA256SUMS` from
+its `haveno-jars-release` artifact instead.
+
 Run all commands from the repository root (`<repo>`). The jar hashes in
 `HAVENO-SHA256SUMS` are those of the jars the tests ran; a rebuild on
 another host has not been compared with them, so a mismatch is not by itself
@@ -167,6 +195,11 @@ witness and its key refuses to offer, take or sign (node policy; since 0036 also
 for the tests that show this refusal. A trade is bound to the witness URL and key it first used: change either only
 between trades. Witness and nodes must be upgraded together (the 0034 bearer protocol is not accepted). In production
 the witness must run on a host the trading node's operator cannot roll back, ideally held by another party.
+
+Upgrading to the round-6 build (review R6-3): the trade protocol version is now 5. Nodes of the round-5 build (version 4)
+cannot trade with round-6 nodes. Admin records and certificates signed in the old (v1) format are accepted on
+VEY_TESTNET only if signed before 2027-01-01, and not at all from 2027-03-01 (review R6-14). Finish or cancel open
+trades, then upgrade the arbitrator and every trading node together.
 
 Recovery tool (`tools/recover_trapped.py`, 0035): there is no default wallet password. Pass `--password-file` (mode
 600, refused if group- or world-readable) or `CAIRNPORT_WALLET_PASSWORD`.

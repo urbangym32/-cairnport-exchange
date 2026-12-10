@@ -16,6 +16,12 @@ internal code `XMR`.
      `"xmr-view:<primary address>"`, or `"xmr-view:<primary address>#N"` to pick wallet account N (1 to 49,
      default 21).
    - Account 0, the wallet's everyday account, is never used.
+   - Saving the watch address in the app (Account, crypto accounts) needs three things (second sweep P-5, gap
+     G-P5XMR): the wallet's spend-key signature of the message the app shows; this node's own view wallet must belong
+     to the address; and either this node's Monero buyer wallet (`cairnport.xmrBuyerWalletRpc`) is that same wallet
+     and can spend, or the seller types the last 8 characters of the address of wallet account N as their own wallet
+     shows it under its accounts. The app never shows that address, so someone who sends the seller an address and a
+     signature (a "support" scam) cannot also send what the seller must read from their own wallet.
 2. **Fresh subaddress per trade:** when a trade starts, the seller's node checks four things:
    - both wallets belong to that address;
    - both wallets really are view-only, checked by asking for a spend signature that must not verify;

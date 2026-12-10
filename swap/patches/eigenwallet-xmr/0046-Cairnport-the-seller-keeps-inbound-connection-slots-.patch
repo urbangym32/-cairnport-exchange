@@ -1,0 +1,458 @@
+From 445a10c0d3dfe54a671edfd17465df4a88c96dc8 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:55:24 +0000
+Subject: [PATCH 46/56] Cairnport: the seller keeps inbound connection slots
+ for buyers with a swap (gap G-SL4)
+
+Over Tor every inbound connection reaches the seller from its onion
+service on loopback, and peer ids cost nothing, so the per-peer limit
+did not stop one party from holding all 512 inbound slots. A buyer that
+has locked its BTC then could not reach the seller to send the
+encrypted signature or receive the transfer proof.
+
+A new behaviour in the seller's swarm:
+- always admits peers with a financially relevant swap (read from the
+  swap database every minute, as for wormholes); they do not count
+  against the limit for others;
+- admits at most 256 inbound connections of all other peers;
+- when those are full, a new connection takes the slot of the oldest
+  one open for at least 5 minutes (which is closed); if all are
+  younger, the new connection is refused. Holding the slots then needs
+  a steady stream of new connections through Tor, and a buyer in a
+  swap setup is not pushed out.
+
+Refused connections are logged. Stream and circuit limits of the onion
+service itself (HiddenServiceMaxStreams, proof-of-work defence) belong
+in the seller's torrc; the documentation says so.
+
+Tests: slot bookkeeping (refusal when full of young connections,
+protected peers always admitted, oldest-first replacement after the
+minimum age, protected connections never replaced, a peer that loses
+its swap counts again).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap/src/asb/event_loop.rs        |   2 +
+ swap/src/asb/network.rs           |   8 +
+ swap/src/network.rs               |   1 +
+ swap/src/network/inbound_guard.rs | 350 ++++++++++++++++++++++++++++++
+ 4 files changed, 361 insertions(+)
+ create mode 100644 swap/src/network/inbound_guard.rs
+
+diff --git a/swap/src/asb/event_loop.rs b/swap/src/asb/event_loop.rs
+index 756f91e..82848d9 100644
+--- a/swap/src/asb/event_loop.rs
++++ b/swap/src/asb/event_loop.rs
+@@ -577,6 +577,8 @@ where
+                             if let libp2p::swarm::ListenError::Denied { cause } = &error {
+                                 if let Some(exceeded) = cause.downcast_ref::<libp2p::connection_limits::Exceeded>() {
+                                     tracing::warn!(%address, error = %exceeded, "Rejected inbound connection to prevent against denial-of-service");
++                                } else if let Some(full) = cause.downcast_ref::<crate::network::inbound_guard::InboundSlotsFull>() {
++                                    tracing::warn!(%address, error = %full, "Rejected inbound connection of a peer without a swap");
+                                 } else {
+                                     tracing::trace!(%address, "Failed to set up connection with peer: {:?}", error);
+                                 }
+diff --git a/swap/src/asb/network.rs b/swap/src/asb/network.rs
+index b9cc49b..6afef1d 100644
+--- a/swap/src/asb/network.rs
++++ b/swap/src/asb/network.rs
+@@ -172,6 +172,8 @@ pub mod behaviour {
+         LR: LatestRate + Send + 'static,
+     {
+         connection_limits: connection_limits::Behaviour,
++        /// Cairnport (gap G-SL4): inbound slots stay free for buyers with a swap.
++        inbound_guard: crate::network::inbound_guard::Behaviour,
+         pub rendezvous: Toggle<rendezvous::register::Behaviour>,
+         pub quote: quote::Behaviour,
+         pub swap_setup: alice::Behaviour<LR>,
+@@ -215,6 +217,11 @@ pub mod behaviour {
+ 
+             let pingConfig = ping::Config::new().with_timeout(Duration::from_secs(60));
+ 
++            let inbound_guard = crate::network::inbound_guard::Behaviour::new(
++                trust_provider.clone(),
++                wormhole_swap_freshness_hours,
++            );
++
+             let wormhole = wormhole_channels.map(|channels| {
+                 wormhole::alice::Behaviour::new(
+                     &identity,
+@@ -240,6 +247,7 @@ pub mod behaviour {
+ 
+             Self {
+                 connection_limits: connection_limits::Behaviour::new(connection_limits),
++                inbound_guard,
+                 rendezvous: Toggle::from(behaviour),
+                 quote: quote::alice(request_response_metrics.clone()),
+                 swap_setup: alice::Behaviour::new(
+diff --git a/swap/src/network.rs b/swap/src/network.rs
+index 1b876ec..009e217 100644
+--- a/swap/src/network.rs
++++ b/swap/src/network.rs
+@@ -9,6 +9,7 @@ pub use swap_p2p::protocols::swap_setup;
+ pub use swap_p2p::protocols::transfer_proof;
+ 
+ pub mod cairnport_socks;
++pub mod inbound_guard;
+ pub mod swarm;
+ pub mod transport;
+ pub mod wormhole;
+diff --git a/swap/src/network/inbound_guard.rs b/swap/src/network/inbound_guard.rs
+new file mode 100644
+index 0000000..97eaea6
+--- /dev/null
++++ b/swap/src/network/inbound_guard.rs
+@@ -0,0 +1,350 @@
++//! Cairnport (red-team C L-4, gap G-SL4): the seller keeps inbound connection slots for the
++//! buyers it has a swap with.
++//!
++//! Over Tor every inbound connection arrives from the onion service on loopback, and peer ids
++//! cost nothing, so the per-peer limit does not stop one party from holding every inbound slot.
++//! A buyer that has locked its BTC must still reach the seller (encrypted signature, transfer
++//! proof, cooperative redeem). This behaviour therefore:
++//!
++//! - always admits peers with a financially relevant swap (from the swap database, refreshed
++//!   every minute); they do not count against the limit below;
++//! - admits at most [`MAX_UNPROTECTED_INBOUND`] inbound connections of all other peers;
++//! - when those slots are full, a new connection takes the slot of the oldest one that has
++//!   been open for at least [`EVICT_AFTER`] (that connection is closed); if every slot is
++//!   younger, the new connection is refused. Holding slots thus needs a steady stream of new
++//!   connections through Tor, and a buyer in a swap setup (younger than [`EVICT_AFTER`]) is
++//!   not pushed out.
++//!
++//! The onion service itself must limit streams and circuits (`HiddenServiceMaxStreams`,
++//! `HiddenServicePoWDefensesEnabled`, see the seller documentation): connections that never
++//! finish the handshake are bounded only by the pending limit and the handshake timeout.
++
++use std::collections::{HashMap, HashSet, VecDeque};
++use std::sync::Arc;
++use std::task::{Context, Poll};
++use std::time::{Duration, Instant};
++
++use futures::FutureExt;
++use futures::future::{BoxFuture, Fuse, FusedFuture, OptionFuture};
++use libp2p::core::transport::PortUse;
++use libp2p::core::Endpoint;
++use libp2p::swarm::{
++    CloseConnection, ConnectionClosed, ConnectionDenied, ConnectionId, FromSwarm,
++    NetworkBehaviour, THandler, THandlerInEvent, THandlerOutEvent, ToSwarm, dummy,
++};
++use libp2p::{Multiaddr, PeerId};
++
++use super::wormhole::PeerTrust;
++
++/// Inbound connections of peers without a financially relevant swap.
++pub const MAX_UNPROTECTED_INBOUND: usize = 256;
++/// A connection of a peer without a swap may be closed for a newer one after this long.
++pub const EVICT_AFTER: Duration = Duration::from_secs(5 * 60);
++/// How often the peers with a swap are read from the database.
++const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
++
++/// The decision for a new inbound connection.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Admission {
++    Accept,
++    /// Accept, and close this older connection of a peer without a swap.
++    AcceptClosing(PeerId, ConnectionId),
++    Deny,
++}
++
++/// The slot bookkeeping, apart from libp2p so that it can be tested directly.
++#[derive(Debug)]
++pub struct Slots {
++    max_unprotected: usize,
++    evict_after: Duration,
++    /// Inbound connections that are open, with their peer and when they were admitted.
++    inbound: HashMap<ConnectionId, (PeerId, Instant)>,
++    protected: HashSet<PeerId>,
++}
++
++impl Slots {
++    pub fn new(max_unprotected: usize, evict_after: Duration) -> Self {
++        Self {
++            max_unprotected,
++            evict_after,
++            inbound: HashMap::new(),
++            protected: HashSet::new(),
++        }
++    }
++
++    pub fn set_protected(&mut self, peers: impl IntoIterator<Item = PeerId>) {
++        self.protected = peers.into_iter().collect();
++    }
++
++    fn is_protected(&self, peer: &PeerId) -> bool {
++        self.protected.contains(peer)
++    }
++
++    pub fn unprotected_count(&self) -> usize {
++        self.inbound
++            .values()
++            .filter(|(peer, _)| !self.is_protected(peer))
++            .count()
++    }
++
++    /// Decides on a new inbound connection of `peer` and records it if it is admitted.
++    pub fn admit(&mut self, connection: ConnectionId, peer: PeerId, now: Instant) -> Admission {
++        if self.is_protected(&peer) {
++            self.inbound.insert(connection, (peer, now));
++            return Admission::Accept;
++        }
++        if self.unprotected_count() < self.max_unprotected {
++            self.inbound.insert(connection, (peer, now));
++            return Admission::Accept;
++        }
++        let oldest = self
++            .inbound
++            .iter()
++            .filter(|(_, (other, since))| {
++                !self.is_protected(other) && now.saturating_duration_since(*since) >= self.evict_after
++            })
++            .min_by_key(|(id, (_, since))| (*since, **id))
++            .map(|(id, (other, _))| (*id, *other));
++        match oldest {
++            Some((old_connection, old_peer)) => {
++                self.inbound.remove(&old_connection);
++                self.inbound.insert(connection, (peer, now));
++                Admission::AcceptClosing(old_peer, old_connection)
++            }
++            None => Admission::Deny,
++        }
++    }
++
++    pub fn closed(&mut self, connection: ConnectionId) {
++        self.inbound.remove(&connection);
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++#[error(
++    "all {0} inbound connection slots for peers without a swap are taken by connections younger than {1:?}"
++)]
++pub struct InboundSlotsFull(usize, Duration);
++
++/// The libp2p behaviour around [`Slots`].
++pub struct Behaviour {
++    slots: Slots,
++    to_close: VecDeque<(PeerId, ConnectionId)>,
++    trust_provider: Arc<dyn PeerTrust + Send + Sync>,
++    freshness_hours: u64,
++    refresh: tokio::time::Interval,
++    pending_query: OptionFuture<Fuse<BoxFuture<'static, Option<Vec<PeerId>>>>>,
++}
++
++impl Behaviour {
++    pub fn new(trust_provider: Arc<dyn PeerTrust + Send + Sync>, freshness_hours: u64) -> Self {
++        let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
++        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++        Self {
++            slots: Slots::new(MAX_UNPROTECTED_INBOUND, EVICT_AFTER),
++            to_close: VecDeque::new(),
++            trust_provider,
++            freshness_hours,
++            refresh,
++            pending_query: OptionFuture::from(None),
++        }
++    }
++}
++
++impl NetworkBehaviour for Behaviour {
++    type ConnectionHandler = dummy::ConnectionHandler;
++    type ToSwarm = void::Void;
++
++    fn handle_established_inbound_connection(
++        &mut self,
++        connection_id: ConnectionId,
++        peer: PeerId,
++        _local_addr: &Multiaddr,
++        _remote_addr: &Multiaddr,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        match self.slots.admit(connection_id, peer, Instant::now()) {
++            Admission::Accept => Ok(dummy::ConnectionHandler),
++            Admission::AcceptClosing(old_peer, old_connection) => {
++                tracing::warn!(
++                    %old_peer,
++                    "Inbound connection slots are full; closing the oldest connection of a peer without a swap"
++                );
++                self.to_close.push_back((old_peer, old_connection));
++                Ok(dummy::ConnectionHandler)
++            }
++            Admission::Deny => Err(ConnectionDenied::new(InboundSlotsFull(
++                self.slots.max_unprotected,
++                self.slots.evict_after,
++            ))),
++        }
++    }
++
++    fn handle_established_outbound_connection(
++        &mut self,
++        _connection_id: ConnectionId,
++        _peer: PeerId,
++        _addr: &Multiaddr,
++        _role_override: Endpoint,
++        _port_use: PortUse,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        Ok(dummy::ConnectionHandler)
++    }
++
++    fn on_swarm_event(&mut self, event: FromSwarm) {
++        match event {
++            FromSwarm::ConnectionClosed(ConnectionClosed { connection_id, .. }) => {
++                self.slots.closed(connection_id);
++            }
++            // An inbound connection that another behaviour refused after we admitted it is
++            // reported as a listen failure.
++            FromSwarm::ListenFailure(failure) => {
++                self.slots.closed(failure.connection_id);
++            }
++            _ => {}
++        }
++    }
++
++    fn on_connection_handler_event(
++        &mut self,
++        _peer_id: PeerId,
++        _connection_id: ConnectionId,
++        event: THandlerOutEvent<Self>,
++    ) {
++        void::unreachable(event)
++    }
++
++    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
++        if let Poll::Ready(Some(Some(peers))) = self.pending_query.poll_unpin(cx) {
++            self.slots.set_protected(peers);
++        }
++
++        if self.pending_query.is_terminated() && self.refresh.poll_tick(cx).is_ready() {
++            let trust_provider = Arc::clone(&self.trust_provider);
++            let freshness_hours = self.freshness_hours;
++            let query: BoxFuture<'static, Option<Vec<PeerId>>> = async move {
++                match trust_provider
++                    .peers_with_financially_relevant_swap(freshness_hours)
++                    .await
++                {
++                    Ok(peers) => Some(peers),
++                    Err(error) => {
++                        // Keep the previous set rather than dropping protection.
++                        tracing::warn!(?error, "Failed to read the peers with a swap");
++                        None
++                    }
++                }
++            }
++            .boxed();
++            self.pending_query = OptionFuture::from(Some(query.fuse()));
++            cx.waker().wake_by_ref();
++        }
++
++        if let Some((peer_id, connection_id)) = self.to_close.pop_front() {
++            return Poll::Ready(ToSwarm::CloseConnection {
++                peer_id,
++                connection: CloseConnection::One(connection_id),
++            });
++        }
++
++        Poll::Pending
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn peer() -> PeerId {
++        PeerId::random()
++    }
++
++    #[test]
++    fn peers_without_a_swap_get_only_their_slots() {
++        let start = Instant::now();
++        let mut slots = Slots::new(3, Duration::from_secs(300));
++        for n in 0..3 {
++            assert_eq!(slots.admit(ConnectionId::new_unchecked(n), peer(), start), Admission::Accept);
++        }
++        // Full of young connections: refused.
++        assert_eq!(
++            slots.admit(ConnectionId::new_unchecked(10), peer(), start + Duration::from_secs(299)),
++            Admission::Deny
++        );
++        assert_eq!(slots.unprotected_count(), 3);
++    }
++
++    #[test]
++    fn a_peer_with_a_swap_always_gets_in_even_when_the_slots_are_full() {
++        let start = Instant::now();
++        let mut slots = Slots::new(2, Duration::from_secs(300));
++        let buyer = peer();
++        slots.set_protected([buyer]);
++        for n in 0..2 {
++            assert_eq!(slots.admit(ConnectionId::new_unchecked(n), peer(), start), Admission::Accept);
++        }
++        for n in 10..14 {
++            assert_eq!(slots.admit(ConnectionId::new_unchecked(n), buyer, start), Admission::Accept);
++        }
++        // Its connections do not take slots of others either.
++        assert_eq!(slots.unprotected_count(), 2);
++    }
++
++    #[test]
++    fn a_full_set_of_old_connections_makes_room_oldest_first() {
++        let start = Instant::now();
++        let evict = Duration::from_secs(300);
++        let mut slots = Slots::new(2, evict);
++        let (a, b) = (peer(), peer());
++        slots.admit(ConnectionId::new_unchecked(1), a, start);
++        slots.admit(ConnectionId::new_unchecked(2), b, start + Duration::from_secs(10));
++
++        let later = start + evict + Duration::from_secs(5);
++        let newcomer = peer();
++        assert_eq!(
++            slots.admit(ConnectionId::new_unchecked(3), newcomer, later),
++            Admission::AcceptClosing(a, ConnectionId::new_unchecked(1))
++        );
++        // b is now the oldest, but not old enough yet.
++        assert_eq!(
++            slots.admit(ConnectionId::new_unchecked(4), peer(), start + evict + Duration::from_secs(9)),
++            Admission::Deny
++        );
++        assert_eq!(
++            slots.admit(ConnectionId::new_unchecked(5), peer(), start + evict + Duration::from_secs(10)),
++            Admission::AcceptClosing(b, ConnectionId::new_unchecked(2))
++        );
++        assert_eq!(slots.unprotected_count(), 2);
++    }
++
++    #[test]
++    fn closed_connections_free_their_slot_and_protected_ones_are_never_evicted() {
++        let start = Instant::now();
++        let evict = Duration::from_secs(300);
++        let mut slots = Slots::new(1, evict);
++        let buyer = peer();
++        slots.set_protected([buyer]);
++        slots.admit(ConnectionId::new_unchecked(1), buyer, start);
++        slots.admit(ConnectionId::new_unchecked(2), peer(), start);
++        slots.closed(ConnectionId::new_unchecked(2));
++        assert_eq!(slots.admit(ConnectionId::new_unchecked(3), peer(), start), Admission::Accept);
++        // Long after, a newcomer replaces connection 3, never the buyer's connection 1.
++        assert_eq!(
++            slots.admit(ConnectionId::new_unchecked(4), peer(), start + evict * 2).ne(&Admission::Deny),
++            true
++        );
++        assert!(slots.inbound.contains_key(&ConnectionId::new_unchecked(1)));
++        assert!(!slots.inbound.contains_key(&ConnectionId::new_unchecked(3)));
++    }
++
++    #[test]
++    fn a_peer_that_loses_its_swap_counts_again() {
++        let start = Instant::now();
++        let mut slots = Slots::new(1, Duration::from_secs(300));
++        let buyer = peer();
++        slots.set_protected([buyer]);
++        slots.admit(ConnectionId::new_unchecked(1), buyer, start);
++        slots.set_protected([]);
++        assert_eq!(slots.unprotected_count(), 1);
++        assert_eq!(slots.admit(ConnectionId::new_unchecked(2), peer(), start), Admission::Deny);
++    }
++}
+-- 
+2.43.0
+

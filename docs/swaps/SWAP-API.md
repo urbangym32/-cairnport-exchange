@@ -57,8 +57,13 @@ Checks the engine makes before it starts a swap (swap patches 0025-0028, 0035-00
 
 Environment variables:
 - `CAIRNPORT_EVENTS_FILE=<path>`: the CLI appends progress events here (see below). The file is created with mode 0600.
+- `CAIRNPORT_ALLOW_LOCAL_PEERS=1`: in Tor mode the engine connects directly only to the loopback
+  addresses the user configured: the `--seller` address and the configured rendezvous points. A
+  loopback address learnt from a peer or a rendezvous point is refused, so no remote party can
+  make the engine connect to services on the user's own machine. This variable allows every
+  loopback address, for a buyer and seller run on one machine (also to resume such a swap).
 
-The CLI accepts an offer without asking only when it comes from the peer id in `--seller` and is at or below `--max-price`. It refuses any other offer.
+The CLI accepts an offer without asking only when it comes from the peer id in `--seller` and is at or below `--max-price`. It refuses any other offer. At swap setup the price actually agreed is bounded by `--max-price` itself, not by the cached quote (review R6-4): a seller whose price moved a little between quote and setup still gets through as long as it stays at or below `--max-price`, and a seller above it is refused before any Bitcoin is locked, and the user picks the offer again. The bound is never more than 2% above the quote. Portwallet works the same way, with the bound set to 1% above the price shown to the user when they accepted.
 
 To resume after a crash or restart: `cairnport-swap ... resume --swap-id <uuid>`. To list swaps: `cairnport-swap --json ... history`.
 
@@ -83,7 +88,8 @@ These are the `SwapProgress` types the app should show, with suggested user word
 | `VerifyingXmrLockTx` / `XmrLockTxInMempool` | "Seller has locked VEY, checking it (n of 10 confirmations)" |
 | `InflightEncSig` / `EncryptedSignatureSent` | "Releasing your side to the seller" |
 | `WaitingForXmrConfirmationsBeforeRedeem` / `ConstructingMoneroRedeem` / `PublishingMoneroRedeem` | "Collecting your VEY" |
-| `XmrRedeemPublished` / `XmrRedeemed` | "Done: VEY sent to your wallet" (show the txids) |
+| `XmrRedeemPublished` | "VEY sent to your wallet, waiting for 10 confirmations" (show the txid) |
+| `XmrRedeemed` | "Done: VEY received" (show the txids) |
 | `CancelTimelockExpired` / `BtcCancelled` / `BtcRefunded` | "Swap cancelled, your BTC is refunded" |
 | `BtcPunished` | "Swap failed: you did not finish in time and the seller kept your BTC" |
 | `Released` | the swap process has ended |
@@ -97,6 +103,7 @@ The `TimelockChange` event shows how many BTC blocks remain until cancel or puni
 - The app must keep the buyer process running, or resume it, until it reaches a final state. A buyer who stays offline past the punish timelock can lose their BTC. That is the one way a buyer can lose funds.
 - The app must pass the price the user saw as `--max-price`, never a looser number.
 - The app needs no seed or key handling of its own. The swap wallets live in `--data-base-dir` (mode 0700).
+- A swap is done only when its VEY redeem has 10 confirmations (`XmrRedeemed`), not when the redeem is first mined. Until then the engine publishes the redeem again if the node loses it. If a reorganization replaces the redeem's FCMP++ reference block, the stored redeem can never be valid again: the engine builds and signs a new one (`ConstructingMoneroRedeem`, then `XmrRedeemPublished` with a new txid). The new redeem spends the same lock output to the same address. The seller's VEY refund is handled the same way.
 
 ## 2. Seller and operator (admin section)
 
@@ -108,6 +115,8 @@ cairnport-swap-seller [--testnet] --config <config.toml> start \
 ```
 
 - The RPC server binds to loopback only; any other address is refused at start. To reach it remotely, use SSH or Tor.
+- **Inbound connection slots.** Over Tor every inbound connection comes from loopback, and peer ids are free, so per-peer limits cannot stop one party from filling the seller's connections. The seller therefore always admits buyers that have a swap with it in progress (read from its swap database every minute). They do not count against the limit. All other peers share 256 inbound slots. When those are full, a new connection takes the slot of the oldest one that has been open for at least 5 minutes, and is refused if all are younger. The seller's onion service (Tor inside the seller program) asks for proof of work under load, allows at most 4 streams per circuit, and limits pending rendezvous requests.
+- **Wallet-rpc.** The seller and the buyer run the VEY `wallet-rpc` from a private copy of the bytes they checked against the pinned SHA-256 (`CAIRNPORT_VEY_WALLET_RPC_SHA256`). The copy lives in a mode-0700 folder of the runtime directory and is checked again before each use. So the file at `CAIRNPORT_VEY_WALLET_RPC` cannot be swapped between the check and the start. The daemon address and proxy are passed in a mode-0600 config file that is deleted once wallet-rpc answers, not on the command line. Each swap's spendable wallet file has a password derived from the swap's key (older swap wallets without one get it the next time they are opened).
 - It uses `Authorization: Bearer <password>`, checked against the verifier file (`<salt hex>:<HMAC-SHA256(key=salt, password) hex>`), which is required whenever RPC is on.
 - `config.maker.cairnport_fixed_price_btc_per_vey` is the operator's fixed price. When set, there is no outside price feed. Min and max amounts are set in the `[maker]` config.
 
@@ -157,7 +166,7 @@ The admin section converts its signed USD policy record to BTC per VEY and calls
 
 ## Limits that protect buyers (reviews R4 M-5, M-2, L-4)
 
-- **Open swaps count against the lock-depth cap.** Each quote carries `open_lock_amount`, the VEY the seller has locked in swaps that have not finished. The seller quotes at most the cap minus that amount, and the buyer lowers its own cap by it too. A seller that reports 0 while having many swaps open defeats the buyer's half of the check, so the bound beyond the lock depth rests on the VEY nodes' deep-reorg limit and signed checkpoints (`../VEY-CHECKPOINTS.md`).
+- **Open swaps count against the lock-depth cap.** Each quote carries `open_lock_amount`, the VEY the seller has locked in swaps that have not finished. The seller quotes at most the cap minus that amount, and the buyer lowers its own cap by it too. The buyer does not offer a quote without this figure. The figure is the seller's own word: the buyer cannot check it, because the seller's other locks cannot be linked to it on the VEY chain and a reserve proof would show only a lower bound. A seller that reports 0 while having many swaps open defeats the buyer's half of the check. Against such a seller, the only bound beyond the lock depth is the VEY nodes' deep-reorg limit and signed checkpoints (`../VEY-CHECKPOINTS.md`). Portwallet says this on the swap screen.
 - **Refused chain rewrite.** While the seller's VEY node reports a refused deep reorganization (in the last two hours), the seller quotes nothing and the buyer starts no swap.
 - **Same release on both sides.** Mainnet's cancel timelock is 72 blocks (was 30). A seller and a buyer on different releases fail at swap setup, before any Bitcoin is locked, with a message that says so. Upgrade sellers first, on an announced date, and finish running swaps before upgrading (`../wallet/PORTWALLET.md`, Upgrading). `open_lock_amount` is optional in quotes, so older quotes still parse.
 

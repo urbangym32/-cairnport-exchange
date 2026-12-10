@@ -110,6 +110,11 @@ mainnet the engine refuses an unpinned wallet-rpc.
 - **Your node only.** A node on this computer or your node's `.onion` address. With Tor
   on, a clearnet node elsewhere is refused; with Tor off it shows a warning and needs a
   tick to accept it.
+  A node reached through its own `.onion` must be started with
+  `--rpc-access-control-origins http://<your node's onion>.onion:18089` (its onion and RPC port):
+  since Veylorah 56207ef a node whose RPC listens on 127.0.0.1 refuses (HTTP 403) requests
+  addressed to any other name, and over Tor the wallet addresses it by the onion name
+  (`docs/TOR.md`, gap G-HOST).
   `https://` nodes are refused for now: wallet-rpc can only check host names against
   system CAs, which would make TLS look safe without being authenticated. Use an SSH
   tunnel to reach a remote node.
@@ -160,6 +165,15 @@ mainnet the engine refuses an unpinned wallet-rpc.
 - **Built-in Tor comes back.** If the built-in Tor stops, the app holds its port (nothing goes
   out) and starts Tor again on the same port, a few times with growing pauses; swaps carry on
   once Tor is back. Only if that fails does the app close.
+- **An old built-in Tor is flagged.** The app reads the built-in Tor's version, and the Tor
+  network's list of recommended client versions from the consensus Tor has checked. Settings >
+  Tor shows both. A Tor older than 0.4.8.23 (0.4.8 series) or 0.4.9.6 (0.4.9 series), or any
+  older series, has known remote-crash bugs: new swaps are refused at once. If the network calls
+  the version unrecommended or obsolete, a warning shows at once. Unrecommended stays a warning
+  (Tor marks versions unrecommended with routine point releases); new swaps stop only once this
+  computer has seen the version obsolete for 30 days. The first-seen date is
+  kept on disk, so a restart does not reset it. Running swaps always carry on. Install an
+  updated Portwallet to clear it. Your own Tor ("Which Tor") is not checked: keep it updated.
 - **Bridges where Tor is blocked** (patch 0053). Settings > Tor > Bridges: the Tor Project's
   built-in Snowflake, obfs4 or WebTunnel bridges (lyrebird, snowflake-client and
   `pt_config.json` come from the same signed Tor Expert Bundle, `fetch-tor.sh`), or bridge
@@ -182,8 +196,13 @@ mainnet the engine refuses an unpinned wallet-rpc.
   wallet and every password change. An older wallet without one can be opened, but a red banner
   stays until a password is set and no swap starts from it. Swap states are stored encrypted with
   a key from the wallet seed (patch 0055), so a copy of the swap database alone does not reveal
-  the swap keys. Protect the computer too: full-disk encryption (FileVault, BitLocker, LUKS), no
-  cloud sync of the data folder.
+  the swap keys. Each swap's own VEY wallet file also has a password, derived from the swap's
+  key. Protect the computer too: full-disk encryption (FileVault, BitLocker, LUKS), no cloud
+  sync of the data folder.
+- **A swap is done only at depth.** The VEY redeem counts as done at 10 confirmations, not at
+  the first. Until then the app publishes it again if the node loses it. If a reorganization
+  makes it invalid (it replaced the redeem's FCMP++ reference block), the app builds and signs a
+  new redeem to the same address. The seller software does the same with its refunds.
 - **Copied addresses are watched** (patch 0057). After you copy a deposit or receive address,
   the app checks the clipboard for a few seconds; if another address replaces it (clipboard
   stealing malware), a red warning tells you not to paste. The first and last 6 characters are
@@ -210,9 +229,12 @@ mainnet the engine refuses an unpinned wallet-rpc.
 - **Swap size counts the seller's open swaps** (patch 0060). Quotes carry the VEY the seller
   already has locked in swaps in flight (`open_lock_amount`), and the buyer lowers the largest
   swap it accepts by that amount, so a seller cannot spread one rented-hash rewrite over many
-  small swaps that each look safe. This is the seller's own figure: an honest seller also
-  limits its own quotes, but a dishonest seller can report 0. The real bound beyond the lock
-  depth is the VEY node's deep-reorg limit and the signed checkpoints (`../VEY-CHECKPOINTS.md`).
+  small swaps that each look safe. A quote without the figure is not offered. This is the
+  seller's own figure, and Portwallet cannot check it: the seller's other locks cannot be linked
+  to it on the VEY chain. An honest seller also limits its own quotes, but a dishonest seller can
+  report 0. Against such a seller the only bound beyond the lock depth is the VEY node's
+  deep-reorg limit and the signed checkpoints (`../VEY-CHECKPOINTS.md`). The swap screen says
+  so while the swap is agreed.
 - **Swaps pause on a refused chain rewrite** (patch 0065). While the VEY node reports that it
   refused a deep reorganization in the last two hours, Portwallet starts no new swap and the
   seller software quotes nothing (`../VEY-CHECKPOINTS.md`, "Pausing on a refused

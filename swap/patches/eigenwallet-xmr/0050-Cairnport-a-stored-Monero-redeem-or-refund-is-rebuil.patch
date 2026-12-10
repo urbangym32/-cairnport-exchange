@@ -1,0 +1,1243 @@
+From d77d40d4c36d7fda378eafb292529737d35d8992 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 17:27:37 +0000
+Subject: [PATCH 50/56] Cairnport: a stored Monero redeem or refund is rebuilt
+ when a reorg makes it invalid (gap G-SL2)
+
+A ring signature names its decoy outputs by their position in the
+chain. If a reorganization removes or moves a ring member, the stored
+redeem (buyer) or refund (seller) can never be valid again. The node
+drops it and refuses it when it is sent again, while its input stays
+unspent. Before this change the swap re-sent the same dead transaction
+forever. The swap also counted it as done after one confirmation, so a
+two-block reorg could undo a finished swap.
+
+monero-wallet:
+- A daemon refusal is now a typed TxRefused error.
+- stored_tx_state() tells apart these cases: mined, in the pool,
+  published again, input spent by another transaction, and invalid
+  (refused while the inputs are unspent). "BUSY" and failed requests
+  are errors, not verdicts.
+- The new stored_tx::follow_stored_tx() follows the transaction. It
+  publishes it again when the node has lost it. It asks for a rebuild
+  after two invalid answers in a row. It ends only at the finality
+  depth (monero_finality_confirmations), for our transaction or for
+  another spend of the same input.
+
+Buyer: XmrRedeemPublished follows the redeem. When it is invalid, the
+buyer builds and signs it again from State5 and goes back to
+XmrRedeemConstructed.
+
+Seller: XmrRefundTxPublished follows the refund. When it is invalid, the
+seller goes back to the latest stored XmrRefundable state, which holds
+the spend key and transfer proof, and the refund is built again. The
+asb "refund" recovery command now follows the refund to finality in the
+same way, instead of marking the swap refunded right after it is sent.
+
+A rebuild is always safe: the new transaction spends the same input to
+the same addresses.
+
+Tests:
+- fake-daemon tests for each verdict;
+- scripted-node tests for the follow loop (depth, republish, rebuild,
+  spend elsewhere, reset after a reorg);
+- a test that the latest refundable state is found, both in memory and
+  from the database.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ monero-wallet/Cargo.toml                      |   2 +-
+ monero-wallet/src/lib.rs                      |   1 +
+ monero-wallet/src/stored_tx.rs                | 236 +++++++++++++++++
+ monero-wallet/src/wallets.rs                  | 239 +++++++++++++++++-
+ swap-asb/src/main.rs                          |   9 +-
+ swap/src/asb/recovery/refund.rs               |  76 ++++--
+ swap/src/database/sqlite.rs                   |  31 +++
+ swap/src/protocol/alice/swap.rs               | 155 ++++++++++--
+ swap/src/protocol/bob/swap.rs                 | 142 +++++------
+ ..._refund_using_cancel_and_refund_command.rs |   1 +
+ ...ancel_and_refund_command_partial_refund.rs |   1 +
+ ..._refund_command_partial_refund_withheld.rs |   1 +
+ ...and_refund_command_timelock_not_expired.rs |   1 +
+ ...refund_using_cancel_then_refund_command.rs |   1 +
+ 14 files changed, 763 insertions(+), 133 deletions(-)
+ create mode 100644 monero-wallet/src/stored_tx.rs
+
+diff --git a/monero-wallet/Cargo.toml b/monero-wallet/Cargo.toml
+index a5ffb23..5a54d87 100644
+--- a/monero-wallet/Cargo.toml
++++ b/monero-wallet/Cargo.toml
+@@ -40,4 +40,4 @@ sha2 = { workspace = true }
+ zeroize = { workspace = true }
+ 
+ [dev-dependencies]
+-tokio = { workspace = true, features = ["test-util"] }
++tokio = { workspace = true, features = ["test-util", "io-util"] }
+diff --git a/monero-wallet/src/lib.rs b/monero-wallet/src/lib.rs
+index 8a62752..26f0111 100644
+--- a/monero-wallet/src/lib.rs
++++ b/monero-wallet/src/lib.rs
+@@ -1,6 +1,7 @@
+ pub mod compat;
+ pub mod construction_throttle;
+ pub mod listener;
++pub mod stored_tx;
+ pub mod wallets;
+ 
+ pub use listener::*;
+diff --git a/monero-wallet/src/stored_tx.rs b/monero-wallet/src/stored_tx.rs
+new file mode 100644
+index 0000000..b928e0f
+--- /dev/null
++++ b/monero-wallet/src/stored_tx.rs
+@@ -0,0 +1,236 @@
++//! Cairnport (gap G-SL2): follow a stored redeem or refund transaction until it is final.
++//!
++//! A swap stores its signed Monero redeem (buyer) or refund (seller) and publishes it again when
++//! the node loses it. That is not enough after a deep reorganization: the ring signature names
++//! its decoy outputs by their position in the chain, so when a reorganization removes or moves a
++//! ring member the stored transaction is invalid for good. [`follow_stored_tx`] tells the swap to
++//! build and sign a new one in that case, and only calls a transaction done once it is buried
++//! under the finality depth, so a shallower reorganization cannot undo a finished swap.
++
++use std::time::Duration;
++
++use anyhow::Result;
++use monero_oxide_ext::SignedTx;
++
++use crate::wallets::{StoredTxState, Wallets};
++
++/// How many "invalid" answers in a row make a transaction count as dead. One answer could come
++/// from a node that is between two chains for a moment; rebuilding is safe either way (the new
++/// transaction spends the same input to the same place), this only avoids needless work.
++pub const INVALID_ANSWERS_BEFORE_REBUILD: u32 = 2;
++
++/// The node questions [`follow_stored_tx`] asks.
++#[allow(async_fn_in_trait)]
++pub trait StoredTxNode {
++    async fn stored_tx_state(&self, tx: &SignedTx) -> Result<StoredTxState>;
++    async fn height(&self) -> Result<u64>;
++}
++
++impl StoredTxNode for Wallets {
++    async fn stored_tx_state(&self, tx: &SignedTx) -> Result<StoredTxState> {
++        Wallets::stored_tx_state(self, tx).await
++    }
++
++    async fn height(&self) -> Result<u64> {
++        self.direct_rpc_block_height().await
++    }
++}
++
++/// How following a stored transaction ended.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum FollowOutcome {
++    /// The transaction has the required confirmations.
++    Final,
++    /// The transaction is no longer valid and its inputs are unspent: build and sign it again.
++    Rebuild { reason: String },
++    /// Another transaction spent the same input and is buried under the required depth.
++    SpentElsewhere,
++}
++
++/// Follow `tx` until it has `confirmations` confirmations, publishing it again whenever the node
++/// lost it. `on_confirmations` hears each new confirmation count (0: in the pool).
++pub async fn follow_stored_tx<N: StoredTxNode>(
++    node: &N,
++    tx: &SignedTx,
++    confirmations: u64,
++    poll: Duration,
++    mut on_confirmations: impl FnMut(u64),
++) -> FollowOutcome {
++    let tx_hash = hex::encode(tx.hash);
++    let mut invalid_answers = 0;
++    let mut spent_in_chain_since: Option<u64> = None;
++    let mut last_seen = None;
++    let mut seen = |n: u64, last_seen: &mut Option<u64>| {
++        if *last_seen != Some(n) {
++            on_confirmations(n);
++            *last_seen = Some(n);
++        }
++    };
++    loop {
++        match node.stored_tx_state(tx).await {
++            Ok(state) => {
++                if !matches!(state, StoredTxState::Invalid { .. }) {
++                    invalid_answers = 0;
++                }
++                if !matches!(state, StoredTxState::InputSpentElsewhere { in_chain: true }) {
++                    spent_in_chain_since = None;
++                }
++                match state {
++                    StoredTxState::Mined { confirmations: n } => {
++                        seen(n, &mut last_seen);
++                        if n >= confirmations {
++                            return FollowOutcome::Final;
++                        }
++                    }
++                    StoredTxState::InPool => seen(0, &mut last_seen),
++                    StoredTxState::Republished => {
++                        tracing::warn!(%tx_hash, "The Monero node had lost a stored transaction; published it again");
++                        seen(0, &mut last_seen);
++                    }
++                    StoredTxState::InputSpentElsewhere { in_chain: false } => {}
++                    StoredTxState::InputSpentElsewhere { in_chain: true } => match node.height().await {
++                        Ok(height) => {
++                            let since = *spent_in_chain_since.get_or_insert(height);
++                            if height >= since + confirmations {
++                                return FollowOutcome::SpentElsewhere;
++                            }
++                        }
++                        Err(error) => {
++                            tracing::warn!(%tx_hash, error = %format!("{error:#}"), "Failed to read the Monero height")
++                        }
++                    },
++                    StoredTxState::Invalid { reason } => {
++                        invalid_answers += 1;
++                        tracing::warn!(%tx_hash, %reason, invalid_answers, "The Monero node refuses a stored transaction whose inputs are unspent");
++                        if invalid_answers >= INVALID_ANSWERS_BEFORE_REBUILD {
++                            return FollowOutcome::Rebuild { reason };
++                        }
++                    }
++                }
++            }
++            Err(error) => {
++                tracing::warn!(%tx_hash, error = %format!("{error:#}"), "Failed to check a stored Monero transaction, will retry")
++            }
++        }
++        tokio::time::sleep(poll).await;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::VecDeque;
++    use std::sync::Mutex;
++
++    /// A node that gives scripted answers; the last answer repeats.
++    struct Scripted {
++        answers: Mutex<VecDeque<StoredTxState>>,
++        height: Mutex<u64>,
++    }
++
++    impl Scripted {
++        fn new(answers: Vec<StoredTxState>) -> Self {
++            Self {
++                answers: Mutex::new(answers.into()),
++                height: Mutex::new(100),
++            }
++        }
++    }
++
++    impl StoredTxNode for Scripted {
++        async fn stored_tx_state(&self, _tx: &SignedTx) -> Result<StoredTxState> {
++            let mut answers = self.answers.lock().unwrap();
++            *self.height.lock().unwrap() += 1;
++            Ok(if answers.len() > 1 {
++                answers.pop_front().unwrap()
++            } else {
++                answers.front().cloned().unwrap()
++            })
++        }
++
++        async fn height(&self) -> Result<u64> {
++            Ok(*self.height.lock().unwrap())
++        }
++    }
++
++    fn tx() -> SignedTx {
++        SignedTx {
++            hash: [1; 32],
++            key_images: vec![[2; 32]],
++            blob: vec![0xaa],
++        }
++    }
++
++    fn mined(n: u64) -> StoredTxState {
++        StoredTxState::Mined { confirmations: n }
++    }
++
++    fn invalid() -> StoredTxState {
++        StoredTxState::Invalid {
++            reason: "tree root".into(),
++        }
++    }
++
++    async fn follow(node: &Scripted, confirmations: u64) -> (FollowOutcome, Vec<u64>) {
++        let mut heard = vec![];
++        let outcome = follow_stored_tx(node, &tx(), confirmations, Duration::ZERO, |n| heard.push(n)).await;
++        (outcome, heard)
++    }
++
++    #[tokio::test]
++    async fn a_transaction_is_final_only_at_the_required_depth() {
++        let node = Scripted::new(vec![StoredTxState::InPool, mined(1), mined(1), mined(5), mined(10)]);
++        assert_eq!(follow(&node, 10).await, (FollowOutcome::Final, vec![0, 1, 5, 10]));
++    }
++
++    #[tokio::test]
++    async fn a_reorganized_out_transaction_that_is_still_valid_is_published_again() {
++        // Mined, then gone with the reorganized blocks: the node takes it back.
++        let node = Scripted::new(vec![mined(3), StoredTxState::Republished, mined(1), mined(10)]);
++        assert_eq!(follow(&node, 10).await, (FollowOutcome::Final, vec![3, 0, 1, 10]));
++    }
++
++    #[tokio::test]
++    async fn a_transaction_whose_reference_block_was_replaced_is_rebuilt() {
++        // Mined at depth 4, then its reference block is reorganized out: refused for good.
++        let node = Scripted::new(vec![mined(4), invalid(), invalid()]);
++        let (outcome, heard) = follow(&node, 10).await;
++        assert_eq!(
++            outcome,
++            FollowOutcome::Rebuild {
++                reason: "tree root".into()
++            }
++        );
++        assert_eq!(heard, vec![4]);
++    }
++
++    #[tokio::test]
++    async fn one_refusal_alone_does_not_rebuild() {
++        let node = Scripted::new(vec![invalid(), StoredTxState::InPool, invalid(), mined(2)]);
++        assert_eq!(follow(&node, 2).await.0, FollowOutcome::Final);
++    }
++
++    #[tokio::test]
++    async fn an_input_spent_by_another_transaction_ends_only_once_that_is_buried() {
++        let elsewhere_in_pool = StoredTxState::InputSpentElsewhere { in_chain: false };
++        let elsewhere_in_chain = StoredTxState::InputSpentElsewhere { in_chain: true };
++        let node = Scripted::new(vec![elsewhere_in_pool, elsewhere_in_chain]);
++        let start = *node.height.lock().unwrap();
++        assert_eq!(follow(&node, 10).await.0, FollowOutcome::SpentElsewhere);
++        // first seen in the chain at start + 2, so final no earlier than 10 blocks later
++        assert!(*node.height.lock().unwrap() >= start + 12);
++    }
++
++    #[tokio::test]
++    async fn a_spend_elsewhere_that_is_reorganized_away_restarts_the_count() {
++        let in_chain = StoredTxState::InputSpentElsewhere { in_chain: true };
++        let mut answers = vec![in_chain.clone(); 5];
++        answers.push(StoredTxState::Republished);
++        // the other spend shows up again: its depth counts from here, not from the first sighting
++        answers.extend(vec![in_chain.clone(); 7]);
++        answers.push(mined(10));
++        let node = Scripted::new(answers);
++        // five blocks of the other spend are short of the depth: our transaction comes back
++        assert_eq!(follow(&node, 10).await.0, FollowOutcome::Final);
++    }
++}
+diff --git a/monero-wallet/src/wallets.rs b/monero-wallet/src/wallets.rs
+index ab9f6db..0a3c98f 100644
+--- a/monero-wallet/src/wallets.rs
++++ b/monero-wallet/src/wallets.rs
+@@ -116,7 +116,8 @@ impl VeyDaemonRpc {
+             .collect()
+     }
+ 
+-    /// Publish a signed transaction. Refusals by the daemon are errors.
++    /// Publish a signed transaction. Refusals by the daemon are errors; a refusal is a
++    /// [`TxRefused`] inside the error, so callers can tell it from a failed request.
+     pub async fn publish_transaction(&self, tx: &SignedTx) -> Result<()> {
+         let r = self
+             .post(
+@@ -125,11 +126,45 @@ impl VeyDaemonRpc {
+             )
+             .await?;
+         if r["status"] != "OK" {
+-            bail!("Monero daemon refused transaction {}: {r}", hex::encode(tx.hash));
++            return Err(anyhow::Error::new(TxRefused {
++                tx_hash: tx.hash,
++                status: r["status"].as_str().unwrap_or_default().to_string(),
++                reply: r,
++            }));
+         }
+         Ok(())
+     }
+ 
++    /// Cairnport (gap G-SL2): what became of a signed transaction we stored (a swap's redeem or
++    /// refund). The transaction is published again when the node does not have it.
++    ///
++    /// A ring signature names its decoy outputs by their position in the chain. When a
++    /// reorganization removes or moves a ring member, the signature no longer verifies: the node
++    /// drops the transaction from its pool and refuses it when it is sent again, while its inputs
++    /// stay unspent. That answer is [`StoredTxState::Invalid`]: the transaction must be built and
++    /// signed again against the current chain.
++    pub async fn stored_tx_state(&self, tx: &SignedTx) -> Result<StoredTxState> {
++        if let Some(state) = presence_state(self.tx_presence(&tx.hash).await?) {
++            return Ok(state);
++        }
++        let refusal = match self.publish_transaction(tx).await {
++            Ok(()) => return Ok(StoredTxState::Republished),
++            Err(error) => match error.downcast::<TxRefused>() {
++                Ok(refusal) => refusal,
++                Err(error) => return Err(error),
++            },
++        };
++        if refusal.is_busy() {
++            bail!("{refusal}");
++        }
++        // The transaction may have been mined between the two questions.
++        if let Some(state) = presence_state(self.tx_presence(&tx.hash).await?) {
++            return Ok(state);
++        }
++        let spent = self.is_key_image_spent(&tx.key_images).await?;
++        Ok(refusal_verdict(&refusal, &spent))
++    }
++
+     pub async fn tx_presence(&self, tx_hash: &[u8; 32]) -> Result<TxPresence> {
+         let r = self
+             .post(
+@@ -189,6 +224,68 @@ impl VeyDaemonRpc {
+     }
+ }
+ 
++/// The daemon refused a transaction sent with `send_raw_transaction`.
++#[derive(Debug, Clone)]
++pub struct TxRefused {
++    pub tx_hash: [u8; 32],
++    /// The daemon's `status` ("Failed", "BUSY", ...).
++    pub status: String,
++    /// The daemon's whole answer, with its reason flags.
++    pub reply: Value,
++}
++
++impl TxRefused {
++    /// The node is not ready (still syncing): it said nothing about the transaction.
++    pub fn is_busy(&self) -> bool {
++        self.status == "BUSY"
++    }
++}
++
++impl std::fmt::Display for TxRefused {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "Monero daemon refused transaction {}: {}", hex::encode(self.tx_hash), self.reply)
++    }
++}
++
++impl std::error::Error for TxRefused {}
++
++/// What became of a stored, signed transaction (see [`VeyDaemonRpc::stored_tx_state`]).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum StoredTxState {
++    /// In a block of the node's chain.
++    Mined { confirmations: u64 },
++    /// In the node's pool.
++    InPool,
++    /// The node did not have it and accepted it again.
++    Republished,
++    /// The node does not have it and an input is spent by another transaction.
++    InputSpentElsewhere { in_chain: bool },
++    /// The node does not have it and refuses it while its inputs are unspent: it is no longer
++    /// valid (a ring member was reorganized away) and must be built again.
++    Invalid { reason: String },
++}
++
++fn presence_state(presence: TxPresence) -> Option<StoredTxState> {
++    match presence {
++        TxPresence::InBlock { confirmations } => Some(StoredTxState::Mined { confirmations }),
++        TxPresence::InPool => Some(StoredTxState::InPool),
++        TxPresence::Unknown => None,
++    }
++}
++
++/// The verdict on a transaction the node does not have and refused (not "BUSY").
++pub fn refusal_verdict(refusal: &TxRefused, spent: &[KeyImageSpentStatus]) -> StoredTxState {
++    if spent.iter().any(|s| *s != KeyImageSpentStatus::Unspent) {
++        StoredTxState::InputSpentElsewhere {
++            in_chain: any_confirmed_spent(spent),
++        }
++    } else {
++        StoredTxState::Invalid {
++            reason: refusal.reply.to_string(),
++        }
++    }
++}
++
+ /// Entrance point to the VEY blockchain.
+ pub struct Wallets {
+     wallet_dir: PathBuf,
+@@ -514,6 +611,11 @@ impl Wallets {
+             .context("Failed to publish Monero transaction")
+     }
+ 
++    /// See [`VeyDaemonRpc::stored_tx_state`].
++    pub async fn stored_tx_state(&self, tx: &SignedTx) -> Result<StoredTxState> {
++        self.rpc_client().await?.stored_tx_state(tx).await
++    }
++
+     pub async fn has_input_confirmed_spent(&self, tx: &SignedTx) -> Result<bool> {
+         let statuses = self
+             .rpc_client()
+@@ -1155,6 +1257,139 @@ impl monero_daemon_rpc::HttpTransport for CairnportDaemonTransport {
+     }
+ }
+ 
++#[cfg(test)]
++mod stored_tx_state_tests {
++    //! Cairnport (gap G-SL2): [`VeyDaemonRpc::stored_tx_state`] against a fake daemon.
++    use super::*;
++    use std::sync::Mutex;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++    #[derive(Clone)]
++    struct Daemon {
++        /// `get_transactions` entry for the transaction, None: unknown
++        tx: Option<Value>,
++        /// `send_raw_transaction` reply, None: not JSON
++        publish: Option<Value>,
++        spent: u64,
++    }
++
++    async fn serve(daemon: Daemon) -> (String, Arc<Mutex<Vec<String>>>) {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}", listener.local_addr().unwrap());
++        let calls = Arc::new(Mutex::new(vec![]));
++        let calls2 = calls.clone();
++        tokio::spawn(async move {
++            loop {
++                let (mut stream, _) = listener.accept().await.unwrap();
++                let daemon = daemon.clone();
++                let calls = calls2.clone();
++                tokio::spawn(async move {
++                    let mut buf = vec![];
++                    let mut chunk = [0u8; 4096];
++                    let (head_len, body_len) = loop {
++                        let n = stream.read(&mut chunk).await.unwrap();
++                        buf.extend_from_slice(&chunk[..n]);
++                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
++                            let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
++                            let len = head
++                                .lines()
++                                .find_map(|l| l.strip_prefix("content-length:"))
++                                .map(|v| v.trim().parse::<usize>().unwrap())
++                                .unwrap_or(0);
++                            break (i + 4, len);
++                        }
++                    };
++                    while buf.len() < head_len + body_len {
++                        let n = stream.read(&mut chunk).await.unwrap();
++                        buf.extend_from_slice(&chunk[..n]);
++                    }
++                    let head = String::from_utf8_lossy(&buf[..head_len]).to_string();
++                    let path = head.split_whitespace().nth(1).unwrap().trim_start_matches('/').to_string();
++                    calls.lock().unwrap().push(path.clone());
++                    let body = match path.as_str() {
++                        "get_transactions" => match &daemon.tx {
++                            Some(t) => json!({"txs": [t], "status": "OK"}).to_string(),
++                            None => json!({"missed_tx": ["x"], "status": "OK"}).to_string(),
++                        },
++                        "get_height" => json!({"height": 1000, "status": "OK"}).to_string(),
++                        "is_key_image_spent" => json!({"spent_status": [daemon.spent], "status": "OK"}).to_string(),
++                        "send_raw_transaction" => match &daemon.publish {
++                            Some(r) => r.to_string(),
++                            None => "<html>bad gateway</html>".to_string(),
++                        },
++                        other => panic!("unexpected call {other}"),
++                    };
++                    let reply = format!(
++                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                        body.len()
++                    );
++                    stream.write_all(reply.as_bytes()).await.unwrap();
++                });
++            }
++        });
++        (url, calls)
++    }
++
++    fn tx() -> SignedTx {
++        SignedTx {
++            hash: [7; 32],
++            key_images: vec![[8; 32]],
++            blob: vec![1, 2, 3],
++        }
++    }
++
++    async fn state(daemon: Daemon) -> (Result<StoredTxState>, Vec<String>) {
++        let (url, calls) = serve(daemon).await;
++        let rpc = VeyDaemonRpc::new(url).unwrap();
++        let r = rpc.stored_tx_state(&tx()).await;
++        let calls = calls.lock().unwrap().clone();
++        (r, calls)
++    }
++
++    fn failed() -> Option<Value> {
++        Some(json!({"status": "Failed", "reason": "", "double_spend": false, "invalid_input": true}))
++    }
++
++    #[tokio::test]
++    async fn a_known_transaction_is_not_sent_again() {
++        let (r, calls) = state(Daemon { tx: Some(json!({"in_pool": true})), publish: None, spent: 0 }).await;
++        assert_eq!(r.unwrap(), StoredTxState::InPool);
++        assert!(!calls.contains(&"send_raw_transaction".to_string()));
++        let (r, _) = state(Daemon { tx: Some(json!({"in_pool": false, "block_height": 990})), publish: None, spent: 0 }).await;
++        assert_eq!(r.unwrap(), StoredTxState::Mined { confirmations: 10 });
++    }
++
++    #[tokio::test]
++    async fn a_lost_transaction_the_node_accepts_is_republished() {
++        let (r, calls) = state(Daemon { tx: None, publish: Some(json!({"status": "OK"})), spent: 0 }).await;
++        assert_eq!(r.unwrap(), StoredTxState::Republished);
++        assert!(calls.contains(&"send_raw_transaction".to_string()));
++    }
++
++    #[tokio::test]
++    async fn a_refused_transaction_with_unspent_inputs_is_invalid() {
++        // what the node answers for a transaction whose ring member was reorganized away
++        let (r, _) = state(Daemon { tx: None, publish: failed(), spent: 0 }).await;
++        assert!(matches!(r.unwrap(), StoredTxState::Invalid { reason } if reason.contains("invalid_input")));
++    }
++
++    #[tokio::test]
++    async fn a_refused_transaction_whose_input_is_spent_is_not_rebuilt() {
++        let (r, _) = state(Daemon { tx: None, publish: failed(), spent: 1 }).await;
++        assert_eq!(r.unwrap(), StoredTxState::InputSpentElsewhere { in_chain: true });
++        let (r, _) = state(Daemon { tx: None, publish: failed(), spent: 2 }).await;
++        assert_eq!(r.unwrap(), StoredTxState::InputSpentElsewhere { in_chain: false });
++    }
++
++    #[tokio::test]
++    async fn a_busy_node_or_a_broken_reply_says_nothing_about_the_transaction() {
++        let (r, _) = state(Daemon { tx: None, publish: Some(json!({"status": "BUSY"})), spent: 0 }).await;
++        assert!(r.is_err());
++        let (r, _) = state(Daemon { tx: None, publish: None, spent: 0 }).await;
++        assert!(r.is_err());
++    }
++}
++
+ /// Cairnport (gap G-SL5): the password of the swap's spendable wallet file, derived from the
+ /// swap's joint spend key (and the swap id, so no two swap wallets share one).
+ fn spendable_wallet_password(swap_id: Uuid, spend_key: &monero_oxide_ext::PrivateKey) -> String {
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index 21c05e8..0d3fe33 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -688,7 +688,14 @@ pub async fn main() -> Result<()> {
+             let bitcoin_wallet = init_bitcoin_wallet(&config, &seed, env_config, true).await?;
+             let monero_wallet = init_monero_wallet(&config, env_config).await?;
+ 
+-            refund(swap_id, Arc::new(bitcoin_wallet), monero_wallet.clone(), db).await?;
++            refund(
++                swap_id,
++                Arc::new(bitcoin_wallet),
++                monero_wallet.clone(),
++                db,
++                env_config.monero_finality_confirmations,
++            )
++            .await?;
+ 
+             tracing::info!("Monero successfully refunded");
+         }
+diff --git a/swap/src/asb/recovery/refund.rs b/swap/src/asb/recovery/refund.rs
+index 5d35d84..6466378 100644
+--- a/swap/src/asb/recovery/refund.rs
++++ b/swap/src/asb/recovery/refund.rs
+@@ -6,7 +6,7 @@ use crate::protocol::alice::swap::XmrRefundable;
+ use anyhow::{Context, Result, bail};
+ use bitcoin_wallet::BitcoinWallet;
+ use libp2p::PeerId;
+-use monero_interface::PublishTransaction;
++use monero_wallet::stored_tx::{FollowOutcome, follow_stored_tx};
+ use std::convert::TryInto;
+ use std::sync::Arc;
+ use std::time::Duration;
+@@ -32,6 +32,7 @@ pub async fn refund(
+     bitcoin_wallet: Arc<dyn BitcoinWallet>,
+     monero_wallet: Arc<monero::Wallets>,
+     db: Arc<dyn Database + Send + Sync>,
++    monero_finality_confirmations: u64,
+ ) -> Result<AliceState> {
+     let state = db.get_state(swap_id).await?.try_into()?;
+ 
+@@ -93,32 +94,53 @@ pub async fn refund(
+         "We have the refund key, but recovery of unknown funds is not yet implemented. Funds are safe.",
+     )?;
+ 
+-    retry(
+-        "Refund Monero",
+-        || async {
+-            let xmr_refund_tx = state3
+-                .construct_xmr_refund_transaction(
+-                    monero_wallet.clone(),
+-                    swap_id,
+-                    spend_key,
+-                    transfer_proof.clone(),
+-                )
+-                .await
+-                .map_err(backoff::Error::transient)?;
+-
+-            monero_wallet
+-                .rpc_client()
+-                .await
+-                .map_err(backoff::Error::transient)?
+-                .publish_transaction(&xmr_refund_tx)
+-                .await
+-                .context("Failed to publish Monero refund transaction")
+-                .map_err(backoff::Error::transient)
+-        },
+-        None,
+-        Duration::from_secs(60),
+-    )
+-    .await?;
++    // Cairnport (gap G-SL2): the refund is final only at the finality depth; when a
++    // reorganization makes it invalid (a ring member reorganized away) it is built and
++    // signed again, as the running swap does.
++    loop {
++        let xmr_refund_tx = retry(
++            "Refund Monero",
++            || async {
++                let xmr_refund_tx = state3
++                    .construct_xmr_refund_transaction(
++                        monero_wallet.clone(),
++                        swap_id,
++                        spend_key,
++                        transfer_proof.clone(),
++                    )
++                    .await
++                    .map_err(backoff::Error::transient)?;
++
++                monero_wallet
++                    .stored_tx_state(&xmr_refund_tx)
++                    .await
++                    .context("Failed to publish Monero refund transaction")
++                    .map_err(backoff::Error::transient)?;
++
++                Ok(xmr_refund_tx)
++            },
++            None,
++            Duration::from_secs(60),
++        )
++        .await?;
++
++        tracing::info!(%swap_id, confirmations = monero_finality_confirmations, "Published the Monero refund, waiting until it is final");
++
++        match follow_stored_tx(
++            &*monero_wallet,
++            &xmr_refund_tx,
++            monero_finality_confirmations,
++            Duration::from_secs(60),
++            |confirmations| tracing::info!(%swap_id, confirmations, "Monero refund transaction confirmations"),
++        )
++        .await
++        {
++            FollowOutcome::Final | FollowOutcome::SpentElsewhere => break,
++            FollowOutcome::Rebuild { reason } => {
++                tracing::warn!(%swap_id, %reason, "The Monero refund transaction is no longer valid; building it again")
++            }
++        }
++    }
+ 
+     let mut state = AliceState::XmrRefunded {
+         state3: Some(state3.clone()),
+diff --git a/swap/src/database/sqlite.rs b/swap/src/database/sqlite.rs
+index fdf3114..9ab86fc 100644
+--- a/swap/src/database/sqlite.rs
++++ b/swap/src/database/sqlite.rs
+@@ -1761,6 +1761,37 @@ mod tests {
+         Ok(())
+     }
+ 
++    /// Cairnport (gap G-SL2): the refund is built again from the stored refundable state.
++    #[tokio::test]
++    async fn the_refundable_state_comes_back_for_a_refund_rebuild() -> Result<()> {
++        let db = setup_test_db().await?;
++        let wallet = bitcoin_wallet::TestWalletBuilder::new(1_000_000).build().await;
++        let state3 = Box::new(test_state3(&wallet).await?);
++        let key = crate::monero::PrivateKey::from_slice(&[3u8; 32].map(|b| b & 0x0f))?;
++        let refundable = AliceState::XmrRefundable {
++            monero_wallet_restore_blockheight: swap_core::monero::BlockHeight { height: 5 },
++            transfer_proof: Some(crate::monero::TransferProof::new(
++                crate::monero::TxHash("cd".repeat(32)),
++                key,
++            )),
++            spend_key: key,
++            state3: state3.clone(),
++        };
++        let swap_id = Uuid::new_v4();
++        db.insert_latest_state(swap_id, State::Alice(AliceState::BtcLocked { state3: state3.clone() }))
++            .await?;
++        db.insert_latest_state(swap_id, State::Alice(refundable.clone())).await?;
++        db.insert_latest_state(swap_id, State::Alice(AliceState::XmrRefunded { state3: Some(state3) }))
++            .await?;
++        let db: std::sync::Arc<dyn Database + Send + Sync> = std::sync::Arc::new(db);
++        assert_eq!(
++            crate::protocol::alice::swap::last_xmr_refundable(&*db, swap_id).await?,
++            Some(refundable)
++        );
++        assert_eq!(crate::protocol::alice::swap::last_xmr_refundable(&*db, Uuid::new_v4()).await?, None);
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn paginated_swaps_are_listed_once_their_lock_transaction_was_seen() -> Result<()> {
+         let db = setup_test_db().await?;
+diff --git a/swap/src/protocol/alice/swap.rs b/swap/src/protocol/alice/swap.rs
+index c05591b..9b075b3 100644
+--- a/swap/src/protocol/alice/swap.rs
++++ b/swap/src/protocol/alice/swap.rs
+@@ -8,12 +8,14 @@ use crate::common::retry;
+ use crate::monero;
+ use crate::monero::TransferProof;
+ use crate::protocol::alice::{AliceState, HermesFundingPolicy, Swap, TipConfig};
++use crate::protocol::Database;
+ use crate::protocol::payout;
+ use ::bitcoin::consensus::encode::serialize_hex;
+ use anyhow::{Context, Result, anyhow, bail};
+ use bitcoin_wallet::BitcoinWallet;
+ use monero_interface::PublishTransaction;
+ 
++use monero_wallet::stored_tx::{FollowOutcome, follow_stored_tx};
+ use monero_wallet_ng::retry::with_retry;
+ use rust_decimal::Decimal;
+ use swap_core::bitcoin::ExpiredTimelocks;
+@@ -53,6 +55,7 @@ where
+             swap.developer_tip.clone(),
+             swap.hermes_funding_policy,
+             rate_service.clone(),
++            &swap.db,
+         )
+         .await?;
+ 
+@@ -91,6 +94,7 @@ async fn next_state<LR>(
+     developer_tip: TipConfig,
+     hermes_funding_policy: HermesFundingPolicy,
+     mut rate_service: LR,
++    db: &Arc<dyn Database + Send + Sync>,
+ ) -> Result<AliceState>
+ where
+     LR: LatestRate,
+@@ -1157,25 +1161,13 @@ where
+         } => {
+             let xmr_refund_tx_hash = monero::TxHash::from_tx(&xmr_refund_tx);
+ 
+-            retry(
++            // Publishes the transaction unless the node has it. Whatever the node answers,
++            // XmrRefundTxPublished follows the transaction from there (gap G-SL2).
++            let answer = retry(
+                 "Publishing Monero refund transaction",
+                 || async {
+-                    let is_present = monero_wallet
+-                        .is_transaction_present(&xmr_refund_tx_hash)
+-                        .await
+-                        .context("Failed to check whether Monero refund transaction is already present on chain")
+-                        .map_err(backoff::Error::transient)?;
+-
+-                    if is_present {
+-                        tracing::info!(%swap_id, %xmr_refund_tx_hash, "Monero refund transaction is already present on chain, skipping publish");
+-                        return Ok(());
+-                    }
+-
+                     monero_wallet
+-                        .rpc_client()
+-                        .await
+-                        .map_err(backoff::Error::transient)?
+-                        .publish_transaction(&xmr_refund_tx)
++                        .stored_tx_state(&xmr_refund_tx)
+                         .await
+                         .context("Failed to publish Monero refund transaction")
+                         .map_err(backoff::Error::transient)
+@@ -1186,7 +1178,7 @@ where
+             .await
+             .context("Failed to publish Monero refund transaction")?;
+ 
+-            tracing::info!(%swap_id, %xmr_refund_tx_hash, "Published Monero refund transaction");
++            tracing::info!(%swap_id, %xmr_refund_tx_hash, ?answer, "Published Monero refund transaction");
+ 
+             AliceState::XmrRefundTxPublished {
+                 state3,
+@@ -1199,17 +1191,47 @@ where
+         } => {
+             let xmr_refund_tx_hash = monero::TxHash::from_tx(&xmr_refund_tx);
+ 
+-            monero_wallet
+-                .wait_until_confirmed(
+-                    &xmr_refund_tx_hash,
+-                    1,
+-                    None::<fn((monero::TxHash, u64, u64))>,
+-                )
+-                .await
+-                .context("Failed to wait for Monero refund transaction confirmation")?;
+-
+-            AliceState::XmrRefunded {
+-                state3: Some(state3),
++            // Cairnport (gap G-SL2): the refund counts as done only at the finality depth. Until
++            // then it is published again whenever the node lost it, and built and signed again
++            // when a reorganization made it invalid (a ring member reorganized away).
++            match follow_stored_tx(
++                &*monero_wallet,
++                &xmr_refund_tx,
++                env_config.monero_finality_confirmations,
++                XMR_REFUND_FOLLOW_INTERVAL,
++                |confirmations| tracing::debug!(%swap_id, %xmr_refund_tx_hash, confirmations, "Monero refund transaction confirmations"),
++            )
++            .await
++            {
++                FollowOutcome::Final => AliceState::XmrRefunded {
++                    state3: Some(state3),
++                },
++                FollowOutcome::SpentElsewhere => {
++                    tracing::warn!(%swap_id, %xmr_refund_tx_hash, "The Monero lock output was spent by another transaction, now final; the refund is over");
++                    AliceState::XmrRefunded {
++                        state3: Some(state3),
++                    }
++                }
++                FollowOutcome::Rebuild { reason } => {
++                    tracing::warn!(%swap_id, %xmr_refund_tx_hash, %reason, "The stored Monero refund transaction is no longer valid; building it again");
++                    match last_xmr_refundable(&**db, swap_id).await {
++                        Ok(Some(refundable)) => refundable,
++                        Ok(None) => {
++                            tracing::error!(%swap_id, "No earlier refundable state is stored, cannot build the Monero refund again; still following the old one");
++                            AliceState::XmrRefundTxPublished {
++                                state3,
++                                xmr_refund_tx,
++                            }
++                        }
++                        Err(error) => {
++                            tracing::warn!(%swap_id, error = %format!("{error:#}"), "Failed to read the stored swap states, will retry");
++                            AliceState::XmrRefundTxPublished {
++                                state3,
++                                xmr_refund_tx,
++                            }
++                        }
++                    }
++                }
+             }
+         }
+         AliceState::BtcPunishable {
+@@ -1442,6 +1464,23 @@ where
+     })
+ }
+ 
++/// How often a published Monero refund is checked (and published again when the node lost it).
++const XMR_REFUND_FOLLOW_INTERVAL: Duration = Duration::from_secs(60);
++
++/// Cairnport (gap G-SL2): the latest stored `XmrRefundable` state of the swap. It holds what the
++/// refund is built from (the joint spend key and the lock's transfer proof), so going back to it
++/// builds and signs the refund again against the current chain.
++pub(crate) async fn last_xmr_refundable(db: &(dyn Database + Send + Sync), swap_id: Uuid) -> Result<Option<AliceState>> {
++    Ok(last_refundable_of(db.get_states(swap_id).await?))
++}
++
++fn last_refundable_of(states: Vec<crate::protocol::State>) -> Option<AliceState> {
++    states.into_iter().rev().find_map(|state| match state {
++        crate::protocol::State::Alice(state @ AliceState::XmrRefundable { .. }) => Some(state),
++        _ => None,
++    })
++}
++
+ #[allow(async_fn_in_trait)]
+ pub trait XmrRefundable {
+     async fn construct_xmr_refund_transaction(
+@@ -1660,6 +1699,66 @@ async fn keep_tx_cancel_published(
+     }
+ }
+ 
++#[cfg(test)]
++mod refund_rebuild_tests {
++    //! Cairnport (gap G-SL2): an invalid stored refund goes back to the latest refundable state.
++    use super::last_refundable_of;
++    use crate::monero::{PrivateKey, TransferProof, TxHash};
++    use crate::protocol::State;
++    use crate::protocol::alice::{AliceState, test_state3};
++    use crate::protocol::bob::BobState;
++    use swap_core::monero::BlockHeight;
++
++    fn refundable(state3: &swap_machine::alice::State3, key: u8) -> AliceState {
++        let mut bytes = [0u8; 32];
++        bytes[0] = key;
++        AliceState::XmrRefundable {
++            monero_wallet_restore_blockheight: BlockHeight { height: 7 },
++            transfer_proof: Some(TransferProof::new(
++                TxHash("ab".repeat(32)),
++                PrivateKey::from_slice(&bytes).unwrap(),
++            )),
++            spend_key: PrivateKey::from_slice(&bytes).unwrap(),
++            state3: Box::new(state3.clone()),
++        }
++    }
++
++    fn signed(n: u8) -> monero_oxide_ext::SignedTx {
++        monero_oxide_ext::SignedTx {
++            hash: [n; 32],
++            key_images: vec![[9; 32]],
++            blob: vec![n],
++        }
++    }
++
++    #[tokio::test]
++    async fn the_latest_refundable_state_is_found() {
++        let wallet = bitcoin_wallet::TestWalletBuilder::new(1_000_000).build().await;
++        let state3 = test_state3(&wallet).await.unwrap();
++        let first = refundable(&state3, 1);
++        let second = refundable(&state3, 2);
++        let states = vec![
++            State::Alice(AliceState::Started { state3: Box::new(state3.clone()) }),
++            State::Alice(first.clone()),
++            State::Alice(AliceState::XmrRefundTxConstructed {
++                state3: Box::new(state3.clone()),
++                xmr_refund_tx: signed(1),
++            }),
++            State::Alice(second.clone()),
++            State::Alice(AliceState::XmrRefundTxPublished {
++                state3: Box::new(state3.clone()),
++                xmr_refund_tx: signed(2),
++            }),
++            State::Bob(BobState::SafelyAborted),
++        ];
++        assert_eq!(last_refundable_of(states), Some(second));
++        assert_eq!(
++            last_refundable_of(vec![State::Alice(AliceState::Started { state3: Box::new(state3) })]),
++            None
++        );
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::build_transfer_destinations;
+diff --git a/swap/src/protocol/bob/swap.rs b/swap/src/protocol/bob/swap.rs
+index 4e1d380..60659c1 100644
+--- a/swap/src/protocol/bob/swap.rs
++++ b/swap/src/protocol/bob/swap.rs
+@@ -18,6 +18,7 @@ use crate::protocol::{Database, bob, payout};
+ use anyhow::{Context as AnyContext, Result};
+ use bitcoin_wallet::Watchable;
+ use monero_interface::PublishTransaction;
++use monero_wallet::stored_tx::{FollowOutcome, follow_stored_tx};
+ use std::sync::Arc;
+ use std::time::Duration;
+ use swap_core::bitcoin::ExpiredTimelocks;
+@@ -1184,50 +1185,18 @@ async fn advance_state(
+                 },
+             );
+ 
+-            let already_swept = retry(
++            // Publishes the transaction unless the node has it. Whatever the node answers,
++            // XmrRedeemPublished follows the transaction from there: it publishes it again,
++            // builds it again when it became invalid, and notices when the lock output was
++            // already swept by another transaction (gap G-SL2).
++            let answer = retry(
+                 "Publishing Monero redeem transaction",
+                 || async {
+-                    let is_present = monero_wallet
+-                        .is_transaction_present(&xmr_redeem_tx_hash)
+-                        .await
+-                        .context("Failed to check whether Monero redeem transaction is already present on chain")
+-                        .map_err(backoff::Error::transient)?;
+-
+-                    if is_present {
+-                        tracing::info!(%swap_id, %xmr_redeem_tx_hash, "Monero redeem transaction is already present on chain, skipping publish");
+-                        return Ok(false);
+-                    }
+-
+-                    let Err(publish_error) = monero_wallet
+-                        .rpc_client()
+-                        .await
+-                        .map_err(backoff::Error::transient)?
+-                        .publish_transaction(&xmr_redeem_tx)
+-                        .await
+-                    else {
+-                        return Ok(false);
+-                    };
+-
+-                    // The daemon returns no typed double-spend error, so we check the chain.
+-                    // A different confirmed transaction that spent the lock output means
+-                    // the Monero is already swept, for example by an earlier run of this swap.
+-                    if monero_wallet
+-                        .has_confirmed_double_spent(
+-                            &xmr_redeem_tx,
+-                            state.monero_wallet_restore_blockheight,
+-                            env_config.monero_finality_confirmations,
+-                        )
++                    monero_wallet
++                        .stored_tx_state(&xmr_redeem_tx)
+                         .await
+-                        .context("Failed to check whether the Monero lock output was already swept")
+-                        .map_err(backoff::Error::transient)?
+-                    {
+-                        return Ok(true);
+-                    }
+-
+-                    Err(backoff::Error::transient(
+-                        anyhow::Error::from(publish_error)
+-                            .context("Failed to publish Monero redeem transaction"),
+-                    ))
++                        .context("Failed to publish Monero redeem transaction")
++                        .map_err(backoff::Error::transient)
+                 },
+                 None,
+                 None,
+@@ -1235,24 +1204,7 @@ async fn advance_state(
+             .await
+             .context("Failed to publish Monero redeem transaction")?;
+ 
+-            if already_swept {
+-                tracing::warn!(%swap_id, "Monero lock output was already swept by a confirmed transaction, treating swap as redeemed");
+-
+-                // The sweeping transaction is not ours, so no transaction IDs exist to show.
+-                event_emitter.emit_swap_progress_event(
+-                    swap_id,
+-                    TauriSwapProgressEvent::XmrRedeemed {
+-                        xmr_redeem_txids: vec![],
+-                        xmr_receive_pool: monero_receive_pool.clone(),
+-                    },
+-                );
+-
+-                return Ok(BobState::XmrRedeemed {
+-                    tx_lock_id: state.tx_lock_id(),
+-                });
+-            }
+-
+-            tracing::info!(%swap_id, %xmr_redeem_tx_hash, "Published Monero redeem transaction");
++            tracing::info!(%swap_id, %xmr_redeem_tx_hash, ?answer, "Published Monero redeem transaction");
+ 
+             BobState::XmrRedeemPublished {
+                 state,
+@@ -1274,26 +1226,68 @@ async fn advance_state(
+                 },
+             );
+ 
+-            infallible_wait_for_monero_tx_confirmation(
+-                &monero_wallet,
+-                swap_id,
+-                "redeem",
++            // Cairnport (gap G-SL2): the redeem counts as done only at the finality depth. Until
++            // then it is published again whenever the node lost it, and built and signed again
++            // when a reorganization made it invalid (a ring member reorganized away).
++            match follow_stored_tx(
++                &*monero_wallet,
+                 &xmr_redeem_tx,
+-                1,
++                env_config.monero_finality_confirmations,
+                 XMR_REDEEM_REPUBLISH_INTERVAL,
++                |confirmations| tracing::debug!(%swap_id, %xmr_redeem_tx_hash, confirmations, "Monero redeem transaction confirmations"),
+             )
+-            .await;
++            .await
++            {
++                FollowOutcome::Final => {
++                    event_emitter.emit_swap_progress_event(
++                        swap_id,
++                        TauriSwapProgressEvent::XmrRedeemed {
++                            xmr_redeem_txids: vec![xmr_redeem_tx_hash],
++                            xmr_receive_pool: monero_receive_pool.clone(),
++                        },
++                    );
+ 
+-            event_emitter.emit_swap_progress_event(
+-                swap_id,
+-                TauriSwapProgressEvent::XmrRedeemed {
+-                    xmr_redeem_txids: vec![xmr_redeem_tx_hash],
+-                    xmr_receive_pool: monero_receive_pool.clone(),
+-                },
+-            );
++                    BobState::XmrRedeemed {
++                        tx_lock_id: state.tx_lock_id(),
++                    }
++                }
++                FollowOutcome::SpentElsewhere => {
++                    tracing::warn!(%swap_id, "Monero lock output was already swept by a confirmed transaction, treating swap as redeemed");
++
++                    // The sweeping transaction is not ours, so no transaction IDs exist to show.
++                    event_emitter.emit_swap_progress_event(
++                        swap_id,
++                        TauriSwapProgressEvent::XmrRedeemed {
++                            xmr_redeem_txids: vec![],
++                            xmr_receive_pool: monero_receive_pool.clone(),
++                        },
++                    );
++
++                    BobState::XmrRedeemed {
++                        tx_lock_id: state.tx_lock_id(),
++                    }
++                }
++                FollowOutcome::Rebuild { reason } => {
++                    tracing::warn!(%swap_id, %xmr_redeem_tx_hash, %reason, "The stored Monero redeem transaction is no longer valid; building it again");
++
++                    event_emitter.emit_swap_progress_event(
++                        swap_id,
++                        TauriSwapProgressEvent::ConstructingMoneroRedeem,
++                    );
+ 
+-            BobState::XmrRedeemed {
+-                tx_lock_id: state.tx_lock_id(),
++                    let xmr_redeem_tx = state
++                        .infallible_construct_xmr_redeem_transaction(
++                            &*monero_wallet,
++                            swap_id,
++                            monero_receive_pool.clone(),
++                        )
++                        .await;
++
++                    BobState::XmrRedeemConstructed {
++                        state,
++                        xmr_redeem_tx,
++                    }
++                }
+             }
+         }
+         BobState::WaitingForCancelTimelockExpiration {
+diff --git a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command.rs b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command.rs
+index 8954b4d..416e48f 100644
+--- a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command.rs
++++ b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command.rs
+@@ -75,6 +75,7 @@ async fn given_alice_and_bob_manually_refund_after_funds_locked_both_refund() {
+             alice_swap.bitcoin_wallet,
+             alice_swap.monero_wallet,
+             alice_swap.db,
++            alice_swap.env_config.monero_finality_confirmations,
+         )
+         .await?;
+ 
+diff --git a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund.rs b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund.rs
+index 51073b8..9d04406 100644
+--- a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund.rs
++++ b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund.rs
+@@ -85,6 +85,7 @@ async fn given_partial_refund_bob_manually_reclaims_deposit_via_cli() {
+                     alice_swap.bitcoin_wallet,
+                     alice_swap.monero_wallet,
+                     alice_swap.db,
++                    alice_swap.env_config.monero_finality_confirmations,
+                 ),
+             )?;
+ 
+diff --git a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund_withheld.rs b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund_withheld.rs
+index eb8981e..8f716b5 100644
+--- a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund_withheld.rs
++++ b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_partial_refund_withheld.rs
+@@ -85,6 +85,7 @@ async fn given_partial_refund_alice_withholds_deposit_while_bob_reclaims_via_cli
+                 alice_swap.bitcoin_wallet,
+                 alice_swap.monero_wallet,
+                 alice_swap.db,
++                alice_swap.env_config.monero_finality_confirmations,
+             ));
+ 
+             // Generate Monero blocks so Alice's XMR refund confirms in time
+diff --git a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_timelock_not_expired.rs b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_timelock_not_expired.rs
+index 54af1de..b2b2d46 100644
+--- a/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_timelock_not_expired.rs
++++ b/swap/tests/alice_and_bob_refund_using_cancel_and_refund_command_timelock_not_expired.rs
+@@ -99,6 +99,7 @@ async fn given_alice_and_bob_manually_cancel_when_timelock_not_expired_errors()
+             alice_swap.bitcoin_wallet,
+             alice_swap.monero_wallet,
+             alice_swap.db,
++            alice_swap.env_config.monero_finality_confirmations,
+         )
+         .await;
+         assert!(result.is_err());
+diff --git a/swap/tests/alice_and_bob_refund_using_cancel_then_refund_command.rs b/swap/tests/alice_and_bob_refund_using_cancel_then_refund_command.rs
+index d96305c..ec6e349 100644
+--- a/swap/tests/alice_and_bob_refund_using_cancel_then_refund_command.rs
++++ b/swap/tests/alice_and_bob_refund_using_cancel_then_refund_command.rs
+@@ -63,6 +63,7 @@ async fn given_alice_and_bob_manually_cancel_and_refund_after_funds_locked_both_
+             alice_swap.bitcoin_wallet,
+             alice_swap.monero_wallet,
+             alice_swap.db,
++            alice_swap.env_config.monero_finality_confirmations,
+         )
+         .await?;
+ 
+-- 
+2.43.0
+

@@ -56,6 +56,10 @@ wallet files is a scam.
   old trade or your clipboard history. Before sending, compare the first 6 and last 6 characters
   of the address in your wallet with the app. Some malware swaps a copied address for its own.
 - Arbitrators talk to you only inside the trade's dispute chat in the app.
+- Your app co-signs an arbitrator's ruling no earlier than 12 hours after it first saw the dispute, also when the
+  dispute reaches it only together with the ruling (it then shows you the dispute and starts the 12 hours). Use that
+  time to answer in the dispute chat. It refuses a ruling that contradicts its own payment check (the buyer's full
+  payment confirmed, or, for a seller, no payment seen by the end of the trade period) and tells you so.
 - "Sellers" who ask you to trade outside the app, or to send first outside the app, are not
   protected by escrow.
 - Text from your trade peer stays the peer's text. An error reply from the peer is shown as

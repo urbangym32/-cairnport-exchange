@@ -1,0 +1,150 @@
+From 71e583d55a8952b04d95e0e7dc0dd6ae6bb88e87 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:50:25 +0000
+Subject: [PATCH 194/207] Cairnport: trade roles are told apart on their full
+ keys, not on a 32-bit key ring hash (gap G-A4)
+
+verifyPeerIdentitiesDiffer() compared the traders' key rings with
+PubKeyRing.hashCode(), a 32-bit value that can be collided by grinding keys.
+
+Now no two roles (maker, taker, arbitrator) may share a whole key ring, a
+signature key or an encryption key; each pair is compared on the full key
+bytes. Dispute trader ids stay the key ring's hashCode() (they are part of the
+stored disputes and messages), so the traders' ids must still differ, but they
+only route: a trader's dispute chat message is refused when the dispute its id
+leads to belongs to another key ring (opening and re-opening a dispute already
+compare the full key ring).
+
+Test: CairnportRound6Test.peerIdentitiesCompareFullKeys (a shared encryption key
+is refused). The test class also holds the next fix's test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/support/dispute/DisputeManager.java  |  6 +++
+ .../main/java/haveno/core/trade/Trade.java    | 32 ++++++++++--
+ .../trade/cairnport/CairnportRound6Test.java  | 50 +++++++++++++++++++
+ 3 files changed, 83 insertions(+), 5 deletions(-)
+ create mode 100644 core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+
+diff --git a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+index 42570570d..fa8370e42 100644
+--- a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+@@ -260,6 +260,12 @@ public abstract class DisputeManager<T extends DisputeList<Dispute>> extends Sup
+             if (message.isSenderIsTrader()) throw new IllegalStateException("ChatMessage from the arbitrator claims trader authorship for trade " + message.getTradeId());
+         } else if (sender == null || sender.getPubKeyRing().hashCode() != message.getTraderId() || !message.isSenderIsTrader() || message.isSystemMessage()) {
+             throw new IllegalStateException("ChatMessage trader identity does not match the signed message sender for trade " + message.getTradeId());
++        } else {
++            // gap G-A4: the trader id is a 32-bit hash and only routes the message; the dispute it lands in must belong to
++            // the sender's full key ring
++            Optional<Dispute> dispute = findDispute(message);
++            if (dispute.isPresent() && !sender.getPubKeyRing().equals(dispute.get().getTraderPubKeyRing()))
++                throw new IllegalStateException("ChatMessage would land in a dispute of another trader for trade " + message.getTradeId());
+         }
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index 5152ecfd2..d997dfdd5 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -3395,14 +3395,36 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     // reject a trade where the same identity holds more than one role, collapsing the 2-of-3 multisig;
+     // peers are authenticated by their signature key, so no two roles may share one
+     public void verifyPeerIdentitiesDiffer() {
+-        PublicKey maker = signaturePubKeyOrNull(getMaker().getPubKeyRing());
+-        PublicKey taker = signaturePubKeyOrNull(getTaker().getPubKeyRing());
+-        PublicKey arbitrator = signaturePubKeyOrNull(getArbitrator().getPubKeyRing());
++        verifyPeerIdentitiesDiffer(getMaker().getPubKeyRing(), getTaker().getPubKeyRing(), getArbitrator().getPubKeyRing());
++    }
++
++    /**
++     * Gap G-A4: identities are compared on the full keys, never on a 32-bit hash: no two roles may share a signature key,
++     * an encryption key or a whole key ring. Dispute trader ids are still the key ring's {@code hashCode()} (they are part
++     * of the stored disputes and messages), so the traders' ids must differ too, but they only route a dispute; who a
++     * dispute belongs to is decided by the full key ring (see DisputeValidation and DisputeManager).
++     */
++    public static void verifyPeerIdentitiesDiffer(@Nullable PubKeyRing makerRing, @Nullable PubKeyRing takerRing, @Nullable PubKeyRing arbitratorRing) {
++        PublicKey maker = signaturePubKeyOrNull(makerRing);
++        PublicKey taker = signaturePubKeyOrNull(takerRing);
++        PublicKey arbitrator = signaturePubKeyOrNull(arbitratorRing);
+         if (maker != null && maker.equals(taker)) throw new RuntimeException("Maker and taker must have different identities");
+         if (arbitrator != null && arbitrator.equals(maker)) throw new RuntimeException("Arbitrator and maker must have different identities");
+         if (arbitrator != null && arbitrator.equals(taker)) throw new RuntimeException("Arbitrator and taker must have different identities");
+-        // dispute trader ids derive from the pub key ring hash, so the traders' key rings must not collide on it either
+-        if (getMaker().getPubKeyRing() != null && getTaker().getPubKeyRing() != null && getMaker().getPubKeyRing().hashCode() == getTaker().getPubKeyRing().hashCode()) throw new RuntimeException("Maker and taker must have different trader ids");
++        PubKeyRing[] rings = { makerRing, takerRing, arbitratorRing };
++        String[] names = { "Maker", "Taker", "Arbitrator" };
++        for (int i = 0; i < rings.length; i++) {
++            for (int j = i + 1; j < rings.length; j++) {
++                if (rings[i] == null || rings[j] == null) continue;
++                if (rings[i].equals(rings[j])) throw new RuntimeException(names[i] + " and " + names[j].toLowerCase() + " must have different key rings");
++                if (java.util.Arrays.equals(rings[i].getSignaturePubKeyBytes(), rings[j].getSignaturePubKeyBytes()))
++                    throw new RuntimeException(names[i] + " and " + names[j].toLowerCase() + " must have different signature keys");
++                if (java.util.Arrays.equals(rings[i].getEncryptionPubKeyBytes(), rings[j].getEncryptionPubKeyBytes()))
++                    throw new RuntimeException(names[i] + " and " + names[j].toLowerCase() + " must have different encryption keys");
++            }
++        }
++        // dispute trader ids derive from the key ring hash, so the traders' ids must not collide either (routing only)
++        if (makerRing != null && takerRing != null && makerRing.hashCode() == takerRing.hashCode()) throw new RuntimeException("Maker and taker must have different trader ids");
+     }
+ 
+     private static PublicKey signaturePubKeyOrNull(PubKeyRing pubKeyRing) {
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+new file mode 100644
+index 000000000..2ebf43ad1
+--- /dev/null
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+@@ -0,0 +1,50 @@
++package haveno.core.trade.cairnport;
++
++import haveno.common.crypto.Encryption;
++import haveno.common.crypto.PubKeyRing;
++import haveno.common.crypto.Sig;
++import haveno.core.trade.Trade;
++import org.junit.jupiter.api.Test;
++
++import java.security.KeyPair;
++
++import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Round 6 gap fixes (G-*): checks that need no running node. */
++public class CairnportRound6Test {
++
++    private static PubKeyRing ring(KeyPair sig, KeyPair enc) {
++        return new PubKeyRing(sig.getPublic(), enc.getPublic());
++    }
++
++    // gap G-A4: roles are told apart on the full keys, not on PubKeyRing.hashCode()
++    @Test
++    public void peerIdentitiesCompareFullKeys() {
++        KeyPair s1 = Sig.generateKeyPair(), s2 = Sig.generateKeyPair(), s3 = Sig.generateKeyPair();
++        KeyPair e1 = Encryption.generateKeyPair(), e2 = Encryption.generateKeyPair(), e3 = Encryption.generateKeyPair();
++        assertDoesNotThrow(() -> Trade.verifyPeerIdentitiesDiffer(ring(s1, e1), ring(s2, e2), ring(s3, e3)));
++        // the same encryption key in two roles: refused although the signature keys differ
++        RuntimeException e = assertThrows(RuntimeException.class, () -> Trade.verifyPeerIdentitiesDiffer(ring(s1, e1), ring(s2, e1), ring(s3, e3)));
++        assertTrue(e.getMessage().contains("encryption"));
++        assertThrows(RuntimeException.class, () -> Trade.verifyPeerIdentitiesDiffer(ring(s1, e1), ring(s2, e2), ring(s3, e2)));
++        assertThrows(RuntimeException.class, () -> Trade.verifyPeerIdentitiesDiffer(ring(s1, e1), ring(s1, e2), ring(s3, e3)));
++        assertThrows(RuntimeException.class, () -> Trade.verifyPeerIdentitiesDiffer(ring(s1, e1), ring(s2, e2), ring(s1, e1)));
++    }
++
++    // gap G-A5: the arbitrator's deposit figures must fit the contract
++    @Test
++    public void arbitratorDepositFiguresAreChecked() {
++        java.math.BigInteger contract = java.math.BigInteger.valueOf(1_000_000_000_000L);
++        java.math.BigInteger maxFee = java.math.BigInteger.valueOf(200_000_000_000L);
++        org.junit.jupiter.api.Assertions.assertEquals(contract, CairnportTradeSafety.checkedSecurityDeposit(1_000_000_000_000L, contract, true, maxFee));
++        org.junit.jupiter.api.Assertions.assertNull(CairnportTradeSafety.checkedSecurityDeposit(999_000_000_000L, contract, true, maxFee));
++        org.junit.jupiter.api.Assertions.assertNull(CairnportTradeSafety.checkedSecurityDeposit(5_000_000_000_000L, contract, true, maxFee));
++        org.junit.jupiter.api.Assertions.assertNotNull(CairnportTradeSafety.checkedSecurityDeposit(999_000_000_000L, contract, false, maxFee));
++        org.junit.jupiter.api.Assertions.assertNull(CairnportTradeSafety.checkedSecurityDeposit(700_000_000_000L, contract, false, maxFee));
++        org.junit.jupiter.api.Assertions.assertNull(CairnportTradeSafety.checkedSecurityDeposit(-1, contract, false, maxFee));
++        org.junit.jupiter.api.Assertions.assertNull(CairnportTradeSafety.checkedSecurityDeposit(1, java.math.BigInteger.ZERO, false, maxFee));
++        org.junit.jupiter.api.Assertions.assertEquals(java.math.BigInteger.ZERO, CairnportTradeSafety.checkedSecurityDeposit(0, java.math.BigInteger.ZERO, false, maxFee));
++    }
++}
+-- 
+2.43.0
+

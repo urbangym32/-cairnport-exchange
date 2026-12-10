@@ -1,0 +1,282 @@
+From e4d7cdbbd69949114ea47fd84db2e3d7898d8ba3 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 17:07:43 +0000
+Subject: [PATCH 200/207] Cairnport: admin records and certificates are signed
+ for one network only (gap G-B11)
+
+Admin record and certificate signatures did not name the network. A record or certificate signed on the VEY testnet would also count on any later network that used the same root or admin keys.
+
+Signatures now cover a v2 domain (cairnport-admin-record-v2 / cairnport-admin-cert-v2) that holds the network name and the old signed bytes. Hardware devices sign the readable v2 text over these bytes. Record hashes and identities do not change, so chains and co-signatures that point at old records still link. A signature over the old domain still counts only on VEY_TESTNET, the one network that had such records, until they are signed again. On every other network it is refused.
+
+The offline admin tool now needs --network for every command except keygen, and its offline certificate check uses the network-bound bytes.
+
+Test: adminSignaturesCountOnOneNetworkOnly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminCrypto.java     | 21 +++++++++
+ .../cairnport/admin/CairnportAdminCert.java   | 24 +++++++---
+ .../cairnport/admin/CairnportAdminRecord.java | 30 ++++++++++---
+ .../cairnport/admin/CairnportAdminTool.java   | 21 ++++++---
+ .../cairnport/admin/CairnportAdminTest.java   | 45 +++++++++++++++++++
+ 5 files changed, 125 insertions(+), 16 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+index 8569895b9..c53b4e49d 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+@@ -38,6 +38,27 @@ public final class AdminCrypto {
+ 
+     private AdminCrypto() {}
+ 
++    /** Set only by the offline admin tool (--network) and tests: the network admin signatures are made and checked for. */
++    static volatile String networkOverride;
++
++    /**
++     * Review B-11: the network every admin certificate and record signature names, so that one signed for one network
++     * never counts on another, even where the same keys were used.
++     */
++    static String networkName() {
++        String o = networkOverride;
++        if (o != null) return o;
++        return haveno.common.config.Config.baseCurrencyNetwork().name();
++    }
++
++    /**
++     * Review B-11: certificates and records signed before signatures named the network only ever existed on the VEY
++     * testnet; only there do they keep counting until they are signed again.
++     */
++    static boolean legacyDomainAllowed() {
++        return haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET.name().equals(networkName());
++    }
++
+     /** Builder for canonical bytes. Every field is tagged and length-prefixed. */
+     static final class Canon {
+         private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+index 19b3253ab..d763a626a 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+@@ -63,7 +63,7 @@ public final class CairnportAdminCert {
+     public static CairnportAdminCert issue(ECKey rootKey, byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt) {
+         List<String> names = roles.stream().map(Enum::name).sorted().collect(Collectors.toList());
+         byte[] rootPub = rootKey.getPubKey();
+-        byte[] msg = signingBytes(adminPubKey, label, names, issuedAt, expiresAt, rootPub);
++        byte[] msg = networkBound(signingBytes(adminPubKey, label, names, issuedAt, expiresAt, rootPub), AdminCrypto.networkName());
+         return new CairnportAdminCert(adminPubKey, label, names, issuedAt, expiresAt, rootPub, AdminCrypto.sign(rootKey, msg));
+     }
+ 
+@@ -91,12 +91,21 @@ public final class CairnportAdminCert {
+     /** The text a hardware root key signs for a certificate (v2: summary and hash, review R-8). */
+     public static String hardwareMessageFor(byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt, byte[] rootPubKey) {
+         List<String> names = roles.stream().map(Enum::name).sorted().collect(Collectors.toList());
+-        return AdminCrypto.certMessageV2(summary(adminPubKey, label, names, issuedAt, expiresAt), signingBytes(adminPubKey, label, names, issuedAt, expiresAt, rootPubKey));
++        return AdminCrypto.certMessageV2(summary(adminPubKey, label, names, issuedAt, expiresAt), signingBytesFor(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey));
+     }
+ 
+-    /** The bytes a root key signs for this certificate (a hardware root key signs {@link #hardwareMessageFor} of them). */
++    /**
++     * The bytes a root key signs for this certificate (a hardware root key signs {@link #hardwareMessageFor} of them):
++     * since review B-11 bound to this node's network.
++     */
+     public static byte[] signingBytesFor(byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt, byte[] rootPubKey) {
+-        return signingBytes(adminPubKey, label, roles.stream().map(Enum::name).sorted().collect(Collectors.toList()), issuedAt, expiresAt, rootPubKey);
++        return networkBound(signingBytes(adminPubKey, label, roles.stream().map(Enum::name).sorted().collect(Collectors.toList()), issuedAt, expiresAt, rootPubKey),
++                AdminCrypto.networkName());
++    }
++
++    /** Review B-11: a certificate's root signature covers its v1 bytes under a v2 domain that names the network. */
++    static byte[] networkBound(byte[] certBytes, String network) {
++        return new AdminCrypto.Canon("cairnport-admin-cert-v2").str(network).bin(certBytes).bytes();
+     }
+ 
+     /** Builds a certificate from a signature made elsewhere (a hardware root key). */
+@@ -135,8 +144,11 @@ public final class CairnportAdminCert {
+         // review A6 P8: no root key may also be an admin key (one key, two votes)
+         if (CairnportAdminRules.isRootKey(adminPubKey)) return "a root key cannot be an admin key";
+         // review R-8/R-9, R2 H-1: a hardware root signature is over the readable v2 text; never the hash-only v1 text
+-        byte[] bytes = signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey);
+-        if (!AdminCrypto.verify(rootPubKey, bytes, rootSignature, AdminCrypto.certMessageV2(summary(), bytes)))
++        // review B-11: bound to the network; a certificate signed before (v1) counts only on VEY_TESTNET until re-issued
++        byte[] v1 = signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey);
++        byte[] bytes = networkBound(v1, AdminCrypto.networkName());
++        if (!AdminCrypto.verify(rootPubKey, bytes, rootSignature, AdminCrypto.certMessageV2(summary(), bytes))
++                && !(AdminCrypto.legacyDomainAllowed() && AdminCrypto.verify(rootPubKey, v1, rootSignature, AdminCrypto.certMessageV2(summary(), v1))))
+             return "bad root signature";
+         return null;
+     }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 37df934b3..9bfd3ad8b 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -80,14 +80,26 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+                                               long createdAt, AdminRecordType type, Map<String, String> body) {
+         byte[] pub = key.getPubKey();
+         byte[] prev = prevHash == null ? new byte[0] : prevHash;
+-        byte[] msg = signingBytes(pub, cert, seq, prev, createdAt, type.name(), new TreeMap<>(body));
++        byte[] msg = networkBound(signingBytes(pub, cert, seq, prev, createdAt, type.name(), new TreeMap<>(body)), AdminCrypto.networkName());
+         return new CairnportAdminRecord(pub, cert, seq, prev, createdAt, type.name(), body, AdminCrypto.sign(key, msg));
+     }
+ 
+-    /** The bytes a hardware key signs (as {@link AdminCrypto#hardwareMessage}) for a record built by hand. */
++    /**
++     * The bytes a hardware key signs (as {@link AdminCrypto#hardwareMessage}) for a record built by hand: since review
++     * B-11 bound to this node's network.
++     */
+     public static byte[] signingBytesFor(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, @Nullable byte[] prevHash,
+                                          long createdAt, AdminRecordType type, Map<String, String> body) {
+-        return signingBytes(signerPubKey, cert, seq, prevHash == null ? new byte[0] : prevHash, createdAt, type.name(), new TreeMap<>(body));
++        return networkBound(signingBytes(signerPubKey, cert, seq, prevHash == null ? new byte[0] : prevHash, createdAt, type.name(), new TreeMap<>(body)),
++                AdminCrypto.networkName());
++    }
++
++    /**
++     * Review B-11: what a record's signature covers: the record (its v1 bytes, which also name it) under a v2 domain
++     * that names the network, so a record signed for one network never counts on another, even with the same keys.
++     */
++    static byte[] networkBound(byte[] recordBytes, String network) {
++        return new AdminCrypto.Canon("cairnport-admin-record-v2").str(network).bin(recordBytes).bytes();
+     }
+ 
+     /** Free-text body fields left out of the device summary (they change nothing and could be made to look like an action). */
+@@ -213,9 +225,17 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         // review B-6, R-9, R2 H-1/H-2: a hardware signature over the hash alone (v1, signed blind) never counts, whatever the
+         // record's date or type (admin actions, co-signatures, root approvals and revocations alike), so every node takes in
+         // the same records whatever it held before
+-        byte[] bytes = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
++        // review B-11: the signature names the network; records signed before (v1, no network) count only on VEY_TESTNET,
++        // the one network that had them, until they are signed again
++        byte[] bytes = networkBound(signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body), AdminCrypto.networkName());
+         String v2 = AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes);
+-        if (!AdminCrypto.verify(signerPubKey, bytes, signature, v2)) return "bad signature";
++        if (!AdminCrypto.verify(signerPubKey, bytes, signature, v2)) {
++            byte[] legacy = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
++            String legacyV2 = AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), legacy);
++            if (!AdminCrypto.legacyDomainAllowed() || !AdminCrypto.verify(signerPubKey, legacy, signature, legacyV2)) return "bad signature";
++            bytes = legacy;
++            v2 = legacyV2;
++        }
+         // second sweep P-1: arbitrator admission, filters and alerts replace a single software key, so every signature on
+         // them comes from a hardware key that shows the action (only the isolated testnet harness may use software keys)
+         if (t.isGovernance() && !AdminCrypto.isMessageSignature(signature) && !haveno.core.trade.cairnport.CairnportSettings.looseningAllowed())
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+index 6d966627e..d90cd9b45 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -35,11 +35,11 @@ import org.bitcoinj.core.ECKey;
+  *
+  * <pre>
+  *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool keygen --dir ROOT_DIR
+- *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool issue-cert --dir ROOT_DIR --admin-pub HEX \
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool issue-cert --dir ROOT_DIR --network VEY_TESTNET --admin-pub HEX \
+  *        --label "Dave (pricing)" --roles PRICING,FEES --days 90
+- *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool revoke --dir ROOT_DIR --admin-pub HEX \
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool revoke --dir ROOT_DIR --network VEY_TESTNET --admin-pub HEX \
+  *        --last-valid-hash HASH|none --reason "lost laptop"
+- *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --dir ROOT_DIR --cert BASE64
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --dir ROOT_DIR --network VEY_TESTNET --cert BASE64
+  * </pre>
+  *
+  * Stage 3 (root multisig): where the network has two or more root keys, a certificate counts only once a second root
+@@ -47,6 +47,9 @@ import org.bitcoinj.core.ECKey;
+  * hardware wallet: give --root-pub HEX instead of --dir. The tool prints a line to sign with "Sign message" on the
+  * device; run the same command again with the printed --at and --signature BASE64 to get the certificate or record.
+  *
++ * Every command but keygen needs --network (VEY_TESTNET, XMR_MAINNET, ...): the signature names that network and
++ * counts on no other (review B-11). Never use one root or admin key on two networks.
++ *
+  * The root key is stored encrypted like an admin key (password asked on the console, or CAIRNPORT_ROOT_PASSWORD for
+  * scripted test runs). issue-cert prints a certificate for the admin to import; revoke prints a record for any node
+  * to relay (RelayAdminRecord). --last-valid-hash is the hash (from the audit log) of the admin's last record that should
+@@ -69,6 +72,13 @@ public final class CairnportAdminTool {
+         }
+         // stage 3 hardware root keys: --root-pub HEX instead of --dir; without --signature the tool prints the text to
+         // sign on the device and the time to pass back as --at; with --signature it prints the finished certificate/record
++        // review B-11: every signature names the network it counts on; never reuse a key on another network
++        if (!args[0].equals("keygen")) {
++            String network = req(o, "network").trim().toUpperCase(java.util.Locale.ROOT);
++            haveno.common.config.BaseCurrencyNetwork.valueOf(network);
++            AdminCrypto.networkOverride = network;
++            System.err.println("Signing for network " + network);
++        }
+         boolean hardware = o.containsKey("root-pub");
+         CairnportAdminKeyStore store = hardware ? null : new CairnportAdminKeyStore(new File(req(o, "dir")));
+         long at = o.containsKey("at") ? Long.parseLong(o.get("at")) : System.currentTimeMillis();
+@@ -174,7 +184,8 @@ public final class CairnportAdminTool {
+         if (err == null) return;
+         if (!err.startsWith("not signed by a Cairnport root key")) throw new IllegalStateException("Certificate: " + err);
+         if (java.util.Arrays.equals(cert.getAdminPubKey(), cert.getRootPubKey())) throw new IllegalStateException("Certificate: the admin key is the root key");
+-        byte[] bytes = CairnportAdminCert.signingBytes(cert.getAdminPubKey(), cert.getLabel(), cert.getRoles(), cert.getIssuedAt(), cert.getExpiresAt(), cert.getRootPubKey());
++        byte[] bytes = CairnportAdminCert.networkBound(CairnportAdminCert.signingBytes(cert.getAdminPubKey(), cert.getLabel(), cert.getRoles(),
++                cert.getIssuedAt(), cert.getExpiresAt(), cert.getRootPubKey()), AdminCrypto.networkName());
+         if (!AdminCrypto.verify(cert.getRootPubKey(), bytes, cert.getRootSignature(), AdminCrypto.certMessageV2(cert.summary(), bytes)))
+             throw new IllegalStateException("Certificate: bad root signature");
+     }
+@@ -216,7 +227,7 @@ public final class CairnportAdminTool {
+     }
+ 
+     private static void usage() {
+-        System.err.println("usage: CairnportAdminTool keygen|issue-cert|revoke|approve-cert --dir ROOT_DIR|--root-pub HEX [options]; see the class comment");
++        System.err.println("usage: CairnportAdminTool keygen|issue-cert|revoke|approve-cert --dir ROOT_DIR|--root-pub HEX --network NETWORK [options]; see the class comment");
+         System.exit(2);
+     }
+ }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 0745ddd99..e28dc536a 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1863,6 +1863,51 @@ public class CairnportAdminTest {
+         assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, next));
+     }
+ 
++    @Test
++    public void adminSignaturesCountOnOneNetworkOnly() throws Exception {
++        Admin a = new Admin(AdminRole.SAFETY);
++        long at = T0 + 1000;
++        Map<String, String> body = Map.of("scope", "ALL", "minutes", "360", "reason", "b11");
++        String before = AdminCrypto.networkOverride;
++        try {
++            AdminCrypto.networkOverride = "VEY_TESTNET";
++            CairnportAdminCert cert = CairnportAdminCert.issue(root, a.key.getPubKey(), "safety", EnumSet.of(AdminRole.SAFETY), at - DAY, at + DAY);
++            CairnportAdminRecord r = CairnportAdminRecord.create(a.key, cert, 1, null, at, AdminRecordType.PAUSE, body);
++            assertNull(cert.validate());
++            assertNull(r.validate());
++            // a certificate or record signed (v1) before signatures named the network
++            byte[] v1 = CairnportAdminRecord.signingBytes(a.key.getPubKey(), cert, 1, new byte[0], at, "PAUSE", new java.util.TreeMap<>(body));
++            CairnportAdminRecord old = new CairnportAdminRecord(a.key.getPubKey(), cert, 1, null, at, "PAUSE", body, AdminCrypto.sign(a.key, v1));
++            byte[] certV1 = CairnportAdminCert.signingBytes(a.key.getPubKey(), "safety", java.util.List.of("SAFETY"), at - DAY, at + DAY, root.getPubKey());
++            CairnportAdminCert oldCert = CairnportAdminCert.withSignature(a.key.getPubKey(), "safety", EnumSet.of(AdminRole.SAFETY), at - DAY, at + DAY,
++                    root.getPubKey(), AdminCrypto.sign(root, certV1));
++            // the old domain still counts on the VEY testnet, the one network that had it
++            assertNull(old.validate());
++            assertNull(oldCert.validate());
++            // on any other network neither the old domain nor the testnet's signatures count, even with the same keys
++            AdminCrypto.networkOverride = "XMR_MAINNET";
++            assertEquals("certificate: bad root signature", r.validate());
++            assertEquals("bad root signature", cert.validate());
++            assertEquals("bad root signature", oldCert.validate());
++            // with a certificate for that network, a record signed with the testnet's domain or the old one still fails
++            CairnportAdminCert certMain = CairnportAdminCert.issue(root, a.key.getPubKey(), "safety", EnumSet.of(AdminRole.SAFETY), at - DAY, at + DAY);
++            assertNull(certMain.validate());
++            byte[] mainV1 = CairnportAdminRecord.signingBytes(a.key.getPubKey(), certMain, 1, new byte[0], at, "PAUSE", new java.util.TreeMap<>(body));
++            CairnportAdminRecord testnetSigned = new CairnportAdminRecord(a.key.getPubKey(), certMain, 1, null, at, "PAUSE", body,
++                    AdminCrypto.sign(a.key, CairnportAdminRecord.networkBound(mainV1, "VEY_TESTNET")));
++            CairnportAdminRecord oldSigned = new CairnportAdminRecord(a.key.getPubKey(), certMain, 1, null, at, "PAUSE", body, AdminCrypto.sign(a.key, mainV1));
++            assertEquals("bad signature", testnetSigned.validate());
++            assertEquals("bad signature", oldSigned.validate());
++            CairnportAdminRecord main = CairnportAdminRecord.create(a.key, certMain, 1, null, at, AdminRecordType.PAUSE, body);
++            assertNull(main.validate());
++            // and what was signed for that network does not count back on the testnet
++            AdminCrypto.networkOverride = "VEY_TESTNET";
++            assertEquals("certificate: bad root signature", main.validate());
++        } finally {
++            AdminCrypto.networkOverride = before;
++        }
++    }
++
+     @Test
+     public void b6HardwareKeysSignTheReadableAction() throws Exception {
+         Admin a = new Admin(AdminRole.SAFETY);
+-- 
+2.43.0
+

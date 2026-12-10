@@ -1,0 +1,155 @@
+From 540536132557fedfceb4cd67f4b16bf2d0181e90 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 17:14:34 +0000
+Subject: [PATCH 201/207] Cairnport: lifting another admin's ban needs a second
+ admin, and admin records may be dated ahead by 60 seconds at most (gap G-B12)
+
+One moderation key could lift every ban the other admins had made, alone and at once. An UNBAN_OFFER, UNBAN_NODE or UNBAN_PAYMENT_ADDRESS of a ban that another admin owns now waits for a co-signature, like other high-risk records. An admin still lifts their own bans alone.
+
+The newest admin record wins, and records could be dated up to 10 minutes ahead of a node's clock. A record dated ahead would win over everything signed in that time. Every admin record except a pause may now be dated at most 60 seconds ahead (the clock-skew allowance price and fee records already had). Later ones wait unseen until their time. A pause keeps its own fail-closed allowance (gap G-B9). Root records, made offline, keep the 10 minutes.
+
+Tests: b12UnbanOfAnotherAdminsBanNeedsASecondAdmin, b12NewestWinsRecordsMayBeDatedAheadOnlyByClockSkew. p4PendingPriceChangeHoldsTheMarketAndFuturePricesWait now expects other records 2 minutes ahead to wait.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/admin/CairnportAdminRules.java  | 10 +++-
+ .../cairnport/admin/CairnportAdminState.java  | 14 +++++
+ .../cairnport/admin/CairnportAdminTest.java   | 54 ++++++++++++++++++-
+ 3 files changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index c9d3dccf3..8166d8069 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -55,7 +55,11 @@ public final class CairnportAdminRules {
+     public static final int MAX_VALUE_LENGTH = 512;
+     public static final int MAX_BODY_BYTES = 4096;
+     public static final long MAX_FUTURE_SKEW_MS = 10 * 60 * 1000;
+-    /** Second sweep P-4: price, mode and fee records may be dated ahead only by clock skew; later ones wait unseen. */
++    /**
++     * Second sweep P-4: price, mode and fee records may be dated ahead only by clock skew; later ones wait unseen. Review
++     * B-12: the same for every admin record but a pause, as the newest record wins and a date far ahead would let one
++     * record win over everything signed until then.
++     */
+     public static final long MAX_POLICY_FUTURE_SKEW_MS = 60 * 1000;
+ 
+     /**
+@@ -74,7 +78,9 @@ public final class CairnportAdminRules {
+     /** How far ahead of a node's clock a record of this type may be dated and still be taken in (else it waits, unrelayed). */
+     public static long maxFutureSkew(@javax.annotation.Nullable AdminRecordType type) {
+         if (type == AdminRecordType.PAUSE) return MAX_PAUSE_AHEAD_MS;
+-        return type == AdminRecordType.SET_MARKET_POLICY || type == AdminRecordType.SET_FEE_POLICY ? MAX_POLICY_FUTURE_SKEW_MS : MAX_FUTURE_SKEW_MS;
++        // root records (revocations, certificate approvals) keep the wider horizon: they are made offline and never race
++        if (type == null || type.isRootOnly()) return MAX_FUTURE_SKEW_MS;
++        return MAX_POLICY_FUTURE_SKEW_MS;
+     }
+ 
+     /**
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 67afcafa2..d463f3e1d 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -510,6 +510,12 @@ public final class CairnportAdminState {
+         return null;
+     }
+ 
++    @Nullable
++    private String anotherAdminsBan(String kind, @Nullable String item, String signer) {
++        String owner = banOwner.get(kind + item);
++        return owner != null && !owner.equals(signer) ? "lifting another admin's ban" : null;
++    }
++
+     /** Record {@code b} and every record on its chain before it that this node holds, by hash (the names a backer may use). */
+     private static Set<String> ancestorsOrSame(String b, Map<String, CairnportAdminRecord> byHash) {
+         Set<String> out = new HashSet<>();
+@@ -685,6 +691,14 @@ public final class CairnportAdminState {
+                 if (singleRemovals.containsValue(r.getSignerHex())) return "this admin already removed another arbitrator alone";
+                 return null;
+             }
++            // review B-12: one admin lifts only their own bans alone; lifting another admin's ban needs a second admin, so a
++            // stolen moderation key cannot quietly undo the other admins' bans
++            case UNBAN_OFFER:
++                return anotherAdminsBan("O:", b.get("offerId"), r.getSignerHex());
++            case UNBAN_NODE:
++                return anotherAdminsBan("N:", b.get("nodeAddress"), r.getSignerHex());
++            case UNBAN_PAYMENT_ADDRESS:
++                return anotherAdminsBan("A:", CairnportAdminRules.normalizeAddress(b.get("address")), r.getSignerHex());
+             case PAUSE:
+                 return Integer.parseInt(b.get("minutes")) > CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES
+                         ? "pause longer than " + (CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES / 60) + " hours" : null;
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index e28dc536a..b8b05a274 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1707,6 +1707,55 @@ public class CairnportAdminTest {
+         assertTrue(CairnportAdminState.compute(all, other.time + 1000).getBannedOfferIds().contains("by-other"));
+     }
+ 
++    @Test
++    public void b12UnbanOfAnotherAdminsBanNeedsASecondAdmin() {
++        Admin m1 = new Admin(AdminRole.MODERATION);
++        Admin m2 = new Admin(AdminRole.MODERATION);
++        Admin m3 = new Admin(AdminRole.MODERATION);
++        List<CairnportAdminRecord> all = new ArrayList<>();
++        all.add(m1.sign(AdminRecordType.BAN_NODE, Map.of("nodeAddress", "bad.onion:9999", "reason", "r")));
++        all.add(m1.sign(AdminRecordType.BAN_PAYMENT_ADDRESS, Map.of("address", "bc1qbadaddressxxxxxxxxxxxxxxxxxxxxxxxxxxx", "reason", "r")));
++        m2.time = m1.time;
++        all.add(m2.sign(AdminRecordType.BAN_OFFER, Map.of("offerId", "own", "reason", "r")));
++        // one admin lifts their own ban alone
++        CairnportAdminRecord own = m2.sign(AdminRecordType.UNBAN_OFFER, Map.of("offerId", "own", "reason", "r"));
++        all.add(own);
++        // but another admin's ban only with a co-signature
++        CairnportAdminRecord other = m2.sign(AdminRecordType.UNBAN_NODE, Map.of("nodeAddress", "bad.onion:9999", "reason", "r"));
++        CairnportAdminRecord otherAddr = m2.sign(AdminRecordType.UNBAN_PAYMENT_ADDRESS, Map.of("address", "bc1qbadaddressxxxxxxxxxxxxxxxxxxxxxxxxxxx", "reason", "r"));
++        all.add(other);
++        all.add(otherAddr);
++        CairnportAdminState s = CairnportAdminState.compute(all, m2.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, own));
++        assertFalse(s.getBannedOfferIds().contains("own"));
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, other));
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, otherAddr));
++        assertTrue(s.getBannedNodes().contains("bad.onion:9999"));
++        assertEquals(1, s.getBannedPaymentAddresses().size());
++        all.add(cosign(m3, other));
++        s = CairnportAdminState.compute(all, m3.time + 1000);
++        assertFalse(s.getBannedNodes().contains("bad.onion:9999"));
++        assertEquals(1, s.getBannedPaymentAddresses().size());
++    }
++
++    @Test
++    public void b12NewestWinsRecordsMayBeDatedAheadOnlyByClockSkew() {
++        assertEquals(60_000L, CairnportAdminRules.maxFutureSkew(AdminRecordType.BAN_NODE));
++        assertEquals(60_000L, CairnportAdminRules.maxFutureSkew(AdminRecordType.UNBAN_NODE));
++        assertEquals(60_000L, CairnportAdminRules.maxFutureSkew(AdminRecordType.SET_CONFIRMATION_TIERS));
++        assertEquals(60_000L, CairnportAdminRules.maxFutureSkew(AdminRecordType.COSIGN));
++        assertEquals(CairnportAdminRules.MAX_PAUSE_AHEAD_MS, CairnportAdminRules.maxFutureSkew(AdminRecordType.PAUSE));
++        assertEquals(CairnportAdminRules.MAX_FUTURE_SKEW_MS, CairnportAdminRules.maxFutureSkew(AdminRecordType.ROOT_REVOKE));
++        Admin m = new Admin(AdminRole.MODERATION);
++        CairnportAdminRecord ban = m.sign(AdminRecordType.BAN_NODE, Map.of("nodeAddress", "x.onion:9999", "reason", "r"));
++        m.time += 5 * 60_000L; // dated 5 minutes ahead of the nodes' clocks: it waits, so it cannot win over newer records
++        CairnportAdminRecord unban = m.sign(AdminRecordType.UNBAN_NODE, Map.of("nodeAddress", "x.onion:9999", "reason", "r"));
++        long now = ban.getCreatedAt() + 1000;
++        CairnportAdminState s = CairnportAdminState.compute(List.of(ban, unban), now);
++        assertEquals(CairnportAdminState.Status.FUTURE, statusOf(s, unban));
++        assertTrue(s.getBannedNodes().contains("x.onion:9999"));
++    }
++
+     // ---- review B-1: admission to the store ----
+ 
+     static Map<String, String> note(String text) {
+@@ -2579,9 +2628,10 @@ public class CairnportAdminTest {
+         long now = ahead.getCreatedAt() - 2 * 60 * 1000;
+         assertEquals(CairnportAdminState.Status.FUTURE, statusOf(CairnportAdminState.compute(List.of(ahead), now), ahead));
+         assertEquals(CairnportAdminAdmission.Verdict.WAIT, new CairnportAdminAdmission().judge(ahead, now));
+-        // other records keep the usual allowance for clock skew
++        // review B-12: so do all other admin records but a pause; a pause keeps its own allowance (review B-9)
+         CairnportAdminRecord note = p4.sign(AdminRecordType.NOTE, Map.of("text", "hi"));
+-        assertNotEquals(CairnportAdminAdmission.Verdict.WAIT, new CairnportAdminAdmission().judge(note, note.getCreatedAt() - 2 * 60 * 1000));
++        assertEquals(CairnportAdminAdmission.Verdict.WAIT, new CairnportAdminAdmission().judge(note, note.getCreatedAt() - 2 * 60 * 1000));
++        assertNotEquals(CairnportAdminAdmission.Verdict.WAIT, new CairnportAdminAdmission().judge(note, note.getCreatedAt() - 30 * 1000));
+     }
+ 
+     @Test
+-- 
+2.43.0
+
