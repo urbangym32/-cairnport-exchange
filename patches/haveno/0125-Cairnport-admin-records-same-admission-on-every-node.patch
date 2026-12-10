@@ -1,0 +1,1815 @@
+From 8714ec93208bbabc88141b7ba40241603f5cde88 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:11:26 +0000
+Subject: [PATCH 125/129] Cairnport: admin records: same admission on every
+ node, no sync stall, readable co-signatures (review R-1 to R-5, R-8 to R-10)
+
+Admission (patch 0118) judged a record by whether its signer could act at the time the record
+arrived. A node that synced after an admin's certificate lapsed dropped that admin's last
+records and co-signatures (R-2), records this node refused or kept waiting were sent again by
+every peer until the answers were truncated and the data never counted as complete, which
+stopped automatic releases network-wide (R-1), records taken in after waiting were never relayed
+(R-3), one key could push everyone's records out of the waiting pool (R-4), and an old store was
+taken over unchecked while a full store also refused revocations (R-5).
+
+Admission (CairnportAdminAdmission):
+- The verdict depends only on the records held, never on the clock (a record dated more than
+  10 minutes ahead still waits until its time). An admin record is taken in when its
+  certificate is approved by rootThreshold() root keys among the held records, the key is not
+  revoked by enough root keys (or the record is one the revocation keeps), and it is within the
+  caps (or a held record of the same admin chains to it). validate() already keeps a record's
+  date inside its certificate's window, so a lapsed key can only add records dated in its old
+  window, within the per-signer caps; a revocation naming its last record removes them on every
+  node. ADMIN-GUIDE: retire an admin by revocation, not by letting the certificate lapse.
+- R-1: hashes of refused records and of waiting ones are listed as known keys in this node's
+  data requests (MapStoreService.getDeclinedKeys, bounded to 50,000), so peers stop resending
+  them. Admin records have GetDataResponsePriority.MID; MID items now go first but within the
+  same size limit as LOW ones (the 10 MB cap holds). The completeness flag is re-established by
+  the first sync after a restart (refused records come at most once more).
+- R-4: the waiting pool has a quota per signer (500 records, 2 MB); when the whole pool is full
+  the signer with the most waiting records loses its oldest, keys without enough approvals
+  first, root records last. A dropped or refused record that a held record later names (a
+  following record or a revocation) is asked for again: the node requests a resync and its data
+  does not count as complete for automatic releases until a sync finished after that
+  (CairnportAdminService.isNetworkDataComplete, RequestDataManager.getDataCompleteAt).
+- R-3: records taken in after waiting (approval arrived, time passed, chain completed) are
+  relayed like new records.
+- R-5: the store read from disk is re-checked with the same rules at load; records that do not
+  pass are dropped from the store (those that may still be placed wait in memory). Root records
+  no longer count toward MAX_TOTAL (they have their own per-root budget), so a full store never
+  refuses a revocation.
+- Own records the store does not take in are no longer broadcast before the call fails.
+
+Hardware text (R-8, R-9):
+- COSIGN bodies carry targetSummary, the target's own v2 summary; the device shows
+  "COSIGN of [<target action> | admin X | seq N | time] target=<hash prefix>". The state refuses
+  a co-signature whose summary differs from its target. A hardware (v2) co-signature without it
+  is invalid.
+- ROOT_APPROVE_CERT carries certSummary (label, roles, key prefix, validity); an approval whose
+  summary does not match the certificate does not count. Certificates signed by a hardware root
+  key use a v2 text with the same summary; the hash-only v1 text only for certificates issued
+  before the v2 date. The offline tool prints these texts.
+- The device text is limited to 640 characters (the Ledger Bitcoin app shows printable ASCII
+  messages up to 640 bytes and only a hash beyond that); prepare refuses longer texts and
+  validate() refuses longer hardware v2 signatures.
+- R-9: the v2 date moves to 10 Dec 2026, and a v1 (hash-only) hardware record is taken in only
+  when a later record of the same admin chains to it, or the node held it before this build
+  (kept at the load-time re-check). The node refuses a v1 signature for its own new records.
+
+R-10: the API password of a hardware admin key can no longer be set by registering the key
+again over gRPC. ImportHardwareAdminKey with a password returns a text to sign; the password is
+set only with the device's signature of that text, which names the key, the salted password
+hash and the hash it replaces (an old signed text cannot set it again). grpc.proto:
+ImportHardwareAdminKeyRequest.signature = 3, CreateAdminKeyReply.text_to_sign = 2.
+
+Tests: CairnportAdminTest r2*, r1*, r3*, r4*, r5*, r8*, r9*, b6 (password with device
+signature); P2PDataStorageBuildGetDataResponseTest (MID first within the size limit),
+P2PDataStorageRequestDataTest (declined keys listed).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminCrypto.java     |  24 +-
+ .../core/cairnport/admin/AdminRecordType.java |  13 +-
+ .../admin/CairnportAdminAdmission.java        | 234 ++++++++++++---
+ .../cairnport/admin/CairnportAdminCert.java   |  28 +-
+ .../admin/CairnportAdminKeyStore.java         |  60 ++--
+ .../cairnport/admin/CairnportAdminRecord.java |  80 ++++-
+ .../CairnportAdminRecordStorageService.java   | 111 +++++--
+ .../cairnport/admin/CairnportAdminRules.java  |   2 +
+ .../admin/CairnportAdminService.java          |  79 ++++-
+ .../cairnport/admin/CairnportAdminState.java  |  15 +-
+ .../cairnport/admin/CairnportAdminTool.java   |  18 +-
+ .../haveno/core/offer/OfferBookService.java   |  10 +-
+ .../cairnport/admin/CairnportAdminTest.java   | 274 ++++++++++++++++--
+ .../grpc/GrpcCairnportAdminService.java       |   6 +-
+ .../java/haveno/network/p2p/P2PService.java   |  10 +
+ .../p2p/peers/getdata/RequestDataManager.java |  20 +-
+ .../network/p2p/storage/P2PDataStorage.java   |   9 +-
+ .../storage/persistence/MapStoreService.java  |   9 +
+ ...2PDataStorageBuildGetDataResponseTest.java |  35 +++
+ .../P2PDataStorageRequestDataTest.java        |  21 ++
+ proto/src/main/proto/grpc.proto               |   2 +
+ 21 files changed, 911 insertions(+), 149 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+index 94a693743..390f7d4e4 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+@@ -105,11 +105,19 @@ public final class AdminCrypto {
+     }
+ 
+     /**
+-     * Review B-6: records dated from this time on (16 Dec 2026, UTC) that a hardware key signs must use the v2 text
++     * Review B-6: records dated from this time on (10 Dec 2026, UTC) that a hardware key signs must use the v2 text
+      * ({@link #hardwareMessageV2}), which shows the action itself on the device; the hash-only v1 text let a compromised
+-     * computer get any action signed blind. Older records keep verifying with v1.
++     * computer get any action signed blind. Review R-9: the date alone is chosen by the signer, so an older-dated v1 record
++     * is taken into a node's store only when a later record of the same admin chains to it, or the node held it before
++     * this build ({@link CairnportAdminAdmission}); a certificate is the same: v1 only when issued before this time.
+      */
+-    public static final long HARDWARE_V2_FROM = 1_797_379_200_000L;
++    public static final long HARDWARE_V2_FROM = 1_796_860_800_000L;
++
++    /**
++     * Review R-8: the longest text a hardware wallet is asked to sign. The Ledger Bitcoin app shows a message of up to 640
++     * printable ASCII bytes and only its hash beyond that; a longer v2 text would be signed blind again.
++     */
++    public static final int MAX_DEVICE_TEXT = 640;
+ 
+     /** The v2 text a hardware wallet signs for an admin record: a readable summary of the action, then the hash. */
+     public static String hardwareMessageV2(String summary, byte[] message) {
+@@ -129,6 +137,16 @@ public final class AdminCrypto {
+         return c;
+     }
+ 
++    /** The v2 text a hardware root key signs for a certificate: its readable summary, then the hash (review R-8). */
++    public static String certMessageV2(String certSummary, byte[] message) {
++        return "Cairnport admin cert v2 | " + certSummary + " | " + hex(sha256(message));
++    }
++
++    /** True for a signature in the hardware-wallet ("signed message", 65 bytes) form rather than DER. */
++    static boolean isMessageSignature(byte[] sig) {
++        return sig != null && sig.length == MESSAGE_SIGNATURE_LENGTH && (sig[0] & 0xFF) != 0x30;
++    }
++
+     /** Signs like a hardware wallet does (tests and the offline tool's software keys). */
+     public static byte[] signAsHardware(ECKey key, byte[] message) {
+         return signTextAsHardware(key, hardwareMessage(message));
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+index acf6be742..1cecacb69 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+@@ -34,9 +34,11 @@ public enum AdminRecordType {
+     /**
+      * Root key: approve another root key's certificate (stage 3, root multisig). Body: adminPubKey, certHash. A
+      * certificate counts once {@link CairnportAdminRules#rootThreshold()} different root keys have signed or approved
+-     * it, and only for records dated after that.
++     * it, and only for records dated after that. Review R-8: certSummary (the certificate's label, roles, key and dates,
++     * {@link CairnportAdminCert#summary()}) is shown on a hardware device; an approval whose summary does not match the
++     * certificate does not count. A hardware-signed (v2) approval must carry it.
+      */
+-    ROOT_APPROVE_CERT(null, Set.of("adminPubKey", "certHash"), Set.of("adminPubKey", "certHash")),
++    ROOT_APPROVE_CERT(null, Set.of("adminPubKey", "certHash", "certSummary"), Set.of("adminPubKey", "certHash")),
+     /** First record of an admin, published when the certificate is imported, so the appointment is in the log. */
+     ADMIN_ACTIVATED(null, Set.of("label"), Set.of()),
+     /** Fixed USD price and mode for one market. Body: market, mode (FIXED or MARKET), usdPrice (FIXED only), note. */
+@@ -57,9 +59,12 @@ public enum AdminRecordType {
+     NOTE(null, Set.of("text"), Set.of("text")),
+     /**
+      * A second admin's signature on a high-risk record (stage 3, admin multisig). Body: target (record hash), reason.
+-     * The co-signer needs the role the target needs; see {@link CairnportAdminRules#COSIGN_THRESHOLD}.
++     * The co-signer needs the role the target needs; see {@link CairnportAdminRules#COSIGN_THRESHOLD}. Review R-8:
++     * targetSummary is the target's own readable summary ({@link CairnportAdminRecord#summary}), so a hardware device shows
++     * what is co-signed; a co-signature whose summary does not match the target is refused. A hardware-signed (v2)
++     * co-signature must carry it.
+      */
+-    COSIGN(null, Set.of("target", "reason"), Set.of("target")),
++    COSIGN(null, Set.of("target", "targetSummary", "reason"), Set.of("target")),
+     /** Emergency pause of new offers and trades (with the payments patch 0100 the payment watcher also holds automatic releases). Body: scope (ALL or a market), minutes, reason. */
+     PAUSE(AdminRole.SAFETY, Set.of("scope", "minutes", "reason"), Set.of("scope", "minutes", "reason")),
+     /** Ends a pause early. Body: scope, reason. */
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index 034743682..c425a8561 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -25,8 +25,8 @@ import java.util.Collection;
+ import java.util.Deque;
+ import java.util.HashMap;
+ import java.util.HashSet;
+-import java.util.Iterator;
+ import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+@@ -36,27 +36,42 @@ import java.util.Set;
+  * passes {@link CairnportAdminRecord#validate()} only proves that its key once had a certificate; that alone let any
+  * old, revoked or unapproved admin key (or one stolen root key) fill every node's store without limit.
+  *
+- * <p>A new record is taken in when its signer can act <em>now</em> ("live"): not revoked by enough root keys, a certificate
+- * approved by {@link CairnportAdminRules#rootThreshold()} root keys and not expired (plus {@link #EXPIRY_GRACE_MS}), and not
+- * dated further ahead than {@link CairnportAdminRules#MAX_FUTURE_SKEW_MS}. A record of a key that cannot act now is old
+- * history at best: it is taken in only when a record already held needs it, that is when it is the previous record
+- * ({@code prevHash}) of a held record of the same admin, or the last valid record a revocation backed by enough root keys
+- * names. That keeps every honest chain verifiable on a node that syncs late (an admin whose certificate expired after
+- * renewal, or a revoked admin up to {@code lastValidHash}), while a dead key's new records are never stored or relayed.
+- * Records that cannot be placed yet wait in a bounded in-memory pool (not stored, not relayed) and are re-checked when
+- * an approval, a revocation or a following record arrives, and once a minute.
++ * <p>Review R-2: the verdict depends only on the records held, never on the clock (except that a record dated more than
++ * {@link CairnportAdminRules#MAX_FUTURE_SKEW_MS} ahead waits until its time), so a node that syncs late takes in the same
++ * records as one that saw them arrive. A record of an admin key is taken in when, judged by the records themselves:
++ * <ul>
++ *   <li>its certificate has been approved by {@link CairnportAdminRules#rootThreshold()} root keys (the issuing key and
++ *       {@code ROOT_APPROVE_CERT} records), whatever the record's date; {@link CairnportAdminRecord#validate()} already
++ *       keeps the record's date inside the certificate's validity window, so a key whose certificate lapsed can only add
++ *       records dated inside that old window, and only within the caps below (retire an admin by revocation, not by
++ *       letting the certificate lapse);</li>
++ *   <li>the key is not revoked by enough root keys, or the record is one the revocation keeps (the revocation's last valid
++ *       record, or a record a kept record chains to);</li>
++ *   <li>it is within the caps, or a held record of the same admin chains to it (the honest branch of a fork).</li>
++ * </ul>
++ * Records that cannot be placed yet (no approvals yet, a revoked key, a v1 hardware signature nobody chains to, dated
++ * ahead) wait in a bounded in-memory pool (not stored, not relayed) and are re-checked when an approval, a revocation or a
++ * following record arrives, and once a minute.
+  *
+- * <p>Caps bound what a live (for example stolen, not yet revoked) key can add: at most {@link #MAX_PER_SEQ} records per
+- * number, {@link #MAX_PER_SIGNER_PER_DAY} per signer per day (by record date) and {@link #MAX_PER_SIGNER} per signer in
+- * all; a root key at most {@link #MAX_ROOT_PER_TARGET} records per admin or certificate it names and
+- * {@link #MAX_ROOT_PER_KEY} in all; and {@link #MAX_TOTAL} records in the store.
++ * <p>Caps bound what any key can add: at most {@link #MAX_PER_SEQ} records per number, {@link #MAX_PER_SIGNER_PER_DAY}
++ * per signer per day (by record date) and {@link #MAX_PER_SIGNER} per signer in all; a root key at most
++ * {@link #MAX_ROOT_PER_TARGET} records per admin or certificate it names and {@link #MAX_ROOT_PER_KEY} in all; and
++ * {@link #MAX_TOTAL} admin-key records in the store. Root records have their own budget (review R-5: a full store never
++ * refuses a revocation).
+  *
+- * <p>This is admission only: what a held record means is still worked out by {@link CairnportAdminState}, which does not
+- * depend on when a record arrived.
++ * <p>Review R-1: the hashes of records this node refused or holds in the waiting pool are sent as known keys in its data
++ * requests ({@link #declinedKeys()}), so a peer that holds them (other caps were reached in another order there, or an old
++ * store) does not send them again and again until every answer is truncated. A declined record that a held record later
++ * names is asked for again ({@link #takeRefetchNeeded()}).
++ *
++ * <p>Review R-4: the pool has a quota per signer, so one key (or many keys of one unapproved certificate set) only pushes out
++ * its own records; when the pool is full, the signer with the most waiting records loses its oldest, records of keys
++ * without enough approvals first, root records last.
++ *
++ * <p>This is admission only: what a held record means is still worked out by {@link CairnportAdminState}.
+  */
+ final class CairnportAdminAdmission {
+ 
+-    static final long EXPIRY_GRACE_MS = 24L * 60 * 60 * 1000;
+     static final int MAX_PER_SEQ = 2;
+     /** Records a revocation or a following record names may make a third at one number (the honest branch of a fork). */
+     static final int MAX_PER_SEQ_NAMED = 3;
+@@ -64,9 +79,14 @@ final class CairnportAdminAdmission {
+     static final int MAX_PER_SIGNER = 5_000;
+     static final int MAX_ROOT_PER_TARGET = 4;
+     static final int MAX_ROOT_PER_KEY = 2_000;
++    /** Admin-key records in the store; root records do not count (their own budget is MAX_ROOT_PER_KEY per root key). */
+     static final int MAX_TOTAL = 100_000;
+     static final int MAX_WAITING = 20_000;
+     static final long MAX_WAITING_BYTES = 32L * 1024 * 1024;
++    static final int MAX_WAITING_PER_SIGNER = 500;
++    static final long MAX_WAITING_BYTES_PER_SIGNER = 2L * 1024 * 1024;
++    /** Hashes of refused or dropped records sent as known keys in data requests (32 bytes each in a request). */
++    static final int MAX_DECLINED = 50_000;
+     private static final long DAY_MS = 24L * 60 * 60 * 1000;
+ 
+     enum Verdict { TAKE, WAIT, REFUSE }
+@@ -81,18 +101,42 @@ final class CairnportAdminAdmission {
+     private final Map<String, Set<String>> revokers = new HashMap<>();
+     /** Admin key to the last valid hashes its revocations name. */
+     private final Map<String, Set<String>> revokeNamed = new HashMap<>();
+-    /** Certificate hash to the root keys that approved it (approval records only; the issuing key counts separately). */
+-    private final Map<String, Set<String>> approvers = new HashMap<>();
++    /** Certificate hash to the held approval records that name it (checked against the certificate when counted). */
++    private final Map<String, List<CairnportAdminRecord>> approvals = new HashMap<>();
+     /** "signer:hash" of records a held record of the same signer chains to. */
+     private final Set<String> namedByChain = new HashSet<>();
+     private final LinkedHashMap<String, CairnportAdminRecord> waiting = new LinkedHashMap<>();
+     private final Map<String, Integer> waitingSize = new HashMap<>();
++    /** Waiting records by signer, oldest first, and their bytes. */
++    private final Map<String, LinkedHashSet<String>> waitingBySigner = new HashMap<>();
++    private final Map<String, Long> waitingBytesBySigner = new HashMap<>();
+     private long waitingBytes;
++    /** Refused or dropped records (hex), oldest first. */
++    private final LinkedHashSet<String> declined = new LinkedHashSet<>();
++    private boolean refetchNeeded;
+     private int total;
++    /** {@link #MAX_TOTAL}, smaller in tests. */
++    int maxTotal = MAX_TOTAL;
++    /** True while the store read from disk is re-checked: v1 hardware records held before this build stay. */
++    private boolean legacy;
+ 
+-    /** Indexes records already in the store (read from disk); no checks. */
+-    synchronized void seed(Collection<CairnportAdminRecord> records) {
+-        for (CairnportAdminRecord r : records) if (!held.contains(r.getHashHex())) index(r);
++    /**
++     * Review R-5: re-checks the records already in the store (read from disk, possibly from an older build that let a
++     * flood in) with the same rules as records from the network. Returns the records to keep; the others are dropped
++     * from the store (those that may still be placed later wait in the pool, the rest are declined). Root records are
++     * offered first, then the others oldest first, so every chain is seen in order.
++     */
++    synchronized List<CairnportAdminRecord> seed(Collection<CairnportAdminRecord> records, long now) {
++        List<CairnportAdminRecord> sorted = new ArrayList<>(records);
++        sorted.sort((a, b) -> a.isRootRecord() != b.isRootRecord() ? (a.isRootRecord() ? -1 : 1) : CairnportAdminState.APPLY_ORDER.compare(a, b));
++        List<CairnportAdminRecord> keep = new ArrayList<>();
++        legacy = true;
++        try {
++            for (CairnportAdminRecord r : sorted) keep.addAll(offer(r, now));
++        } finally {
++            legacy = false;
++        }
++        return keep;
+     }
+ 
+     synchronized boolean isHeld(String hashHex) {
+@@ -103,6 +147,24 @@ final class CairnportAdminAdmission {
+         return waiting.size();
+     }
+ 
++    synchronized boolean isDeclined(String hashHex) {
++        return declined.contains(hashHex);
++    }
++
++    /** Hashes (hex) a data request should list as known: refused or dropped records and the waiting ones (review R-1). */
++    synchronized Set<String> declinedKeys() {
++        Set<String> out = new HashSet<>(declined);
++        out.addAll(waiting.keySet());
++        return out;
++    }
++
++    /** True (once) if a record this node had declined is now needed, so the network's data should be asked for again. */
++    synchronized boolean takeRefetchNeeded() {
++        boolean r = refetchNeeded;
++        refetchNeeded = false;
++        return r;
++    }
++
+     /**
+      * Offers a record that passed {@link CairnportAdminRecord#validate()}. Returns the records to add to the store now, in
+      * order: the record itself if it may be taken in, then any waiting records that it made placeable. Empty if the
+@@ -113,6 +175,7 @@ final class CairnportAdminAdmission {
+         if (held.contains(r.getHashHex())) return out;
+         Verdict v = judge(r, now);
+         if (v == Verdict.WAIT) wait(r);
++        if (v == Verdict.REFUSE) decline(r.getHashHex());
+         if (v != Verdict.TAKE) return out;
+         take(r, now, out);
+         return out;
+@@ -125,7 +188,10 @@ final class CairnportAdminAdmission {
+             if (held.contains(r.getHashHex()) || !waiting.containsKey(r.getHashHex())) continue;
+             Verdict v = judge(r, now);
+             if (v == Verdict.TAKE) take(r, now, out);
+-            else if (v == Verdict.REFUSE) unwait(r.getHashHex());
++            else if (v == Verdict.REFUSE) {
++                unwait(r.getHashHex());
++                decline(r.getHashHex());
++            }
+         }
+         return out;
+     }
+@@ -137,13 +203,20 @@ final class CairnportAdminAdmission {
+             CairnportAdminRecord r = work.poll();
+             if (held.contains(r.getHashHex())) continue;
+             unwait(r.getHashHex());
++            declined.remove(r.getHashHex());
+             index(r);
+             out.add(r);
+             // what this record makes placeable
+             if (!r.isRootRecord() && r.getSeq() > 1) {
+-                CairnportAdminRecord prev = waiting.get(AdminCrypto.hex(r.getPrevHash()));
++                String prevHex = AdminCrypto.hex(r.getPrevHash());
++                CairnportAdminRecord prev = waiting.get(prevHex);
+                 if (prev != null && judge(prev, now) == Verdict.TAKE) work.add(prev);
++                else if (prev == null && !held.contains(prevHex)) undecline(prevHex);
+             } else if (r.getRecordType() == AdminRecordType.ROOT_REVOKE || r.getRecordType() == AdminRecordType.ROOT_APPROVE_CERT) {
++                if (r.getRecordType() == AdminRecordType.ROOT_REVOKE) {
++                    String named = r.getBody().get("lastValidHash").toLowerCase();
++                    if (!"none".equals(named) && !held.contains(named) && !waiting.containsKey(named)) undecline(named);
++                }
+                 for (CairnportAdminRecord w : new ArrayList<>(waiting.values())) {
+                     if (w.isRootRecord() || held.contains(w.getHashHex())) continue;
+                     boolean concerned = r.getRecordType() == AdminRecordType.ROOT_REVOKE
+@@ -157,7 +230,6 @@ final class CairnportAdminAdmission {
+ 
+     /** Whether the record may be taken in now, should wait for a record that makes it placeable, or is refused. */
+     Verdict judge(CairnportAdminRecord r, long now) {
+-        if (total >= MAX_TOTAL) return Verdict.REFUSE;
+         if (r.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS) return Verdict.WAIT;
+         if (r.isRootRecord()) {
+             String root = r.getSignerHex();
+@@ -165,25 +237,33 @@ final class CairnportAdminAdmission {
+             if (perRootTarget.getOrDefault(rootTarget(r), 0) >= MAX_ROOT_PER_TARGET) return Verdict.REFUSE;
+             return Verdict.TAKE;
+         }
++        if (total >= maxTotal) return Verdict.REFUSE;
+         String signer = r.getSignerHex();
+         if (perSigner.getOrDefault(signer, 0) >= MAX_PER_SIGNER) return Verdict.REFUSE;
+         int atSeq = perSeq.getOrDefault(signer, Map.of()).getOrDefault(r.getSeq(), 0);
+         if (isNamed(r)) return atSeq < MAX_PER_SEQ_NAMED ? Verdict.TAKE : Verdict.REFUSE;
+-        if (!isLive(r, now)) return Verdict.WAIT;
++        // review R-9: a hash-only (v1) hardware signature counts only for a record a later record of the same admin chains
++        // to, or one this node held before this build (its date alone could be back-dated by a compromised computer)
++        if (!legacy && r.isHardwareV1()) return Verdict.WAIT;
++        if (revokers.getOrDefault(signer, Set.of()).size() >= CairnportAdminRules.rootThreshold()) return Verdict.WAIT; // only what the revocation keeps
++        if (!isApproved(r.getCert())) return Verdict.WAIT;
+         if (atSeq >= MAX_PER_SEQ) return Verdict.REFUSE;
+         if (perSignerDay.getOrDefault(signer + ":" + Math.floorDiv(r.getCreatedAt(), DAY_MS), 0) >= MAX_PER_SIGNER_PER_DAY) return Verdict.REFUSE;
+         return Verdict.TAKE;
+     }
+ 
+-    /** The signer may act now: not revoked, certificate approved by enough root keys and not expired. */
+-    private boolean isLive(CairnportAdminRecord r, long now) {
+-        int threshold = CairnportAdminRules.rootThreshold();
+-        if (revokers.getOrDefault(r.getSignerHex(), Set.of()).size() >= threshold) return false;
+-        CairnportAdminCert c = r.getCert();
+-        if (now > c.getExpiresAt() + EXPIRY_GRACE_MS) return false;
+-        Set<String> roots = new HashSet<>(approvers.getOrDefault(c.getCertHashHex(), Set.of()));
++    /**
++     * The certificate is approved by enough different root keys among the records held: the issuing key and approvals that
++     * name this admin key, this certificate and (when they carry one) its summary. Independent of dates and of the clock;
++     * when it took effect is {@link CairnportAdminState}'s business.
++     */
++    private boolean isApproved(CairnportAdminCert c) {
++        Set<String> roots = new HashSet<>();
+         roots.add(AdminCrypto.hex(c.getRootPubKey()));
+-        return roots.size() >= threshold;
++        for (CairnportAdminRecord a : approvals.getOrDefault(c.getCertHashHex(), List.of())) {
++            if (CairnportAdminState.approvalMatches(a, c)) roots.add(a.getSignerHex());
++        }
++        return roots.size() >= CairnportAdminRules.rootThreshold();
+     }
+ 
+     /** A held record of the same admin chains to it, or a revocation backed by enough root keys names it. */
+@@ -201,7 +281,6 @@ final class CairnportAdminAdmission {
+ 
+     private void index(CairnportAdminRecord r) {
+         held.add(r.getHashHex());
+-        total++;
+         String signer = r.getSignerHex();
+         if (r.isRootRecord()) {
+             perRoot.merge(signer, 1, Integer::sum);
+@@ -211,35 +290,94 @@ final class CairnportAdminAdmission {
+                 revokers.computeIfAbsent(admin, k -> new HashSet<>()).add(signer);
+                 revokeNamed.computeIfAbsent(admin, k -> new HashSet<>()).add(r.getBody().get("lastValidHash").toLowerCase());
+             } else if (r.getRecordType() == AdminRecordType.ROOT_APPROVE_CERT) {
+-                approvers.computeIfAbsent(r.getBody().get("certHash").toLowerCase(), k -> new HashSet<>()).add(signer);
++                approvals.computeIfAbsent(r.getBody().get("certHash").toLowerCase(), k -> new ArrayList<>()).add(r);
+             }
+             return;
+         }
++        total++;
+         perSigner.merge(signer, 1, Integer::sum);
+         perSeq.computeIfAbsent(signer, k -> new HashMap<>()).merge(r.getSeq(), 1, Integer::sum);
+         perSignerDay.merge(signer + ":" + Math.floorDiv(r.getCreatedAt(), DAY_MS), 1, Integer::sum);
+         if (r.getSeq() > 1) namedByChain.add(signer + ":" + AdminCrypto.hex(r.getPrevHash()));
+     }
+ 
++    private void decline(String hashHex) {
++        if (held.contains(hashHex)) return;
++        declined.remove(hashHex);
++        declined.add(hashHex);
++        while (declined.size() > MAX_DECLINED) {
++            String oldest = declined.iterator().next();
++            declined.remove(oldest);
++        }
++    }
++
++    /** A held record names a record this node declined: ask the network for it again (review R-4). */
++    private void undecline(String hashHex) {
++        if (declined.remove(hashHex)) refetchNeeded = true;
++    }
++
+     private void wait(CairnportAdminRecord r) {
+-        if (waiting.containsKey(r.getHashHex())) return;
++        String hash = r.getHashHex();
++        if (waiting.containsKey(hash)) return;
+         int size = r.toProtoRecord().getSerializedSize();
+-        waiting.put(r.getHashHex(), r);
+-        waitingSize.put(r.getHashHex(), size);
++        String signer = r.getSignerHex();
++        waiting.put(hash, r);
++        waitingSize.put(hash, size);
+         waitingBytes += size;
+-        // oldest first out; a record dropped here comes back with the next data request
+-        Iterator<String> it = waiting.keySet().iterator();
+-        while ((waiting.size() > MAX_WAITING || waitingBytes > MAX_WAITING_BYTES) && it.hasNext()) {
+-            String h = it.next();
+-            it.remove();
+-            Integer s = waitingSize.remove(h);
+-            waitingBytes -= s == null ? 0 : s;
++        waitingBySigner.computeIfAbsent(signer, k -> new LinkedHashSet<>()).add(hash);
++        waitingBytesBySigner.merge(signer, (long) size, Long::sum);
++        // review R-4: a signer over its own quota only pushes out its own oldest records
++        LinkedHashSet<String> own = waitingBySigner.get(signer);
++        while (own != null && !own.isEmpty() && (own.size() > MAX_WAITING_PER_SIGNER || waitingBytesBySigner.getOrDefault(signer, 0L) > MAX_WAITING_BYTES_PER_SIGNER)) {
++            drop(own.iterator().next());
++            own = waitingBySigner.get(signer);
++        }
++        while (waiting.size() > MAX_WAITING || waitingBytes > MAX_WAITING_BYTES) {
++            String victim = largestSigner();
++            if (victim == null) break;
++            drop(waitingBySigner.get(victim).iterator().next());
+         }
+     }
+ 
++    /** The signer to lose a waiting record when the pool is full: no approved certificate first, then most records; root keys last. */
++    private String largestSigner() {
++        String best = null;
++        int bestRank = -1;
++        int bestCount = -1;
++        for (Map.Entry<String, LinkedHashSet<String>> e : waitingBySigner.entrySet()) {
++            if (e.getValue().isEmpty()) continue;
++            CairnportAdminRecord any = waiting.get(e.getValue().iterator().next());
++            int rank = any.isRootRecord() ? 0 : isApproved(any.getCert()) ? 1 : 2;
++            int count = e.getValue().size();
++            if (rank > bestRank || (rank == bestRank && count > bestCount)) {
++                best = e.getKey();
++                bestRank = rank;
++                bestCount = count;
++            }
++        }
++        return best;
++    }
++
++    /** Drops a waiting record from the pool; it is declined (a held record that names it later asks for it again). */
++    private void drop(String hashHex) {
++        unwait(hashHex);
++        decline(hashHex);
++    }
++
+     private void unwait(String hashHex) {
+-        if (waiting.remove(hashHex) == null) return;
++        CairnportAdminRecord r = waiting.remove(hashHex);
++        if (r == null) return;
+         Integer s = waitingSize.remove(hashHex);
+-        waitingBytes -= s == null ? 0 : s;
++        long size = s == null ? 0 : s;
++        waitingBytes -= size;
++        String signer = r.getSignerHex();
++        LinkedHashSet<String> own = waitingBySigner.get(signer);
++        if (own != null) {
++            own.remove(hashHex);
++            if (own.isEmpty()) waitingBySigner.remove(signer);
++        }
++        long left = waitingBytesBySigner.getOrDefault(signer, 0L) - size;
++        if (left <= 0) waitingBytesBySigner.remove(signer);
++        else waitingBytesBySigner.put(signer, left);
+     }
+ }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+index 46759d8e0..8a312e750 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+@@ -74,7 +74,27 @@ public final class CairnportAdminCert {
+                 .bin(AdminCrypto.canonicalSignature(rootSignature)).bytes()));
+     }
+ 
+-    /** The bytes a root key signs for this certificate (a hardware root key signs {@link AdminCrypto#hardwareMessage} of them). */
++    /**
++     * Review R-8: what a hardware root key's screen shows for this certificate, and what an approval carries: the label,
++     * the roles, the start of the admin key and the validity window (UTC). Anything outside printable ASCII is escaped.
++     */
++    public String summary() {
++        return summary(adminPubKey, label, roles, issuedAt, expiresAt);
++    }
++
++    static String summary(byte[] adminPubKey, String label, List<String> roles, long issuedAt, long expiresAt) {
++        return "label=" + CairnportAdminRecord.ascii(label) + " roles=" + String.join(",", roles) + " key=" + AdminCrypto.hex(adminPubKey).substring(0, Math.min(16, 2 * adminPubKey.length))
++                + " from=" + java.time.Instant.ofEpochMilli(issuedAt).truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
++                + " until=" + java.time.Instant.ofEpochMilli(expiresAt).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
++    }
++
++    /** The text a hardware root key signs for a certificate (v2: summary and hash, review R-8). */
++    public static String hardwareMessageFor(byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt, byte[] rootPubKey) {
++        List<String> names = roles.stream().map(Enum::name).sorted().collect(Collectors.toList());
++        return AdminCrypto.certMessageV2(summary(adminPubKey, label, names, issuedAt, expiresAt), signingBytes(adminPubKey, label, names, issuedAt, expiresAt, rootPubKey));
++    }
++
++    /** The bytes a root key signs for this certificate (a hardware root key signs {@link #hardwareMessageFor} of them). */
+     public static byte[] signingBytesFor(byte[] adminPubKey, String label, Set<AdminRole> roles, long issuedAt, long expiresAt, byte[] rootPubKey) {
+         return signingBytes(adminPubKey, label, roles.stream().map(Enum::name).sorted().collect(Collectors.toList()), issuedAt, expiresAt, rootPubKey);
+     }
+@@ -114,7 +134,11 @@ public final class CairnportAdminCert {
+         if (rootPubKey == null || !CairnportAdminRules.isRootKey(rootPubKey)) return "not signed by a Cairnport root key";
+         // review A6 P8: no root key may also be an admin key (one key, two votes)
+         if (CairnportAdminRules.isRootKey(adminPubKey)) return "a root key cannot be an admin key";
+-        if (!AdminCrypto.verify(rootPubKey, signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey), rootSignature)) return "bad root signature";
++        // review R-8/R-9: a hardware root signature is over the readable v2 text; the hash-only v1 text only for certificates
++        // issued before v2 began
++        byte[] bytes = signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey);
++        if (!AdminCrypto.verify(rootPubKey, bytes, rootSignature, AdminCrypto.certMessageV2(summary(), bytes), issuedAt < AdminCrypto.HARDWARE_V2_FROM))
++            return "bad root signature";
+         return null;
+     }
+ 
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+index 19fd2e74b..7f3e0c633 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminKeyStore.java
+@@ -108,32 +108,50 @@ public final class CairnportAdminKeyStore {
+     }
+ 
+     /**
+-     * Same, with a password for actions over the API (review B-6), kept as a scrypt hash. The same public key may be
+-     * registered again to set a password it does not have yet; any other existing key is never overwritten.
++     * Registers a hardware admin key (public key only); never overwrites an existing key. Review R-10: the API password
++     * of a hardware key is never set here, only with the device's signature ({@link #setExternalPassword}).
+      */
+     public void createExternal(byte[] pubKey, @Nullable char[] apiPassword) throws IOException {
+         if (pubKey == null || pubKey.length != 33 || (pubKey[0] != 2 && pubKey[0] != 3)) throw new IllegalArgumentException("A compressed public key (66 hex characters) is needed");
+         ECKey.fromPublicOnly(pubKey); // throws if not on the curve
+-        if (apiPassword != null && apiPassword.length < MIN_PASSWORD_LENGTH) throw new IllegalArgumentException("The admin password must have at least " + MIN_PASSWORD_LENGTH + " characters");
+-        JsonObject o;
+-        if (hasKey()) {
+-            o = read();
+-            boolean sameExternal = o.has("external") && o.get("external").getAsBoolean() && AdminCrypto.hex(pubKey).equals(o.get("pubKey").getAsString());
+-            if (!sameExternal || apiPassword == null || o.has("passwordHash")) throw new IllegalStateException("An admin key already exists on this node");
+-        } else {
+-            o = new JsonObject();
+-            o.addProperty("version", 2);
+-            o.addProperty("external", true);
+-            o.addProperty("pubKey", AdminCrypto.hex(pubKey));
+-        }
+-        if (apiPassword != null) {
+-            byte[] salt = new byte[16];
+-            random.nextBytes(salt);
+-            byte[] derived = derive(apiPassword, salt);
+-            o.addProperty("passwordSalt", Base64.getEncoder().encodeToString(salt));
+-            o.addProperty("passwordHash", Base64.getEncoder().encodeToString(AdminCrypto.sha256(derived)));
++        if (apiPassword != null) throw new IllegalArgumentException("The hardware key's API password is set with the device's signature (setExternalPassword)");
++        if (hasKey()) throw new IllegalStateException("An admin key already exists on this node");
++        JsonObject o = new JsonObject();
++        o.addProperty("version", 2);
++        o.addProperty("external", true);
++        o.addProperty("pubKey", AdminCrypto.hex(pubKey));
++        writePrivate(keyFile(), new Gson().toJson(o).getBytes(StandardCharsets.UTF_8));
++    }
++
++    /**
++     * Review R-10: the text the hardware key signs to set (or replace) its API password: the key, the password's salted
++     * hash and the hash it replaces, so neither the gRPC API password nor an old signed text can set it.
++     */
++    public String externalPasswordText(char[] password, byte[] salt) throws IOException {
++        JsonObject o = read();
++        if (!o.has("external") || !o.get("external").getAsBoolean()) throw new IllegalStateException("This node's admin key is not a hardware key");
++        if (password == null || password.length < MIN_PASSWORD_LENGTH) throw new IllegalArgumentException("The admin password must have at least " + MIN_PASSWORD_LENGTH + " characters");
++        byte[] derived = derive(password, salt);
++        try {
++            String replaces = o.has("passwordHash") ? AdminCrypto.hex(AdminCrypto.sha256(Base64.getDecoder().decode(o.get("passwordHash").getAsString()))).substring(0, 16) : "none";
++            return "Cairnport admin API password | key " + o.get("pubKey").getAsString().substring(0, 16) + " | set "
++                    + AdminCrypto.hex(AdminCrypto.sha256(AdminCrypto.sha256(derived))).substring(0, 32) + " | replaces " + replaces;
++        } finally {
+             Arrays.fill(derived, (byte) 0);
+         }
++    }
++
++    /** Sets the hardware key's API password with the device's signature over {@link #externalPasswordText} (review R-10). */
++    public void setExternalPassword(char[] password, byte[] salt, byte[] signature) throws IOException {
++        String text = externalPasswordText(password, salt);
++        JsonObject o = read();
++        byte[] pub = AdminCrypto.unhex(o.get("pubKey").getAsString());
++        if (!AdminCrypto.isMessageSignature(signature) || !AdminCrypto.verifyHardware(pub, text, signature))
++            throw new SecurityException("The signature is not the hardware admin key's signature of the text shown");
++        byte[] derived = derive(password, salt);
++        o.addProperty("passwordSalt", Base64.getEncoder().encodeToString(salt));
++        o.addProperty("passwordHash", Base64.getEncoder().encodeToString(AdminCrypto.sha256(derived)));
++        Arrays.fill(derived, (byte) 0);
+         writePrivate(keyFile(), new Gson().toJson(o).getBytes(StandardCharsets.UTF_8));
+     }
+ 
+@@ -141,7 +159,7 @@ public final class CairnportAdminKeyStore {
+     public boolean checkExternalPassword(char[] password) throws IOException {
+         JsonObject o = read();
+         if (!o.has("passwordHash") || !o.has("passwordSalt")) throw new SecurityException("This hardware admin key has no API password yet; "
+-                + "register the same public key again with a password (ImportHardwareAdminKey)");
++                + "set it with the device's signature (ImportHardwareAdminKey with a password, then with the signature)");
+         byte[] derived = derive(password, Base64.getDecoder().decode(o.get("passwordSalt").getAsString()));
+         try {
+             return java.security.MessageDigest.isEqual(AdminCrypto.sha256(derived), Base64.getDecoder().decode(o.get("passwordHash").getAsString()));
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index e0e97a22a..66c34894a 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -92,24 +92,45 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+ 
+     /** Free-text body fields left out of the device summary (they change nothing and could be made to look like an action). */
+     private static final java.util.Set<String> FREE_TEXT = java.util.Set.of("note", "reason", "label", "text");
++    /** Review R-8: longest target summary a co-signature carries (the device text stays within {@link AdminCrypto#MAX_DEVICE_TEXT}). */
++    public static final int MAX_TARGET_SUMMARY = 360;
+ 
+     /**
+      * Review B-6: a short, canonical, readable summary of a record, the part of the v2 text a hardware wallet shows: the
+      * action, every field that matters (free text left out) and the record's number and date in UTC. Anything outside
+      * printable ASCII is escaped, so what the device shows cannot be made to look like other text.
++     *
++     * <p>Review R-8: a co-signature shows the summary of the record it co-signs ("COSIGN of [...]") and the start of the
++     * target's hash; a root approval shows the certificate's label, roles, key and dates. The nodes refuse a co-signature
++     * or approval whose summary does not match its target, so what the device showed is what counts.
+      */
+     public static String summary(@Nullable CairnportAdminCert cert, long seq, long createdAt, String type, Map<String, String> body) {
+         StringBuilder sb = new StringBuilder(type);
+-        for (Map.Entry<String, String> e : new TreeMap<>(body).entrySet()) {
+-            if (FREE_TEXT.contains(e.getKey())) continue;
+-            sb.append(' ').append(ascii(e.getKey())).append('=').append(ascii(e.getValue()));
++        if (AdminRecordType.COSIGN.name().equals(type) && body.get("targetSummary") != null) {
++            String target = body.get("target");
++            sb.append(" of [").append(asciiText(body.get("targetSummary"))).append("] target=")
++                    .append(ascii(target == null ? "" : target.substring(0, Math.min(16, target.length()))));
++        } else if (AdminRecordType.ROOT_APPROVE_CERT.name().equals(type) && body.get("certSummary") != null) {
++            String certHash = body.get("certHash");
++            sb.append(" [").append(asciiText(body.get("certSummary"))).append("] cert=")
++                    .append(ascii(certHash == null ? "" : certHash.substring(0, Math.min(16, certHash.length()))));
++        } else {
++            for (Map.Entry<String, String> e : new TreeMap<>(body).entrySet()) {
++                if (FREE_TEXT.contains(e.getKey())) continue;
++                sb.append(' ').append(ascii(e.getKey())).append('=').append(ascii(e.getValue()));
++            }
+         }
+         sb.append(cert == null ? " | root key" : " | admin " + ascii(cert.getLabel())).append(" | seq ").append(seq).append(" | ")
+                 .append(java.time.Instant.ofEpochMilli(createdAt).truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+         return sb.toString();
+     }
+ 
+-    private static String ascii(String s) {
++    /** This record's own summary (what a co-signature of it carries as targetSummary). */
++    public String summary() {
++        return summary(cert, seq, createdAt, type, body);
++    }
++
++    static String ascii(String s) {
+         StringBuilder sb = new StringBuilder();
+         for (char ch : (s == null ? "" : s).toCharArray()) {
+             if (ch >= 0x21 && ch <= 0x7e && ch != '\\' && ch != '|') sb.append(ch);
+@@ -118,6 +139,16 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         return sb.toString();
+     }
+ 
++    /** Like {@link #ascii} but keeps spaces and '|' (a nested summary, which is itself made of escaped parts), not '[' or ']'. */
++    private static String asciiText(String s) {
++        StringBuilder sb = new StringBuilder();
++        for (char ch : (s == null ? "" : s).toCharArray()) {
++            if (ch >= 0x20 && ch <= 0x7e && ch != '[' && ch != ']') sb.append(ch);
++            else sb.append(String.format("\\u%04x", (int) ch));
++        }
++        return sb.toString();
++    }
++
+     /** The text a hardware key signs for this record (v2: summary and hash). */
+     public static String hardwareMessageFor(byte[] signerPubKey, @Nullable CairnportAdminCert cert, long seq, @Nullable byte[] prevHash,
+                                             long createdAt, AdminRecordType type, Map<String, String> body) {
+@@ -134,6 +165,25 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         return c.num(seq).bin(prevHash).num(createdAt).str(type).map(body).bytes();
+     }
+ 
++    @lombok.Getter(lombok.AccessLevel.NONE)
++    @Nullable
++    private transient volatile Boolean hardwareV1;
++
++    /**
++     * True if the signature is a hardware-wallet signature over the hash-only v1 text (blind signing; review R-9). Only
++     * meaningful for a record that passed {@link #validate()}.
++     */
++    public boolean isHardwareV1() {
++        Boolean v = hardwareV1;
++        if (v == null) {
++            byte[] bytes = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
++            v = AdminCrypto.isMessageSignature(signature)
++                    && !AdminCrypto.verify(signerPubKey, bytes, signature, AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes), false);
++            hardwareV1 = v;
++        }
++        return v;
++    }
++
+     public boolean isRootRecord() {
+         return cert == null;
+     }
+@@ -179,10 +229,17 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         }
+         String bodyErr = CairnportAdminRules.validateBody(t, body);
+         if (bodyErr != null) return bodyErr;
+-        // review B-6: a hardware signature over the hash alone (v1) counts only for records dated before v2 began
++        // review B-6: a hardware signature over the hash alone (v1) counts only for records dated before v2 began (and, review
++        // R-9, only for records a later record chains to; checked on admission)
+         byte[] bytes = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
+-        if (!AdminCrypto.verify(signerPubKey, bytes, signature, AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes),
+-                createdAt < AdminCrypto.HARDWARE_V2_FROM)) return "bad signature";
++        String v2 = AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), bytes);
++        if (!AdminCrypto.verify(signerPubKey, bytes, signature, v2, createdAt < AdminCrypto.HARDWARE_V2_FROM)) return "bad signature";
++        if (AdminCrypto.isMessageSignature(signature) && !isHardwareV1()) {
++            // review R-8: a device signature must have been over a text the device shows, and over what it co-signs or approves
++            if (v2.length() > AdminCrypto.MAX_DEVICE_TEXT) return "the text for the device is too long to be shown";
++            if (t == AdminRecordType.COSIGN && body.get("targetSummary") == null) return "a hardware co-signature must show the target's summary";
++            if (t == AdminRecordType.ROOT_APPROVE_CERT && body.get("certSummary") == null) return "a hardware approval must show the certificate's summary";
++        }
+         return null;
+     }
+ 
+@@ -225,6 +282,15 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         return hash != null && hash.length == HASH_LENGTH;
+     }
+ 
++    /**
++     * Review R-1: admin records go first into a data response (still within its size limit), so a node gets the admin
++     * state (pauses, revocations, approvals) before the bulk of trade statistics and other history.
++     */
++    @Override
++    public haveno.common.proto.network.GetDataResponsePriority getGetDataResponsePriority() {
++        return haveno.common.proto.network.GetDataResponsePriority.MID;
++    }
++
+     @Override
+     public Capabilities getRequiredCapabilities() {
+         // only nodes that know admin records get them (review A1 M3)
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+index b1e3b1823..ef0d6e5d4 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStorageService.java
+@@ -28,8 +28,11 @@ import haveno.network.p2p.storage.P2PDataStorage;
+ import haveno.network.p2p.storage.payload.PersistableNetworkPayload;
+ import haveno.network.p2p.storage.persistence.MapStoreService;
+ import java.io.File;
++import java.util.HashSet;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Set;
++import java.util.function.Consumer;
+ import java.util.stream.Collectors;
+ import javax.annotation.Nullable;
+ import lombok.extern.slf4j.Slf4j;
+@@ -45,11 +48,6 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+         super(storageDir, persistenceManager);
+     }
+ 
+-    @Override
+-    protected void initializePersistenceManager() {
+-        persistenceManager.initialize(store, PersistenceManager.Source.NETWORK);
+-    }
+-
+     @Override
+     public String getFileName() {
+         return FILE_NAME;
+@@ -68,51 +66,99 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+     private final CairnportAdminAdmission admission = new CairnportAdminAdmission();
+     private boolean seeded;
+     @Nullable
+-    private volatile Runnable onTakenLater;
++    private volatile Consumer<List<CairnportAdminRecord>> onTakenLater;
++    @Nullable
++    private volatile Runnable onRefetchNeeded;
++    /** When a record this node had declined was last found to be needed (0 = never); see {@link #getRefetchNeededAt()}. */
++    private volatile long refetchNeededAt;
++
++    @Override
++    protected void initializePersistenceManager() {
++        persistenceManager.initialize(store, PersistenceManager.Source.NETWORK);
++        // review R-5: the store read from disk is checked like records from the network before anything uses it
++        synchronized (admission) {
++            seed();
++        }
++    }
+ 
+     /**
+-     * Review B-1: every record from the network, and this node's own, comes through here. Only records whose signer can
+-     * act now, or that a held record needs (see {@link CairnportAdminAdmission}), go into the store; anything else is
+-     * not stored, so it is never relayed or served either.
++     * Review B-1: every record from the network, and this node's own, comes through here. Only records that pass
++     * {@link CairnportAdminAdmission} go into the store; anything else is not stored, so it is never relayed or served
++     * either.
+      */
+     @Override
+     protected PersistableNetworkPayload putIfAbsent(P2PDataStorage.ByteArray hash, PersistableNetworkPayload payload) {
+         if (!(payload instanceof CairnportAdminRecord)) return payload;
+         CairnportAdminRecord record = (CairnportAdminRecord) payload;
+         List<CairnportAdminRecord> take;
++        boolean refetch;
+         synchronized (admission) {
+             seed();
+             PersistableNetworkPayload existing = getMap().get(hash);
+             if (existing != null) return existing;
+             take = admission.offer(record, System.currentTimeMillis());
+-            if (take.isEmpty()) {
+-                log.debug("Cairnport admin record not taken in (yet): {}", record);
+-                return payload; // "already there": not added, not relayed
+-            }
++            refetch = admission.takeRefetchNeeded();
+             for (CairnportAdminRecord r : take) getMap().putIfAbsent(new P2PDataStorage.ByteArray(r.getHash()), r);
+         }
++        if (refetch) notifyRefetchNeeded();
++        if (take.isEmpty()) {
++            log.debug("Cairnport admin record not taken in (yet): {}", record);
++            return payload; // "already there": not added, not relayed
++        }
+         requestPersistence();
+-        // records that waited for this one are not announced to the network listeners: tell the admin service
+-        if (take.size() > 1 || take.get(0) != record) notifyTakenLater();
++        // review R-3: records that waited for this one are announced and relayed like new records
++        List<CairnportAdminRecord> later = take.stream().filter(r -> r != record).collect(Collectors.toList());
++        if (!later.isEmpty()) notifyTakenLater(later);
+         return take.contains(record) ? null : payload;
+     }
+ 
+     /** Re-checks the records waiting for admission (time passes); called once a minute by the admin service. */
+     void recheckWaiting() {
+         List<CairnportAdminRecord> take;
++        boolean refetch;
+         synchronized (admission) {
+             seed();
+             take = admission.recheck(System.currentTimeMillis());
++            refetch = admission.takeRefetchNeeded();
+             for (CairnportAdminRecord r : take) getMap().putIfAbsent(new P2PDataStorage.ByteArray(r.getHash()), r);
+         }
++        if (refetch) notifyRefetchNeeded();
+         if (!take.isEmpty()) {
+             requestPersistence();
+-            notifyTakenLater();
++            notifyTakenLater(take);
++        }
++    }
++
++    /**
++     * Review R-1: hashes of admin records this node refused or keeps waiting; a data request lists them as known, so a peer
++     * that holds them does not send them in every answer.
++     */
++    @Override
++    public Set<P2PDataStorage.ByteArray> getDeclinedKeys() {
++        Set<String> hex;
++        synchronized (admission) {
++            seed();
++            hex = admission.declinedKeys();
+         }
++        return hex.stream().map(h -> new P2PDataStorage.ByteArray(AdminCrypto.unhex(h))).collect(Collectors.toSet());
++    }
++
++    /** Records taken in after waiting (not seen by the store's listeners): the admin service recounts and relays them. */
++    void setOnTakenLater(@Nullable Consumer<List<CairnportAdminRecord>> c) {
++        onTakenLater = c;
+     }
+ 
+-    void setOnTakenLater(@Nullable Runnable r) {
+-        onTakenLater = r;
++    /** Called when a record this node had declined turns out to be needed (the network's data should be asked for again). */
++    void setOnRefetchNeeded(@Nullable Runnable r) {
++        onRefetchNeeded = r;
++    }
++
++    /**
++     * When a declined record was last found to be needed (review R-4): data received in full before that time may lack
++     * it, so it does not count as complete for automatic releases.
++     */
++    public long getRefetchNeededAt() {
++        return refetchNeededAt;
+     }
+ 
+     /** True if the record is in this node's store (a record refused or still waiting is not). */
+@@ -120,16 +166,35 @@ public class CairnportAdminRecordStorageService extends MapStoreService<Cairnpor
+         return getMap().containsKey(new P2PDataStorage.ByteArray(r.getHash()));
+     }
+ 
+-    private void notifyTakenLater() {
+-        Runnable r = onTakenLater;
++    private void notifyTakenLater(List<CairnportAdminRecord> records) {
++        Consumer<List<CairnportAdminRecord>> c = onTakenLater;
++        if (c != null) c.accept(records);
++    }
++
++    private void notifyRefetchNeeded() {
++        refetchNeededAt = System.currentTimeMillis();
++        Runnable r = onRefetchNeeded;
+         if (r != null) r.run();
+     }
+ 
+     private void seed() {
+-        if (seeded) return;
++        if (seeded || store == null) return;
+         seeded = true;
+-        admission.seed(getMap().values().stream().filter(p -> p instanceof CairnportAdminRecord)
+-                .map(p -> (CairnportAdminRecord) p).collect(Collectors.toList()));
++        Map<P2PDataStorage.ByteArray, PersistableNetworkPayload> map = getMap();
++        List<CairnportAdminRecord> stored = map.values().stream().filter(p -> p instanceof CairnportAdminRecord)
++                .map(p -> (CairnportAdminRecord) p).collect(Collectors.toList());
++        Set<CairnportAdminRecord> keep = new HashSet<>(admission.seed(stored, System.currentTimeMillis()));
++        int dropped = 0;
++        for (CairnportAdminRecord r : stored) {
++            if (keep.contains(r)) continue;
++            map.remove(new P2PDataStorage.ByteArray(r.getHash()));
++            dropped++;
++        }
++        if (dropped > 0) {
++            log.warn("Cairnport: {} of {} stored admin records do not pass admission and were dropped from the store "
++                    + "(those that may still be placed later wait in memory)", dropped, stored.size());
++            requestPersistence();
++        }
+     }
+ 
+     @Override
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index 6f5738789..272f5ca34 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -305,6 +305,8 @@ public final class CairnportAdminRules {
+                 return null;
+             }
+             case COSIGN: {
++                String shown = body.get("targetSummary");
++                if (shown != null && (shown.isBlank() || shown.length() > CairnportAdminRecord.MAX_TARGET_SUMMARY)) return "bad targetSummary";
+                 try {
+                     return AdminCrypto.unhex(body.get("target")).length == CairnportAdminRecord.HASH_LENGTH ? null : "bad target";
+                 } catch (Exception e) {
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index 34b5ba80e..0064afbff 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -141,7 +141,19 @@ public class CairnportAdminService {
+         p2PService.getP2PDataStorage().addAppendOnlyDataStoreListener(payload -> {
+             if (payload instanceof CairnportAdminRecord) scheduleRecompute();
+         });
+-        storageService.setOnTakenLater(this::scheduleRecompute);
++        storageService.setOnTakenLater(records -> {
++            scheduleRecompute();
++            // review R-3: a record taken in after waiting (dated ahead, or before its approvals) is relayed like a new one
++            UserThread.execute(() -> records.forEach(r -> {
++                try {
++                    p2PService.addPersistableNetworkPayload(r, true);
++                } catch (Throwable t) {
++                    log.warn("Cairnport: relaying an admin record taken in after waiting failed", t);
++                }
++            }));
++        });
++        // review R-4: a record this node had declined is needed after all: ask the network's data again
++        storageService.setOnRefetchNeeded(p2PService::requestDataResync);
+         // records dated slightly ahead become valid later, and an idle admin session must lock itself
+         recomputeExecutor.scheduleWithFixedDelay(() -> {
+             try {
+@@ -154,6 +166,14 @@ public class CairnportAdminService {
+         UserThread.runPeriodically(this::maybeIdleLock, 60, TimeUnit.SECONDS);
+     }
+ 
++    /**
++     * True once the network's data arrived in full from a peer after this node last found that it needs an admin record
++     * it had declined (review R-1, R-4); automatic releases wait for it (fail closed).
++     */
++    public boolean isNetworkDataComplete() {
++        return p2PService.isDataComplete() && p2PService.getDataCompleteAt() > storageService.getRefetchNeededAt();
++    }
++
+     private void scheduleRecompute() {
+         if (!recomputeScheduled.compareAndSet(false, true)) return;
+         recomputeExecutor.schedule(() -> {
+@@ -447,6 +467,8 @@ public class CairnportAdminService {
+         if (p == null) throw new IllegalArgumentException("That record is not waiting for a co-signature");
+         Map<String, String> body = new HashMap<>();
+         body.put("target", t);
++        // review R-8: the co-signature carries the target's own summary, so a hardware device shows what is co-signed
++        body.put("targetSummary", p.getRecord().summary());
+         body.put("reason", reason == null || reason.isBlank() ? "co-signed" : reason);
+         return body;
+     }
+@@ -469,17 +491,51 @@ public class CairnportAdminService {
+ 
+     /** Registers an admin key held on a hardware wallet (public key only). */
+     public void importExternalKey(String pubKeyHex) throws IOException {
+-        importExternalKey(pubKeyHex, null);
++        importExternalKey(pubKeyHex, null, null);
+     }
+ 
++    /** Pending API password changes for the hardware key: salt by the text to sign (review R-10). */
++    private final Map<String, byte[]> passwordSalts = new HashMap<>();
++
+     /**
+-     * Same, with a password that actions for this key over the API need (review B-6); registering the same public key
+-     * again sets the password if it has none yet.
++     * Registers a hardware admin key, and (review R-10) sets the password that actions for it over the API need: without
++     * {@code signatureBase64} it returns the text the device must sign for that password; with the device's signature of
++     * that text it sets the password. Neither the gRPC API password nor anything else on this computer can set or replace
++     * the hardware key's password without the device. Returns the text to sign, or null when nothing is left to do.
+      */
+-    public void importExternalKey(String pubKeyHex, @Nullable char[] apiPassword) throws IOException {
++    @Nullable
++    public String importExternalKey(String pubKeyHex, @Nullable char[] apiPassword, @Nullable String signatureBase64) throws IOException {
+         synchronized (keyLock) {
+-            keyStore.createExternal(AdminCrypto.unhex(pubKeyHex.trim()), apiPassword);
+-            log.info("Cairnport: hardware admin key registered {}", pubKeyHex.trim());
++            byte[] pub = AdminCrypto.unhex(pubKeyHex.trim());
++            if (!keyStore.hasKey()) {
++                keyStore.createExternal(pub);
++                log.info("Cairnport: hardware admin key registered {}", pubKeyHex.trim());
++            } else if (!keyStore.isExternal() || !java.util.Arrays.equals(keyStore.getPubKey(), pub)) {
++                throw new IllegalStateException("An admin key already exists on this node");
++            }
++            if (apiPassword == null) return null;
++            if (signatureBase64 == null || signatureBase64.isBlank()) {
++                byte[] salt = new byte[16];
++                new java.security.SecureRandom().nextBytes(salt);
++                String text = keyStore.externalPasswordText(apiPassword, salt);
++                passwordSalts.clear();
++                passwordSalts.put(text, salt);
++                return text;
++            }
++            byte[] sig;
++            try {
++                sig = java.util.Base64.getDecoder().decode(signatureBase64.trim());
++            } catch (IllegalArgumentException e) {
++                throw new IllegalArgumentException("The signature must be base64, as the device shows it");
++            }
++            for (Map.Entry<String, byte[]> e : passwordSalts.entrySet()) {
++                if (!e.getKey().equals(keyStore.externalPasswordText(apiPassword, e.getValue()))) continue;
++                keyStore.setExternalPassword(apiPassword, e.getValue(), sig);
++                passwordSalts.clear();
++                log.info("Cairnport: API password of the hardware admin key set with the device's signature");
++                return null;
++            }
++            throw new IllegalArgumentException("No pending password change for this password; ask for the text to sign first");
+         }
+     }
+ 
+@@ -525,6 +581,8 @@ public class CairnportAdminService {
+             // review B-6: the device shows what it signs (action, fields, number, date), not only a hash
+             String summary = CairnportAdminRecord.summary(cert, seq, createdAt, type.name(), b);
+             String message = AdminCrypto.hardwareMessageV2(summary, bytes);
++            if (message.length() > AdminCrypto.MAX_DEVICE_TEXT)
++                throw new IllegalArgumentException("The text for the device would be too long to show (" + message.length() + " characters); shorten the fields");
+             long now = System.currentTimeMillis();
+             prepared.values().removeIf(p -> p.getExpiresAt() < now);
+             Prepared p = new Prepared(AdminCrypto.hex(AdminCrypto.sha256(bytes)).substring(0, 16), message, summary, type, Map.copyOf(b), seq,
+@@ -551,7 +609,10 @@ public class CairnportAdminService {
+             CairnportAdminRecord r = new CairnportAdminRecord(pub, cert, p.getSeq(), p.getPrevHash(), p.getCreatedAt(), p.getType().name(), p.getBody(), sig);
+             String err = r.validate();
+             if (err != null) throw new IllegalArgumentException("Signed record refused: " + err);
+-            if (!p2PService.addPersistableNetworkPayload(r, true) || !storageService.holds(r)) throw new IllegalStateException("The network store refused the admin record");
++            // review R-9: this node never takes a new blind (hash-only) signature, whatever the record's date
++            if (r.isHardwareV1()) throw new IllegalArgumentException("Signed record refused: sign the readable (v2) text shown, not the old hash-only text");
++            // a record the store does not take in is not broadcast either (review R-14)
++            if (!p2PService.addPersistableNetworkPayload(r, false) || !storageService.holds(r)) throw new IllegalStateException("The network store refused the admin record");
+             prepared.remove(id);
+             log.info("Cairnport admin action {} published (hardware key): {}", p.getType(), r);
+             recompute();
+@@ -619,7 +680,7 @@ public class CairnportAdminService {
+         CairnportAdminRecord r = CairnportAdminRecord.create(unlockedKey, cert, seq, prev == null ? null : prev.getHash(), createdAt, type, body);
+         String err = r.validate();
+         if (err != null) throw new IllegalStateException("Built an invalid admin record: " + err);
+-        if (!p2PService.addPersistableNetworkPayload(r, true) || !storageService.holds(r)) throw new IllegalStateException("The network store refused the admin record");
++        if (!p2PService.addPersistableNetworkPayload(r, false) || !storageService.holds(r)) throw new IllegalStateException("The network store refused the admin record");
+         lastUse = System.currentTimeMillis();
+         log.info("Cairnport admin action {} published: {}", type, r);
+         recompute();
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 4c35d289f..0a169dbba 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -535,7 +535,7 @@ public final class CairnportAdminState {
+             TreeMap<Long, List<String>> byTime = new TreeMap<>();
+             byTime.computeIfAbsent(cert.getIssuedAt(), k -> new ArrayList<>()).add(AdminCrypto.hex(cert.getRootPubKey()));
+             for (CairnportAdminRecord a : approvals.getOrDefault(certHash, List.of())) {
+-                if (!a.getBody().get("adminPubKey").equalsIgnoreCase(cert.getAdminPubKeyHex())) continue;
++                if (!approvalMatches(a, cert)) continue;
+                 byTime.computeIfAbsent(a.getCreatedAt(), k -> new ArrayList<>()).add(a.getSignerHex());
+             }
+             List<String> keys = new ArrayList<>();
+@@ -551,6 +551,17 @@ public final class CairnportAdminState {
+         }
+     }
+ 
++    /**
++     * True if a root approval is for this certificate: same admin key and certificate hash and, when it carries the
++     * certificate's summary (what a hardware root key's screen showed, review R-8), the same summary.
++     */
++    static boolean approvalMatches(CairnportAdminRecord approval, CairnportAdminCert cert) {
++        Map<String, String> b = approval.getBody();
++        if (!b.get("adminPubKey").equalsIgnoreCase(cert.getAdminPubKeyHex()) || !b.get("certHash").equalsIgnoreCase(cert.getCertHashHex())) return false;
++        String shown = b.get("certSummary");
++        return shown == null || shown.equals(cert.summary());
++    }
++
+     /** Why a record needs a co-signature in the current state, or null if one admin may make it alone. */
+     @Nullable
+     private String highRisk(CairnportAdminRecord r) {
+@@ -607,7 +618,9 @@ public final class CairnportAdminState {
+         String target = c.getBody().get("target").toLowerCase();
+         CairnportAdminRecord t = pendingRecords.get(target);
+         String refused = null;
++        String shown = c.getBody().get("targetSummary");
+         if (t == null) refused = "the target is not waiting for a co-signature";
++        else if (shown != null && !shown.equals(t.summary())) refused = "the co-signature shows another action than its target (review R-8)";
+         else if (c.getCreatedAt() <= t.getCreatedAt() || c.getCreatedAt() > t.getCreatedAt() + CairnportAdminRules.COSIGN_WINDOW_MS)
+             refused = "co-signature not within 72 hours after the record";
+         else if (pendingSigners.get(target).contains(c.getSignerHex())) refused = "this admin already signed it";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+index 2bfd2c387..ed8e0088b 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -95,7 +95,11 @@ public final class CairnportAdminTool {
+                 if (hardware) {
+                     byte[] rootPub = AdminCrypto.unhex(req(o, "root-pub"));
+                     byte[] bytes = CairnportAdminCert.signingBytesFor(adminPub, req(o, "label"), roles, at, expires, rootPub);
+-                    if (!o.containsKey("signature")) { printToSign(bytes, at); break; }
++                    // review R-8: the device shows the certificate (label, roles, key, dates), not only a hash
++                    if (!o.containsKey("signature")) {
++                        printTextToSign(CairnportAdminCert.hardwareMessageFor(adminPub, req(o, "label"), roles, at, expires, rootPub), at);
++                        break;
++                    }
+                     cert = CairnportAdminCert.withSignature(adminPub, req(o, "label"), roles, at, expires, rootPub,
+                             Base64.getDecoder().decode(o.get("signature").trim()));
+                 } else {
+@@ -127,6 +131,7 @@ public final class CairnportAdminTool {
+                 Map<String, String> body = new HashMap<>();
+                 body.put("adminPubKey", cert.getAdminPubKeyHex());
+                 body.put("certHash", cert.getCertHashHex());
++                body.put("certSummary", cert.summary()); // review R-8: shown on a hardware root key's screen
+                 rootRecord(store, o, at, AdminRecordType.ROOT_APPROVE_CERT, body);
+                 break;
+             }
+@@ -169,16 +174,15 @@ public final class CairnportAdminTool {
+         if (err == null) return;
+         if (!err.startsWith("not signed by a Cairnport root key")) throw new IllegalStateException("Certificate: " + err);
+         if (java.util.Arrays.equals(cert.getAdminPubKey(), cert.getRootPubKey())) throw new IllegalStateException("Certificate: the admin key is the root key");
+-        if (!AdminCrypto.verify(cert.getRootPubKey(), CairnportAdminCert.signingBytes(cert.getAdminPubKey(), cert.getLabel(), cert.getRoles(),
+-                cert.getIssuedAt(), cert.getExpiresAt(), cert.getRootPubKey()), cert.getRootSignature()))
++        byte[] bytes = CairnportAdminCert.signingBytes(cert.getAdminPubKey(), cert.getLabel(), cert.getRoles(), cert.getIssuedAt(), cert.getExpiresAt(), cert.getRootPubKey());
++        if (!AdminCrypto.verify(cert.getRootPubKey(), bytes, cert.getRootSignature(), AdminCrypto.certMessageV2(cert.summary(), bytes),
++                cert.getIssuedAt() < AdminCrypto.HARDWARE_V2_FROM))
+             throw new IllegalStateException("Certificate: bad root signature");
+     }
+ 
+-    private static void printToSign(byte[] bytes, long at) {
+-        printTextToSign(AdminCrypto.hardwareMessage(bytes), at);
+-    }
+-
+     private static void printTextToSign(String text, long at) {
++        // review R-8: a longer text would be shown only as a hash on the device (signed blind)
++        if (text.length() > AdminCrypto.MAX_DEVICE_TEXT) throw new IllegalArgumentException("The text for the device is too long to be shown (" + text.length() + " characters); shorten the label or reason");
+         System.out.println(text);
+         System.err.println("Sign the line above with the root key's hardware wallet (\"Sign message\"), then run the same command again with --at "
+                 + at + " --signature BASE64");
+diff --git a/core/src/main/java/haveno/core/offer/OfferBookService.java b/core/src/main/java/haveno/core/offer/OfferBookService.java
+index eb6355580..2ed856d8e 100644
+--- a/core/src/main/java/haveno/core/offer/OfferBookService.java
++++ b/core/src/main/java/haveno/core/offer/OfferBookService.java
+@@ -116,6 +116,12 @@ public class OfferBookService {
+     // Constructor
+     ///////////////////////////////////////////////////////////////////////////////////////////
+ 
++    // Cairnport review R-1/R-4: complete network data, and no declined admin record found to be needed since
++    private boolean isCairnportDataComplete() {
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        return admin == null ? p2PService.isDataComplete() : admin.isNetworkDataComplete();
++    }
++
+     @Inject
+     public OfferBookService(P2PService p2PService,
+                             PriceFeedService priceFeedService,
+@@ -199,12 +205,12 @@ public class OfferBookService {
+             @Override
+             public void onDataReceived() {
+                 haveno.core.trade.cairnport.CairnportPolicyPricing.watchAdmin(haveno.core.cairnport.admin.CairnportAdminService.getInstance());
+-                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived(p2PService::isDataComplete);
++                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived(OfferBookService.this::isCairnportDataComplete);
+             }
+ 
+             @Override
+             public void onUpdatedDataReceived() {
+-                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived(p2PService::isDataComplete);
++                haveno.core.trade.cairnport.CairnportPolicyPricing.onNetworkDataReceived(OfferBookService.this::isCairnportDataComplete);
+             }
+         });
+ 
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index ad4be8988..582025f3a 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -1622,24 +1622,27 @@ public class CairnportAdminTest {
+     }
+ 
+     @Test
+-    public void b1ExpiredKeyCannotAddNewRecordsButItsHistoryStillLinks() {
++    public void r2AdmissionDoesNotDependOnWhenANodeSyncs() {
++        // review R-2: an admin whose certificate simply lapsed; a node that syncs long after takes in the same records
+         Admin a = new Admin(AdminRole.PRICING); // valid T0 - 1 day .. T0 + 30 days
+         CairnportAdminRecord r1 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
+         CairnportAdminRecord r2 = a.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "11"));
++        CairnportAdminAdmission early = new CairnportAdminAdmission();
++        assertEquals(List.of(r1), early.offer(r1, a.time));
++        assertEquals(List.of(r2), early.offer(r2, a.time));
++        CairnportAdminAdmission late = new CairnportAdminAdmission();
+         long later = T0 + 400 * DAY; // the certificate expired long ago
+-        CairnportAdminAdmission adm = new CairnportAdminAdmission();
+-        // the thief's new record, dated inside the old window, is not taken in
++        assertEquals(List.of(r2), late.offer(r2, later)); // the tail record no later record names
++        assertEquals(List.of(r1), late.offer(r1, later));
++        // a lapsed key can still only add records dated inside its old window, within the caps; a revocation naming its last
++        // record removes them on every node (retire an admin by revocation, not by letting the certificate lapse)
++        CairnportAdminRecord afterExpiry = CairnportAdminRecord.create(a.key, a.cert, 3, r2.getHash(), T0 + 31 * DAY, AdminRecordType.NOTE, note("x"));
++        assertNotNull(afterExpiry.validate());
++        CairnportAdminRecord revoke = revoke(a.key, r2.getHashHex(), later);
++        assertEquals(List.of(revoke), late.offer(revoke, later));
+         CairnportAdminRecord forged = CairnportAdminRecord.create(a.key, a.cert, 3, r2.getHash(), r2.getCreatedAt() + 1, AdminRecordType.SET_MARKET_POLICY, price("BTC", "1"));
+-        assertTrue(adm.offer(forged, later).isEmpty());
+-        assertTrue(adm.offer(r1, later).isEmpty()); // waits: nothing held needs it yet
+-        // a renewed certificate's record chains to the old ones: the honest history comes in with it
+-        CairnportAdminCert renewed = CairnportAdminCert.issue(root, a.key.getPubKey(), "renewed", EnumSet.of(AdminRole.PRICING), later - DAY, later + 30 * DAY);
+-        CairnportAdminRecord r3 = CairnportAdminRecord.create(a.key, renewed, 3, r2.getHash(), later, AdminRecordType.SET_MARKET_POLICY, price("BTC", "12"));
+-        assertEquals(List.of(r3), adm.offer(r3, later));
+-        assertEquals(List.of(r2, r1), adm.offer(r2, later)); // r2 is named by r3, and r1 (waiting) by r2
+-        assertTrue(adm.isHeld(r1.getHashHex()));
+-        assertFalse(adm.isHeld(forged.getHashHex()));
+-        assertTrue(adm.offer(forged, later).isEmpty()); // still not: no held record names it
++        assertTrue(late.offer(forged, later).isEmpty());
++        assertFalse(late.isHeld(forged.getHashHex()));
+     }
+ 
+     @Test
+@@ -1795,11 +1798,248 @@ public class CairnportAdminTest {
+         ECKey k = new ECKey();
+         ks.createExternal(k.getPubKey());
+         assertThrows(SecurityException.class, () -> ks.checkExternalPassword("correct horse battery".toCharArray())); // none set yet
+-        assertThrows(IllegalArgumentException.class, () -> ks.createExternal(k.getPubKey(), "short".toCharArray()));
+-        ks.createExternal(k.getPubKey(), "correct horse battery".toCharArray()); // same key: sets the password
++        // review R-10: registering the same key again never sets a password; only the device's signature does
++        assertThrows(IllegalArgumentException.class, () -> ks.createExternal(k.getPubKey(), "correct horse battery".toCharArray()));
++        assertThrows(IllegalStateException.class, () -> ks.createExternal(k.getPubKey()));
++        byte[] salt = new byte[16];
++        assertThrows(IllegalArgumentException.class, () -> ks.externalPasswordText("short".toCharArray(), salt));
++        String text = ks.externalPasswordText("correct horse battery".toCharArray(), salt);
++        assertTrue(text.startsWith("Cairnport admin API password | key " + k.getPublicKeyAsHex().substring(0, 16) + " | set "), text);
++        assertTrue(text.endsWith(" | replaces none"), text);
++        // someone with only the API password (no device) cannot set it
++        assertThrows(SecurityException.class, () -> ks.setExternalPassword("correct horse battery".toCharArray(), salt, AdminCrypto.signTextAsHardware(new ECKey(), text)));
++        assertThrows(SecurityException.class, () -> ks.checkExternalPassword("correct horse battery".toCharArray()));
++        ks.setExternalPassword("correct horse battery".toCharArray(), salt, AdminCrypto.signTextAsHardware(k, text));
+         assertTrue(ks.checkExternalPassword("correct horse battery".toCharArray()));
+         assertFalse(ks.checkExternalPassword("wrong horse battery".toCharArray()));
+-        assertThrows(IllegalStateException.class, () -> ks.createExternal(k.getPubKey(), "another password!".toCharArray()));
+-        assertThrows(IllegalStateException.class, () -> ks.createExternal(new ECKey().getPubKey(), "another password!".toCharArray()));
++        // an old signed text cannot set the password again once it was replaced (the text names the hash it replaces)
++        byte[] salt2 = new byte[16];
++        salt2[0] = 1;
++        String text2 = ks.externalPasswordText("another password!".toCharArray(), salt2);
++        ks.setExternalPassword("another password!".toCharArray(), salt2, AdminCrypto.signTextAsHardware(k, text2));
++        assertThrows(SecurityException.class, () -> ks.setExternalPassword("correct horse battery".toCharArray(), salt, AdminCrypto.signTextAsHardware(k, text)));
++        assertTrue(ks.checkExternalPassword("another password!".toCharArray()));
++        assertThrows(IllegalStateException.class, () -> ks.createExternal(new ECKey().getPubKey()));
++    }
++
++    // ---- review R-1 .. R-9: admission, relay, device text ----
++
++    static Map<String, String> fee(String maker) {
++        return Map.of("market", "BTC", "makerFeePct", maker, "takerFeePct", maker);
++    }
++
++    /** A storage service over a store that holds {@code stored} (as read from disk), without a real persistence manager. */
++    @SuppressWarnings("unchecked")
++    static CairnportAdminRecordStorageService storage(List<CairnportAdminRecord> stored) throws IOException {
++        haveno.common.persistence.PersistenceManager<CairnportAdminRecordStore> pm = org.mockito.Mockito.mock(haveno.common.persistence.PersistenceManager.class);
++        CairnportAdminRecordStore store = new CairnportAdminRecordStore();
++        for (CairnportAdminRecord r : stored) store.getMap().put(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(r.getHash()), r);
++        org.mockito.Mockito.when(pm.getPersisted(org.mockito.ArgumentMatchers.anyString())).thenReturn(store);
++        File dir = Files.createTempDirectory("cp-store").toFile();
++        return new CairnportAdminRecordStorageService(dir, pm) {
++            {
++                readStoreSync();
++            }
++        };
++    }
++
++    @Test
++    public void r1DeclinedRecordsAreListedAsKnownInDataRequests() throws Exception {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            Admin a = new Admin(AdminRole.PRICING);
++            CairnportAdminRecord approval = CairnportAdminRecord.create(otherRoot, null, 1, null, a.time,
++                    AdminRecordType.ROOT_APPROVE_CERT, Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex()));
++            CairnportAdminRecord r1 = a.sign(AdminRecordType.NOTE, note("1"));
++            CairnportAdminRecordStorageService st = storage(List.of(approval, r1));
++            List<CairnportAdminRecord> forks = new ArrayList<>();
++            for (int i = 0; i < 3; i++) forks.add(CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), r1.getCreatedAt() + 1 + i, AdminRecordType.NOTE, note("f" + i)));
++            for (CairnportAdminRecord f : forks) st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(f.getHash()), f);
++            Admin unapproved = new Admin(AdminRole.PRICING);
++            CairnportAdminRecord waits = unapproved.sign(AdminRecordType.NOTE, note("w"));
++            st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(waits.getHash()), waits);
++            Set<haveno.network.p2p.storage.P2PDataStorage.ByteArray> known = st.getDeclinedKeys();
++            // the third record at one number was refused and the unapproved one waits: both are listed, so a peer holding
++            // them does not send them in every answer
++            assertTrue(known.contains(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(forks.get(2).getHash())));
++            assertTrue(known.contains(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(waits.getHash())));
++            assertFalse(known.contains(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(forks.get(0).getHash())));
++            assertEquals(4, st.getMap().size());
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++    }
++
++    @Test
++    public void r1AdminRecordsComeFirstInDataResponses() {
++        Admin a = new Admin(AdminRole.PRICING);
++        assertEquals(haveno.common.proto.network.GetDataResponsePriority.MID, a.sign(AdminRecordType.NOTE, note("x")).getGetDataResponsePriority());
++    }
++
++    @Test
++    public void r3RecordsTakenAfterWaitingAreHandedOnForRelay() throws Exception {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            Admin a = new Admin(AdminRole.PRICING);
++            CairnportAdminRecord r1 = a.sign(AdminRecordType.NOTE, note("before the approval"));
++            CairnportAdminRecordStorageService st = storage(List.of());
++            List<CairnportAdminRecord> relayed = new ArrayList<>();
++            st.setOnTakenLater(relayed::addAll);
++            assertEquals(r1, st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(r1.getHash()), r1)); // waits
++            assertTrue(relayed.isEmpty());
++            CairnportAdminRecord approval = CairnportAdminRecord.create(otherRoot, null, 1, null, a.time,
++                    AdminRecordType.ROOT_APPROVE_CERT, Map.of("adminPubKey", a.key.getPublicKeyAsHex(), "certHash", a.cert.getCertHashHex()));
++            assertNull(st.putIfAbsent(new haveno.network.p2p.storage.P2PDataStorage.ByteArray(approval.getHash()), approval));
++            assertEquals(List.of(r1), relayed); // the approval itself is relayed by the store's caller; r1 by the admin service
++            assertTrue(st.holds(r1));
++            // a record dated ahead is taken in once its time comes
++            CairnportAdminAdmission adm = new CairnportAdminAdmission();
++            Admin b = new Admin(AdminRole.PRICING);
++            CairnportAdminRecord ahead = b.sign(AdminRecordType.NOTE, note("clock ahead"));
++            CairnportAdminRecord approvalB = CairnportAdminRecord.create(otherRoot, null, 1, null, b.time,
++                    AdminRecordType.ROOT_APPROVE_CERT, Map.of("adminPubKey", b.key.getPublicKeyAsHex(), "certHash", b.cert.getCertHashHex()));
++            adm.offer(approvalB, b.time);
++            assertTrue(adm.offer(ahead, ahead.getCreatedAt() - 3_600_000).isEmpty());
++            assertEquals(List.of(ahead), adm.recheck(ahead.getCreatedAt()));
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++    }
++
++    @Test
++    public void r4OneKeyOnlyPushesOutItsOwnWaitingRecordsAndANeededRecordIsAskedForAgain() {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            CairnportAdminAdmission adm = new CairnportAdminAdmission();
++            Admin honest = new Admin(AdminRole.PRICING);
++            CairnportAdminRecord h1 = honest.sign(AdminRecordType.NOTE, note("waits for its approval"));
++            assertTrue(adm.offer(h1, honest.time).isEmpty());
++            Admin thief = new Admin(AdminRole.PRICING); // a certificate one stolen root key minted
++            CairnportAdminRecord first = null;
++            for (int i = 0; i < CairnportAdminAdmission.MAX_WAITING_PER_SIGNER + 50; i++) {
++                CairnportAdminRecord r = thief.sign(AdminRecordType.NOTE, note("flood " + i));
++                if (first == null) first = r;
++                adm.offer(r, thief.time);
++            }
++            assertEquals(CairnportAdminAdmission.MAX_WAITING_PER_SIGNER + 1, adm.waitingCount());
++            assertTrue(adm.declinedKeys().contains(h1.getHashHex())); // still waiting
++            assertTrue(adm.isDeclined(first.getHashHex())); // the thief's oldest was pushed out (and is listed as known)
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++        // a record refused here (a third at its number) that a later record names is asked for again
++        CairnportAdminAdmission adm = new CairnportAdminAdmission();
++        Admin a = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord r1 = a.sign(AdminRecordType.NOTE, note("1"));
++        adm.offer(r1, a.time);
++        for (int i = 0; i < 2; i++) adm.offer(CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), r1.getCreatedAt() + 1 + i, AdminRecordType.NOTE, note("f" + i)), a.time);
++        CairnportAdminRecord honest2 = CairnportAdminRecord.create(a.key, a.cert, 2, r1.getHash(), r1.getCreatedAt() + 10, AdminRecordType.NOTE, note("honest"));
++        assertTrue(adm.offer(honest2, a.time).isEmpty());
++        assertTrue(adm.isDeclined(honest2.getHashHex()));
++        assertFalse(adm.takeRefetchNeeded());
++        CairnportAdminRecord r3 = CairnportAdminRecord.create(a.key, a.cert, 3, honest2.getHash(), honest2.getCreatedAt() + 1, AdminRecordType.NOTE, note("3"));
++        assertEquals(List.of(r3), adm.offer(r3, a.time + 100));
++        assertFalse(adm.isDeclined(honest2.getHashHex()));
++        assertTrue(adm.takeRefetchNeeded());
++        assertEquals(List.of(honest2), adm.offer(honest2, a.time + 100)); // named now: the honest branch comes in
++    }
++
++    @Test
++    public void r5StoredRecordsAreCheckedAgainAndRootRecordsHaveTheirOwnBudget() throws Exception {
++        CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex(), otherRoot.getPublicKeyAsHex()));
++        try {
++            Admin approved = new Admin(AdminRole.PRICING);
++            CairnportAdminRecord approval = CairnportAdminRecord.create(otherRoot, null, 1, null, approved.time,
++                    AdminRecordType.ROOT_APPROVE_CERT, Map.of("adminPubKey", approved.key.getPublicKeyAsHex(), "certHash", approved.cert.getCertHashHex()));
++            CairnportAdminRecord good = approved.sign(AdminRecordType.NOTE, note("ok"));
++            Admin minted = new Admin(AdminRole.PRICING); // never approved by a second root key: an old build let it in
++            List<CairnportAdminRecord> flood = new ArrayList<>();
++            for (int i = 0; i < 5; i++) flood.add(minted.sign(AdminRecordType.NOTE, note("flood " + i)));
++            List<CairnportAdminRecord> stored = new ArrayList<>(flood);
++            stored.add(good);
++            stored.add(approval);
++            CairnportAdminRecordStorageService st = storage(stored);
++            assertEquals(2, st.getMap().size());
++            assertTrue(st.holds(good));
++            assertFalse(st.holds(flood.get(0)));
++        } finally {
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++        }
++        CairnportAdminAdmission adm = new CairnportAdminAdmission();
++        adm.maxTotal = 2;
++        Admin a = new Admin(AdminRole.PRICING);
++        assertEquals(1, adm.offer(a.sign(AdminRecordType.NOTE, note("1")), a.time).size());
++        assertEquals(1, adm.offer(a.sign(AdminRecordType.NOTE, note("2")), a.time).size());
++        assertTrue(adm.offer(a.sign(AdminRecordType.NOTE, note("3")), a.time).isEmpty()); // store full
++        CairnportAdminRecord rev = revoke(a.key, "none", a.time + 1);
++        assertEquals(List.of(rev), adm.offer(rev, a.time + 2)); // a revocation is never refused for a full store
++    }
++
++    @Test
++    public void r8CoSignaturesAndApprovalsShowWhatTheyApprove() {
++        Admin f1 = new Admin(AdminRole.FEES);
++        Admin f2 = new Admin(AdminRole.FEES);
++        CairnportAdminRecord target = f1.sign(AdminRecordType.SET_FEE_POLICY, fee("0.002"));
++        f2.time = target.getCreatedAt();
++        CairnportAdminRecord right = f2.sign(AdminRecordType.COSIGN, Map.of("target", target.getHashHex(), "targetSummary", target.summary(), "reason", "ok"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(target, right), f2.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, target));
++        // a host that shows the co-signer another action than the target gets a co-signature that counts for nothing
++        Admin f3 = new Admin(AdminRole.FEES);
++        f3.time = target.getCreatedAt();
++        CairnportAdminRecord other = f1.sign(AdminRecordType.SET_FEE_POLICY, fee("0.001"));
++        CairnportAdminRecord wrong = f3.sign(AdminRecordType.COSIGN, Map.of("target", target.getHashHex(), "targetSummary", other.summary(), "reason", "ok"));
++        s = CairnportAdminState.compute(List.of(target, wrong), f3.time + 1000);
++        assertEquals(CairnportAdminState.Status.REFUSED, statusOf(s, wrong));
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, target));
++        // the device text shows the target's action, and stays short enough to be shown
++        long at = AdminCrypto.HARDWARE_V2_FROM + 1000;
++        CairnportAdminCert cert = CairnportAdminCert.issue(root, f2.key.getPubKey(), "fees two", EnumSet.of(AdminRole.FEES), at - DAY, at + DAY);
++        Map<String, String> body = Map.of("target", target.getHashHex(), "targetSummary", target.summary(), "reason", "ok");
++        String text = CairnportAdminRecord.hardwareMessageFor(f2.key.getPubKey(), cert, 1, null, at, AdminRecordType.COSIGN, body);
++        assertTrue(text.startsWith("Cairnport admin v2 | COSIGN of [SET_FEE_POLICY makerFeePct=0.002 market=BTC takerFeePct=0.002 | admin "), text);
++        assertTrue(text.length() <= AdminCrypto.MAX_DEVICE_TEXT, text);
++        assertNull(new CairnportAdminRecord(f2.key.getPubKey(), cert, 1, null, at, "COSIGN", body, AdminCrypto.signTextAsHardware(f2.key, text)).validate());
++        // a hardware co-signature without the target's summary (blind) is refused
++        Map<String, String> blindBody = Map.of("target", target.getHashHex(), "reason", "ok");
++        String blindText = CairnportAdminRecord.hardwareMessageFor(f2.key.getPubKey(), cert, 1, null, at, AdminRecordType.COSIGN, blindBody);
++        assertNotNull(new CairnportAdminRecord(f2.key.getPubKey(), cert, 1, null, at, "COSIGN", blindBody, AdminCrypto.signTextAsHardware(f2.key, blindText)).validate());
++        // a root approval shows the certificate; one whose summary does not match does not count
++        Admin x = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord okApproval = CairnportAdminRecord.create(otherRoot, null, 1, null, x.time, AdminRecordType.ROOT_APPROVE_CERT,
++                Map.of("adminPubKey", x.key.getPublicKeyAsHex(), "certHash", x.cert.getCertHashHex(), "certSummary", x.cert.summary()));
++        CairnportAdminRecord badApproval = CairnportAdminRecord.create(otherRoot, null, 1, null, x.time, AdminRecordType.ROOT_APPROVE_CERT,
++                Map.of("adminPubKey", x.key.getPublicKeyAsHex(), "certHash", x.cert.getCertHashHex(), "certSummary", "label=harmless roles=AUDITOR"));
++        assertTrue(CairnportAdminState.approvalMatches(okApproval, x.cert));
++        assertFalse(CairnportAdminState.approvalMatches(badApproval, x.cert));
++        assertTrue(x.cert.summary().startsWith("label=admin\\u0020PRICING roles=PRICING key=" + x.key.getPublicKeyAsHex().substring(0, 16) + " from="), x.cert.summary());
++        String approvalText = CairnportAdminRecord.hardwareMessageFor(otherRoot.getPubKey(), null, 1, null, at, AdminRecordType.ROOT_APPROVE_CERT, okApproval.getBody());
++        assertTrue(approvalText.contains("[" + x.cert.summary() + "]"), approvalText);
++        // certificates: a hardware root key signs the readable text; the hash-only text only before v2 began
++        byte[] certBytes = CairnportAdminCert.signingBytesFor(x.key.getPubKey(), "late", EnumSet.of(AdminRole.PRICING), at, at + DAY, root.getPubKey());
++        String certText = CairnportAdminCert.hardwareMessageFor(x.key.getPubKey(), "late", EnumSet.of(AdminRole.PRICING), at, at + DAY, root.getPubKey());
++        assertTrue(certText.startsWith("Cairnport admin cert v2 | label=late roles=PRICING key="), certText);
++        assertNull(CairnportAdminCert.withSignature(x.key.getPubKey(), "late", EnumSet.of(AdminRole.PRICING), at, at + DAY, root.getPubKey(),
++                AdminCrypto.signTextAsHardware(root, certText)).validate());
++        assertNotNull(CairnportAdminCert.withSignature(x.key.getPubKey(), "late", EnumSet.of(AdminRole.PRICING), at, at + DAY, root.getPubKey(),
++                AdminCrypto.signAsHardware(root, certBytes)).validate());
++    }
++
++    @Test
++    public void r9BlindV1RecordsComeInOnlyWhenALaterRecordChainsToThem() {
++        Admin a = new Admin(AdminRole.PRICING); // T0 is before the v2 date
++        CairnportAdminRecord v1 = signHw(a, AdminRecordType.NOTE, note("old"), 0);
++        assertNull(v1.validate());
++        assertTrue(v1.isHardwareV1());
++        CairnportAdminAdmission adm = new CairnportAdminAdmission();
++        assertTrue(adm.offer(v1, a.time).isEmpty()); // could be back-dated by a compromised computer: waits
++        CairnportAdminRecord next = a.sign(AdminRecordType.NOTE, note("new"));
++        assertFalse(next.isHardwareV1());
++        assertEquals(List.of(next, v1), adm.offer(next, a.time));
++        // a node that held it before this build keeps it
++        CairnportAdminAdmission upgraded = new CairnportAdminAdmission();
++        Admin b = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord held = signHw(b, AdminRecordType.NOTE, note("held"), 0);
++        assertEquals(List.of(held), upgraded.seed(List.of(held), b.time));
+     }
+ }
+diff --git a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+index 0bf984bc1..f0f3a0d73 100644
+--- a/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
++++ b/daemon/src/main/java/haveno/daemon/grpc/GrpcCairnportAdminService.java
+@@ -198,8 +198,10 @@ class GrpcCairnportAdminService extends CairnportAdminImplBase {
+     @Override
+     public void importHardwareAdminKey(ImportHardwareAdminKeyRequest req, StreamObserver<CreateAdminKeyReply> obs) {
+         reply(obs, () -> {
+-            admin.importExternalKey(req.getPubKey(), req.getPassword().isEmpty() ? null : req.getPassword().toCharArray());
+-            return CreateAdminKeyReply.newBuilder().setPubKey(req.getPubKey().trim().toLowerCase()).build();
++            // review R-10: the hardware key's API password is set only with the device's signature
++            String text = admin.importExternalKey(req.getPubKey(), req.getPassword().isEmpty() ? null : req.getPassword().toCharArray(),
++                    req.getSignature().isEmpty() ? null : req.getSignature());
++            return CreateAdminKeyReply.newBuilder().setPubKey(req.getPubKey().trim().toLowerCase()).setTextToSign(text == null ? "" : text).build();
+         });
+     }
+ 
+diff --git a/p2p/src/main/java/haveno/network/p2p/P2PService.java b/p2p/src/main/java/haveno/network/p2p/P2PService.java
+index be51d9de3..477bc3092 100644
+--- a/p2p/src/main/java/haveno/network/p2p/P2PService.java
++++ b/p2p/src/main/java/haveno/network/p2p/P2PService.java
+@@ -625,6 +625,16 @@ public class P2PService implements SetupListener, MessageListener, ConnectionLis
+         return requestDataManager != null && requestDataManager.isDataComplete();
+     }
+ 
++    /** When a peer last sent this node the network's data in full (0 = never). */
++    public long getDataCompleteAt() {
++        return requestDataManager == null ? 0 : requestDataManager.getDataCompleteAt();
++    }
++
++    /** Asks the network's data again soon (see {@link RequestDataManager#requestResync()}). */
++    public void requestDataResync() {
++        if (requestDataManager != null) requestDataManager.requestResync();
++    }
++
+     // true once the hidden service is published and preliminary data has arrived
+     public boolean isNetworkReady() {
+         return networkReadyBinding.get();
+diff --git a/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java b/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
+index c3bfa27e8..4aaad86a4 100644
+--- a/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
++++ b/p2p/src/main/java/haveno/network/p2p/peers/getdata/RequestDataManager.java
+@@ -130,6 +130,8 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+     // A failed redundant request is not exhaustion if the current sync cycle completed and no truncated chain is unfinished.
+     private volatile int syncCycle = 0;
+     private volatile int completedSyncCycle = -1;
++    /** When a peer last answered a data request of the current sync cycle in full (0 = never). */
++    private volatile long dataCompleteAt;
+     private final Set<NodeAddress> truncatedNodes = ConcurrentHashMap.newKeySet();
+ 
+     ///////////////////////////////////////////////////////////////////////////////////////////
+@@ -276,6 +278,19 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+         return completedSyncCycle >= 0;
+     }
+ 
++    /** When some peer last answered a data request in full (0 = never); see {@link #isDataComplete()}. */
++    public long getDataCompleteAt() {
++        return dataCompleteAt;
++    }
++
++    /**
++     * Asks the network's data again after a short delay (a sync cycle as after truncated answers), for example when a store
++     * finds it needs a payload it had declined (Cairnport review R-4).
++     */
++    public void requestResync() {
++        UserThread.execute(this::scheduleResync);
++    }
++
+     public Optional<NodeAddress> getNodeAddressOfPreliminaryDataRequest() {
+         return nodeAddressOfPreliminaryDataRequest;
+     }
+@@ -420,7 +435,10 @@ public class RequestDataManager implements MessageListener, ConnectionListener,
+                                     truncatedNodes.add(nodeAddress);
+                                 } else {
+                                     truncatedNodes.remove(nodeAddress);
+-                                    if (requestSyncCycle == syncCycle) completedSyncCycle = requestSyncCycle;
++                                    if (requestSyncCycle == syncCycle) {
++                                        completedSyncCycle = requestSyncCycle;
++                                        dataCompleteAt = System.currentTimeMillis();
++                                    }
+                                 }
+ 
+                                 // need to remove before listeners are notified as they cause the update call
+diff --git a/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java b/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java
+index d01e5e3bc..015f96b64 100644
+--- a/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java
++++ b/p2p/src/main/java/haveno/network/p2p/storage/P2PDataStorage.java
+@@ -292,6 +292,9 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
+         Set<byte[]> excludedKeys = getKeysAsByteSet(mapForDataRequest);
+         Set<byte[]> excludedKeysFromProtectedStorageEntryMap = getKeysAsByteSet(map);
+         excludedKeys.addAll(excludedKeysFromProtectedStorageEntryMap);
++        // payloads a store declined are listed too, else a peer holding them sends them again in every answer and a
++        // sync whose answers are full of them never completes (Cairnport review R-1)
++        appendOnlyDataStoreService.getServices().forEach(service -> service.getDeclinedKeys().forEach(key -> excludedKeys.add(key.bytes)));
+         return excludedKeys;
+     }
+ 
+@@ -448,7 +451,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
+         List<T> resultItems = new ArrayList<>();
+ 
+         // Truncation follows this rules
+-        // 1. Add all payloads with GetDataResponsePriority.MID
++        // 1. Add all payloads with GetDataResponsePriority.MID until exceededSizeLimit is reached
+         // 2. Add all payloads with GetDataResponsePriority.LOW && !DateSortedTruncatablePayload until exceededSizeLimit is reached
+         // 3. if(!exceededSizeLimit) Add all payloads with GetDataResponsePriority.LOW && DateSortedTruncatablePayload until
+         //    exceededSizeLimit is reached and truncate by maxItems (sorted by date). We add the sublist to our resultItems in
+@@ -456,9 +459,11 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
+         // 4. We truncate list if resultList size > maxEntries
+         // 5. Add all payloads with GetDataResponsePriority.HIGH
+ 
+-        // 1. Add all payloads with GetDataResponsePriority.MID
++        // 1. Add all payloads with GetDataResponsePriority.MID (first, but within the size limit like LOW items, so a
++        //    large set of them cannot make the response exceed the maximum message size; Cairnport review R-1)
+         List<T> midPrioItems = filteredItems.stream()
+                 .filter(item -> item.getGetDataResponsePriority() == GetDataResponsePriority.MID)
++                .filter(item -> fitsIntoSizeLimit(item, limit, totalSize, exceededSizeLimit))
+                 .collect(Collectors.toList());
+         resultItems.addAll(midPrioItems);
+         log.info("Number of items with GetDataResponsePriority.MID: {}", midPrioItems.size());
+diff --git a/p2p/src/main/java/haveno/network/p2p/storage/persistence/MapStoreService.java b/p2p/src/main/java/haveno/network/p2p/storage/persistence/MapStoreService.java
+index 8e08e8620..6c8495f61 100644
+--- a/p2p/src/main/java/haveno/network/p2p/storage/persistence/MapStoreService.java
++++ b/p2p/src/main/java/haveno/network/p2p/storage/persistence/MapStoreService.java
+@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
+ 
+ import java.io.File;
+ import java.util.Map;
++import java.util.Set;
+ 
+ /**
+  * Handles persisted data which is stored in a map.
+@@ -53,6 +54,14 @@ public abstract class MapStoreService<T extends PersistableEnvelope, R extends P
+ 
+     public abstract boolean canHandle(R payload);
+ 
++    /**
++     * Hashes of payloads this store has seen and declined (not stored). A data request lists them with the stored ones,
++     * so a peer that holds them does not send them in every answer (Cairnport review R-1). Empty by default.
++     */
++    public Set<P2PDataStorage.ByteArray> getDeclinedKeys() {
++        return Set.of();
++    }
++
+     void put(P2PDataStorage.ByteArray hash, R payload) {
+         getMap().put(hash, payload);
+         requestPersistence();
+diff --git a/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java b/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java
+index 7d36edd76..7495be1da 100644
+--- a/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java
++++ b/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageBuildGetDataResponseTest.java
+@@ -20,6 +20,7 @@ package haveno.network.p2p.storage;
+ import com.google.protobuf.Message;
+ import haveno.common.app.Capabilities;
+ import haveno.common.app.Capability;
++import haveno.common.proto.network.GetDataResponsePriority;
+ import haveno.common.crypto.Sig;
+ import haveno.network.p2p.NodeAddress;
+ import haveno.network.p2p.TestUtils;
+@@ -43,6 +44,8 @@ import java.security.KeyPair;
+ import java.security.NoSuchAlgorithmException;
+ import java.util.Collections;
+ import java.util.HashSet;
++import java.util.List;
++import java.util.ArrayList;
+ import java.util.Set;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ 
+@@ -274,6 +277,38 @@ public class P2PDataStorageBuildGetDataResponseTest {
+             assertEquals(Set.of(onlyLocal), getDataResponse.getPersistableNetworkPayloadSet());
+         }
+ 
++        // TESTCASE: MID priority PNPs go first but stay within the size limit (Cairnport review R-1: admin records)
++        @Test
++        public void buildGetDataResponse_midPriorityPNPFirstWithinSizeLimit() {
++            long limit = Math.round(Connection.getMaxPermittedMessageSize() * 0.6 * 0.25);
++            PersistableNetworkPayload low = new PersistableNetworkPayloadStub(new byte[]{1});
++            when(low.toProtoMessage().getSerializedSize()).thenReturn(1000);
++            List<PersistableNetworkPayload> mids = new ArrayList<>();
++            for (int i = 0; i < 3; i++) {
++                PersistableNetworkPayload mid = new PersistableNetworkPayloadStub(new byte[]{(byte) (10 + i)}) {
++                    @Override
++                    public GetDataResponsePriority getGetDataResponsePriority() {
++                        return GetDataResponsePriority.MID;
++                    }
++                };
++                when(mid.toProtoMessage().getSerializedSize()).thenReturn((int) (limit / 2 - 10));
++                mids.add(mid);
++                this.testState.mockedStorage.addPersistableNetworkPayload(mid, this.localNodeAddress, false);
++            }
++            this.testState.mockedStorage.addPersistableNetworkPayload(low, this.localNodeAddress, false);
++
++            GetDataRequest getDataRequest = this.buildGetDataRequest(1, new HashSet<>());
++            AtomicBoolean outPNPTruncated = new AtomicBoolean(false);
++            AtomicBoolean outPSETruncated = new AtomicBoolean(false);
++            GetDataResponse getDataResponse = this.testState.mockedStorage.buildGetDataResponse(
++                    getDataRequest, 100, outPNPTruncated, outPSETruncated, new Capabilities());
++
++            // two MID items fit, the third and the LOW one wait for the next page
++            assertTrue(outPNPTruncated.get());
++            assertEquals(2, getDataResponse.getPersistableNetworkPayloadSet().size());
++            assertTrue(mids.containsAll(getDataResponse.getPersistableNetworkPayloadSet()));
++        }
++
+         // TESTCASE: Given a GetDataRequest w/o known PNP, but missing required capabilities, nothing is sent back
+         @Test
+         public void buildGetDataResponse_unknownPNPCapabilitiesMismatchDontSendBack() {
+diff --git a/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageRequestDataTest.java b/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageRequestDataTest.java
+index e6496d334..d277d4b02 100644
+--- a/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageRequestDataTest.java
++++ b/p2p/src/test/java/haveno/network/p2p/storage/P2PDataStorageRequestDataTest.java
+@@ -98,6 +98,27 @@ public class P2PDataStorageRequestDataTest {
+         assertTrue(getDataRequest.getExcludedKeys().isEmpty());
+     }
+ 
++    // TESTCASE: hashes a store declined are listed as known, so peers do not send them in every answer (Cairnport review R-1)
++    @Test
++    @SuppressWarnings("unchecked")
++    public void buildPreliminaryGetDataRequest_ListsDeclinedKeys() {
++        P2PDataStorage.ByteArray declined = new P2PDataStorage.ByteArray(new byte[]{7, 7, 7});
++        this.testState.mockedStorage.appendOnlyDataStoreService.addService(new haveno.network.p2p.storage.mocks.MapStoreServiceFake() {
++            @Override
++            public boolean canHandle(haveno.common.proto.persistable.PersistablePayload payload) {
++                return false;
++            }
++
++            @Override
++            public Set<P2PDataStorage.ByteArray> getDeclinedKeys() {
++                return Set.of(declined);
++            }
++        });
++        PreliminaryGetDataRequest getDataRequest = this.testState.mockedStorage.buildPreliminaryGetDataRequest(1);
++        assertEquals(1, getDataRequest.getExcludedKeys().size());
++        assertTrue(java.util.Arrays.equals(declined.bytes, getDataRequest.getExcludedKeys().iterator().next()));
++    }
++
+     // TESTCASE: P2PDataStorage with no entries returns an empty PreliminaryGetDataRequest
+     @Test
+     public void buildGetUpdatedDataRequest_EmptyP2PDataStore() {
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index be687c098..df82b21a1 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -1282,6 +1282,7 @@ service CairnportAdmin {
+ message ImportHardwareAdminKeyRequest {
+     string pub_key = 1; // compressed public key, hex
+     string password = 2; // password that PrepareAdminAction and SubmitSignedAdminAction need over the API (at least 12 characters)
++    string signature = 3; // the device's signature (base64) of the text_to_sign returned for this password; sets the password
+ }
+ 
+ message PrepareAdminActionRequest {
+@@ -1327,6 +1328,7 @@ message CreateAdminKeyRequest {
+ 
+ message CreateAdminKeyReply {
+     string pub_key = 1;
++    string text_to_sign = 2; // hardware key: sign this on the device, then call again with the same password and the signature
+ }
+ 
+ message UnlockAdminRequest {
+-- 
+2.43.0
+

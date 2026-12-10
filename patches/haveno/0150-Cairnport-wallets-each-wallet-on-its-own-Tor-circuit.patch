@@ -1,0 +1,146 @@
+From d6194bfda6e394d62e9fa9b1096bf2da1ec555ba Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:37:37 +0000
+Subject: [PATCH 150/183] Cairnport: wallets: each wallet on its own Tor
+ circuit to the node by default (second sweep TOR-5)
+
+xmrStreamIsolation defaulted to off, so the main wallet and every trade
+wallet (one monero-wallet-rpc each) reached the node with the same
+plain socks5://127.0.0.1:<port> and so over one Tor circuit. In Tor mode
+the node is usually a shared or operator onion, not the user's own, and
+its operator (or whoever seizes it) could then see all of one user's
+wallets as one client: refresh pattern, multisig trade wallets and the
+withdrawals they broadcast.
+
+The option is now on by default (--xmrStreamIsolation=false turns it
+off). The SOCKS credential per wallet is now derived from a random salt
+for this run plus the wallet name, so the credential that is visible in
+the wallet-rpc command line says nothing about wallet names and differs
+between runs, while it stays stable during a run (no circuit churn and
+no needless wallet restarts).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../java/haveno/common/config/Config.java     |  4 ++--
+ .../haveno/common/config/ConfigTests.java     |  7 +++++++
+ .../haveno/core/api/XmrConnectionService.java | 21 ++++++++++++++++---
+ .../cairnport/CairnportSecurityPassTest.java  | 17 +++++++++++++++
+ 4 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/common/src/main/java/haveno/common/config/Config.java b/common/src/main/java/haveno/common/config/Config.java
+index 7bbf02f41..094628064 100644
+--- a/common/src/main/java/haveno/common/config/Config.java
++++ b/common/src/main/java/haveno/common/config/Config.java
+@@ -682,10 +682,10 @@ public class Config {
+                         .defaultsTo(false);
+ 
+         ArgumentAcceptingOptionSpec<Boolean> xmrStreamIsolationOpt =
+-                parser.accepts(XMR_STREAM_ISOLATION, "Sync each Monero wallet over its own Tor circuit using SOCKS stream isolation.")
++                parser.accepts(XMR_STREAM_ISOLATION, "Sync each Monero wallet over its own Tor circuit using SOCKS stream isolation (on by default).")
+                         .withRequiredArg()
+                         .ofType(boolean.class)
+-                        .defaultsTo(false);
++                        .defaultsTo(true); // Cairnport (second sweep TOR-5): a shared or operator node must not see one client
+ 
+         //noinspection rawtypes
+         ArgumentAcceptingOptionSpec<Enum> useTorForXmrOpt =
+diff --git a/common/src/test/java/haveno/common/config/ConfigTests.java b/common/src/test/java/haveno/common/config/ConfigTests.java
+index 231469030..e1b0ce93b 100644
+--- a/common/src/test/java/haveno/common/config/ConfigTests.java
++++ b/common/src/test/java/haveno/common/config/ConfigTests.java
+@@ -122,6 +122,13 @@ public class ConfigTests {
+         assertThat(config.appName, equalTo("Haveno-commandLineValue"));
+     }
+ 
++    @Test
++    public void xmrStreamIsolationIsOnByDefault() {
++        // Cairnport (second sweep TOR-5): every wallet gets its own Tor circuit to the node unless turned off
++        assertTrue(configWithOpts().xmrStreamIsolation);
++        assertFalse(configWithOpts(opt(Config.XMR_STREAM_ISOLATION, "false")).xmrStreamIsolation);
++    }
++
+     @Test
+     public void whenUnrecognizedOptionIsSet_thenConfigExceptionIsThrown() {
+         Exception exception = assertThrows(ConfigException.class, () -> configWithOpts(opt("bogus")));
+diff --git a/core/src/main/java/haveno/core/api/XmrConnectionService.java b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+index 26180f245..86188a520 100644
+--- a/core/src/main/java/haveno/core/api/XmrConnectionService.java
++++ b/core/src/main/java/haveno/core/api/XmrConnectionService.java
+@@ -262,14 +262,29 @@ public final class XmrConnectionService {
+         return getProxyUri(null);
+     }
+ 
+-    // when stream isolation is enabled, a deterministic SOCKS5 credential per isolation id
++    // Cairnport (second sweep TOR-5): a random salt for this run, so the SOCKS credentials (visible in the
++    // wallet-rpc command line) say nothing about wallet names and differ between runs
++    private static final byte[] STREAM_ISOLATION_SALT = new byte[16];
++    static {
++        new java.security.SecureRandom().nextBytes(STREAM_ISOLATION_SALT);
++    }
++
++    // when stream isolation is enabled (the default), a SOCKS5 credential per isolation id, stable for this run,
+     // gives each wallet its own Tor circuit (IsolateSOCKSAuth) without churning circuits
+     public String getProxyUri(String isolationId) {
+         if (socks5ProxyProvider.getSocks5Proxy() == null) return null;
+         String host = socks5ProxyProvider.getSocks5Proxy().getInetAddress().getHostAddress();
+         String hostAndPort = NetworkUtils.formatHostAndPort(host, socks5ProxyProvider.getSocks5Proxy().getPort());
+-        if (isolationId == null || !config.xmrStreamIsolation) return "socks5://" + hostAndPort; // monero defaults to socks4a, which cannot reach ipv6
+-        String credential = Utilities.encodeToHex(Hash.getSha256Hash(isolationId)).substring(0, 16);
++        return proxyUri(hostAndPort, config.xmrStreamIsolation ? isolationId : null, STREAM_ISOLATION_SALT);
++    }
++
++    public static String proxyUri(String hostAndPort, String isolationId, byte[] salt) {
++        if (isolationId == null) return "socks5://" + hostAndPort; // monero defaults to socks4a, which cannot reach ipv6
++        byte[] id = isolationId.getBytes(java.nio.charset.StandardCharsets.UTF_8);
++        byte[] input = new byte[salt.length + id.length];
++        System.arraycopy(salt, 0, input, 0, salt.length);
++        System.arraycopy(id, 0, input, salt.length, id.length);
++        String credential = Utilities.encodeToHex(Hash.getSha256Hash(input)).substring(0, 16);
+         return "socks5://" + credential + ":" + credential + "@" + hostAndPort;
+     }
+ 
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index f666427a2..a64ccc8e8 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -3,6 +3,7 @@ package haveno.core.trade.cairnport;
+ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ import com.sun.net.httpserver.HttpServer;
++import haveno.core.api.XmrConnectionService;
+ import haveno.core.offer.Offer;
+ import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.Test;
+@@ -16,6 +17,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
+ import static org.junit.jupiter.api.Assertions.assertNotNull;
+ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+@@ -38,6 +40,21 @@ public class CairnportSecurityPassTest {
+         assertFalse(Offer.isValidId("a".repeat(101)));
+     }
+ 
++    @Test
++    public void walletsGetTheirOwnSaltedSocksCredential() { // second sweep TOR-5
++        byte[] salt = new byte[16];
++        salt[0] = 1;
++        assertEquals("socks5://127.0.0.1:9050", XmrConnectionService.proxyUri("127.0.0.1:9050", null, salt));
++        String main = XmrConnectionService.proxyUri("127.0.0.1:9050", "haveno_XMR", salt);
++        String trade = XmrConnectionService.proxyUri("127.0.0.1:9050", "trade_abc", salt);
++        assertTrue(main.matches("socks5://[0-9a-f]{16}:[0-9a-f]{16}@127\\.0\\.0\\.1:9050"), main);
++        assertNotEquals(main, trade);
++        assertEquals(main, XmrConnectionService.proxyUri("127.0.0.1:9050", "haveno_XMR", salt));
++        byte[] otherRun = salt.clone();
++        otherRun[15] = 7;
++        assertNotEquals(trade, XmrConnectionService.proxyUri("127.0.0.1:9050", "trade_abc", otherRun));
++    }
++
+     @Test
+     public void witnessOffLoopbackNeedsHttps() { // SEC-A3 L4
+         assertNull(CairnportTradeSafety.witnessUrlProblem("https://witness.example:48100"));
+-- 
+2.43.0
+

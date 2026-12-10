@@ -1,0 +1,232 @@
+From cea0ac215a4f02d13513be194d7769ab30d19ecb Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:22:20 +0000
+Subject: [PATCH 165/183] Cairnport: rulings wait from this node's own sight of
+ the dispute, and never lock the escrow (review R4-2)
+
+The P-2 guard counted the wait before co-signing a ruling from the latest of the
+dispute's opening date, the opener's signed opening time and this node's own
+time. The opener chooses the first two, so a losing opener could date its
+request 100 years ahead: the winner's node would wait for ever and the escrow,
+which needs the arbitrator plus one trader, stayed locked.
+
+- The wait now counts only from when this node itself first took in the dispute
+  (its own clock), is never longer than the minimum wait from now, and no relayed
+  date is used.
+- A dispute without the opener's signature (opened by a node from before P-2)
+  is no longer refused for good: its ruling is checked against this node's
+  payment watcher and co-signed after the same minimum wait. The signature cannot
+  stop a trader who colludes with the arbitrator anyway, while refusing locked the
+  escrow.
+- A ruling for a dispute this node never saw opened (it missed the opened
+  message) registers the dispute from the ruling as upstream does, shows it to
+  the user and is co-signed no earlier than the minimum wait from then, instead of
+  being dropped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../arbitration/ArbitrationManager.java       | 19 ++++---
+ .../cairnport/CairnportDisputeGuard.java      | 46 +++++++++-------
+ .../cairnport/CairnportSecurityPassTest.java  | 54 ++++++++++---------
+ 3 files changed, 70 insertions(+), 49 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+index b417fe858..69d05a458 100644
+--- a/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/arbitration/ArbitrationManager.java
+@@ -372,18 +372,22 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+                                     return;
+                                 }
+ 
+-                                // second sweep P-2: on a Cairnport network a ruling for a trade nobody disputed here is never
+-                                // co-signed (upstream registered the dispute from the ruling itself)
+-                                if (CairnportGovernance.isCairnportNetwork()) {
+-                                    refuseCairnportRuling(trade, disputeClosedMessage, chatMessage, null, "no dispute was opened for this trade on this node; a ruling without a dispute is never co-signed");
+-                                    return;
+-                                }
++                                // review R4-2: on a Cairnport network the dispute is registered from the ruling as upstream does
++                                // (refusing would lock the escrow when this node only missed the opened message), but this node
++                                // counts the minimum wait before co-signing from now, so its trader sees the dispute and can answer
+ 
+                                 // register missing dispute from verified message, e.g. when the DisputeOpenedMessage was never processed
+                                 log.warn("We got a dispute closed msg and still don't have a matching dispute after a delay, " +
+                                         "so we register the dispute from the verified message. TradeId = " + tradeId);
+                                 try {
+                                     dispute = registerDisputeFromClosedMessage(trade, disputeClosedMessage);
++                                if (CairnportGovernance.isCairnportNetwork()) {
++                                    CairnportDisputeGuard.markSeen(dispute, System.currentTimeMillis());
++                                    String note = "Cairnport: the arbitrator ruled on trade " + trade.getShortId() + " but this node never saw the dispute opened; it is"
++                                            + " shown now and the ruling is co-signed no earlier than " + CairnportDisputeGuard.minRulingWaitMs() / 3_600_000 + " hours from now";
++                                    log.warn(note);
++                                    trade.prependErrorMessage(note);
++                                }
+                                 } catch (Exception e) {
+                                     log.warn("Failed to register dispute from DisputeClosedMessage. TradeId = " + tradeId + ", error=" + e.getMessage());
+                                     return;
+@@ -423,6 +427,9 @@ public final class ArbitrationManager extends DisputeManager<ArbitrationDisputeL
+                                     refuseCairnportRuling(trade, disputeClosedMessage, chatMessage, dispute, verdict.getRefusal());
+                                     return;
+                                 }
++                                if (!CairnportDisputeGuard.isSignedRequest(dispute, trade.getTradePeer() == null ? null : trade.getTradePeer().getPubKeyRing()))
++                                    log.warn("Cairnport: the dispute for trade {} carries no request signed by the other trader (an older node, or registered from the ruling); "
++                                            + "the ruling is checked against this node's payment watcher and co-signed only after the minimum wait from when this node saw the dispute", tradeId);
+                                 if (verdict.getWaitMs() > 0) {
+                                     log.warn("Cairnport: ruling for trade {} arrived {} min after the dispute was opened; it is checked again when the minimum wait is over",
+                                             tradeId, (CairnportDisputeGuard.minRulingWaitMs() - verdict.getWaitMs()) / 60_000);
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java
+index 988899d34..5f4fa01c3 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportDisputeGuard.java
+@@ -35,10 +35,12 @@ import lombok.extern.slf4j.Slf4j;
+ /**
+  * Second sweep P-2: limits what an arbitrator's ruling can do on its own. A trader's node co-signs a dispute payout only
+  * <ul>
+- *   <li>for a dispute it saw opened: opened by this node, or opened by the other trader, who signs the request with its
+- *       trade key (the arbitrator only relays it, so it cannot make one up). A ruling on a trade nobody disputed is
+- *       refused, where upstream registered the dispute from the ruling itself;</li>
+- *   <li>after {@link #minRulingWaitMs()} since the dispute was opened (and seen here), so both traders can answer;</li>
++ *   <li>after {@link #minRulingWaitMs()} since this node itself first saw the dispute (review R4-2: its own clock only,
++ *       never a date the opener or the arbitrator chose, and never longer than the minimum wait from now), so this
++ *       trader can always answer before a ruling is co-signed. A dispute the other trader opened carries the opener's
++ *       signature over the request; one without it (a node from before this change, or a dispute this node only learnt
++ *       of from the ruling, which is then registered as upstream does) is accepted on the same terms, because the
++ *       signature cannot stop a trader who colludes with the arbitrator anyway, while refusing it would lock the escrow;</li>
+  *   <li>if the ruling does not contradict this node's own payment watcher: no ruling that keeps the trade amount from the
+  *       buyer once the watcher confirmed the buyer's full payment, and (on the seller's node) no ruling that gives the
+  *       buyer the trade amount when the watcher, still watching after the trade period, saw no payment at all.</li>
+@@ -106,19 +108,27 @@ public final class CairnportDisputeGuard {
+         }
+     }
+ 
+-    static long openedAt(Dispute dispute) {
+-        long at = dispute.getOpeningDate().getTime();
++    /**
++     * Review R4-2: when this node first saw the dispute, by its own clock ({@link #markSeen}); for a dispute stored before
++     * that was recorded, its opening date. Never later than {@code now}, so the wait from it is at most the minimum wait:
++     * a date chosen by the opener (signed or not) or the arbitrator can never stretch it.
++     */
++    static long seenAt(Dispute dispute, long now) {
++        long at = dispute.getOpeningDate() == null ? now : dispute.getOpeningDate().getTime();
+         if (dispute.getExtraDataMap() != null) {
+-            for (String k : new String[]{KEY_OPENED_AT, KEY_SEEN_AT}) {
+-                try {
+-                    String v = dispute.getExtraDataMap().get(k);
+-                    if (v != null) at = Math.max(at, Long.parseLong(v));
+-                } catch (NumberFormatException e) {
+-                    // ignore a malformed value: the other dates still count
+-                }
++            try {
++                String v = dispute.getExtraDataMap().get(KEY_SEEN_AT);
++                if (v != null) at = Long.parseLong(v);
++            } catch (NumberFormatException e) {
++                at = now; // a malformed value: count from now (bounded by the minimum wait)
+             }
+         }
+-        return at;
++        return Math.min(at, now);
++    }
++
++    /** True if this node opened the dispute or the other trader's signature over the request is valid. */
++    public static boolean isSignedRequest(Dispute dispute, @Nullable PubKeyRing otherTrader) {
++        return dispute.isOpener() || hasValidOpenerSignature(dispute, otherTrader);
+     }
+ 
+     /** What to do with a ruling: co-sign it, wait {@code waitMs}, or refuse it for {@code refusal}. */
+@@ -146,16 +156,14 @@ public final class CairnportDisputeGuard {
+     public static Verdict check(@Nullable Dispute dispute, @Nullable PubKeyRing otherTrader, boolean isSeller, BigInteger tradeAmount,
+                                 BigInteger buyerPayout, @Nullable String watcherStatus, boolean tradePeriodOver, long now) {
+         if (dispute == null)
+-            return new Verdict("no dispute was opened for this trade on this node; a ruling without a dispute is never co-signed", 0);
+-        if (!dispute.isOpener() && !hasValidOpenerSignature(dispute, otherTrader))
+-            return new Verdict("the dispute carries no request signed by the other trader; the arbitrator alone cannot open one", 0);
++            return new Verdict("no dispute for this trade on this node", 0);
+         String status = watcherStatus == null ? "" : watcherStatus;
+         boolean paidConfirmed = status.startsWith(CairnportPaymentWatcher.Status.CONFIRMED.name()) || status.startsWith(CairnportPaymentWatcher.Status.RELEASED.name());
+         if (paidConfirmed && buyerPayout.compareTo(tradeAmount) < 0)
+             return new Verdict("this node's payment watcher confirmed the buyer's full payment, but the ruling keeps the trade amount from the buyer", 0);
+         if (isSeller && tradePeriodOver && status.equals(CairnportPaymentWatcher.Status.AWAITING_PAYMENT.name()) && buyerPayout.compareTo(tradeAmount) >= 0)
+             return new Verdict("this node's payment watcher saw no payment at all by the end of the trade period, but the ruling gives the buyer the trade amount", 0);
+-        long wait = openedAt(dispute) + minRulingWaitMs() - now;
+-        return new Verdict(null, Math.max(0, wait));
++        long wait = seenAt(dispute, now) + minRulingWaitMs() - now;
++        return new Verdict(null, Math.max(0, Math.min(wait, minRulingWaitMs())));
+     }
+ }
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index e69686be1..22c1f3bdc 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -1014,40 +1014,46 @@ public class CairnportSecurityPassTest {
+     }
+ 
+     @Test
+-    public void p2RulingNeedsADisputeThisNodeSawOpened() throws Exception {
++    public void p2RulingWaitsFromThisNodesOwnSightAndNeverLocksTheEscrow() throws Exception { // review R4-2
+         java.security.KeyPair opener = haveno.common.crypto.Sig.generateKeyPair();
+-        java.security.KeyPair stranger = haveno.common.crypto.Sig.generateKeyPair();
+         haveno.common.crypto.PubKeyRing openerRing = new haveno.common.crypto.PubKeyRing(opener.getPublic(), haveno.common.crypto.Encryption.generateKeyPair().getPublic());
+         BigInteger amount = BigInteger.valueOf(1_000_000_000_000L);
+         long now = 1_796_000_000_000L;
+         long day = 24L * 60 * 60 * 1000;
+-        // no dispute at all (the arbitrator's ruling would have created one): refused
++        long wait = CairnportDisputeGuard.minRulingWaitMs();
+         assertNotNull(CairnportDisputeGuard.check(null, openerRing, true, amount, amount, null, false, now).getRefusal());
+-        // a dispute relayed by the arbitrator without the other trader's signed request: refused
+-        haveno.core.support.dispute.Dispute relayed = dispute(false, now - day, openerRing);
+-        assertNotNull(CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).getRefusal());
+-        // a request signed by someone else (the arbitrator's own key) does not count either
+-        String payload = CairnportDisputeGuard.openingPayload("trade-p2", now - day);
+-        java.util.Map<String, String> forged = new java.util.HashMap<>();
+-        forged.put(CairnportDisputeGuard.KEY_OPENED_AT, Long.toString(now - day));
+-        forged.put(CairnportDisputeGuard.KEY_OPENER_SIG, java.util.Base64.getEncoder().encodeToString(
+-                haveno.common.crypto.Sig.sign(stranger.getPrivate(), payload.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+-        relayed.setExtraDataMap(forged);
+-        assertNotNull(CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).getRefusal());
+-        // the other trader's signed request: accepted once the minimum wait is over
+-        java.util.Map<String, String> signed = new java.util.HashMap<>(forged);
++        // a losing opener dates its signed request (and the dispute) 100 years ahead: the wait is still counted from
++        // when this node saw the dispute, so the escrow is never locked
++        long farAhead = now + 100 * 365 * day;
++        haveno.core.support.dispute.Dispute relayed = dispute(false, farAhead, openerRing);
++        String payload = CairnportDisputeGuard.openingPayload("trade-p2", farAhead);
++        java.util.Map<String, String> signed = new java.util.HashMap<>();
++        signed.put(CairnportDisputeGuard.KEY_OPENED_AT, Long.toString(farAhead));
+         signed.put(CairnportDisputeGuard.KEY_OPENER_SIG, java.util.Base64.getEncoder().encodeToString(
+                 haveno.common.crypto.Sig.sign(opener.getPrivate(), payload.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
++        signed.put(CairnportDisputeGuard.KEY_SEEN_AT, Long.toString(now - wait - 1));
+         relayed.setExtraDataMap(signed);
++        assertTrue(CairnportDisputeGuard.isSignedRequest(relayed, openerRing));
+         assertTrue(CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).isOk());
+-        // seen on this node only an hour ago: the ruling waits (a back-dated request or relay does not shorten it)
+-        java.util.Map<String, String> seen = new java.util.HashMap<>(signed);
+-        seen.put(CairnportDisputeGuard.KEY_SEEN_AT, Long.toString(now - 3_600_000L));
+-        relayed.setExtraDataMap(seen);
+-        CairnportDisputeGuard.Verdict early = CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now);
+-        assertNull(early.getRefusal());
+-        assertEquals(CairnportDisputeGuard.minRulingWaitMs() - 3_600_000L, early.getWaitMs());
+-        // this node's own dispute: no signature needed, the wait still applies
++        // seen only an hour ago: the ruling waits the rest of the minimum wait (a back-dated request does not shorten it)
++        signed.put(CairnportDisputeGuard.KEY_SEEN_AT, Long.toString(now - 3_600_000L));
++        relayed.setExtraDataMap(signed);
++        assertEquals(wait - 3_600_000L, CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).getWaitMs());
++        // a seen-at in the future (clock change, or a relayed value) never waits longer than the minimum wait
++        signed.put(CairnportDisputeGuard.KEY_SEEN_AT, Long.toString(farAhead));
++        relayed.setExtraDataMap(signed);
++        assertEquals(wait, CairnportDisputeGuard.check(relayed, openerRing, true, amount, amount, null, false, now).getWaitMs());
++        // a dispute from an older node (no opener signature), or one registered from the ruling: accepted on the same
++        // terms (wait from this node's sight, watcher evidence), never refused for good
++        haveno.core.support.dispute.Dispute old = dispute(false, farAhead, openerRing);
++        old.setExtraDataMap(new java.util.HashMap<>(java.util.Map.of(CairnportDisputeGuard.KEY_SEEN_AT, Long.toString(now - 3_600_000L))));
++        assertFalse(CairnportDisputeGuard.isSignedRequest(old, openerRing));
++        CairnportDisputeGuard.Verdict v = CairnportDisputeGuard.check(old, openerRing, true, amount, amount, null, false, now);
++        assertNull(v.getRefusal());
++        assertEquals(wait - 3_600_000L, v.getWaitMs());
++        assertTrue(CairnportDisputeGuard.check(old, openerRing, true, amount, amount, null, false, now + wait).isOk());
++        assertNotNull(CairnportDisputeGuard.check(old, openerRing, false, amount, BigInteger.ZERO, "CONFIRMED", false, now + wait).getRefusal());
++        // this node's own dispute: the wait still applies
+         haveno.core.support.dispute.Dispute own = dispute(true, now - day, openerRing);
+         assertTrue(CairnportDisputeGuard.check(own, null, false, amount, amount, null, false, now).isOk());
+         // evidence: the watcher confirmed the buyer's full payment, the ruling keeps the amount from the buyer: refused
+-- 
+2.43.0
+

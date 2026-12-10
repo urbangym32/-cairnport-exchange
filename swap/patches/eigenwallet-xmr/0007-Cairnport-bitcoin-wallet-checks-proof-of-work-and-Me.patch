@@ -1,0 +1,1742 @@
+From c1f895cad8af386828cedf14482c3b62fd1e41c2 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:14:33 +0000
+Subject: [PATCH 07/11] Cairnport: bitcoin-wallet checks proof of work and
+ Merkle proofs (review C-1/H-1, C-2/H-2)
+
+The swap engine took the highest tip any Electrum server claimed, without
+looking at its proof of work, counted a transaction as confirmed when one
+server listed it at some height, and read the depth from those two numbers.
+One lying server in the list could make a buyer's lock, cancel or punish
+transaction look 1,100,001 blocks deep, or make the seller believe the
+buyer's BTC lock was confirmed when it did not exist.
+
+The Electrum client now keeps a chain of block headers with checked proof
+of work (new module header_chain):
+
+- every header must link to its parent and meet the target in its bits;
+  the target must be within the network's proof-of-work limit;
+- mainnet: the target must also be at most difficulty 2^44, so a server
+  cannot cheaply mine its own headers; mainnet and signet: bits only change
+  at a retarget boundary, by a bounded factor; regtest: bits never change;
+  testnet allows minimum difficulty blocks, so bits are not checked there;
+- a server's tip is followed only if the headers leading to it pass these
+  checks, either as an extension of the chain we already have or as a fresh
+  window of 144 headers whose tip height is checked against the BIP34
+  height in its coinbase (Merkle proof to the header; not on regtest);
+- among the servers' chains, the one with the most work wins, never the
+  highest height number; ties keep the current chain;
+- the tip height used for confirmations is the tip of this chain.
+
+A transaction counts as confirmed only when a server gives a Merkle proof
+(blockchain.transaction.get_merkle) that puts it into a header of that
+chain; the depth is counted from our checked tip. Older headers are
+fetched and linked on demand. The script histories of all servers are
+kept per (txid, height), so a server that reports a false height cannot
+hide an honest server's proof. A transaction that a server lists in a
+block without a valid proof counts as in the mempool.
+
+get_tx keeps returning a single server's copy (needed to read signatures,
+which are checked afterwards). get_tx_copies / get_raw_transaction_copies
+return every distinct witness the servers sent, so that a garbage witness
+from one server cannot hide the real one.
+
+Client::new takes the network. The Electrum node check of the GUI uses
+testnet rules, which accept mainnet and testnet headers.
+
+Tests: header_chain unit tests (links, proof of work, minimum work,
+retarget rule, most work, Merkle proofs, BIP34), and lying-server tests
+against Electrum servers on loopback: a fake tip and a fake confirmation
+next to an honest server, the reviewer's proof of concept on mainnet rules
+(genesis header claimed at height 1,100,001), real headers at a false
+height, a longer chain with less work, a withholding server, a garbage
+witness copy.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/header_chain.rs | 500 +++++++++++++++++
+ bitcoin-wallet/src/lib.rs          |  11 +
+ bitcoin-wallet/src/wallet.rs       | 858 ++++++++++++++++++++++++++---
+ electrum-pool/src/lib.rs           |  71 +++
+ swap/src/cli/api/request.rs        |  19 +-
+ 5 files changed, 1370 insertions(+), 89 deletions(-)
+ create mode 100644 bitcoin-wallet/src/header_chain.rs
+
+diff --git a/bitcoin-wallet/src/header_chain.rs b/bitcoin-wallet/src/header_chain.rs
+new file mode 100644
+index 0000000..2910add
+--- /dev/null
++++ b/bitcoin-wallet/src/header_chain.rs
+@@ -0,0 +1,500 @@
++//! A proof-of-work checked view of the chain tip.
++//!
++//! Cairnport hardening: an Electrum server's word is not enough to decide how
++//! deep a swap transaction is. The wallet keeps a short chain of block headers
++//! that link to each other and carry valid proof of work, and follows the chain
++//! with the most work among the servers. A transaction only counts as confirmed
++//! with a Merkle proof against a header of that chain (see `Client` in
++//! `wallet.rs`).
++//!
++//! The checks per network:
++//! - every header: hash meets the target in its `bits`, and that target is at
++//!   most the network's proof-of-work limit;
++//! - mainnet: the target is also at most [`MAINNET_MIN_WORK_TARGET`], so a lying
++//!   server cannot cheaply mine its own headers at a low difficulty;
++//! - mainnet and signet: `bits` only change at a retarget boundary (every 2016
++//!   blocks) and then by a bounded factor; regtest: `bits` never change;
++//!   testnet3/testnet4 allow minimum difficulty blocks, so `bits` are not checked
++//!   there (testnet is weaker, it is for tests only);
++//! - the height a server claims for its tip is checked against the BIP34 height
++//!   in the coinbase of that block (Merkle proof to the header), except on regtest.
++
++use anyhow::{Context, Result, bail, ensure};
++use bdk_electrum::electrum_client::GetMerkleRes;
++use bitcoin::block::Header;
++use bitcoin::{Block, BlockHash, CompactTarget, Network, Target, Transaction, Txid, Work};
++
++/// Blocks between two difficulty adjustments.
++pub const DIFFCHANGE_INTERVAL: u32 = 2016;
++
++/// Smallest difficulty a mainnet header may have: 2^44 (about 1.8 * 10^13).
++///
++/// Mainnet difficulty has been above this since 2021, and about six times above
++/// it at the end of 2024. Mining a single header at this difficulty costs a
++/// large part of a real block. Raise it with later releases.
++pub const MAINNET_MIN_WORK_TARGET_BITS: u32 = 0x170f_fff0;
++
++pub fn mainnet_min_work_target() -> Target {
++    Target::from_compact(CompactTarget::from_consensus(MAINNET_MIN_WORK_TARGET_BITS))
++}
++
++/// How the `bits` of a header may change relative to its parent.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BitsRule {
++    /// Same bits as the parent, except at a retarget boundary, where the target may
++    /// change by a bounded factor.
++    Retarget,
++    /// Same bits as the parent (regtest has no retargeting).
++    Constant,
++    /// Not checked (testnet minimum difficulty blocks).
++    Unchecked,
++}
++
++#[derive(Clone, Debug)]
++pub struct ChainParams {
++    /// The easiest target a header may have.
++    pub pow_limit: Target,
++    /// If set, every header needs at least this much work on its own.
++    pub min_work_target: Option<Target>,
++    pub bits_rule: BitsRule,
++    /// Check the tip height against the BIP34 height in its coinbase.
++    pub check_bip34: bool,
++}
++
++impl ChainParams {
++    pub fn for_network(network: Network) -> Self {
++        match network {
++            Network::Bitcoin => Self {
++                pow_limit: Target::MAX_ATTAINABLE_MAINNET,
++                min_work_target: Some(mainnet_min_work_target()),
++                bits_rule: BitsRule::Retarget,
++                check_bip34: true,
++            },
++            Network::Signet => Self {
++                pow_limit: Target::MAX_ATTAINABLE_SIGNET,
++                min_work_target: None,
++                bits_rule: BitsRule::Retarget,
++                check_bip34: true,
++            },
++            Network::Regtest => Self {
++                pow_limit: Target::MAX_ATTAINABLE_REGTEST,
++                min_work_target: None,
++                bits_rule: BitsRule::Constant,
++                check_bip34: false,
++            },
++            // Testnet3 and testnet4 allow minimum difficulty blocks.
++            _ => Self {
++                pow_limit: Target::MAX_ATTAINABLE_TESTNET,
++                min_work_target: None,
++                bits_rule: BitsRule::Unchecked,
++                check_bip34: true,
++            },
++        }
++    }
++
++    /// Checks a header on its own: proof of work and difficulty bounds.
++    pub fn check_header(&self, header: &Header) -> Result<()> {
++        let target = header.target();
++        ensure!(
++            target <= self.pow_limit,
++            "Header {} has a target above the network's proof-of-work limit",
++            header.block_hash()
++        );
++        if let Some(min_work_target) = self.min_work_target {
++            ensure!(
++                target <= min_work_target,
++                "Header {} has a difficulty below the minimum this wallet accepts",
++                header.block_hash()
++            );
++        }
++        header
++            .validate_pow(target)
++            .with_context(|| format!("Header {} has no valid proof of work", header.block_hash()))?;
++        Ok(())
++    }
++
++    /// Checks that `next` (at `next_height`) follows `prev`.
++    pub fn check_successor(&self, prev: &Header, next_height: u32, next: &Header) -> Result<()> {
++        ensure!(
++            next.prev_blockhash == prev.block_hash(),
++            "Header at height {next_height} does not link to the header before it"
++        );
++        self.check_header(next)?;
++
++        let bits_ok = match self.bits_rule {
++            BitsRule::Unchecked => true,
++            BitsRule::Constant => next.bits == prev.bits,
++            BitsRule::Retarget if next_height % DIFFCHANGE_INTERVAL != 0 => next.bits == prev.bits,
++            BitsRule::Retarget => {
++                // The consensus factor is 4. Rounding of the compact form is allowed for with 8.
++                let prev_target = prev.target();
++                let next_target = next.target();
++                let upper = prev_target.max_transition_threshold_unchecked().max_transition_threshold_unchecked();
++                let lower = prev_target.min_transition_threshold();
++                let lower = Target::from_le_bytes(halve(lower.to_le_bytes()));
++                next_target <= upper && next_target >= lower
++            }
++        };
++        ensure!(
++            bits_ok,
++            "Header at height {next_height} changes the difficulty in a way the network does not allow"
++        );
++        Ok(())
++    }
++
++    /// Checks a run of headers that starts at `start_height`. `prev` is the header before
++    /// the run, if it is known; otherwise the first header is only checked on its own.
++    pub fn check_segment(&self, prev: Option<&Header>, start_height: u32, headers: &[Header]) -> Result<()> {
++        let Some((first, rest)) = headers.split_first() else {
++            bail!("Empty run of headers");
++        };
++        match prev {
++            Some(prev) => self.check_successor(prev, start_height, first)?,
++            None => self.check_header(first)?,
++        }
++        let mut parent = first;
++        for (offset, header) in rest.iter().enumerate() {
++            self.check_successor(parent, start_height + 1 + offset as u32, header)?;
++            parent = header;
++        }
++        Ok(())
++    }
++}
++
++fn halve(mut le: [u8; 32]) -> [u8; 32] {
++    let mut carry = 0u8;
++    for byte in le.iter_mut().rev() {
++        let next_carry = *byte & 1;
++        *byte = (*byte >> 1) | (carry << 7);
++        carry = next_carry;
++    }
++    le
++}
++
++/// A run of headers that link to each other, with the height of the first one.
++#[derive(Clone, Debug, PartialEq)]
++pub struct HeaderChain {
++    base_height: u32,
++    headers: Vec<Header>,
++}
++
++impl HeaderChain {
++    pub fn new(base_height: u32, headers: Vec<Header>) -> Result<Self> {
++        ensure!(!headers.is_empty(), "A header chain needs at least one header");
++        Ok(Self { base_height, headers })
++    }
++
++    pub fn base_height(&self) -> u32 {
++        self.base_height
++    }
++
++    pub fn tip_height(&self) -> u32 {
++        self.base_height + self.headers.len() as u32 - 1
++    }
++
++    pub fn tip(&self) -> &Header {
++        self.headers.last().expect("a header chain is never empty")
++    }
++
++    pub fn first(&self) -> &Header {
++        &self.headers[0]
++    }
++
++    pub fn len(&self) -> usize {
++        self.headers.len()
++    }
++
++    pub fn get(&self, height: u32) -> Option<&Header> {
++        let index = height.checked_sub(self.base_height)?;
++        self.headers.get(index as usize)
++    }
++
++    pub fn hash_at(&self, height: u32) -> Option<BlockHash> {
++        self.get(height).map(Header::block_hash)
++    }
++
++    /// Total work of the headers at `height` and above.
++    pub fn work_from(&self, height: u32) -> Work {
++        self.headers
++            .iter()
++            .enumerate()
++            .filter(|(index, _)| self.base_height + *index as u32 >= height)
++            .fold(Work::from_le_bytes([0; 32]), |sum, (_, header)| sum + header.work())
++    }
++
++    /// The chain up to and including `height`, which must be in the chain.
++    pub fn truncated(&self, height: u32) -> Self {
++        let keep = (height - self.base_height + 1) as usize;
++        Self {
++            base_height: self.base_height,
++            headers: self.headers[..keep].to_vec(),
++        }
++    }
++
++    /// Appends headers that start right above the tip. The caller has checked them.
++    pub fn extend(&mut self, headers: Vec<Header>) {
++        self.headers.extend(headers);
++    }
++
++    /// Prepends headers that end right below the base. The caller has checked them.
++    pub fn prepend(&mut self, mut headers: Vec<Header>) {
++        self.base_height -= headers.len() as u32;
++        headers.append(&mut self.headers);
++        self.headers = headers;
++    }
++
++    /// Drops the oldest headers so that at most `max_len` remain.
++    pub fn trim(&mut self, max_len: usize) {
++        if self.headers.len() > max_len {
++            let drop = self.headers.len() - max_len;
++            self.headers.drain(..drop);
++            self.base_height += drop as u32;
++        }
++    }
++
++    /// Whether `other` has more work than `self`.
++    ///
++    /// Both are compared from the last block they share. If they share no block in
++    /// the heights both cover, the work from the higher of the two base heights up is compared.
++    pub fn has_less_work_than(&self, other: &HeaderChain) -> bool {
++        let low = self.base_height.max(other.base_height);
++        let high = self.tip_height().min(other.tip_height());
++        let fork = (low..=high)
++            .rev()
++            .find(|height| self.hash_at(*height) == other.hash_at(*height));
++        let from = match fork {
++            Some(height) => height + 1,
++            None => low,
++        };
++        other.work_from(from) > self.work_from(from)
++    }
++}
++
++/// Checks a Merkle proof for `txid` against `header`.
++pub fn merkle_proof_is_valid(txid: &Txid, header: &Header, proof: &GetMerkleRes) -> bool {
++    // A proof is at most 32 levels deep, and the position has to fit in it.
++    if proof.merkle.len() > 32 || (proof.pos as u64) >> proof.merkle.len() != 0 {
++        return false;
++    }
++    bdk_electrum::electrum_client::utils::validate_merkle_proof(txid, &header.merkle_root, proof)
++}
++
++/// The BIP34 height in a coinbase transaction of the block with `header`.
++pub fn bip34_height(header: &Header, coinbase: &Transaction) -> Result<u32> {
++    ensure!(coinbase.is_coinbase(), "Transaction is not a coinbase");
++    let block = Block {
++        header: *header,
++        txdata: vec![coinbase.clone()],
++    };
++    let height = block
++        .bip34_block_height()
++        .map_err(|e| anyhow::anyhow!("No BIP34 height in the coinbase: {e}"))?;
++    u32::try_from(height).context("BIP34 height out of range")
++}
++
++#[cfg(test)]
++pub(crate) mod test_support {
++    //! Mines small header chains at an easy target for tests.
++    use super::*;
++    use bitcoin::block::Version;
++    use bitcoin::hashes::Hash;
++    use bitcoin::{TxMerkleNode, absolute, transaction};
++
++    /// Target used by the tests' honest chain: needs about 2^8 hashes per header.
++    pub const TEST_BITS: u32 = 0x2000_ffff;
++    /// A target easier than [`TEST_BITS`], for headers that a lying server mines cheaply.
++    pub const EASY_BITS: u32 = 0x207f_ffff;
++
++    pub fn test_params() -> ChainParams {
++        ChainParams {
++            pow_limit: Target::MAX_ATTAINABLE_REGTEST,
++            min_work_target: Some(Target::from_compact(CompactTarget::from_consensus(TEST_BITS))),
++            bits_rule: BitsRule::Constant,
++            check_bip34: true,
++        }
++    }
++
++    pub fn coinbase(height: u32, tag: u8) -> Transaction {
++        let mut script = bitcoin::script::Builder::new()
++            .push_int(height as i64)
++            .push_slice([tag; 4])
++            .into_script();
++        if script.len() < 2 {
++            script = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x51]);
++        }
++        Transaction {
++            version: transaction::Version::TWO,
++            lock_time: absolute::LockTime::ZERO,
++            input: vec![bitcoin::TxIn {
++                previous_output: bitcoin::OutPoint::null(),
++                script_sig: script,
++                sequence: bitcoin::Sequence::MAX,
++                witness: bitcoin::Witness::new(),
++            }],
++            output: vec![bitcoin::TxOut {
++                value: bitcoin::Amount::from_sat(50),
++                script_pubkey: bitcoin::ScriptBuf::new(),
++            }],
++        }
++    }
++
++    /// Merkle root over txids (in block order).
++    pub fn merkle_root(txids: &[Txid]) -> TxMerkleNode {
++        bitcoin::merkle_tree::calculate_root(txids.iter().map(|t| TxMerkleNode::from_raw_hash(t.to_raw_hash())))
++            .expect("non-empty")
++    }
++
++    /// Merkle branch for the txid at `pos`, in the Electrum format (each hash byte-reversed).
++    pub fn merkle_branch(txids: &[Txid], mut pos: usize) -> Vec<[u8; 32]> {
++        use bitcoin::hashes::{HashEngine, sha256d};
++        let mut level: Vec<sha256d::Hash> = txids.iter().map(|t| t.to_raw_hash()).collect();
++        let mut branch = Vec::new();
++        while level.len() > 1 {
++            if level.len() % 2 == 1 {
++                level.push(*level.last().unwrap());
++            }
++            let sibling = level[pos ^ 1];
++            let mut bytes = sibling.to_byte_array();
++            bytes.reverse();
++            branch.push(bytes);
++            level = level
++                .chunks(2)
++                .map(|pair| {
++                    let mut engine = sha256d::Hash::engine();
++                    engine.input(pair[0].as_ref());
++                    engine.input(pair[1].as_ref());
++                    sha256d::Hash::from_engine(engine)
++                })
++                .collect();
++            pos /= 2;
++        }
++        branch
++    }
++
++    pub fn mine(prev: BlockHash, merkle_root: TxMerkleNode, bits: u32, time: u32) -> Header {
++        let mut header = Header {
++            version: Version::from_consensus(0x2000_0000),
++            prev_blockhash: prev,
++            merkle_root,
++            time,
++            bits: CompactTarget::from_consensus(bits),
++            nonce: 0,
++        };
++        while header.validate_pow(header.target()).is_err() {
++            header.nonce += 1;
++        }
++        header
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::test_support::*;
++    use super::*;
++    use bitcoin::hashes::Hash;
++
++    fn chain(len: u32, bits: u32, tag: u8) -> Vec<Header> {
++        let mut headers: Vec<Header> = Vec::new();
++        for height in 0..len {
++            let prev = headers.last().map(Header::block_hash).unwrap_or(BlockHash::all_zeros());
++            let cb = coinbase(height, tag);
++            headers.push(mine(prev, merkle_root(&[cb.compute_txid()]), bits, 1_600_000_000 + height));
++        }
++        headers
++    }
++
++    #[test]
++    fn mainnet_floor_is_difficulty_2_pow_44() {
++        let floor = mainnet_min_work_target();
++        assert_eq!(floor.difficulty_float().log2().round(), 44.0);
++        // The genesis block (difficulty 1) does not pass on mainnet.
++        let genesis = bitcoin::blockdata::constants::genesis_block(Network::Bitcoin).header;
++        assert!(ChainParams::for_network(Network::Bitcoin).check_header(&genesis).is_err());
++        // It does pass the plain proof-of-work check.
++        assert!(genesis.validate_pow(genesis.target()).is_ok());
++    }
++
++    #[test]
++    fn segment_checks_links_pow_and_bits() {
++        let params = test_params();
++        let headers = chain(10, TEST_BITS, 1);
++        params.check_segment(None, 0, &headers).unwrap();
++
++        // Broken link
++        let mut broken = headers.clone();
++        broken[5] = headers[6];
++        assert!(params.check_segment(None, 0, &broken).is_err());
++
++        // Easy headers fail the minimum work
++        let easy = chain(3, EASY_BITS, 1);
++        assert!(params.check_segment(None, 0, &easy).is_err());
++
++        // Bad proof of work
++        let mut bad = headers.clone();
++        bad[9].nonce = bad[9].nonce.wrapping_add(1);
++        while bad[9].validate_pow(bad[9].target()).is_ok() {
++            bad[9].nonce = bad[9].nonce.wrapping_add(1);
++        }
++        assert!(params.check_segment(None, 0, &bad).is_err());
++    }
++
++    #[test]
++    fn retarget_rule_only_at_boundary() {
++        let params = ChainParams {
++            pow_limit: Target::MAX_ATTAINABLE_REGTEST,
++            min_work_target: None,
++            bits_rule: BitsRule::Retarget,
++            check_bip34: false,
++        };
++        let prev = mine(BlockHash::all_zeros(), merkle_root(&[coinbase(1, 0).compute_txid()]), 0x2000_ffff, 1);
++        let easier = mine(prev.block_hash(), merkle_root(&[coinbase(2, 0).compute_txid()]), 0x2007_ffff, 2);
++        assert!(params.check_successor(&prev, 5, &easier).is_err());
++        assert!(params.check_successor(&prev, DIFFCHANGE_INTERVAL, &easier).is_ok());
++        let much_easier = mine(prev.block_hash(), merkle_root(&[coinbase(2, 0).compute_txid()]), 0x207f_ffff, 2);
++        assert!(params.check_successor(&prev, DIFFCHANGE_INTERVAL, &much_easier).is_err());
++    }
++
++    #[test]
++    fn most_work_wins_not_most_height() {
++        let heavy = HeaderChain::new(0, chain(5, TEST_BITS, 1)).unwrap();
++        // A longer chain of easy headers has less work.
++        let light = HeaderChain::new(0, chain(20, EASY_BITS, 2)).unwrap();
++        assert!(light.has_less_work_than(&heavy));
++        assert!(!heavy.has_less_work_than(&light));
++        // The same chain is not better than itself.
++        assert!(!heavy.has_less_work_than(&heavy.clone()));
++    }
++
++    #[test]
++    fn merkle_proof_and_bip34() {
++        let cb = coinbase(1234, 7);
++        let other: Vec<Txid> = (0..4u8)
++            .map(|i| coinbase(9000 + i as u32, i).compute_txid())
++            .collect();
++        let mut txids = vec![cb.compute_txid()];
++        txids.extend(other.iter().copied());
++        let header = mine(BlockHash::all_zeros(), merkle_root(&txids), TEST_BITS, 1);
++
++        for (pos, txid) in txids.iter().enumerate() {
++            let proof = GetMerkleRes { block_height: 1, pos, merkle: merkle_branch(&txids, pos) };
++            assert!(merkle_proof_is_valid(txid, &header, &proof), "pos {pos}");
++        }
++        let unknown = coinbase(1, 99).compute_txid();
++        let proof = GetMerkleRes { block_height: 1, pos: 0, merkle: merkle_branch(&txids, 0) };
++        assert!(!merkle_proof_is_valid(&unknown, &header, &proof));
++        // Position outside the proof's depth
++        let proof = GetMerkleRes { block_height: 1, pos: 64, merkle: merkle_branch(&txids, 0) };
++        assert!(!merkle_proof_is_valid(&txids[0], &header, &proof));
++
++        assert_eq!(bip34_height(&header, &cb).unwrap(), 1234);
++    }
++
++    #[test]
++    fn halve_works() {
++        let mut v = [0u8; 32];
++        v[1] = 1; // 256
++        let h = halve(v);
++        assert_eq!(h[0], 128);
++        assert_eq!(h[1], 0);
++    }
++}
+diff --git a/bitcoin-wallet/src/lib.rs b/bitcoin-wallet/src/lib.rs
+index f282837..0e31286 100644
+--- a/bitcoin-wallet/src/lib.rs
++++ b/bitcoin-wallet/src/lib.rs
+@@ -1,5 +1,6 @@
+ mod coin_selection;
+ mod core;
++pub mod header_chain;
+ mod wallet;
+ 
+ pub use core::*;
+@@ -164,6 +165,16 @@ pub trait BitcoinWallet: Send + Sync {
+         txid: Txid,
+     ) -> Result<Option<std::sync::Arc<bitcoin::Transaction>>>;
+ 
++    /// Every distinct copy of the transaction the servers sent. The txid does not
++    /// commit to the witness, so a lying server can send a copy with a garbage witness;
++    /// a caller that reads the witness tries each copy.
++    async fn get_raw_transaction_copies(
++        &self,
++        txid: Txid,
++    ) -> Result<Vec<std::sync::Arc<bitcoin::Transaction>>> {
++        Ok(self.get_raw_transaction(txid).await?.into_iter().collect())
++    }
++
+     /// Same as [`Self::max_giveable_with_optional_apollo`] with `None`.
+     async fn max_giveable(
+         &self,
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index adc5334..36c73f2 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -214,7 +214,34 @@ pub struct Client {
+     /// How long a subscription is kept alive after its last receiver is dropped.
+     subscription_idle_timeout: Duration,
+     /// The height of the latest block we know about.
++    ///
++    /// This is the tip of [`Self::header_chain`], never a height a server merely claims.
+     latest_block_height: Arc<SyncMutex<BlockHeight>>,
++    /// Proof-of-work rules for the network (Cairnport hardening, see [`crate::header_chain`]).
++    chain_params: Arc<crate::header_chain::ChainParams>,
++    /// Headers with checked proof of work, following the most-work chain any server offered.
++    header_chain: Arc<TokioMutex<Option<crate::header_chain::HeaderChain>>>,
++    /// Transactions whose Merkle proof we checked: block height and block hash.
++    merkle_proofs: Arc<SyncMutex<HashMap<Txid, (u32, bitcoin::BlockHash)>>>,
++}
++
++/// Headers fetched from a server whose tip does not connect to the headers we have.
++const HEADER_WINDOW: u32 = 144;
++/// How many of our newest headers a server's chain may replace without a fresh fetch.
++const HEADER_REORG_LOOKBACK: u32 = 12;
++/// Most headers kept; older ones are dropped. Also bounds how far back proofs are checked.
++const MAX_HEADER_CHAIN_LEN: usize = 10_080;
++
++/// Merges the script histories of several servers.
++///
++/// Every distinct (txid, height) pair is kept: the servers may disagree about the
++/// block of a transaction, and only a Merkle proof decides which one is right.
++fn merge_histories(items: impl IntoIterator<Item = GetHistoryRes>) -> Vec<GetHistoryRes> {
++    let mut merged: BTreeMap<(Txid, i32), GetHistoryRes> = BTreeMap::new();
++    for item in items {
++        merged.entry((item.tx_hash, item.height)).or_insert(item);
++    }
++    merged.into_values().collect()
+ }
+ 
+ const DEFAULT_SUBSCRIPTION_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+@@ -258,7 +285,7 @@ impl<Seed: BitcoinWalletSeed> WalletBuilder<Seed> {
+             .validate_config()
+             .map_err(|e| anyhow!("Builder validation failed: {e}"))?;
+ 
+-        let mut client = Client::new(&config.electrum_rpc_urls, config.sync_interval)
++        let mut client = Client::new(&config.electrum_rpc_urls, config.sync_interval, config.network)
+             .await
+             .context("Failed to create Electrum client")?;
+         client.subscription_idle_timeout = config.subscription_idle_timeout;
+@@ -517,7 +544,7 @@ impl Wallet {
+         let wallet_exists = wallet_path.exists();
+ 
+         // Connect to the electrum server.
+-        let client = Client::new(electrum_rpc_urls, sync_interval).await?;
++        let client = Client::new(electrum_rpc_urls, sync_interval, network).await?;
+ 
+         // Make sure the wallet directory exists.
+         tokio::fs::create_dir_all(&wallet_dir).await?;
+@@ -572,7 +599,7 @@ impl Wallet {
+         Self::create_new(
+             seed.derive_extended_private_key(network)?,
+             network,
+-            Client::new(electrum_rpc_urls, sync_interval)
++            Client::new(electrum_rpc_urls, sync_interval, network)
+                 .await
+                 .expect("Failed to create electrum client"),
+             || {
+@@ -868,6 +895,14 @@ impl Wallet {
+             .with_context(|| format!("Could not get raw tx with id: {}", txid))
+     }
+ 
++    /// Every distinct copy (witness) of the transaction the servers sent.
++    pub async fn get_raw_transaction_copies(&self, txid: Txid) -> Result<Vec<Arc<Transaction>>> {
++        self.electrum_client
++            .get_tx_copies(txid)
++            .await
++            .with_context(|| format!("Could not get raw tx with id: {}", txid))
++    }
++
+     /// Verify that every input of the PSBT references an existing unspent
+     /// output (confirmed or in mempool) whose script and value match the
+     /// claimed `witness_utxo`.
+@@ -1393,6 +1428,13 @@ impl Wallet {
+     }
+ }
+ 
++impl<T> Wallet<T, Client> {
++    /// The Electrum server URLs this wallet asks.
++    pub fn electrum_urls(&self) -> Vec<String> {
++        self.electrum_client.urls()
++    }
++}
++
+ // These are the methods that are always available, regardless of the persister.
+ impl<T, C> Wallet<T, C> {
+     /// Get the network of this wallet.
+@@ -2205,7 +2247,25 @@ where
+ 
+ impl Client {
+     /// Create a new client with multiple electrum servers for load balancing.
+-    pub async fn new(electrum_rpc_urls: &[String], sync_interval: Duration) -> Result<Self> {
++    pub async fn new(
++        electrum_rpc_urls: &[String],
++        sync_interval: Duration,
++        network: Network,
++    ) -> Result<Self> {
++        Self::with_chain_params(
++            electrum_rpc_urls,
++            sync_interval,
++            crate::header_chain::ChainParams::for_network(network),
++        )
++        .await
++    }
++
++    /// Like [`Self::new`] with explicit proof-of-work rules (tests use easy ones).
++    pub async fn with_chain_params(
++        electrum_rpc_urls: &[String],
++        sync_interval: Duration,
++        chain_params: crate::header_chain::ChainParams,
++    ) -> Result<Self> {
+         let balancer = ElectrumBalancer::new(electrum_rpc_urls.to_vec()).await?;
+         let initial_last_sync = Instant::now()
+             .checked_sub(sync_interval)
+@@ -2219,6 +2279,9 @@ impl Client {
+             subscription_idle_timeout: DEFAULT_SUBSCRIPTION_IDLE_TIMEOUT,
+             latest_block_height: Arc::new(SyncMutex::new(BlockHeight::from(0))),
+             subscriptions: Arc::new(TokioMutex::new(HashMap::new())),
++            chain_params: Arc::new(chain_params),
++            header_chain: Arc::new(TokioMutex::new(None)),
++            merkle_proofs: Arc::new(SyncMutex::new(HashMap::new())),
+         })
+     }
+ 
+@@ -2257,58 +2320,335 @@ impl Client {
+ 
+     /// Update the block height.
+     ///
+-    /// Asks the Electrum servers in parallel and takes the highest tip,
+-    /// so that a server which is stuck on an old tip cannot freeze our confirmation counts.
++    /// Asks every Electrum server for its tip and follows the chain with the most
++    /// proof of work among them (Cairnport hardening, see [`crate::header_chain`]).
++    /// A server's tip only counts once the headers that lead to it link to each
++    /// other and carry valid proof of work. The highest claimed height is never
++    /// taken on trust, so one lying server cannot make our transactions look deeper.
++    /// A server whose tip fails these checks is skipped; if none passes and we have
++    /// no checked chain yet, this fails.
+     pub async fn update_block_height(&self) -> Result<()> {
+-        let results = self
++        let tips = self
+             .inner
+-            .join_quorum("block_headers_subscribe", |client| {
+-                let latest_block = client.inner.block_headers_subscribe()?;
+-
+-                BlockHeight::try_from(latest_block).map_err(|e| {
+-                    bdk_electrum::electrum_client::Error::Protocol(
+-                        format!("Invalid block height: {:#}", e).into(),
+-                    )
+-                })
++            .call_each("block_headers_subscribe", |client| {
++                client.inner.block_headers_subscribe()
+             })
+-            .await
+-            .context("Failed to subscribe to header notifications")?;
++            .await;
+ 
+-        let mut highest_block_height = None;
++        let mut candidates = Vec::new();
+         let mut errors = Vec::new();
+-
+-        for result in results {
++        for (idx, result) in tips {
+             match result {
+-                Ok(block_height) => {
+-                    highest_block_height = highest_block_height.max(Some(block_height));
+-                }
++                Ok(notification) => match u32::try_from(notification.height) {
++                    Ok(height) => candidates.push((idx, height, notification.header)),
++                    Err(_) => tracing::warn!(server = %self.server_url(idx), "Electrum server reported an impossible block height"),
++                },
+                 Err(error) => errors.push(error),
+             }
+         }
+ 
+-        // Only if no server answered we return the errors.
+-        let Some(latest_block_height) = highest_block_height else {
++        if candidates.is_empty() {
+             return Err(anyhow::Error::from(electrum_pool::MultiError::new(
+                 errors,
+                 "Failed to subscribe to header notifications",
+             )));
++        }
++
++        // Highest claim first: it is the one most likely to extend our chain.
++        candidates.sort_by(|a, b| b.1.cmp(&a.1));
++
++        let mut chain_guard = self.header_chain.lock().await;
++        let mut seen = HashSet::new();
++        let mut rejections = Vec::new();
++
++        for (idx, height, header) in candidates {
++            let hash = header.block_hash();
++            // The same tip at another height is another claim (one of them is false).
++            if !seen.insert((hash, height)) {
++                continue;
++            }
++            if let Some(chain) = chain_guard.as_ref()
++                && chain.hash_at(height) == Some(hash)
++            {
++                continue;
++            }
++
++            match self.checked_chain_for_tip(idx, height, header, chain_guard.as_ref()).await {
++                Ok(candidate) => {
++                    let adopt = match chain_guard.as_ref() {
++                        None => true,
++                        Some(current) => current.has_less_work_than(&candidate),
++                    };
++                    if adopt {
++                        tracing::trace!(
++                            server = %self.server_url(idx),
++                            block_height = candidate.tip_height(),
++                            "Following the most-work chain"
++                        );
++                        *chain_guard = Some(candidate);
++                    } else {
++                        tracing::debug!(
++                            server = %self.server_url(idx),
++                            claimed_height = height,
++                            "Electrum server offers a chain with less work than the one we follow"
++                        );
++                    }
++                }
++                Err(error) => {
++                    tracing::warn!(
++                        server = %self.server_url(idx),
++                        claimed_height = height,
++                        error = %format!("{error:#}"),
++                        "Ignoring the tip of an Electrum server: its headers do not pass the proof-of-work checks"
++                    );
++                    rejections.push(format!("{}: {error:#}", self.server_url(idx)));
++                }
++            }
++        }
++
++        let Some(chain) = chain_guard.as_ref() else {
++            bail!(
++                "No Electrum server offered a chain tip with valid proof of work: {}",
++                rejections.join("; ")
++            );
+         };
+ 
++        let tip_height = BlockHeight::from(chain.tip_height());
+         let mut current = self
+             .latest_block_height
+             .lock()
+             .expect("latest_block_height mutex poisoned");
+-        if latest_block_height > *current {
++        if tip_height != *current {
+             tracing::trace!(
+-                block_height = u32::from(latest_block_height),
++                block_height = u32::from(tip_height),
+                 "Got notification for new block"
+             );
+-            *current = latest_block_height;
++            *current = tip_height;
++        }
++
++        Ok(())
++    }
++
++    /// The configured Electrum server URLs.
++    pub fn urls(&self) -> Vec<String> {
++        self.inner.urls().clone()
++    }
++
++    fn server_url(&self, idx: usize) -> String {
++        self.inner.urls().get(idx).cloned().unwrap_or_default()
++    }
++
++    /// Fetches `count` headers from `start` on from one server.
++    async fn fetch_headers(&self, idx: usize, start: u32, count: u32) -> Result<Vec<bitcoin::block::Header>> {
++        let mut headers = Vec::with_capacity(count as usize);
++        while (headers.len() as u32) < count {
++            let from = start + headers.len() as u32;
++            let want = (count - headers.len() as u32).min(2016);
++            let response = self
++                .inner
++                .call_on(idx, move |client| client.inner.block_headers(from as usize, want as usize))
++                .await
++                .with_context(|| format!("Failed to fetch headers {from}..{} from {}", from + want, self.server_url(idx)))?;
++            ensure!(
++                !response.headers.is_empty() && response.headers.len() as u32 <= want,
++                "Electrum server returned {} headers where {want} were asked for",
++                response.headers.len()
++            );
++            headers.extend(response.headers);
+         }
++        Ok(headers)
++    }
++
++    /// Builds the checked chain that ends in the tip a server reported.
++    ///
++    /// If the tip connects to our chain within [`HEADER_REORG_LOOKBACK`] blocks, the new
++    /// headers are checked against ours. Otherwise the last [`HEADER_WINDOW`] headers are
++    /// fetched and checked on their own, and the claimed height is checked against the
++    /// BIP34 height in the tip's coinbase.
++    async fn checked_chain_for_tip(
++        &self,
++        idx: usize,
++        height: u32,
++        tip: bitcoin::block::Header,
++        current: Option<&crate::header_chain::HeaderChain>,
++    ) -> Result<crate::header_chain::HeaderChain> {
++        use crate::header_chain::HeaderChain;
++
++        let params = &self.chain_params;
++        params.check_header(&tip)?;
++
++        if let Some(current) = current {
++            let start = current
++                .tip_height()
++                .min(height)
++                .saturating_sub(HEADER_REORG_LOOKBACK)
++                .max(current.base_height() + 1);
++            if start <= height && height - start < HEADER_WINDOW + HEADER_REORG_LOOKBACK {
++                let segment = self.fetch_headers(idx, start, height - start + 1).await?;
++                let prev = current.get(start - 1).expect("start is above our base");
++                if segment[0].prev_blockhash == prev.block_hash() {
++                    ensure!(
++                        segment.last().map(|h| h.block_hash()) == Some(tip.block_hash()),
++                        "The headers do not end in the tip the server reported"
++                    );
++                    params.check_segment(Some(prev), start, &segment)?;
++                    let mut chain = current.truncated(start - 1);
++                    chain.extend(segment);
++                    chain.trim(MAX_HEADER_CHAIN_LEN);
++                    return Ok(chain);
++                }
++            }
++        }
++
++        let start = height.saturating_sub(HEADER_WINDOW - 1);
++        let segment = self.fetch_headers(idx, start, height - start + 1).await?;
++        ensure!(
++            segment.last().map(|h| h.block_hash()) == Some(tip.block_hash()),
++            "The headers do not end in the tip the server reported"
++        );
++        params.check_segment(None, start, &segment)?;
++        if params.check_bip34 {
++            self.check_tip_height(idx, height, &tip).await?;
++        }
++        HeaderChain::new(start, segment)
++    }
+ 
++    /// Checks the claimed height of a block against the BIP34 height in its coinbase.
++    async fn check_tip_height(&self, idx: usize, height: u32, header: &bitcoin::block::Header) -> Result<()> {
++        let position = self
++            .inner
++            .call_on(idx, move |client| client.inner.txid_from_pos_with_merkle(height as usize, 0))
++            .await
++            .context("Failed to fetch the coinbase of the tip")?;
++        let proof = bdk_electrum::electrum_client::GetMerkleRes {
++            block_height: height as usize,
++            pos: 0,
++            merkle: position.merkle,
++        };
++        ensure!(
++            crate::header_chain::merkle_proof_is_valid(&position.tx_hash, header, &proof),
++            "The coinbase of the tip has no valid Merkle proof"
++        );
++        let coinbase_txid = position.tx_hash;
++        let raw = self
++            .inner
++            .call_on(idx, move |client| client.inner.transaction_get_raw(&coinbase_txid))
++            .await
++            .context("Failed to fetch the coinbase of the tip")?;
++        let coinbase: Transaction = bitcoin::consensus::deserialize(&raw).context("Invalid coinbase transaction")?;
++        ensure!(coinbase.compute_txid() == coinbase_txid, "Server returned another transaction than the coinbase");
++        let bip34 = crate::header_chain::bip34_height(header, &coinbase)?;
++        ensure!(
++            bip34 == height,
++            "The server claims height {height} for a block whose coinbase says {bip34}"
++        );
+         Ok(())
+     }
+ 
++    /// The checked header at `height`, fetching older headers if needed.
++    async fn checked_header_at(&self, height: u32) -> Option<(bitcoin::block::Header, u32)> {
++        let mut chain_guard = self.header_chain.lock().await;
++        let chain = chain_guard.as_mut()?;
++        if height > chain.tip_height() {
++            return None;
++        }
++        if let Some(header) = chain.get(height) {
++            return Some((*header, chain.tip_height()));
++        }
++
++        let missing = chain.base_height() - height;
++        if chain.len() + missing as usize > MAX_HEADER_CHAIN_LEN {
++            tracing::debug!(height, "Block is older than the headers we keep");
++            return None;
++        }
++
++        for idx in 0..self.inner.client_count() {
++            let segment = match self.fetch_headers(idx, height, missing).await {
++                Ok(segment) => segment,
++                Err(error) => {
++                    tracing::debug!(error = %format!("{error:#}"), "Failed to fetch older headers");
++                    continue;
++                }
++            };
++            let first_of_chain = *chain.first();
++            let base = chain.base_height();
++            let checked = self
++                .chain_params
++                .check_segment(None, height, &segment)
++                .and_then(|()| {
++                    self.chain_params
++                        .check_successor(segment.last().expect("non-empty"), base, &first_of_chain)
++                });
++            match checked {
++                Ok(()) => {
++                    chain.prepend(segment);
++                    let header = *chain.get(height).expect("just added");
++                    return Some((header, chain.tip_height()));
++                }
++                Err(error) => tracing::warn!(
++                    server = %self.server_url(idx),
++                    error = %format!("{error:#}"),
++                    "Older headers from an Electrum server do not link to our chain"
++                ),
++            }
++        }
++        None
++    }
++
++    /// Confirmations of `txid`, if any server gives a Merkle proof that puts it into a
++    /// block of the chain we follow. `heights` are the block heights servers reported.
++    async fn proven_confirmations(&self, txid: Txid, heights: &[u32]) -> Option<Confirmed> {
++        let cached = self
++            .merkle_proofs
++            .lock()
++            .expect("merkle_proofs mutex poisoned")
++            .get(&txid)
++            .copied();
++        if let Some((height, block_hash)) = cached {
++            if let Some((header, tip)) = self.checked_header_at(height).await
++                && header.block_hash() == block_hash
++            {
++                return Some(Confirmed::from_inclusion_and_latest_block(height, tip));
++            }
++            self.merkle_proofs
++                .lock()
++                .expect("merkle_proofs mutex poisoned")
++                .remove(&txid);
++        }
++
++        for &height in heights {
++            let results = self
++                .inner
++                .call_each("transaction_get_merkle", move |client| {
++                    client.inner.transaction_get_merkle(&txid, height as usize)
++                })
++                .await;
++
++            for (idx, result) in results {
++                let Ok(proof) = result else {
++                    continue;
++                };
++                let Ok(block_height) = u32::try_from(proof.block_height) else {
++                    continue;
++                };
++                let Some((header, tip)) = self.checked_header_at(block_height).await else {
++                    continue;
++                };
++                if !crate::header_chain::merkle_proof_is_valid(&txid, &header, &proof) {
++                    tracing::warn!(%txid, server = %self.server_url(idx), "Electrum server sent an invalid Merkle proof");
++                    continue;
++                }
++                self.merkle_proofs
++                    .lock()
++                    .expect("merkle_proofs mutex poisoned")
++                    .insert(txid, (block_height, header.block_hash()));
++                return Some(Confirmed::from_inclusion_and_latest_block(block_height, tip));
++            }
++        }
++
++        None
++    }
++
+     /// Update the script histories.
+     async fn update_script_histories(&self) -> Result<()> {
+         let scripts: Vec<_> = self.script_history.read().await.keys().cloned().collect();
+@@ -2355,20 +2695,7 @@ impl Client {
+                 .cloned()
+                 .collect();
+ 
+-            let mut best_history: BTreeMap<Txid, GetHistoryRes> = BTreeMap::new();
+-            for item in all_history_for_script {
+-                best_history
+-                    .entry(item.tx_hash)
+-                    .and_modify(|current| {
+-                        if item.height > current.height {
+-                            *current = item.clone();
+-                        }
+-                    })
+-                    .or_insert(item);
+-            }
+-
+-            let final_history: Vec<GetHistoryRes> = best_history.into_values().collect();
+-            script_history.insert(script.clone(), final_history);
++            script_history.insert(script.clone(), merge_histories(all_history_for_script));
+         }
+ 
+         Ok(())
+@@ -2412,20 +2739,7 @@ impl Client {
+             return Err(err.into());
+         }
+ 
+-        // Use a map to find the best (highest confirmation) entry for each transaction.
+-        let mut best_history: BTreeMap<Txid, GetHistoryRes> = BTreeMap::new();
+-        for item in all_history_items {
+-            best_history
+-                .entry(item.tx_hash)
+-                .and_modify(|current| {
+-                    if item.height > current.height {
+-                        *current = item.clone();
+-                    }
+-                })
+-                .or_insert(item);
+-        }
+-
+-        let final_history: Vec<GetHistoryRes> = best_history.into_values().collect();
++        let final_history = merge_histories(all_history_items);
+ 
+         self.script_history
+             .write()
+@@ -2494,33 +2808,39 @@ impl Client {
+             .filter(|entry| entry.tx_hash == txid)
+             .collect();
+ 
+-        // Destructure history_of_tx into the last entry and the rest.
+-        let [rest @ .., last] = history_of_tx.as_slice() else {
++        if history_of_tx.is_empty() {
+             // If there is no history of the transaction, it is unseen.
+             return Ok(ScriptStatus::Unseen);
+-        };
+-
+-        // There should only be one entry per txid, we will ignore the rest
+-        if !rest.is_empty() {
+-            tracing::warn!(%txid, "Found multiple history entries for the same txid. Ignoring all but the last one.");
+         }
+ 
+-        let latest_block_height = *self
+-            .latest_block_height
+-            .lock()
+-            .expect("latest_block_height mutex poisoned");
++        // Every block height some server reported. Servers can disagree, and a
++        // lying server can claim any height, so each claim needs a Merkle proof.
++        let mut claimed_heights: Vec<u32> = history_of_tx
++            .iter()
++            .filter_map(|entry| u32::try_from(entry.height).ok())
++            .filter(|height| *height > 0)
++            .collect();
++        drop(history_guard);
++        claimed_heights.sort_unstable();
++        claimed_heights.dedup();
+ 
+-        match last.height {
++        if claimed_heights.is_empty() {
+             // If the height is 0 or less, the transaction is still in the mempool.
+-            ..=0 => Ok(ScriptStatus::InMempool),
+-            // Otherwise, the transaction has been included in a block.
+-            height => Ok(ScriptStatus::Confirmed(
+-                Confirmed::from_inclusion_and_latest_block(
+-                    u32::try_from(height)?,
+-                    u32::from(latest_block_height),
+-                ),
+-            )),
++            return Ok(ScriptStatus::InMempool);
++        }
++
++        if let Some(confirmed) = self.proven_confirmations(txid, &claimed_heights).await {
++            return Ok(ScriptStatus::Confirmed(confirmed));
+         }
++
++        // A server says the transaction is in a block, but no server can prove it
++        // against the chain we follow: it counts as unconfirmed.
++        tracing::warn!(
++            %txid,
++            ?claimed_heights,
++            "Electrum servers report the transaction as confirmed, but none has a valid Merkle proof for it yet"
++        );
++        Ok(ScriptStatus::InMempool)
+     }
+ 
+     /// Get a transaction from the Electrum servers.
+@@ -2530,7 +2850,20 @@ impl Client {
+     /// `min_parallel_responses` servers to independently report it as not
+     /// found — or, if fewer servers are reachable, every reachable server (at
+     /// least one). If no server gives a valid answer, an error is returned.
++    ///
++    /// Only use this where a copy from a single server is enough, for example
++    /// to read a signature that is checked afterwards. It is no proof that the
++    /// transaction is in a block, or will ever be (see [`Self::status_of_script`]).
+     pub async fn get_tx(&self, txid: Txid) -> Result<Option<Arc<Transaction>>> {
++        Ok(self.get_tx_copies(txid).await?.into_iter().next())
++    }
++
++    /// Like [`Self::get_tx`], but returns every distinct copy the servers sent.
++    ///
++    /// The txid does not commit to the witness, so a lying server can send the
++    /// transaction with a garbage witness. A caller that reads the witness tries
++    /// each copy. An empty list means the transaction was not found.
++    pub async fn get_tx_copies(&self, txid: Txid) -> Result<Vec<Arc<Transaction>>> {
+         let results = self
+             .inner
+             .join_quorum("get_raw_transaction", move |client| {
+@@ -2556,18 +2889,26 @@ impl Client {
+             .await
+             .context("Failed to query Electrum servers for transaction")?;
+ 
+-        if let Some(tx) = results
++        let mut copies: Vec<Arc<Transaction>> = Vec::new();
++        for tx in results
+             .iter()
+             .filter_map(|result| result.as_ref().ok())
+             .filter_map(|response| response.as_ref())
+             // The txid does not commit to the witness, so a server can return a different transaction. Skip it.
+-            .find(|tx| tx.compute_txid() == txid)
++            .filter(|tx| tx.compute_txid() == txid)
+         {
+-            let tx = Arc::new(tx.clone());
++            if !copies.iter().any(|copy| copy.compute_wtxid() == tx.compute_wtxid()) {
++                copies.push(Arc::new(tx.clone()));
++            }
++        }
++        if !copies.is_empty() {
++            if copies.len() > 1 {
++                tracing::warn!(%txid, copies = copies.len(), "Electrum servers sent different witnesses for the same transaction");
++            }
+             // Note: Perhaps it is better to only populate caches of the Electrum nodes
+             // that accepted our transaction?
+-            self.inner.populate_tx_cache(vec![(*tx).clone()]);
+-            return Ok(Some(tx));
++            self.inner.populate_tx_cache(vec![(*copies[0]).clone()]);
++            return Ok(copies);
+         }
+ 
+         let not_found_responses = results
+@@ -2593,7 +2934,7 @@ impl Client {
+                 required_not_found,
+                 "Transaction reported as not found by the reachable Electrum servers"
+             );
+-            return Ok(None);
++            return Ok(Vec::new());
+         }
+ 
+         let errors: Vec<_> = results
+@@ -2936,6 +3277,10 @@ impl BitcoinWallet for Wallet {
+         Wallet::get_raw_transaction(self, txid).await
+     }
+ 
++    async fn get_raw_transaction_copies(&self, txid: Txid) -> Result<Vec<std::sync::Arc<Transaction>>> {
++        Wallet::get_raw_transaction_copies(self, txid).await
++    }
++
+     async fn max_giveable_with_optional_apollo(
+         &self,
+         locking_script_size: usize,
+@@ -4285,3 +4630,352 @@ mod apollo_builder_tests {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod lying_electrum_tests {
++    //! Regression tests: lying Electrum servers must not move a swap's view of the chain.
++    //!
++    //! Each test runs small Electrum servers on loopback that serve a chain mined
++    //! at an easy target, and checks the client against `header_chain::test_support::test_params`.
++    use super::*;
++    use crate::header_chain::test_support::*;
++    use bitcoin::block::Header;
++    use bitcoin::consensus::encode::serialize_hex;
++    use bitcoin::hashes::Hash;
++    use bitcoin::hex::DisplayHex;
++    use bitcoin::{BlockHash, absolute, transaction};
++    use serde_json::{Value, json};
++    use std::io::{BufRead, BufReader, Write};
++
++    #[derive(Clone, Default)]
++    struct FakeServer {
++        /// Reported tip, if it differs from the last header.
++        tip: Option<(u32, Header)>,
++        /// Height offset the server adds to every height it reports or is asked for.
++        height_shift: u32,
++        headers: Vec<Header>,
++        blocks: Vec<Vec<Transaction>>,
++        history: Vec<(Txid, i32)>,
++        /// Transactions served by `blockchain.transaction.get` on top of the blocks.
++        extra_txs: Vec<Transaction>,
++    }
++
++    impl FakeServer {
++        fn find(&self, txid: Txid) -> Option<(usize, usize)> {
++            self.blocks.iter().enumerate().find_map(|(height, txs)| {
++                txs.iter()
++                    .position(|tx| tx.compute_txid() == txid)
++                    .map(|pos| (height, pos))
++            })
++        }
++
++        fn answer(&self, method: &str, params: &[Value]) -> std::result::Result<Value, String> {
++            let shift = self.height_shift as usize;
++            let num = |i: usize| params.get(i).and_then(Value::as_u64).unwrap_or(0) as usize;
++            let txid_param = || {
++                params
++                    .first()
++                    .and_then(Value::as_str)
++                    .and_then(|s| s.parse::<Txid>().ok())
++                    .ok_or("bad txid".to_string())
++            };
++            match method {
++                "server.version" => Ok(json!(["fake", "1.4"])),
++                "server.ping" => Ok(Value::Null),
++                "blockchain.headers.subscribe" => {
++                    let (height, header) = self.tip.unwrap_or((
++                        (self.headers.len() - 1 + shift) as u32,
++                        *self.headers.last().unwrap(),
++                    ));
++                    Ok(json!({"height": height, "hex": serialize_hex(&header)}))
++                }
++                "blockchain.block.headers" => {
++                    let start = num(0).checked_sub(shift).ok_or("no such height")?;
++                    let end = (start + num(1)).min(self.headers.len());
++                    if start >= end {
++                        return Err("no headers".into());
++                    }
++                    let hex: String = self.headers[start..end].iter().map(serialize_hex).collect();
++                    Ok(json!({"count": end - start, "hex": hex, "max": 2016}))
++                }
++                "blockchain.scripthash.get_history" => Ok(Value::Array(
++                    self.history
++                        .iter()
++                        .map(|(txid, height)| json!({"tx_hash": txid.to_string(), "height": height}))
++                        .collect(),
++                )),
++                "blockchain.transaction.get_merkle" => {
++                    // Returns a proof for wherever the server has the transaction, whatever height was asked for.
++                    let (height, pos) = self.find(txid_param()?).ok_or("not in a block")?;
++                    let txids: Vec<Txid> = self.blocks[height].iter().map(|t| t.compute_txid()).collect();
++                    let merkle: Vec<String> = merkle_branch(&txids, pos).iter().map(|b| b.to_lower_hex_string()).collect();
++                    Ok(json!({"block_height": height + shift, "pos": pos, "merkle": merkle}))
++                }
++                "blockchain.transaction.id_from_pos" => {
++                    let height = num(0).checked_sub(shift).ok_or("no such height")?;
++                    let block = self.blocks.get(height).ok_or("no such block")?;
++                    let pos = num(1);
++                    let txids: Vec<Txid> = block.iter().map(|t| t.compute_txid()).collect();
++                    let merkle: Vec<String> = merkle_branch(&txids, pos).iter().map(|b| b.to_lower_hex_string()).collect();
++                    Ok(json!({"tx_hash": txids.get(pos).ok_or("no such tx")?.to_string(), "merkle": merkle}))
++                }
++                "blockchain.transaction.get" => {
++                    let txid = txid_param()?;
++                    self.blocks
++                        .iter()
++                        .flatten()
++                        .chain(self.extra_txs.iter())
++                        .find(|tx| tx.compute_txid() == txid)
++                        .map(|tx| json!(serialize_hex(tx)))
++                        .ok_or("No such mempool or blockchain transaction".to_string())
++                }
++                _ => Err(format!("unknown method {method}")),
++            }
++        }
++
++        fn respond(&self, request: &Value) -> Value {
++            let method = request["method"].as_str().unwrap_or_default();
++            let params = request["params"].as_array().cloned().unwrap_or_default();
++            match self.answer(method, &params) {
++                Ok(result) => json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
++                Err(message) => json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": 2, "message": message}}),
++            }
++        }
++
++        /// Serves on loopback; returns the URL. The server can be changed through the handle.
++        fn spawn(self) -> (String, Arc<SyncMutex<FakeServer>>) {
++            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            let url = format!("tcp://{}", listener.local_addr().unwrap());
++            let state = Arc::new(SyncMutex::new(self));
++            let shared = state.clone();
++            std::thread::spawn(move || {
++                for stream in listener.incoming() {
++                    let Ok(stream) = stream else { continue };
++                    let state = shared.clone();
++                    std::thread::spawn(move || {
++                        let mut writer = stream.try_clone().unwrap();
++                        for line in BufReader::new(stream).lines() {
++                            let Ok(line) = line else { return };
++                            let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
++                            let server = state.lock().unwrap().clone();
++                            let response = match &request {
++                                Value::Array(batch) => Value::Array(batch.iter().map(|r| server.respond(r)).collect()),
++                                single => server.respond(single),
++                            };
++                            if writeln!(writer, "{response}").is_err() {
++                                return;
++                            }
++                        }
++                    });
++                }
++            });
++            (url, state)
++        }
++    }
++
++    fn watched_tx(tag: u8) -> Transaction {
++        Transaction {
++            version: transaction::Version::TWO,
++            lock_time: absolute::LockTime::ZERO,
++            input: vec![bitcoin::TxIn {
++                previous_output: bitcoin::OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
++                ..Default::default()
++            }],
++            output: vec![bitcoin::TxOut {
++                value: Amount::from_sat(100_000),
++                script_pubkey: watched_script(),
++            }],
++        }
++    }
++
++    fn watched_script() -> ScriptBuf {
++        ScriptBuf::from_hex("0020aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
++    }
++
++    /// Mines `len` blocks from genesis. `extra` puts transactions into blocks.
++    fn mine_chain(len: u32, bits: u32, tag: u8, extra: &[(u32, Transaction)]) -> FakeServer {
++        let mut server = FakeServer::default();
++        for height in 0..len {
++            push_block(&mut server, bits, tag, extra.iter().filter(|(h, _)| *h == height).map(|(_, tx)| tx.clone()).collect());
++        }
++        server
++    }
++
++    fn push_block(server: &mut FakeServer, bits: u32, tag: u8, extra: Vec<Transaction>) {
++        let height = server.headers.len() as u32;
++        let prev = server.headers.last().map(Header::block_hash).unwrap_or(BlockHash::all_zeros());
++        let mut txs = vec![coinbase(height, tag)];
++        txs.extend(extra);
++        let txids: Vec<Txid> = txs.iter().map(|t| t.compute_txid()).collect();
++        server.headers.push(mine(prev, merkle_root(&txids), bits, 1_600_000_000 + height));
++        server.blocks.push(txs);
++    }
++
++    async fn client(urls: &[String], params: crate::header_chain::ChainParams) -> Client {
++        Client::with_chain_params(urls, Duration::from_secs(1), params).await.unwrap()
++    }
++
++    fn tip(client: &Client) -> u32 {
++        u32::from(*client.latest_block_height.lock().unwrap())
++    }
++
++    /// A server that claims an absurd tip, and claims an unknown transaction is
++    /// confirmed (with a copy of it), next to an honest server.
++    fn liar_for(tx: &Transaction) -> FakeServer {
++        let fake_header = mine(BlockHash::all_zeros(), merkle_root(&[tx.compute_txid()]), EASY_BITS, 1);
++        FakeServer {
++            tip: Some((1_100_001, fake_header)),
++            headers: vec![fake_header],
++            blocks: vec![vec![tx.clone()]],
++            history: vec![(tx.compute_txid(), 5)],
++            extra_txs: vec![tx.clone()],
++            ..Default::default()
++        }
++    }
++
++    #[tokio::test]
++    async fn fake_tip_and_fake_confirmation_do_not_count() {
++        let tx = watched_tx(1);
++        let txid = tx.compute_txid();
++        let (honest, _) = mine_chain(20, TEST_BITS, 1, &[]).spawn();
++        let (liar, _) = liar_for(&tx).spawn();
++        let client = client(&[honest, liar], test_params()).await;
++
++        let status = client.status_of_script(&(txid, watched_script()), true).await.unwrap();
++        assert!(matches!(status, ScriptStatus::InMempool), "got {status:?}");
++        assert_eq!(tip(&client), 19, "the liar's tip must not be followed");
++
++        // The liar's copy of the transaction is readable, but proves nothing about it being in a block.
++        assert!(client.get_tx(txid).await.unwrap().is_some());
++    }
++
++    /// The red-team proof of concept: mainnet genesis header reported as a tip at
++    /// height 1,100,001, and a history entry for an unknown transaction.
++    #[tokio::test]
++    async fn mainnet_rules_reject_the_proof_of_concept_liar() {
++        let tx = watched_tx(9);
++        let genesis = bitcoin::blockdata::constants::genesis_block(Network::Bitcoin);
++        let liar = FakeServer {
++            tip: Some((1_100_001, genesis.header)),
++            headers: vec![genesis.header],
++            blocks: vec![genesis.txdata.clone()],
++            history: vec![(tx.compute_txid(), 1)],
++            extra_txs: vec![tx.clone()],
++            ..Default::default()
++        };
++        let (liar, _) = liar.spawn();
++        let client = Client::new(&[liar], Duration::from_secs(1), Network::Bitcoin).await.unwrap();
++        let status = client.status_of_script(&(tx.compute_txid(), watched_script()), true).await;
++        assert!(!matches!(status, Ok(ScriptStatus::Confirmed(_))), "got {status:?}");
++        assert_eq!(tip(&client), 0);
++    }
++
++    #[tokio::test]
++    async fn real_confirmation_counts_from_the_checked_tip() {
++        let tx = watched_tx(2);
++        let txid = tx.compute_txid();
++        let (honest, honest_handle) = mine_chain(20, TEST_BITS, 1, &[(10, tx.clone())]).spawn();
++        let mut honest_server = honest_handle.lock().unwrap().clone();
++        honest_server.history = vec![(txid, 10)];
++        *honest_handle.lock().unwrap() = honest_server;
++        let (liar, _) = liar_for(&tx).spawn();
++        let client = client(&[liar, honest], test_params()).await;
++
++        let status = client.status_of_script(&(txid, watched_script()), true).await.unwrap();
++        let ScriptStatus::Confirmed(confirmed) = status else {
++            panic!("expected Confirmed, got {status:?}");
++        };
++        assert_eq!(confirmed.confirmations(), 10);
++
++        // A new block on the honest server: the client follows it from its headers.
++        {
++            let mut server = honest_handle.lock().unwrap();
++            push_block(&mut server, TEST_BITS, 1, vec![]);
++        }
++        let status = client.status_of_script(&(txid, watched_script()), true).await.unwrap();
++        let ScriptStatus::Confirmed(confirmed) = status else {
++            panic!("expected Confirmed, got {status:?}");
++        };
++        assert_eq!(confirmed.confirmations(), 11);
++        assert_eq!(tip(&client), 20);
++    }
++
++    #[tokio::test]
++    async fn liar_alone_cannot_make_us_follow_its_tip() {
++        let tx = watched_tx(3);
++        let (liar, _) = liar_for(&tx).spawn();
++        let client = client(&[liar], test_params()).await;
++        assert!(client.update_block_height().await.is_err());
++        let status = client.status_of_script(&(tx.compute_txid(), watched_script()), true).await;
++        assert!(!matches!(status, Ok(ScriptStatus::Confirmed(_))), "got {status:?}");
++    }
++
++    #[tokio::test]
++    async fn real_headers_at_a_false_height_are_rejected() {
++        let honest = mine_chain(20, TEST_BITS, 1, &[]);
++        let shifted = FakeServer {
++            height_shift: 1_000_000,
++            ..honest.clone()
++        };
++        let (shifted_url, _) = shifted.spawn();
++        let only_shifted = client(&[shifted_url.clone()], test_params()).await;
++        assert!(only_shifted.update_block_height().await.is_err());
++
++        let (honest_url, _) = honest.spawn();
++        let both = client(&[shifted_url, honest_url], test_params()).await;
++        both.update_block_height().await.unwrap();
++        assert_eq!(tip(&both), 19);
++    }
++
++    #[tokio::test]
++    async fn longer_chain_with_less_work_loses() {
++        let mut params = test_params();
++        // Without the minimum-work rule, only the work comparison protects us.
++        params.min_work_target = None;
++        let (honest, _) = mine_chain(20, TEST_BITS, 1, &[]).spawn();
++        let (light, _) = mine_chain(60, EASY_BITS, 2, &[]).spawn();
++        let client = client(&[light.clone(), honest.clone()], params.clone()).await;
++        client.update_block_height().await.unwrap();
++        assert_eq!(tip(&client), 19);
++
++        // With the minimum-work rule the light chain is not even considered.
++        let client = client_for(&[light], test_params()).await;
++        assert!(client.update_block_height().await.is_err());
++    }
++
++    async fn client_for(urls: &[String], params: crate::header_chain::ChainParams) -> Client {
++        client(urls, params).await
++    }
++
++    #[tokio::test]
++    async fn withholding_server_does_not_hold_back_the_tip() {
++        let honest = mine_chain(20, TEST_BITS, 1, &[]);
++        let mut stale = honest.clone();
++        stale.headers.truncate(15);
++        stale.blocks.truncate(15);
++        let (stale, _) = stale.spawn();
++        let (honest, _) = honest.spawn();
++        let client = client(&[stale, honest], test_params()).await;
++        client.update_block_height().await.unwrap();
++        assert_eq!(tip(&client), 19);
++    }
++
++    #[tokio::test]
++    async fn garbage_witness_copy_does_not_hide_the_real_one() {
++        let mut real = watched_tx(4);
++        real.input[0].witness = bitcoin::Witness::from_slice(&[vec![1u8; 10]]);
++        let mut garbage = real.clone();
++        garbage.input[0].witness = bitcoin::Witness::from_slice(&[vec![2u8; 10]]);
++        assert_eq!(real.compute_txid(), garbage.compute_txid());
++
++        let mut honest = mine_chain(5, TEST_BITS, 1, &[]);
++        honest.extra_txs = vec![real.clone()];
++        let mut liar = mine_chain(5, TEST_BITS, 1, &[]);
++        liar.extra_txs = vec![garbage.clone()];
++        let (honest, _) = honest.spawn();
++        let (liar, _) = liar.spawn();
++        let client = client(&[liar, honest], test_params()).await;
++        let copies = client.get_tx_copies(real.compute_txid()).await.unwrap();
++        assert!(copies.iter().any(|c| c.compute_wtxid() == real.compute_wtxid()));
++    }
++}
+diff --git a/electrum-pool/src/lib.rs b/electrum-pool/src/lib.rs
+index 7645e4d..23812bc 100644
+--- a/electrum-pool/src/lib.rs
++++ b/electrum-pool/src/lib.rs
+@@ -9,6 +9,10 @@ use std::time::Instant;
+ use tokio::task::spawn_blocking;
+ use tracing::{debug, error, instrument, trace, warn};
+ 
++/// How long [`ElectrumBalancer::call_each`] keeps waiting for the remaining nodes
++/// once `min_parallel_responses` nodes have answered.
++pub const CALL_EACH_GRACE: Duration = Duration::from_secs(5);
++
+ /// Failover pool for Electrum connections.
+ ///
+ /// The first URL is considered the primary server. Every sequential
+@@ -396,6 +400,73 @@ where
+         Ok(results)
+     }
+ 
++    /// Run the closure on every node in parallel and collect every answer.
++    ///
++    /// Each result carries the index of the node that produced it, so that a
++    /// caller can go back to the same node with [`Self::call_on`] (for example
++    /// to fetch the headers that lead to the tip this node reported).
++    ///
++    /// Waits for all nodes, but at most [`CALL_EACH_GRACE`] after
++    /// `min_parallel_responses` nodes have answered, so that one dead node does
++    /// not slow down every call. The results are in completion order.
++    #[instrument(level = "debug", skip(self, f), fields(operation = kind, total_clients = self.client_count()))]
++    pub async fn call_each<F, T>(&self, kind: &str, f: F) -> Vec<(usize, Result<T, Error>)>
++    where
++        F: Fn(&C) -> Result<T, Error> + Send + Sync + Clone + 'static,
++        T: Send + 'static,
++    {
++        let quorum = self.config.min_parallel_responses.clamp(1, self.client_count());
++        let mut tasks: FuturesUnordered<_> = (0..self.client_count())
++            .map(|idx| {
++                let f = f.clone();
++                let balancer = self.clone();
++                async move { (idx, balancer.call_on(idx, f).await) }
++            })
++            .collect();
++
++        let mut results = Vec::new();
++        let mut successes = 0;
++        let mut deadline = None;
++        loop {
++            let next = match deadline {
++                Some(deadline) => match tokio::time::timeout_at(deadline, tasks.next()).await {
++                    Ok(next) => next,
++                    Err(_) => break,
++                },
++                None => tasks.next().await,
++            };
++            let Some((idx, result)) = next else {
++                break;
++            };
++            if result.is_ok() {
++                successes += 1;
++                if successes >= quorum && deadline.is_none() {
++                    deadline = Some(tokio::time::Instant::now() + CALL_EACH_GRACE);
++                }
++            }
++            results.push((idx, result));
++        }
++
++        if !tasks.is_empty() {
++            trace!(waiting = tasks.len(), "Not waiting longer for the remaining Electrum nodes");
++        }
++
++        results
++    }
++
++    /// Run the closure on the node with the given index only.
++    pub async fn call_on<F, T>(&self, idx: usize, f: F) -> Result<T, Error>
++    where
++        F: FnOnce(&C) -> Result<T, Error> + Send + 'static,
++        T: Send + 'static,
++    {
++        let client = self.get_or_init_client_async(idx).await?;
++        spawn_blocking(move || f(&client))
++            .await
++            .map_err(|e| Error::IOError(std::io::Error::other(format!("{e:?}"))))
++            .and_then(|result| result)
++    }
++
+     /// Broadcast the given transaction to all Electrum nodes in parallel.
+     ///
+     /// The transaction is sent to every node, but the method already returns
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index a5e9919..c6c05d0 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1897,13 +1897,18 @@ impl CheckElectrumNodeArgs {
+ 
+         // Check if the node is available by performing a lightweight RPC call.
+         // This forces a real connection and TLS handshake (for ssl:// URLs).
+-        let client =
+-            match bitcoin_wallet::Client::new(&[url.as_str().to_string()], Duration::from_secs(60))
+-                .await
+-            {
+-                Ok(client) => client,
+-                Err(_) => return Ok(CheckElectrumNodeResponse { available: false }),
+-            };
++        // The node's network is not known here. Testnet proof-of-work rules accept mainnet
++        // and testnet headers: enough for an availability check (swaps use the real network's rules).
++        let client = match bitcoin_wallet::Client::new(
++            &[url.as_str().to_string()],
++            Duration::from_secs(60),
++            bitcoin::Network::Testnet,
++        )
++        .await
++        {
++            Ok(client) => client,
++            Err(_) => return Ok(CheckElectrumNodeResponse { available: false }),
++        };
+ 
+         // Force a rpc call for blockchain height.
+         let available = client.update_state(true).await.is_ok();
+-- 
+2.43.0
+

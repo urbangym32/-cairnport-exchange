@@ -1,0 +1,210 @@
+From c6d755ecb2a0b6f7812239632743db704fc82cfe Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:53:18 +0000
+Subject: [PATCH 41/43] Cairnport: native package check looks up every pin at
+ its expected path (review R-6)
+
+verify-native-packages.mjs now reads the os/cpu/libc conditions from
+yarn.lock and, for each pinned package that Yarn installs on this
+platform, requires node_modules/<name> to hold exactly the pinned name,
+version and files. Any other installed copy of a pinned name must be a
+pinned version. A package that claims another version is no longer
+skipped. The script header documents the install order: yarn install
+--mode=skip-build, then the check, then yarn rebuild.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src-gui/.yarnrc.yml                        |   3 +-
+ src-gui/scripts/verify-native-packages.mjs | 132 +++++++++++++++++----
+ 2 files changed, 112 insertions(+), 23 deletions(-)
+
+diff --git a/src-gui/.yarnrc.yml b/src-gui/.yarnrc.yml
+index e81f275..6102e5c 100644
+--- a/src-gui/.yarnrc.yml
++++ b/src-gui/.yarnrc.yml
+@@ -5,5 +5,6 @@ npmMinimalAgeGate: 7d
+ # Cairnport: refuse any package whose archive does not match the checksum in yarn.lock (review
+ # E6). Yarn keeps no checksum for platform-specific optional packages (Tauri CLI, esbuild,
+ # rollup, swc natives); scripts/verify-native-packages.mjs checks those against
+-# native-packages.json after every install.
++# native-packages.json. Install with --mode=skip-build, verify, then run yarn rebuild (see the
++# script's header).
+ checksumBehavior: throw
+diff --git a/src-gui/scripts/verify-native-packages.mjs b/src-gui/scripts/verify-native-packages.mjs
+index 9afe3aa..8d4c22e 100644
+--- a/src-gui/scripts/verify-native-packages.mjs
++++ b/src-gui/scripts/verify-native-packages.mjs
+@@ -11,8 +11,18 @@
+ //   node scripts/verify-native-packages.mjs --generate download from the npm registry, check
+ //                                                      each archive's sha512, write the pin file
+ //
+-// The check fails if yarn.lock has a platform package without a pin, or if an installed one
+-// differs from its pin. Run --generate only when yarn.lock changes, and review the diff.
++// Install in this order, so that no install script of a platform package runs before its
++// files are checked (esbuild's postinstall runs its binary, swc's loads its native module):
++//
++//   yarn install --immutable --mode=skip-build    fetch and link, run no install scripts
++//   node scripts/verify-native-packages.mjs       check the platform packages
++//   yarn rebuild                                  now run the install scripts
++//
++// The check fails if yarn.lock has a platform package without a pin. Each pinned package that
++// Yarn installs on this platform (by the os/cpu/libc conditions in yarn.lock) must be at
++// node_modules/<name> with exactly the pinned name and version and the pinned files. Any other
++// installed copy of a pinned package name must also be a pinned version with the pinned files.
++// Run --generate only when yarn.lock changes, and review the diff.
+ import { createHash } from "node:crypto";
+ import { execFileSync } from "node:child_process";
+ import fs from "node:fs";
+@@ -24,19 +34,46 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+ const pinFile = path.join(root, "native-packages.json");
+ const registry = "https://registry.npmjs.org";
+ 
+-/** name@version of every yarn.lock entry with platform conditions and no checksum. */
+-export function unpinnedLockEntries(lockText) {
+-  const out = [];
++/** Every yarn.lock entry with platform conditions and no checksum: { id, conditions }. */
++export function platformLockEntries(lockText) {
++  const out = new Map();
+   for (const block of lockText.split(/\n\n+/)) {
+-    if (!/^\s*conditions: /m.test(block) || /^\s*checksum: /m.test(block)) continue;
++    const cond = /^\s*conditions: (.+)$/m.exec(block);
++    if (!cond || /^\s*checksum: /m.test(block)) continue;
+     // Yarn's own compatibility patch of fsevents (macOS file watcher, used by the vite dev
+     // server only, not by the release build). Its unpatched archive is pinned like the others.
+     if (/^\s*resolution: "fsevents@patch:fsevents@npm%3A/m.test(block)) continue;
+     const res = /^\s*resolution: "(.+)@npm:([^"]+)"$/m.exec(block);
+     if (!res) throw new Error(`unexpected yarn.lock entry:\n${block}`);
+-    out.push(`${res[1]}@${res[2]}`);
++    const id = `${res[1]}@${res[2]}`;
++    const conditions = {};
++    for (const part of cond[1].split("&")) {
++      const m = /^\s*(os|cpu|libc)=([\w-]+)\s*$/.exec(part);
++      if (!m) throw new Error(`${id}: unexpected condition "${cond[1]}"`);
++      conditions[m[1]] = m[2];
++    }
++    out.set(id, { id, name: res[1], version: res[2], conditions });
++  }
++  return [...out.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
++}
++
++/** name@version of every yarn.lock entry with platform conditions and no checksum. */
++export function unpinnedLockEntries(lockText) {
++  return platformLockEntries(lockText).map((e) => e.id);
++}
++
++/** The os, cpu and libc that Yarn installs platform packages for on this machine. */
++export function currentPlatform() {
++  let libc = null;
++  if (process.platform === "linux") {
++    libc = process.report?.getReport?.().header?.glibcVersionRuntime ? "glibc" : "musl";
+   }
+-  return [...new Set(out)].sort();
++  return { os: process.platform, cpu: process.arch, libc };
++}
++
++/** True if Yarn installs a package with these yarn.lock conditions on this platform. */
++export function matchesPlatform(conditions, platform) {
++  return Object.entries(conditions).every(([k, v]) => platform[k] === v);
+ }
+ 
+ /** sha256 over the sorted list of (relative path, sha256 of content) of every file in dir. */
+@@ -114,31 +151,82 @@ async function generate(entries) {
+   console.log(`wrote ${entries.length} pins to ${path.relative(root, pinFile)}`);
+ }
+ 
+-function verify(entries) {
+-  const pins = JSON.parse(fs.readFileSync(pinFile, "utf8"));
+-  const missing = entries.filter((id) => !pins[id]);
++function readPackage(dir) {
++  const pj = path.join(dir, "package.json");
++  if (!fs.existsSync(pj)) return null;
++  const { name, version } = JSON.parse(fs.readFileSync(pj, "utf8"));
++  return { name, version };
++}
++
++/** Throws unless node_modules holds exactly the pinned platform packages for this platform. */
++export function verifyInstall(entries, pins, nodeModules, platform) {
++  const missing = entries.filter((e) => !pins[e.id]);
+   if (missing.length) {
+-    throw new Error(`no pin in native-packages.json for: ${missing.join(", ")} (run --generate)`);
++    throw new Error(
++      `no pin in native-packages.json for: ${missing.map((e) => e.id).join(", ")} (run --generate)`,
++    );
+   }
+-  const wanted = new Set(entries);
+-  let checked = 0;
+-  for (const [dir, name, version] of installedPackages(path.join(root, "node_modules"))) {
+-    const id = `${name}@${version}`;
+-    if (!wanted.has(id)) continue;
++  const checkFiles = (dir, id) => {
+     const got = treeHash(dir);
+     if (got !== pins[id].files) {
+-      throw new Error(`${path.relative(root, dir)} (${id}) differs from its pin: ${got}`);
++      throw new Error(`${path.relative(nodeModules, dir)} (${id}) differs from its pin: ${got}`);
+     }
++  };
++
++  // Each package Yarn installs here, looked up where the node-modules linker puts it. When
++  // yarn.lock has several versions of one name for this platform, one of them is hoisted to
++  // node_modules/<name>; the others are nested and checked in the loop further down.
++  const here = entries.filter((e) => matchesPlatform(e.conditions, platform));
++  const versionsHere = new Map();
++  for (const e of here) versionsHere.set(e.name, [...(versionsHere.get(e.name) ?? []), e.version]);
++  let checked = 0;
++  for (const [name, versions] of versionsHere) {
++    const dir = path.join(nodeModules, ...name.split("/"));
++    const pkg = readPackage(dir);
++    if (!pkg) throw new Error(`node_modules/${name} is missing (pinned: ${versions.join(", ")})`);
++    if (pkg.name !== name || !versions.includes(pkg.version)) {
++      throw new Error(
++        `node_modules/${name} is ${pkg.name}@${pkg.version}, pinned: ${versions.join(", ")}`,
++      );
++    }
++    checkFiles(dir, `${name}@${pkg.version}`);
+     checked++;
+   }
+-  if (checked === 0) throw new Error("no platform package found in node_modules (install first)");
+-  console.log(`native packages: ${checked} installed match their pins (${entries.length} pinned)`);
++
++  // Any other copy of a pinned name, wherever it is installed and whatever version it claims.
++  const pinnedNames = new Set(entries.map((e) => e.name));
++  const seen = new Set();
++  for (const [dir, name, version] of installedPackages(nodeModules)) {
++    if (!pinnedNames.has(name) || dir === path.join(nodeModules, ...name.split("/"))) continue;
++    const id = `${name}@${version}`;
++    if (!pins[id]) throw new Error(`${path.relative(nodeModules, dir)} is ${id}, which has no pin`);
++    checkFiles(dir, id);
++    seen.add(id);
++    checked++;
++  }
++  for (const e of here) {
++    const hoisted = readPackage(path.join(nodeModules, ...e.name.split("/")));
++    if (hoisted?.version !== e.version && !seen.has(e.id)) {
++      throw new Error(`${e.id} is not installed (yarn.lock has it for this platform)`);
++    }
++  }
++  return checked;
++}
++
++function verify(entries) {
++  const pins = JSON.parse(fs.readFileSync(pinFile, "utf8"));
++  const platform = currentPlatform();
++  const checked = verifyInstall(entries, pins, path.join(root, "node_modules"), platform);
++  console.log(
++    `native packages: ${checked} installed match their pins ` +
++      `(${entries.length} pinned, ${platform.os}/${platform.cpu}${platform.libc ? `/${platform.libc}` : ""})`,
++  );
+ }
+ 
+ if (process.argv[1] === fileURLToPath(import.meta.url)) {
+-  const entries = unpinnedLockEntries(fs.readFileSync(path.join(root, "yarn.lock"), "utf8"));
++  const entries = platformLockEntries(fs.readFileSync(path.join(root, "yarn.lock"), "utf8"));
+   try {
+-    if (process.argv.includes("--generate")) await generate(entries);
++    if (process.argv.includes("--generate")) await generate(entries.map((e) => e.id));
+     else verify(entries);
+   } catch (e) {
+     console.error(`verify-native-packages: ${e.message}`);
+-- 
+2.43.0
+

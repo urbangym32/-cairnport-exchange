@@ -1,0 +1,252 @@
+From 463070c494bd0c2226b185a27f11f94ee088f312 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 06:27:51 +0000
+Subject: [PATCH 167/183] Cairnport: Tor version: refuse new trades only after
+ a grace period, warn until then (review R4, second sweep TOR-3)
+
+New trades, offers and swaps were refused as soon as Tor reported its version as
+"unrecommended" or "obsolete". Tor's directory authorities often drop a patch
+release from the recommended list soon after a security release, so they could
+stop all Cairnport trading until a new build ships.
+
+The user is now warned at once (with the days left), and new trades are refused
+only once this node has seen the same Tor version unrecommended for 14 days, or
+obsolete for 7 days. The first-seen time is kept in the data directory, so a
+restart does not start the grace period again. "old" stays a warning only. The
+swap seller's separate Tor is the same bundled binary, so its version status is
+the app Tor's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../common/cairnport/TorVersionStatus.java    | 80 +++++++++++++++++--
+ .../common/cairnport/CairnportNetTest.java    | 33 ++++++--
+ .../p2p/network/TorNetworkNodeNetlayer.java   |  8 +-
+ 3 files changed, 104 insertions(+), 17 deletions(-)
+
+diff --git a/common/src/main/java/haveno/common/cairnport/TorVersionStatus.java b/common/src/main/java/haveno/common/cairnport/TorVersionStatus.java
+index 5956804f1..f110c3211 100644
+--- a/common/src/main/java/haveno/common/cairnport/TorVersionStatus.java
++++ b/common/src/main/java/haveno/common/cairnport/TorVersionStatus.java
+@@ -1,5 +1,9 @@
+ package haveno.common.cairnport;
+ 
++import java.io.File;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.concurrent.CopyOnWriteArrayList;
+@@ -11,23 +15,42 @@ import lombok.extern.slf4j.Slf4j;
+  * What the Tor network consensus says about this app's Tor version (second sweep TOR-3), as Tor reports it in
+  * {@code GETINFO status/version/current}: recommended, new, new in series, old, unrecommended, obsolete or unknown.
+  * Tor security releases reach users only with a new app release, so a Tor the network no longer recommends is told to
+- * the user, and while it is {@code unrecommended} or {@code obsolete} no new trade, offer or swap starts.
++ * the user. Review R4 (TOR-3): Tor's directory authorities often drop a patch release from the recommended list soon
++ * after a security release, so refusing at once would let them stop all Cairnport trading until a new build ships.
++ * New trades, offers and swaps are therefore refused only after this node has seen the same version {@code unrecommended}
++ * for {@link #UNRECOMMENDED_GRACE_DAYS} days, or {@code obsolete} for {@link #OBSOLETE_GRACE_DAYS} days (first seen is
++ * kept across restarts); until then, and for {@code old}, the user is warned.
+  */
+ @Slf4j
+ public final class TorVersionStatus {
+ 
++    public static final long UNRECOMMENDED_GRACE_DAYS = 14;
++    public static final long OBSOLETE_GRACE_DAYS = 7;
++    private static final long DAY_MS = 24L * 60 * 60 * 1000;
++
+     private static volatile String status = "unknown";
+     private static volatile String version = "";
++    /** this node's clock when it first saw the current version with the current status (ms) */
++    private static volatile long since;
++    private static volatile java.util.function.LongSupplier clock = System::currentTimeMillis;
++    private static volatile File stateFile;
+     private static final List<Consumer<String>> listeners = new CopyOnWriteArrayList<>();
+ 
+     private TorVersionStatus() {}
+ 
++    /** Where the first-seen time is kept (call once the data directory is known; without it, it lives in memory). */
++    public static void setStateFile(File file) {
++        stateFile = file;
++    }
++
+     /** Records the status Tor reported; listeners hear about each change. */
+     public static void update(String torVersion, String reported) {
+         String s = reported == null ? "unknown" : reported.trim().toLowerCase(Locale.ROOT);
+-        version = torVersion == null ? "" : torVersion.trim();
+-        if (s.equals(status)) return;
++        String v = torVersion == null ? "" : torVersion.trim();
++        if (s.equals(status) && v.equals(version)) return;
+         status = s;
++        version = v;
++        since = firstSeen(v + "|" + s);
+         String warning = warning();
+         if (warning != null) log.warn(warning);
+         else log.info("Tor {} status in the network consensus: {}", version, s);
+@@ -40,6 +63,26 @@ public final class TorVersionStatus {
+         }
+     }
+ 
++    /** First time this node saw {@code key} (version|status), from the state file if it holds that key, else now. */
++    private static long firstSeen(String key) {
++        long now = clock.getAsLong();
++        File f = stateFile;
++        if (f == null) return now;
++        try {
++            if (f.isFile()) {
++                String[] kv = Files.readString(f.toPath(), StandardCharsets.UTF_8).trim().split("\n");
++                if (kv.length == 2 && kv[0].equals(key) && kv[1].matches("[0-9]{1,19}")) return Math.min(now, Long.parseLong(kv[1]));
++            }
++            Files.createDirectories(f.getAbsoluteFile().getParentFile().toPath());
++            File tmp = new File(f.getPath() + ".tmp");
++            Files.writeString(tmp.toPath(), key + "\n" + now, StandardCharsets.UTF_8);
++            Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++        } catch (Exception e) {
++            log.warn("Could not keep the Tor version status: {}", e.toString());
++        }
++        return now;
++    }
++
+     public static String status() {
+         return status;
+     }
+@@ -49,22 +92,35 @@ public final class TorVersionStatus {
+         listeners.add(listener);
+     }
+ 
+-    static boolean refused(String s) {
+-        return "obsolete".equals(s) || "unrecommended".equals(s);
++    private static long graceMs(String s) {
++        if ("obsolete".equals(s)) return OBSOLETE_GRACE_DAYS * DAY_MS;
++        if ("unrecommended".equals(s)) return UNRECOMMENDED_GRACE_DAYS * DAY_MS;
++        return -1;
++    }
++
++    /** True once the current status has refused new trades: obsolete or unrecommended for longer than its grace period. */
++    static boolean refused() {
++        long grace = graceMs(status);
++        return grace >= 0 && clock.getAsLong() - since >= grace;
+     }
+ 
+     /** Null while the version is fine, else a message for the user. */
+     public static String warning() {
+         String s = status;
+-        if (refused(s)) return "The Tor network no longer accepts this app's Tor " + version + " (" + s + "): it may have known security "
+-                + "problems. Update the app; until then no new trade, offer or swap can start.";
++        if (refused()) return "The Tor network no longer accepts this app's Tor " + version + " (" + s + ") and has not for " + graceMs(s) / DAY_MS
++                + " days: it may have known security problems. Update the app; until then no new trade, offer or swap can start.";
++        if (graceMs(s) >= 0) {
++            long left = Math.max(1, (since + graceMs(s) - clock.getAsLong() + DAY_MS - 1) / DAY_MS);
++            return "The Tor network no longer recommends this app's Tor " + version + " (" + s + "). Update the app: if this is still so in "
++                    + left + " day(s), no new trade, offer or swap can start.";
++        }
+         if ("old".equals(s)) return "This app's Tor " + version + " is older than the versions the Tor network recommends. Update the app soon.";
+         return null;
+     }
+ 
+     /** Throws if a new trade, offer or swap must not start because of the Tor version (Tor mode only). */
+     public static void checkTradingAllowed(String action) {
+-        if (CairnportNet.torMode() && refused(status))
++        if (CairnportNet.torMode() && refused())
+             throw new IllegalStateException("Cairnport: " + warning() + " Refusing to " + action + ".");
+     }
+ 
+@@ -72,6 +128,14 @@ public final class TorVersionStatus {
+     static void reset() {
+         status = "unknown";
+         version = "";
++        since = 0;
++        stateFile = null;
++        clock = System::currentTimeMillis;
+         listeners.clear();
+     }
++
++    /** Tests only. */
++    static void setClock(java.util.function.LongSupplier c) {
++        clock = c;
++    }
+ }
+diff --git a/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+index 69533bbd4..7995d3688 100644
+--- a/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
++++ b/common/src/test/java/haveno/common/cairnport/CairnportNetTest.java
+@@ -288,8 +288,13 @@ public class CairnportNetTest {
+     }
+ 
+     @Test
+-    public void torVersionNotRecommendedStopsNewTrades() {
+-        // second sweep TOR-3
++    public void torVersionNotRecommendedStopsNewTradesOnlyAfterAGracePeriod() throws Exception {
++        // second sweep TOR-3, review R4: the directory authorities cannot stop trading at once
++        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_800_000_000_000L);
++        TorVersionStatus.setClock(now::get);
++        java.io.File state = java.nio.file.Files.createTempDirectory("torstatus").resolve("tor-status.txt").toFile();
++        TorVersionStatus.setStateFile(state);
++        long day = 24L * 60 * 60 * 1000;
+         java.util.List<String> warnings = new java.util.ArrayList<>();
+         TorVersionStatus.addListener(warnings::add);
+         TorVersionStatus.update("0.4.9.17", "recommended");
+@@ -297,20 +302,32 @@ public class CairnportNetTest {
+         TorVersionStatus.update("0.4.9.17", "old");
+         TorVersionStatus.checkTradingAllowed("offer"); // old: a warning only
+         assertNotNull(TorVersionStatus.warning());
+-        for (String refused : new String[] { "unrecommended", "obsolete" }) {
+-            TorVersionStatus.update("0.4.9.11", refused);
++        String[] refused = { "unrecommended", "obsolete" };
++        long[] grace = { TorVersionStatus.UNRECOMMENDED_GRACE_DAYS, TorVersionStatus.OBSOLETE_GRACE_DAYS };
++        for (int i = 0; i < 2; i++) {
++            TorVersionStatus.update("0.4.9.1" + i, refused[i]);
++            TorVersionStatus.checkTradingAllowed("offer"); // warned, still trading
++            assertTrue(TorVersionStatus.warning().contains("day"), TorVersionStatus.warning());
++            now.addAndGet(grace[i] * day - 1);
++            TorVersionStatus.checkTradingAllowed("offer");
++            now.addAndGet(1);
+             IllegalStateException e = assertThrows(IllegalStateException.class, () -> TorVersionStatus.checkTradingAllowed("offer"));
+-            assertTrue(e.getMessage().contains(refused), e.getMessage());
++            assertTrue(e.getMessage().contains(refused[i]), e.getMessage());
+             CairnportNet.setMode(CairnportNet.Mode.CLEARNET);
+             TorVersionStatus.checkTradingAllowed("offer"); // the app's Tor is not used in clearnet mode
+             CairnportNet.setMode(CairnportNet.Mode.TOR);
+         }
++        // a restart does not start the grace period again
++        TorVersionStatus.update("0.4.9.18", "new");
++        TorVersionStatus.update("0.4.9.11", "obsolete"); // seen first just now
++        TorVersionStatus.checkTradingAllowed("offer");
++        java.nio.file.Files.writeString(state.toPath(), "0.4.9.12|obsolete\n" + (now.get() - 8 * day));
++        TorVersionStatus.update("0.4.9.12", "obsolete");
++        assertThrows(IllegalStateException.class, () -> TorVersionStatus.checkTradingAllowed("offer"));
+         TorVersionStatus.update("0.4.9.18", "new");
+         TorVersionStatus.checkTradingAllowed("offer");
+         assertNull(TorVersionStatus.warning());
+-        assertEquals(5, warnings.size());
+         assertNull(warnings.get(0));
+-        assertNotNull(warnings.get(2));
+-        assertNull(warnings.get(4));
++        assertNotNull(warnings.get(1));
+     }
+ }
+diff --git a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+index b31ab5e69..b83f716a1 100644
+--- a/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
++++ b/p2p/src/main/java/haveno/network/p2p/network/TorNetworkNodeNetlayer.java
+@@ -436,10 +436,16 @@ public class TorNetworkNodeNetlayer extends TorNetworkNode {
+ 
+     /**
+      * Second sweep TOR-3: asks Tor, now and every ten minutes, what the network consensus says about its version
+-     * ({@code GETINFO status/version/current}); an unrecommended or obsolete Tor stops new trades, offers and swaps.
++     * ({@code GETINFO status/version/current}); an unrecommended or obsolete Tor stops new trades, offers and swaps
++     * after a grace period (review R4), whose start is kept in the data directory.
+      */
+     private void watchVersionStatus() {
+         if (versionStatusPoller != null) return;
++        try {
++            haveno.common.cairnport.TorVersionStatus.setStateFile(new java.io.File(haveno.common.config.Config.appDataDir(), "cairnport" + java.io.File.separator + "tor-version-status.txt"));
++        } catch (RuntimeException e) {
++            log.warn("Tor version status is kept in memory only: {}", e.toString());
++        }
+         java.util.concurrent.ScheduledExecutorService poller = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+             Thread t = new Thread(r, "TorVersionStatus");
+             t.setDaemon(true);
+-- 
+2.43.0
+

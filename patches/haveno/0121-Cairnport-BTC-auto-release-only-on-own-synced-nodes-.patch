@@ -1,0 +1,290 @@
+From f416378866efc88548613f3c015d2fc3a8bc1019 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:01:02 +0000
+Subject: [PATCH 121/123] Cairnport: BTC auto-release only on own synced nodes;
+ exposure counts the whole paying transaction (review B-5, B-8)
+
+B-5: automatic BTC releases rested on any one Bitcoin RPC node, possibly a
+remote https host, with no sync or tip check; whoever controlled that host
+could report a payment that never happened.
+
+- cairnport.btcRpc nodes must be on this machine or onion addresses. A
+  remote https node is accepted only with -Dcairnport.btcAllowRemoteNode=
+  true, and then nothing is released automatically (the watcher still
+  shows the payment; the seller confirms by hand).
+- Before every release each node must be synced: not in initial block
+  download, blocks == headers, tip at most 2 hours old; with two or more
+  nodes they must have the same block at the lower tip height. Otherwise
+  the trade shows "release waits: ..." and the next poll tries again.
+
+B-8: tier exposure was this seller's open trades in the market, including
+trades that never funded (a griefer could raise a seller's requirement for
+free), and a buyer splitting a purchase across sellers was not seen.
+
+- Only trades whose deposits are confirmed count towards the seller's sum.
+- For Bitcoin the exposure is at least the total output value of the
+  transaction that paid (decoderawtransaction): a buyer paying many
+  sellers in one transaction is counted at what one double spend could
+  take back. The larger of the two picks the tier.
+- Residual, not done here: a buyer paying different sellers in separate
+  transactions, or in Monero (amounts are hidden), is still counted per
+  seller; that needs a network-level limit (arbitrators).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/CairnportPaymentWatcher.java    | 114 +++++++++++++++++-
+ .../cairnport/CairnportSecurityPassTest.java  |  29 +++++
+ 2 files changed, 140 insertions(+), 3 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 353dafcff..c448fbdca 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -57,6 +57,7 @@ import java.util.concurrent.ScheduledExecutorService;
+ import java.util.concurrent.TimeUnit;
+ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
++import javax.annotation.Nullable;
+ 
+ /**
+  * Cairnport stage 2: automatic Bitcoin payments at both ends.
+@@ -223,16 +224,22 @@ public final class CairnportPaymentWatcher {
+      * The confirmations this trade's release needs: fixed when the seller's node first checks the trade and stored with
+      * it, so a later admin change can raise a running trade's requirement but never lower it.
+      */
+-    private synchronized int requiredConfirmations(TradeManager tradeManager, Trade trade, String market, long due, int minimum) {
++    private synchronized int requiredConfirmations(TradeManager tradeManager, Trade trade, String market, long due, long chainExposure, int minimum) {
+         // review 10 L-2: the tier looks at everything this seller has waiting for payment in the market, so splitting a
+         // big purchase into small trades does not lower the confirmations
+         long total = due;
+         for (Trade other : new ArrayList<>(tradeManager.getObservableList())) {
+             if (other == trade || !(other instanceof SellerTrade) || other.isPaymentReceived() || other.isPayoutPublished()) continue;
+             if (!(XMR.equals(market) ? isXmrTrade(other) : isBtcTrade(other))) continue;
++            // review B-8: only trades whose deposits are confirmed count, so a griefer must lock real deposits to raise a
++            // seller's requirement (cheap trades that never fund change nothing)
++            if (!other.isDepositsConfirmed()) continue;
+             long v = other.getVolume() == null ? 0 : other.getVolume().getValue();
+             total = Math.addExact(total, XMR.equals(market) ? Math.multiplyExact(v, PICO_PER_VOLUME_UNIT) : v);
+         }
++        // review B-8: what a reorg could take back is the buyer's whole payment, across sellers: for Bitcoin the paying
++        // transaction's total value (a buyer paying many sellers in one transaction shows up here); the larger counts
++        total = Math.max(total, chainExposure);
+         int now = tierConfirmations(market, total, minimum);
+         JsonObject state = readState();
+         JsonObject entry = state.getAsJsonObject("trades").getAsJsonObject(trade.getId());
+@@ -245,6 +252,9 @@ public final class CairnportPaymentWatcher {
+         writeState(state);
+         return now;
+     }
++    /** Why automatic BTC releases are off on this node (a remote node, review B-5), or null. */
++    @Nullable
++    private String btcReleaseOff;
+     private int xmrPaidConfirmations = 1;
+     private int xmrReleaseConfirmations = 10;
+ 
+@@ -281,6 +291,7 @@ public final class CairnportPaymentWatcher {
+         File keys = new File(System.getProperty("cairnport.paymentWatchFile", new File(dir, "cairnport-payment-watch.json").getPath()));
+         File state = new File(dir, "cairnport-payment-watch-state.json");
+         List<CairnportBtcRpc> sources = new ArrayList<>();
++        String remoteNode = null;
+         String error = null;
+         int paid = 1;
+         int release = 3;
+@@ -292,6 +303,14 @@ public final class CairnportPaymentWatcher {
+                 for (String url : urls.split(",")) {
+                     if (url.isBlank()) continue;
+                     requireSafeTransport(url.trim());
++                    // review B-5: a remote https node decides releases on its own word; it is allowed only when the
++                    // operator says so, and then nothing is released automatically
++                    if (!isLocalOrOnion(url.trim())) {
++                        if (!Boolean.getBoolean("cairnport.btcAllowRemoteNode"))
++                            throw new IllegalStateException("Bitcoin node " + url.trim() + " is not on this machine or an onion address: automatic releases need "
++                                    + "your own node (set cairnport.btcAllowRemoteNode=true to watch through it without automatic releases)");
++                        remoteNode = url.trim();
++                    }
+                     sources.add(CairnportBtcRpc.fromPasswordFile(url.trim(), user, passwordFile));
+                 }
+             }
+@@ -367,6 +386,7 @@ public final class CairnportPaymentWatcher {
+             log.error("Cairnport Monero payment watching disabled: {}", xmrError);
+         }
+         CairnportPaymentWatcher w = new CairnportPaymentWatcher(sources, buyerWallet.isEmpty() ? null : buyerWallet, error, paid, release, keys, state);
++        w.btcReleaseOff = remoteNode == null ? null : "remote Bitcoin node " + remoteNode;
+         w.xmrError = xmrError;
+         w.xmrWatch = xmrWatch;
+         w.xmrWatchDaemons = xmrWatchDaemons;
+@@ -393,6 +413,57 @@ public final class CairnportPaymentWatcher {
+             throw new IllegalStateException("payment node " + url + " must use https, or http on 127.0.0.1 or an onion address only");
+     }
+ 
++    /** True for a node on this machine (loopback) or behind an onion address (review B-5). */
++    static boolean isLocalOrOnion(String url) {
++        String host = URI.create(url).getHost();
++        if (host == null) return false;
++        return host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1") || host.equals("[::1]")
++                || haveno.common.cairnport.CairnportNet.isOnionHost(host);
++    }
++
++    /** Review B-5: the most a Bitcoin node's tip may lag behind this clock before releases wait. */
++    static final long BTC_MAX_TIP_AGE_SECONDS = 2 * 60 * 60;
++
++    /**
++     * Null if one Bitcoin node's view is fit to release on: done with the initial download, every known header has its
++     * block, and the tip at most {@link #BTC_MAX_TIP_AGE_SECONDS} old; else what is wrong (review B-5).
++     */
++    @Nullable
++    static String btcNodeProblem(JsonObject chainInfo, long tipTime, long nowSeconds) {
++        if (!chainInfo.has("blocks") || !chainInfo.has("headers")) return "no chain information";
++        if (chainInfo.has("initialblockdownload") && chainInfo.get("initialblockdownload").getAsBoolean()) return "still in its initial block download";
++        long blocks = chainInfo.get("blocks").getAsLong(), headers = chainInfo.get("headers").getAsLong();
++        if (blocks != headers) return "not synced (" + blocks + " of " + headers + " blocks)";
++        if (nowSeconds - tipTime > BTC_MAX_TIP_AGE_SECONDS) return "its newest block is " + (nowSeconds - tipTime) / 60 + " minutes old";
++        return null;
++    }
++
++    /**
++     * Null if every configured Bitcoin node is synced (see {@link #btcNodeProblem(JsonObject, long, long)}) and, with
++     * more than one node, they agree on the block at the lowest tip height; else the reason releases wait (review B-5).
++     */
++    @Nullable
++    String btcNodesProblem() {
++        long now = System.currentTimeMillis() / 1000;
++        long minHeight = Long.MAX_VALUE;
++        for (CairnportBtcRpc source : sources) {
++            JsonObject info = source.call("getblockchaininfo", null).getAsJsonObject();
++            JsonObject tip = source.call("getblockheader", null, info.get("bestblockhash").getAsString()).getAsJsonObject();
++            String problem = btcNodeProblem(info, tip.get("time").getAsLong(), now);
++            if (problem != null) return "Bitcoin node " + source.getUrl() + " " + problem;
++            minHeight = Math.min(minHeight, info.get("blocks").getAsLong());
++        }
++        if (sources.size() > 1) {
++            String hash = null;
++            for (CairnportBtcRpc source : sources) {
++                String h = source.call("getblockhash", null, minHeight).getAsString();
++                if (hash != null && !hash.equals(h)) return "the Bitcoin nodes disagree on block " + minHeight;
++                hash = h;
++            }
++        }
++        return null;
++    }
++
+     static void requireLoopback(String url) {
+         URI uri = URI.create(url);
+         String host = uri.getHost() == null ? "" : uri.getHost();
+@@ -727,7 +798,7 @@ public final class CairnportPaymentWatcher {
+         for (CairnportBtcRpc source : sources) importDescriptor(source, entry.has("descriptor") ? entry.get("descriptor").getAsString() : sources.get(0).checkedDescriptor(legacyBtcDescriptor()));
+         Seen seen = seen(address, since, Math.max(0, since)); // labelled import so the address is listed; rescans only from its creation
+         long due = trade.getVolume().getValue();
+-        int required = requiredConfirmations(tradeManager, trade, BTC, due, releaseConfirmations);
++        int required = requiredConfirmations(tradeManager, trade, BTC, due, seen.largestTransaction(), releaseConfirmations);
+         statusByTrade.put(trade.getId(), describe(seen, due, required));
+         if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return; // the protocol needs the buyer's message before release
+@@ -735,6 +806,16 @@ public final class CairnportPaymentWatcher {
+             statusByTrade.put(trade.getId(), Status.PAUSED.name());
+             return;
+         }
++        // review B-5: a remote node is never trusted to release, and a node that is behind or alone on its chain waits
++        if (btcReleaseOff != null) {
++            statusByTrade.put(trade.getId(), Status.ERROR.name() + ": automatic release off (" + btcReleaseOff + "); confirm the payment by hand");
++            return;
++        }
++        String nodes = btcNodesProblem();
++        if (nodes != null) {
++            statusByTrade.put(trade.getId(), Status.ERROR.name() + ": release waits: " + nodes);
++            return;
++        }
+         if (!mayAct(trade)) return;
+         log.info("Cairnport: trade {} payment of {} sat confirmed ({}+ confirmations on {} node(s)), confirming receipt", trade.getShortId(), seen.atLeast(required), required, sources.size());
+         ((SellerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentReceived(
+@@ -831,13 +912,40 @@ public final class CairnportPaymentWatcher {
+             seen.lines.add(java.time.Instant.ofEpochSecond(Math.min(time, blockTime)) + " " + confirmations + " " + sat(amount) + " " + txid);
+             if (Math.min(time, blockTime) < since) continue; // older than the trade's address: does not count
+             seen.add(confirmations, amount);
++            if (tx.has("hex")) seen.transaction(transactionValue(source, tx.get("hex").getAsString()));
+         }
+         return seen;
+     }
+ 
++    /** Total value of a transaction's outputs in sat (review B-8: everything one double spend could take back). */
++    private static long transactionValue(CairnportBtcRpc source, String hex) {
++        long total = 0;
++        try {
++            for (JsonElement out : source.call("decoderawtransaction", null, hex).getAsJsonObject().getAsJsonArray("vout"))
++                total = Math.addExact(total, new BigDecimal(out.getAsJsonObject().get("value").getAsString()).movePointRight(8).longValueExact());
++        } catch (ArithmeticException e) {
++            return Long.MAX_VALUE; // more than a long holds: the highest tier
++        } catch (RuntimeException e) {
++            // no release on a guess: this poll fails and the next one tries again
++            throw new IllegalStateException("cannot read a paying transaction's outputs: " + e.getMessage(), e);
++        }
++        return total;
++    }
++
+     /** Amounts by confirmation count, as one source sees them; a combined view reports the least any source shows. */
+     static final class Seen {
+         private final Map<Integer, Long> byConfirmations = new LinkedHashMap<>();
++        private long largestTransaction;
++
++        void transaction(long value) {
++            largestTransaction = Math.max(largestTransaction, value);
++        }
++
++        /** The largest total value of a paying transaction (the most any source reports). */
++        long largestTransaction() {
++            if (!sources.isEmpty()) return sources.stream().mapToLong(Seen::largestTransaction).max().getAsLong();
++            return largestTransaction;
++        }
+         private final List<Seen> sources = new ArrayList<>();
+         final List<String> lines = new ArrayList<>();
+ 
+@@ -1135,7 +1243,7 @@ public final class CairnportPaymentWatcher {
+         }
+         Seen seen = Seen.all(perWallet);
+         long due = Math.multiplyExact(trade.getVolume().getValue(), PICO_PER_VOLUME_UNIT);
+-        int required = requiredConfirmations(tradeManager, trade, XMR, due, xmrReleaseConfirmations);
++        int required = requiredConfirmations(tradeManager, trade, XMR, due, 0, xmrReleaseConfirmations);
+         statusByTrade.put(trade.getId(), describeXmr(seen, due, required));
+         if (seen.atLeast(required) < due) return;
+         if (!trade.isPaymentSentMessageProcessed()) return;
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index f316018c9..e0d284605 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -589,4 +589,33 @@ public class CairnportSecurityPassTest {
+         kept = CairnportMarketDataApi.withoutOutliers(all, now, 10_500L);
+         assertEquals(300, kept.size());
+     }
++
++    @Test
++    public void bitcoinReleasesNeedASyncedLocalNode() { // review B-5
++        assertTrue(CairnportPaymentWatcher.isLocalOrOnion("http://127.0.0.1:8332"));
++        assertTrue(CairnportPaymentWatcher.isLocalOrOnion("http://[::1]:8332"));
++        assertFalse(CairnportPaymentWatcher.isLocalOrOnion("https://btc.example.com:8332"));
++        long now = 1_800_000_000L;
++        JsonObject ok = JsonParser.parseString("{\"blocks\":900000,\"headers\":900000,\"initialblockdownload\":false}").getAsJsonObject();
++        assertNull(CairnportPaymentWatcher.btcNodeProblem(ok, now - 600, now));
++        assertNotNull(CairnportPaymentWatcher.btcNodeProblem(ok, now - 3 * 60 * 60, now)); // stale tip
++        JsonObject ibd = JsonParser.parseString("{\"blocks\":900000,\"headers\":900000,\"initialblockdownload\":true}").getAsJsonObject();
++        assertNotNull(CairnportPaymentWatcher.btcNodeProblem(ibd, now, now));
++        JsonObject behind = JsonParser.parseString("{\"blocks\":899990,\"headers\":900000,\"initialblockdownload\":false}").getAsJsonObject();
++        assertNotNull(CairnportPaymentWatcher.btcNodeProblem(behind, now, now));
++        assertNotNull(CairnportPaymentWatcher.btcNodeProblem(new JsonObject(), now, now));
++    }
++
++    @Test
++    public void paymentExposureCountsTheWholePayingTransaction() { // review B-8
++        CairnportPaymentWatcher.Seen a = new CairnportPaymentWatcher.Seen();
++        a.add(3, 1_000_000L);
++        a.transaction(400_000_000L); // one transaction paid many sellers: 4 BTC in all
++        CairnportPaymentWatcher.Seen b = new CairnportPaymentWatcher.Seen();
++        b.add(3, 1_000_000L);
++        CairnportPaymentWatcher.Seen all = CairnportPaymentWatcher.Seen.all(List.of(a, b));
++        assertEquals(400_000_000L, all.largestTransaction());
++        assertEquals(12, CairnportPaymentWatcher.tierConfirmations("BTC", Math.max(1_000_000L, all.largestTransaction()), 3));
++        assertEquals(3, CairnportPaymentWatcher.tierConfirmations("BTC", 1_000_000L, 3));
++    }
+ }
+-- 
+2.43.0
+

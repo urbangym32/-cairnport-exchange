@@ -1,0 +1,337 @@
+From 8c2d7796339a0fe5c5d4525fc18fde6b2d782ff2 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 00:45:31 +0000
+Subject: [PATCH 15/17] Cairnport: operator check counts only servers that
+ answer with our chain (review R-7)
+
+The independent-operator check now looks only at Electrum servers that
+answered with a chain that connects to ours. A server on the local
+network counts as the user's own node only outside Tor mode; loopback
+always counts. CAIRNPORT_OPERATOR_ELECTRUM lists further operator hosts
+at run time. The seller checks at swap start, so withdraw and balance
+commands are no longer blocked.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs | 52 +++++++++++++++++++++++-
+ cairnport-net/src/lib.rs     | 78 +++++++++++++++++++++++++++++-------
+ swap-asb/src/main.rs         | 25 ++++++------
+ swap/src/cli/api/request.rs  | 12 ++++--
+ 4 files changed, 136 insertions(+), 31 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index fd2cf42..94a4cd5 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -231,6 +231,8 @@ pub struct Client {
+     server_backoff: Arc<SyncMutex<HashMap<usize, Instant>>>,
+     /// Time a server gets to deliver headers (tests make it short).
+     header_fetch_deadline: Duration,
++    /// Servers whose tip in the last update was a block of the chain we follow (review R-7).
++    on_our_chain: Arc<SyncMutex<HashSet<usize>>>,
+ }
+ 
+ /// Headers fetched from a server before we follow any chain, if there is no checkpoint.
+@@ -1504,6 +1506,12 @@ impl<T> Wallet<T, Client> {
+     pub fn electrum_urls(&self) -> Vec<String> {
+         self.electrum_client.urls()
+     }
++
++    /// The Electrum servers that answered with a block of the chain the wallet follows
++    /// (see [`Client::electrum_urls_on_our_chain`]). For the independent-operator check (review R-7).
++    pub async fn electrum_urls_on_our_chain(&self) -> Result<Vec<String>> {
++        self.electrum_client.electrum_urls_on_our_chain().await
++    }
+ }
+ 
+ // These are the methods that are always available, regardless of the persister.
+@@ -2357,6 +2365,7 @@ impl Client {
+             deep_headers: Arc::new(SyncMutex::new(BTreeMap::new())),
+             server_backoff: Arc::new(SyncMutex::new(HashMap::new())),
+             header_fetch_deadline: HEADER_FETCH_DEADLINE,
++            on_our_chain: Arc::new(SyncMutex::new(HashSet::new())),
+         })
+     }
+ 
+@@ -2409,8 +2418,24 @@ impl Client {
+     /// lying server cannot hold up the others or any status check. One update runs
+     /// at a time; a caller that comes while one runs uses the chain we have.
+     pub async fn update_block_height(&self) -> Result<()> {
++        self.update_block_height_inner(false).await
++    }
++
++    /// The Electrum servers whose tip is a block of the chain we follow, after an update
++    /// (review R-7: servers that are down or on another chain are not counted as operators).
++    pub async fn electrum_urls_on_our_chain(&self) -> Result<Vec<String>> {
++        self.update_block_height_inner(true).await?;
++        let on_our_chain = self.on_our_chain.lock().expect("on_our_chain mutex poisoned").clone();
++        let mut urls: Vec<(usize, String)> = on_our_chain.into_iter().map(|idx| (idx, self.server_url(idx))).collect();
++        urls.sort();
++        Ok(urls.into_iter().map(|(_, url)| url).collect())
++    }
++
++    /// `wait`: run an update even if another one is running (after it).
++    async fn update_block_height_inner(&self, wait: bool) -> Result<()> {
+         let _update = match self.header_update.try_lock() {
+             Ok(guard) => guard,
++            Err(_) if wait => self.header_update.lock().await,
+             Err(_) => {
+                 if self.header_chain.lock().await.is_some() {
+                     return Ok(());
+@@ -2437,10 +2462,14 @@ impl Client {
+ 
+         let mut candidates = Vec::new();
+         let mut errors = Vec::new();
++        let mut reported = Vec::new();
+         for (idx, result) in tips {
+             match result {
+                 Ok(notification) => match u32::try_from(notification.height) {
+-                    Ok(height) => candidates.push((idx, height, notification.header)),
++                    Ok(height) => {
++                        reported.push((idx, height, notification.header.block_hash()));
++                        candidates.push((idx, height, notification.header))
++                    }
+                     Err(_) => tracing::warn!(server = %self.server_url(idx), "Electrum server reported an impossible block height"),
+                 },
+                 Err(error) => errors.push(error),
+@@ -2573,6 +2602,11 @@ impl Client {
+                 self.deep_headers.lock().expect("deep_headers mutex poisoned").clear();
+                 self.merkle_proofs.lock().expect("merkle_proofs mutex poisoned").clear();
+             }
++            *self.on_our_chain.lock().expect("on_our_chain mutex poisoned") = reported
++                .iter()
++                .filter(|(_, height, hash)| chain.hash_at(*height) == Some(*hash))
++                .map(|(idx, _, _)| *idx)
++                .collect();
+             *guard = Some(chain);
+         }
+ 
+@@ -5514,4 +5548,20 @@ mod lying_electrum_tests {
+         assert_eq!(confirmed.confirmations(), 10_590);
+         assert_eq!(client.header_chain.lock().await.as_ref().unwrap().base_height(), 10_600 - HEADER_WINDOW);
+     }
++
++    /// Review R-7: only servers whose tip is in the chain we follow count as answering.
++    #[tokio::test]
++    async fn only_servers_on_our_chain_count_as_answering() {
++        let honest = mine_chain(20, TEST_BITS, 1, &[]);
++        let mut stale = honest.clone();
++        stale.headers.truncate(18);
++        stale.blocks.truncate(18);
++        let (liar, _) = liar_for(&watched_tx(1)).spawn();
++        let (honest_url, _) = honest.spawn();
++        let (stale_url, _) = stale.spawn();
++        let dead = "tcp://127.0.0.1:1".to_string();
++        let client = client(&[liar.clone(), honest_url.clone(), dead, stale_url.clone()], test_params()).await;
++        let answering = client.electrum_urls_on_our_chain().await.unwrap();
++        assert_eq!(answering, vec![honest_url, stale_url]);
++    }
+ }
+diff --git a/cairnport-net/src/lib.rs b/cairnport-net/src/lib.rs
+index 28b85e3..7565382 100644
+--- a/cairnport-net/src/lib.rs
++++ b/cairnport-net/src/lib.rs
+@@ -164,24 +164,37 @@ fn is_own_network_host(host: &str) -> bool {
+     }
+ }
+ 
+-/// Cairnport's own Electrum servers as fixed at build time (the variable the GUI build reads too).
+-/// All of them count as one operator.
+-fn cairnport_operated_hosts() -> Vec<String> {
+-    option_env!("VITE_CAIRNPORT_ELECTRUM_MAINNET")
+-        .unwrap_or("")
+-        .split(',')
++/// Environment variable with Electrum server URLs (comma-separated) that all belong to one operator,
++/// read at run time (review R-7). Set it for the command-line and seller programs to Cairnport's own
++/// servers, so that they count as one operator there too; the Portwallet build has them built in.
++pub const OPERATOR_ELECTRUM_ENV: &str = "CAIRNPORT_OPERATOR_ELECTRUM";
++
++fn hosts_of(list: &str) -> Vec<String> {
++    list.split(',')
+         .map(str::trim)
+         .filter(|u| !u.is_empty())
+         .map(electrum_host)
+         .collect()
+ }
+ 
++/// Cairnport's own Electrum servers: as fixed at build time (the variable the GUI build reads too),
++/// plus those in [`OPERATOR_ELECTRUM_ENV`]. All of them count as one operator.
++fn cairnport_operated_hosts() -> Vec<String> {
++    let mut hosts = hosts_of(option_env!("VITE_CAIRNPORT_ELECTRUM_MAINNET").unwrap_or(""));
++    hosts.extend(hosts_of(&std::env::var(OPERATOR_ELECTRUM_ENV).unwrap_or_default()));
++    hosts
++}
++
+ /// Best-effort operator of an Electrum server host: the registrable domain
+ /// (`electrum.blockstream.info` and `blockstream.info` are one operator), the IP
+ /// address, or the onion address. Cairnport's own servers are one operator.
+ pub fn electrum_operator(host: &str) -> String {
++    electrum_operator_with(host, &cairnport_operated_hosts())
++}
++
++fn electrum_operator_with(host: &str, operated: &[String]) -> String {
+     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+-    if cairnport_operated_hosts().contains(&host) {
++    if operated.contains(&host) {
+         return "cairnport".to_string();
+     }
+     if host.parse::<IpAddr>().is_ok() || is_onion_host(&host) {
+@@ -207,26 +220,39 @@ pub const ALLOW_SINGLE_ELECTRUM_OPERATOR_ENV: &str = "CAIRNPORT_I_TRUST_A_SINGLE
+ /// example the seller's redeem, while it harvests our refund secret. Proof-of-work checks on headers
+ /// cannot stop a server from leaving a transaction out. Servers of two independent operators can.
+ /// The operator is guessed from the domain, so this is a best-effort check.
++///
++/// Review R-7: pass the servers that answered with a block of the chain the wallet follows, not the
++/// configured list: a dead server is no operator. A server on the local network counts as the user's
++/// own node only outside Tor mode; in Tor mode it cannot be reached directly (only loopback can).
+ pub fn check_independent_electrum_servers(urls: &[String]) -> Result<(), String> {
+     if std::env::var(ALLOW_SINGLE_ELECTRUM_OPERATOR_ENV).as_deref() == Ok("1") {
+         return Ok(());
+     }
++    check_independent_electrum_servers_in(urls, mode(), &cairnport_operated_hosts())
++}
++
++fn check_independent_electrum_servers_in(
++    urls: &[String],
++    mode: Result<Mode, String>,
++    operated: &[String],
++) -> Result<(), String> {
+     let mut operators = std::collections::BTreeSet::new();
+     for url in urls {
+         let host = electrum_host(url);
+-        if is_own_network_host(&host) {
++        if is_loopback_host(&host) || (is_own_network_host(&host) && matches!(mode, Ok(Mode::Clearnet))) {
+             return Ok(());
+         }
+-        operators.insert(electrum_operator(&host));
++        operators.insert(electrum_operator_with(&host, operated));
+     }
+     if operators.len() >= 2 {
+         return Ok(());
+     }
+     Err(format!(
+-        "all configured Electrum servers belong to one operator ({}). A swap needs Electrum servers of at least \
+-         two independent operators, or your own node on this machine or local network: a single operator could \
+-         hide the other side's transactions from you. Add another server in the settings \
+-         (--electrum-rpc for the command line).",
++        "all Electrum servers that answered belong to one operator ({}). A swap needs Electrum servers of at \
++         least two independent operators that answer, or your own node on this machine (or on the local network \
++         outside Tor mode): a single operator could hide the other side's transactions from you. Add another \
++         server in the settings (--electrum-rpc for the command line), or check that the configured ones are \
++         reachable.",
+         operators.into_iter().next().unwrap_or_else(|| "none".to_string())
+     ))
+ }
+@@ -461,10 +487,34 @@ mod electrum_operator_tests {
+     fn independent_operators_or_own_node_pass() {
+         assert!(check_independent_electrum_servers(&urls(&["ssl://blockstream.info:700", "ssl://electrum.acinq.co:50002"])).is_ok());
+         assert!(check_independent_electrum_servers(&urls(&["ssl://blockstream.info:700", "tcp://127.0.0.1:50001"])).is_ok());
+-        assert!(check_independent_electrum_servers(&urls(&["tcp://192.168.1.5:50001"])).is_ok());
+         assert!(check_independent_electrum_servers(&urls(&["tcp://[::1]:50001"])).is_ok());
+     }
+ 
++    /// Review R-7: a local-network server is the user's own node only outside Tor mode.
++    #[test]
++    fn local_network_counts_only_outside_tor_mode() {
++        let tor = Ok(Mode::Tor("127.0.0.1:9050".parse().unwrap()));
++        let lan = urls(&["tcp://192.168.1.5:50001"]);
++        assert!(check_independent_electrum_servers_in(&lan, Ok(Mode::Clearnet), &[]).is_ok());
++        assert!(check_independent_electrum_servers_in(&lan, tor.clone(), &[]).is_err());
++        assert!(check_independent_electrum_servers_in(&lan, Err("unset".into()), &[]).is_err());
++        assert!(check_independent_electrum_servers_in(&urls(&["tcp://127.0.0.1:50001"]), tor, &[]).is_ok());
++    }
++
++    /// Review R-7: the servers in CAIRNPORT_OPERATOR_ELECTRUM are one operator.
++    #[test]
++    fn listed_operator_servers_are_one_operator() {
++        let a = "tcp://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:50001";
++        let b = "tcp://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion:50001";
++        let operated = hosts_of(&format!("{a}, {b}"));
++        assert!(check_independent_electrum_servers_in(&urls(&[a, b]), Ok(Mode::Clearnet), &[]).is_ok());
++        assert!(check_independent_electrum_servers_in(&urls(&[a, b]), Ok(Mode::Clearnet), &operated).is_err());
++        assert!(
++            check_independent_electrum_servers_in(&urls(&[a, b, "ssl://blockstream.info:700"]), Ok(Mode::Clearnet), &operated)
++                .is_ok()
++        );
++    }
++
+     #[test]
+     fn swap_monero_node_must_be_own() {
+         assert!(check_swap_monero_node("127.0.0.1", false).is_ok());
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index 4bb5d0c..ec058a6 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -233,6 +233,18 @@ pub async fn main() -> Result<()> {
+             // Initialize Bitcoin wallet
+             let bitcoin_wallet =
+                 Arc::new(init_bitcoin_wallet(&config, &seed, env_config, false).await?);
++            // Cairnport: Electrum servers that all belong to one operator (possibly the buyer's)
++            // could make us lock our coins for a BTC lock that does not exist (review H-2, H-3).
++            // Only the servers that answer with our chain count (review R-7). Wallet commands
++            // (balance, withdraw) do not need this check, only the swap service.
++            if env_config.bitcoin_network == bitcoin::Network::Bitcoin {
++                let answering = bitcoin_wallet
++                    .electrum_urls_on_our_chain()
++                    .await
++                    .context("Failed to ask the Electrum servers for their chain")?;
++                cairnport_net::check_independent_electrum_servers(&answering)
++                    .map_err(|e| anyhow::anyhow!("Refusing to start the seller: {e}"))?;
++            }
+             let bitcoin_balance = bitcoin_wallet.balance().await?;
+             tracing::info!(%bitcoin_balance, "Bitcoin wallet balance");
+ 
+@@ -773,19 +785,6 @@ async fn init_bitcoin_wallet(
+ ) -> Result<bitcoin_wallet::Wallet> {
+     tracing::debug!("Opening Bitcoin wallet");
+ 
+-    let electrum_urls: Vec<String> = config
+-        .bitcoin
+-        .electrum_rpc_urls
+-        .iter()
+-        .map(|url| url.as_str().to_string())
+-        .collect();
+-    // Cairnport: Electrum servers that all belong to one operator (possibly the buyer's)
+-    // could make us lock our coins for a BTC lock that does not exist (review H-2, H-3).
+-    if env_config.bitcoin_network == bitcoin::Network::Bitcoin {
+-        cairnport_net::check_independent_electrum_servers(&electrum_urls)
+-            .map_err(|e| anyhow::anyhow!("Refusing to start the seller: {e}"))?;
+-    }
+-
+     let wallet = bitcoin_wallet::WalletBuilder::<Seed>::default()
+         .seed(seed.clone())
+         .network(env_config.bitcoin_network)
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index de108b9..9292f8f 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1089,8 +1089,13 @@ pub async fn buy_xmr(
+ 
+     // Cairnport: Electrum servers that all belong to one operator (possibly the seller)
+     // could hide the seller's transactions from us (review H-3).
++    // Only the servers that answer with our chain count (review R-7).
+     if bitcoin_wallet.network() == bitcoin::Network::Bitcoin {
+-        cairnport_net::check_independent_electrum_servers(&bitcoin_wallet.electrum_urls())
++        let answering = bitcoin_wallet
++            .electrum_urls_on_our_chain()
++            .await
++            .context("Refusing to start a swap: failed to ask the Electrum servers for their chain")?;
++        cairnport_net::check_independent_electrum_servers(&answering)
+             .map_err(|e| anyhow::anyhow!("Refusing to start a swap: {e}"))?;
+     }
+     context
+@@ -1354,8 +1359,9 @@ pub async fn resume_swap(
+ 
+     // A swap in progress is resumed anyway: stopping it could cost more than the risk (review H-3).
+     if bitcoin_wallet.network() == bitcoin::Network::Bitcoin
+-        && let Err(e) =
+-            cairnport_net::check_independent_electrum_servers(&bitcoin_wallet.electrum_urls())
++        && let Err(e) = cairnport_net::check_independent_electrum_servers(
++            &bitcoin_wallet.electrum_urls_on_our_chain().await.unwrap_or_default(),
++        )
+     {
+         tracing::warn!(%swap_id, "Resuming the swap, but {e}");
+     }
+-- 
+2.43.0
+

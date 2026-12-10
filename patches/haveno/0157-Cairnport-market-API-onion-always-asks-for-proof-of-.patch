@@ -1,0 +1,130 @@
+From 737e64b295602b7f5dca73bc9fda4382ce0d4460 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:59:38 +0000
+Subject: [PATCH 157/183] Cairnport: market API onion always asks for proof of
+ work; XMR onion nodes (second sweep TOR-14)
+
+- The market data API onion is never published without the proof-of-work
+  defence. It used to fall back to an onion without it; now it retries.
+- Mainnet defaults include known onion Monero nodes.
+- The node refusal text now points to a node's onion address or a local
+  node, and warns against clearnet mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../haveno/common/cairnport/CairnportNet.java |  4 +++-
+ .../cairnport/CairnportMarketDataApi.java     | 24 +++++++++----------
+ .../java/haveno/core/xmr/nodes/XmrNodes.java  |  8 ++++---
+ .../cairnport/CairnportSecurityPassTest.java  |  7 ++++++
+ 4 files changed, 26 insertions(+), 17 deletions(-)
+
+diff --git a/common/src/main/java/haveno/common/cairnport/CairnportNet.java b/common/src/main/java/haveno/common/cairnport/CairnportNet.java
+index e4d2efd9a..94b96c84c 100644
+--- a/common/src/main/java/haveno/common/cairnport/CairnportNet.java
++++ b/common/src/main/java/haveno/common/cairnport/CairnportNet.java
+@@ -123,8 +123,10 @@ public final class CairnportNet {
+      */
+     public static String nodeRefusal(String host) {
+         if (mode != Mode.TOR || isLoopbackHost(host) || isOnionHost(host)) return null;
++        // second sweep TOR-14: point to an onion or the user's own node, not to clearnet mode
+         return "in Tor mode a node must be on this machine or an onion address (" + host + " would be reached through a Tor exit, "
+-                + "which could impersonate it); use the node's .onion address, or --cairnportNetwork=clearnet";
++                + "which could impersonate it); use the node's .onion address or run your own node on this computer (docs/TOR.md). "
++                + "Clearnet mode (--cairnportNetwork=clearnet) would show your IP address to every node and peer";
+     }
+ 
+     /** Why a connection to host cannot be made now, or null if it can. */
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index 552548aed..285fb15c1 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -190,15 +190,18 @@ public class CairnportMarketDataApi {
+ 
+     /** Review R-6: streams one onion client circuit may have open at once; Tor closes the circuit beyond that. */
+     static final int ONION_MAX_STREAMS = 8;
++    static final List<String> ONION_FLAGS = List.of("MaxStreamsCloseCircuit");
++    static final List<String> ONION_OPTIONS = List.of("MaxStreams=" + ONION_MAX_STREAMS, "PoWDefensesEnabled=1");
+ 
+     /**
+      * Publishes the API as an onion service (port 80 -> the API's onion listener on 127.0.0.1) on the app's Tor, once Tor
+      * is up. Opt-in (-Dcairnport.marketApiOnion=true, review T1-4). Review R-6: onion visitors have a listener of their own
+      * (they all arrive from 127.0.0.1, so they cannot be told apart from local tools or from each other by address); Tor
+      * limits each client circuit to {@link #ONION_MAX_STREAMS} streams and closes circuits that ask for more
+-     * (MaxStreams, MaxStreamsCloseCircuit) and, from Tor 0.4.9.2 on, asks clients for proof of work when the service is
+-     * under load (PoWDefensesEnabled). Tor cannot hand the circuit to an ADD_ONION service (HiddenServiceExportCircuitID is a
+-     * torrc-only option), so there is no per-visitor rate limit: onion requests are served in arrival order a few at a time.
++     * (MaxStreams, MaxStreamsCloseCircuit) and asks clients for proof of work when the service is under load
++     * (PoWDefensesEnabled, Tor 0.4.9.2 or later; without it the onion is not published). Tor cannot hand the circuit to
++     * an ADD_ONION service (HiddenServiceExportCircuitID is a torrc-only option), so there is no per-visitor rate limit:
++     * onion requests are served in arrival order a few at a time.
+      */
+     private void publishOnion(int port) {
+         Thread t = new Thread(() -> {
+@@ -206,22 +209,17 @@ public class CairnportMarketDataApi {
+                 try {
+                     haveno.network.p2p.network.TorNetworkNodeNetlayer node = haveno.network.p2p.network.TorNetworkNodeNetlayer.current();
+                     if (node != null) {
+-                        try {
+-                            onionAddress = node.publishHiddenService("cairnport-market-api", 80, port, List.of("MaxStreamsCloseCircuit"),
+-                                    List.of("MaxStreams=" + ONION_MAX_STREAMS, "PoWDefensesEnabled=1")).get(5, java.util.concurrent.TimeUnit.MINUTES);
+-                        } catch (java.util.concurrent.ExecutionException e) {
+-                            // an external Tor older than 0.4.9.2 does not know the proof-of-work option
+-                            log.warn("Cairnport market-data API onion service without proof-of-work defence: {}", e.getMessage());
+-                            onionAddress = node.publishHiddenService("cairnport-market-api", 80, port, List.of("MaxStreamsCloseCircuit"),
+-                                    List.of("MaxStreams=" + ONION_MAX_STREAMS)).get(5, java.util.concurrent.TimeUnit.MINUTES);
+-                        }
++                        // second sweep TOR-14: never published without the proof-of-work defence; a failure (a transient
++                        // Tor error, or a Tor without proof of work) is retried, and the onion stays down meanwhile
++                        onionAddress = node.publishHiddenService("cairnport-market-api", 80, port, ONION_FLAGS, ONION_OPTIONS)
++                                .get(5, java.util.concurrent.TimeUnit.MINUTES);
+                         log.info("Cairnport market-data API onion service: http://{}/api/v1/", onionAddress);
+                         return;
+                     }
+                 } catch (InterruptedException e) {
+                     return;
+                 } catch (Throwable e) {
+-                    log.warn("Cairnport market-data API onion service not published yet: {}", e.getMessage());
++                    log.warn("Cairnport market-data API onion service not published yet (it needs a Tor with proof of work, 0.4.9.2 or later): {}", e.getMessage());
+                 }
+                 try {
+                     Thread.sleep(5000);
+diff --git a/core/src/main/java/haveno/core/xmr/nodes/XmrNodes.java b/core/src/main/java/haveno/core/xmr/nodes/XmrNodes.java
+index d07e5d480..741ad23f3 100644
+--- a/core/src/main/java/haveno/core/xmr/nodes/XmrNodes.java
++++ b/core/src/main/java/haveno/core/xmr/nodes/XmrNodes.java
+@@ -107,9 +107,11 @@ public class XmrNodes {
+                     new XmrNode(MoneroNodesOption.PUBLIC, null, null, "xmr.stormycloud.org", 18089, 2, "@stormycloud"),
+                     new XmrNode(MoneroNodesOption.PUBLIC, null, null, "ravfx.its-a-node.org", 18081, 2, "@ravfx"),
+                     new XmrNode(MoneroNodesOption.PUBLIC, null, null, "ravfx2.its-a-node.org", 18089, 2, "@ravfx"),
+-                    new XmrNode(MoneroNodesOption.PUBLIC, null, null, "monero.stackwallet.com", 18081, 2, "@stackwallet", "https")
+-                    // new XmrNode(MoneroNodesOption.PUBLIC, null, "plowsof3t5hogddwabaeiyrno25efmzfxyro2vligremt7sxpsclfaid.onion", null, 18089, 3, "@plowsof"), // onions tend to have poorer performance
+-                    // new XmrNode(MoneroNodesOption.PUBLIC, null, "cakexmrl7bonq7ovjka5kuwuyd3f7qnkz6z6s6dmsy3uckwra7bvggyd.onion", null, 18081, 3, "@cakewallet")
++                    new XmrNode(MoneroNodesOption.PUBLIC, null, null, "monero.stackwallet.com", 18081, 2, "@stackwallet", "https"),
++                    // Cairnport (second sweep TOR-14): in Tor mode (the default) only these onion nodes are usable, so
++                    // they are on; without them a user without an own node would be pushed to clearnet mode
++                    new XmrNode(MoneroNodesOption.PUBLIC, null, "plowsof3t5hogddwabaeiyrno25efmzfxyro2vligremt7sxpsclfaid.onion", null, 18089, 3, "@plowsof"),
++                    new XmrNode(MoneroNodesOption.PUBLIC, null, "cakexmrl7bonq7ovjka5kuwuyd3f7qnkz6z6s6dmsy3uckwra7bvggyd.onion", null, 18081, 3, "@cakewallet")
+                 );
+             default:
+                 throw new IllegalStateException("Unexpected base currency network: " + Config.baseCurrencyNetwork());
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 7c2525885..7e6f4d10d 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -88,6 +88,13 @@ public class CairnportSecurityPassTest {
+         assertEquals(30, CairnportOnionRotation.DEFAULT_DAYS);
+     }
+ 
++    @Test
++    public void marketApiOnionAlwaysAsksForProofOfWork() { // second sweep TOR-14: no fallback without the PoW defence
++        assertTrue(CairnportMarketDataApi.ONION_OPTIONS.contains("PoWDefensesEnabled=1"));
++        assertTrue(CairnportMarketDataApi.ONION_OPTIONS.contains("MaxStreams=" + CairnportMarketDataApi.ONION_MAX_STREAMS));
++        assertTrue(CairnportMarketDataApi.ONION_FLAGS.contains("MaxStreamsCloseCircuit"));
++    }
++
+     @Test
+     public void witnessOffLoopbackNeedsHttps() { // SEC-A3 L4
+         assertNull(CairnportTradeSafety.witnessUrlProblem("https://witness.example:48100"));
+-- 
+2.43.0
+

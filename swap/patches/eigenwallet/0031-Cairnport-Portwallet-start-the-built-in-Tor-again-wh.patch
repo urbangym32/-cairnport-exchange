@@ -1,0 +1,441 @@
+From e7fd08ed63e8c20df66d8b6dcb40339e2bf1e72d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 9 Dec 2026 23:16:48 +0000
+Subject: [PATCH 31/34] Cairnport: Portwallet: start the built-in Tor again
+ when it stops
+
+When the built-in Tor stopped, the app stored the wallets and exited (fail closed), because its
+SOCKS port would otherwise be free for another program to take and pose as Tor. With no in-app
+updater, a remote crash bug in the shipped Tor then lets a relay on the user's circuits close
+the wallet again and again, for example during a swap until the cancel and punish timelocks
+pass (review D-2).
+
+Now the app keeps the port and starts Tor again:
+- The moment Tor's output closes, the app binds Tor's SOCKS port itself. Every connection to it
+  (from the app or from wallet-rpc) is closed at once, so nothing goes anywhere while Tor is
+  down, and no other program can take the port. If the port cannot be held, the app closes as
+  before.
+- After a pause (1, 2, 4, 8, 16 s) it frees the port and starts Tor with the same SOCKS port, so
+  the rest of the app keeps using the address it has. Up to 5 tries per outage and 20 restarts
+  per session; then the app closes as before.
+- Running swaps keep their state; their connections (refund and cancel included) succeed again
+  once Tor is back, through the engine's own retries.
+- The exit of the running Tor is handled exactly once, also when Tor stops right after opening
+  its port. Settings shows how often Tor was started again.
+
+Tests: the pause sequence, the port hold (port stays taken, connections closed, released for
+Tor), and a stand-in tor that is killed and comes back on the same port.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../components/pages/help/SettingsBox.tsx     |   8 +-
+ src-tauri/src/builtin_tor.rs                  | 284 ++++++++++++++++--
+ 2 files changed, 268 insertions(+), 24 deletions(-)
+
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index da2c990..c0b3c60 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -776,6 +776,8 @@ export type BuiltinTorStatus = {
+   progress: number;
+   summary: string;
+   exited: string | null;
++  /** How often the built-in Tor was started again after it stopped. */
++  restarts: number;
+   log_tail: string[];
+ };
+ 
+@@ -801,7 +803,11 @@ export function TorSettings() {
+       : running.startsWith("tor-builtin ")
+         ? `Now: everything goes through the built-in Tor${
+             builtin && builtin.progress < 100 ? ` (connecting, ${builtin.progress}%)` : ""
+-          }.`
++          }.${
++            builtin && builtin.restarts > 0
++              ? ` Tor stopped and was started again ${builtin.restarts} time(s); nothing connected while it was down.`
++              : ""
++          }`
+         : running.startsWith("tor ")
+           ? `Now: everything goes through Tor at ${running.slice(4)}.`
+           : running === "clearnet"
+diff --git a/src-tauri/src/builtin_tor.rs b/src-tauri/src/builtin_tor.rs
+index 7a765cf..321f832 100644
+--- a/src-tauri/src/builtin_tor.rs
++++ b/src-tauri/src/builtin_tor.rs
+@@ -8,7 +8,9 @@
+ //! same way a user's own Tor is used. The swap engine and wallet never connect anywhere else.
+ //!
+ //! Tor ends with the app: it is told our process id (`__OwningControllerProcess`) and is killed
+-//! when the app exits. A Tor left over from an earlier run (pid file) is stopped first.
++//! when the app exits. A Tor left over from an earlier run (pid file) is stopped first. If Tor
++//! stops while the app runs, it is started again on the same port (the app holds the port in
++//! between, so nothing connects without Tor and no other program can take it).
+ //!
+ //! Advanced users can put bridge lines (for censored networks) into `torrc` in the Tor data
+ //! folder; nothing else reads that file.
+@@ -45,6 +47,8 @@ pub struct Status {
+     pub summary: String,
+     /// Set if Tor exited, with the reason.
+     pub exited: Option<String>,
++    /// How often the built-in Tor was started again after it stopped.
++    pub restarts: u32,
+     /// Last log lines (Tor's notices; SafeLogging keeps addresses out).
+     pub log_tail: Vec<String>,
+ }
+@@ -197,7 +201,7 @@ fn stop_leftover(pid_file: &Path, data_dir: &Path) {
+     let _ = std::fs::remove_file(pid_file);
+ }
+ 
+-fn spawn_tor(tor: &Path, data_dir: &Path) -> std::io::Result<Child> {
++fn spawn_tor(tor: &Path, data_dir: &Path, socks: &str) -> std::io::Result<Child> {
+     let dir = tor.parent().unwrap_or(Path::new("."));
+     let mut cmd = Command::new(tor);
+     cmd.arg("-f")
+@@ -207,10 +211,11 @@ fn spawn_tor(tor: &Path, data_dir: &Path) -> std::io::Result<Child> {
+         .arg(data_dir.join("torrc-defaults"))
+         .arg("--DataDirectory")
+         .arg(data_dir)
+-        // Only this computer, port chosen by Tor; every app connection uses its own
+-        // username/password, which keeps different servers on different circuits.
++        // Only this computer, port chosen by Tor (a restart reuses that port); every app
++        // connection uses its own username/password, which keeps different servers on
++        // different circuits.
+         .arg("--SocksPort")
+-        .arg("127.0.0.1:auto IsolateSOCKSAuth")
++        .arg(format!("{socks} IsolateSOCKSAuth"))
+         .arg("--ControlPort")
+         .arg("0")
+         .arg("--ClientOnly")
+@@ -255,12 +260,16 @@ pub enum Started {
+ /// Held for the life of the process: only one Portwallet uses a Tor data folder at a time.
+ static INSTANCE_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
+ 
++/// Program, data folder and SOCKS address of the running built-in Tor, for restarts.
++static RUN_CONFIG: Mutex<Option<(PathBuf, PathBuf, SocketAddr)>> = Mutex::new(None);
++
+ /// Launches the built-in Tor and waits until its SOCKS port is open.
+ /// Must run before the async runtime starts: the caller then sets CAIRNPORT_TOR_SOCKS.
+-/// The only extra thread this starts reads Tor's output; it never touches the environment.
++/// The only extra threads this starts read Tor's output and restart Tor if it stops; they never
++/// touch the environment.
+ ///
+-/// If the built-in Tor stops later, this process exits at once (fail closed): its SOCKS port
+-/// would be free for any other program to take and pose as Tor.
++/// If the built-in Tor stops later, it is started again on the same port (see `restart`);
++/// nothing can connect while it is down. If that fails, this process exits (fail closed).
+ pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<Started, String> {
+     let tor = tor_dir.join(TOR_PROGRAM);
+     private_dir(data_dir).map_err(|e| format!("Cannot create the Tor data folder: {e}"))?;
+@@ -275,19 +284,30 @@ pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<Started, String> {
+         Err(std::fs::TryLockError::WouldBlock) => return Ok(Started::OtherInstance),
+         Err(std::fs::TryLockError::Error(e)) => return Err(format!("Cannot lock the Tor data folder: {e}")),
+     }
+-    let pid_file = data_dir.join("portwallet-tor.pid");
+-    stop_leftover(&pid_file, data_dir);
++    stop_leftover(&data_dir.join("portwallet-tor.pid"), data_dir);
++    let addr = launch(&tor, data_dir, "127.0.0.1:auto")?;
++    *RUN_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) =
++        Some((tor, data_dir.to_path_buf(), addr));
++    Ok(Started::Running(addr))
++}
+ 
+-    let mut last_error = String::new();
++/// Starts one Tor with the given SOCKS listener ("127.0.0.1:auto" or "127.0.0.1:<port>") and
++/// waits until the port is open. On success the new Tor is the running one.
++fn launch(tor: &Path, data_dir: &Path, socks: &str) -> Result<SocketAddr, String> {
++    use std::sync::atomic::Ordering;
++    let pid_file = data_dir.join("portwallet-tor.pid");
++    let mut last_error: String;
+     let give_up = Instant::now() + Duration::from_secs(60);
+     // A Tor from a moment ago (in-app restart) may still hold the data folder lock: retry.
+-    for attempt in 1u32.. {
+-        let mut child = spawn_tor(&tor, data_dir).map_err(|e| format!("Cannot start Tor: {e}"))?;
++    loop {
++        let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::SeqCst);
++        let mut child = spawn_tor(tor, data_dir, socks).map_err(|e| format!("Cannot start Tor: {e}"))?;
+         let _ = std::fs::write(&pid_file, child.id().to_string());
+         let stdout = child.stdout.take().expect("piped stdout");
+         let (tx, rx) = std::sync::mpsc::channel::<SocketAddr>();
+         with_shared(|s| {
+-            s.status = Status::default();
++            s.status.progress = 0;
++            s.status.summary.clear();
+             s.log.clear();
+         });
+         std::thread::Builder::new()
+@@ -320,9 +340,18 @@ pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<Started, String> {
+                     s.status.running_builtin = true;
+                     s.status.exited = None;
+                 });
+-                RUNNING_ATTEMPT.store(attempt, std::sync::atomic::Ordering::SeqCst);
+                 *CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+-                return Ok(Started::Running(addr));
++                RUNNING_ATTEMPT.store(attempt, Ordering::SeqCst);
++                // Tor may have stopped between opening the port and being recorded as the
++                // running one: its output reader then did not take over (see `tor_gone`).
++                if GONE_ATTEMPT.load(Ordering::SeqCst) == attempt
++                    && RUNNING_ATTEMPT.compare_exchange(attempt, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
++                {
++                    stop_current();
++                    let _ = std::fs::remove_file(&pid_file);
++                    return Err("Built-in Tor stopped right after it started".to_string());
++                }
++                return Ok(addr);
+             }
+             Err(_) => {
+                 let _ = child.kill();
+@@ -341,28 +370,167 @@ pub fn start(tor_dir: &Path, data_dir: &Path) -> Result<Started, String> {
+     Err(format!("Built-in Tor did not start: {last_error}"))
+ }
+ 
++/// Number for the next Tor started (0 = none).
++static NEXT_ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
++/// The last Tor whose output closed.
++static GONE_ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+ /// Which start attempt's Tor is the running one (0 = none).
+ static RUNNING_ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+ /// Set by `stop()`: the app is exiting and ended Tor itself.
+ static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
++/// Tries per outage to start Tor again before the app gives up and closes.
++const RESTART_TRIES: u32 = 5;
++/// Restarts allowed in one app session (a Tor that keeps crashing is not restarted forever).
++const MAX_RESTARTS: u32 = 20;
++static RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// Wait before restart try `n` (1-based): 1, 2, 4, 8, 16 s, at most 30 s.
++fn restart_backoff(n: u32) -> Duration {
++    Duration::from_secs((1u64 << n.saturating_sub(1).min(5)).min(30))
++}
++
++/// Holds Tor's SOCKS port while Tor is down: another program cannot take it and pose as Tor,
++/// and every connection the app (or wallet-rpc) makes to it is closed at once, so nothing is
++/// sent anywhere until Tor is back (fail closed, no direct connection).
++struct PortHold {
++    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
++    thread: Option<std::thread::JoinHandle<()>>,
++}
++
++impl PortHold {
++    /// Binds `addr`, retrying for up to 2 s (the old Tor's socket may still be closing).
++    fn bind(addr: SocketAddr) -> std::io::Result<Self> {
++        let deadline = Instant::now() + Duration::from_secs(2);
++        let listener = loop {
++            match std::net::TcpListener::bind(addr) {
++                Ok(l) => break l,
++                Err(e) if Instant::now() > deadline => return Err(e),
++                Err(_) => std::thread::sleep(Duration::from_millis(50)),
++            }
++        };
++        listener.set_nonblocking(true)?;
++        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let flag = stop.clone();
++        let thread = std::thread::Builder::new()
++            .name("portwallet-tor-hold".into())
++            .spawn(move || {
++                while !flag.load(std::sync::atomic::Ordering::SeqCst) {
++                    match listener.accept() {
++                        Ok((conn, _)) => drop(conn),
++                        Err(_) => std::thread::sleep(Duration::from_millis(50)),
++                    }
++                }
++            })?;
++        Ok(Self { stop, thread: Some(thread) })
++    }
++
++    /// Frees the port (for the new Tor).
++    fn release(mut self) {
++        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
++        if let Some(t) = self.thread.take() {
++            let _ = t.join();
++        }
++    }
++}
++
+ /// Called when a Tor's output closes. For a Tor that never opened its port this only records
+-/// the exit; for the running one it ends the app (fail closed, see `start`).
++/// the exit; for the running one it starts Tor again (see `restart`).
+ fn tor_gone(attempt: u32) {
+     use std::sync::atomic::Ordering;
+-    let running = RUNNING_ATTEMPT.load(Ordering::SeqCst);
+-    if running == 0 || running != attempt {
++    GONE_ATTEMPT.store(attempt, Ordering::SeqCst);
++    // Only the running Tor's end is handled here (exactly once, see `launch`).
++    if RUNNING_ATTEMPT
++        .compare_exchange(attempt, 0, Ordering::SeqCst, Ordering::SeqCst)
++        .is_err()
++    {
+         return;
+     }
+-    with_shared(|s| s.status.exited = Some("Tor stopped".to_string()));
++    let last = status().log_tail.last().cloned().unwrap_or_default();
++    with_shared(|s| {
++        s.status.running_builtin = false;
++        s.status.exited = Some(format!("Tor stopped ({last})"));
++    });
+     if STOPPING.load(Ordering::SeqCst) {
+         return;
+     }
+-    let last = status().log_tail.last().cloned().unwrap_or_default();
++    // Reap the old process.
++    if let Some(mut child) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() {
++        let _ = child.kill();
++        let _ = child.wait();
++    }
++    if let Err(e) = restart() {
++        fail_closed(&e);
++    }
++}
++
++/// Starts the built-in Tor again on the same SOCKS port, which the whole app (and wallet-rpc)
++/// already uses. The port is held by this process from the moment Tor is found gone until the
++/// new Tor takes it, so no other program can pose as Tor; if the port cannot be held, or Tor
++/// does not come back after a few tries with growing pauses, the app closes (fail closed).
++/// Running swaps keep their state: once Tor is back their connections (refund, cancel and
++/// redeem included) are made again by the engine's own retries.
++fn restart() -> Result<(), String> {
++    use std::sync::atomic::Ordering;
++    let Some((tor, data_dir, addr)) = RUN_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone()
++    else {
++        return Err("no built-in Tor configuration".to_string());
++    };
++    if RESTARTS.fetch_add(1, Ordering::SeqCst) >= MAX_RESTARTS {
++        return Err(format!("Tor stopped {MAX_RESTARTS} times"));
++    }
++    let socks = addr.to_string();
++    let mut last = String::new();
++    for n in 1..=RESTART_TRIES {
++        if STOPPING.load(Ordering::SeqCst) {
++            return Ok(());
++        }
++        let hold = PortHold::bind(addr).map_err(|e| {
++            format!("another program took Tor's port {addr} ({e})")
++        })?;
++        with_shared(|s| {
++            s.status.restarts = s.status.restarts.saturating_add(1);
++            s.status.summary = format!("Tor stopped; starting it again (try {n} of {RESTART_TRIES})");
++        });
++        tracing::warn!("Built-in Tor stopped; starting it again on {addr} (try {n} of {RESTART_TRIES})");
++        std::thread::sleep(restart_backoff(n));
++        hold.release();
++        if STOPPING.load(Ordering::SeqCst) {
++            return Ok(());
++        }
++        match launch(&tor, &data_dir, &socks) {
++            Ok(got) if got == addr => {
++                tracing::info!("Built-in Tor is running again on {addr}");
++                return Ok(());
++            }
++            Ok(got) => {
++                // Never happens with a fixed port; never use a different one (the app knows
++                // only `addr`).
++                stop_current();
++                return Err(format!("Tor opened {got} instead of {addr}"));
++            }
++            Err(e) => last = e,
++        }
++    }
++    Err(format!("Tor did not start again: {last}"))
++}
++
++/// Ends the current Tor without restarting it (used when it opened the wrong port).
++fn stop_current() {
++    RUNNING_ATTEMPT.store(0, std::sync::atomic::Ordering::SeqCst);
++    if let Some(mut child) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() {
++        let _ = child.kill();
++        let _ = child.wait();
++    }
++}
++
++/// Tor is gone for good: close the app so nothing can connect without Tor.
++fn fail_closed(why: &str) {
++    with_shared(|s| s.status.exited = Some(format!("Tor stopped: {why}")));
+     // Not tracing: this must reach the log even if the subscriber is not set up yet.
+     eprintln!(
+-        "Portwallet: the built-in Tor stopped unexpectedly ({last}). Closing the app so nothing \
+-         can connect without Tor. Start the app again."
++        "Portwallet: the built-in Tor stopped and could not be started again ({why}). Closing \
++         the app so nothing can connect without Tor. Start the app again."
+     );
+     // Wallets store and stop (Windows/macOS do not end children with their parent).
+     monero_sys::stop_all_blocking();
+@@ -408,6 +576,76 @@ pub fn stop() {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn restart_backoff_grows_and_is_bounded() {
++        let waits: Vec<u64> = (1..=7).map(|n| restart_backoff(n).as_secs()).collect();
++        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30]);
++    }
++
++    /// While Tor is down its port stays taken, and every connection to it is closed at once.
++    #[test]
++    fn port_hold_keeps_port_and_closes_connections() {
++        use std::io::Read;
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = l.local_addr().unwrap();
++        drop(l);
++        let hold = PortHold::bind(addr).unwrap();
++        assert!(std::net::TcpListener::bind(addr).is_err(), "the port must stay taken");
++        let mut c = std::net::TcpStream::connect(addr).unwrap();
++        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++        let mut buf = [0u8; 8];
++        assert_eq!(c.read(&mut buf).unwrap_or(0), 0, "nothing is ever answered");
++        hold.release();
++        assert!(std::net::TcpListener::bind(addr).is_ok(), "released for the new Tor");
++    }
++
++    /// A stand-in `tor` that opens the SOCKS port it is given and says so like Tor does.
++    #[cfg(unix)]
++    #[test]
++    fn stopped_tor_is_started_again_on_the_same_port() {
++        use std::os::unix::fs::PermissionsExt;
++        let dir = std::env::temp_dir().join(format!("pw-tor-test-{}", std::process::id()));
++        let tor_dir = dir.join("bin");
++        std::fs::create_dir_all(&tor_dir).unwrap();
++        let fake = tor_dir.join(TOR_PROGRAM);
++        std::fs::write(
++            &fake,
++            "#!/usr/bin/env python3\n\
++             import socket,sys,time\n\
++             a=sys.argv; spec=a[a.index('--SocksPort')+1].split()[0]\n\
++             host,port=spec.rsplit(':',1); port=0 if port=='auto' else int(port)\n\
++             s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n\
++             s.bind((host,port)); s.listen()\n\
++             print('[notice] Opened Socks listener connection (ready) on %s:%d' % s.getsockname(), flush=True)\n\
++             print('[notice] Bootstrapped 100% (done): Done', flush=True)\n\
++             while True: time.sleep(1)\n",
++        )
++        .unwrap();
++        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let Ok(Started::Running(addr)) = start(&tor_dir, &dir.join("data")) else {
++            panic!("fake tor did not start: {:?}", status().log_tail)
++        };
++        let first = CHILD.lock().unwrap().as_ref().unwrap().id();
++        std::process::Command::new("kill").arg("-9").arg(first.to_string()).status().unwrap();
++        let deadline = Instant::now() + Duration::from_secs(20);
++        loop {
++            let st = status();
++            let pid = CHILD.lock().unwrap().as_ref().map(|c| c.id());
++            if st.restarts >= 1 && st.running_builtin && pid.is_some_and(|p| p != first) {
++                break;
++            }
++            assert!(Instant::now() < deadline, "Tor was not started again: {st:?}");
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        // Same port as before (the whole app keeps using it), now held by the new Tor.
++        let st = status();
++        assert!(st.exited.is_none(), "{st:?}");
++        assert!(std::net::TcpStream::connect(addr).is_ok());
++        assert!(std::net::TcpListener::bind(addr).is_err());
++        stop();
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     #[test]
+     fn parses_tor_notices() {
+         assert_eq!(
+-- 
+2.43.0
+

@@ -5,10 +5,19 @@
 # Haveno resolves. Haveno's gradle/verification-metadata.xml is then updated with these builds' hashes
 # (they are rebuilt from the same source, not jitpack's byte-identical files).
 #
-# The tor-binary-* artifacts are PLACEHOLDERS with no Tor binary: the Phase 4 test network uses
-# localhost P2P (--useLocalhostForP2P=true) and never starts Tor. A build for any real network must
-# use the genuine tor-binary artifacts.
+# tor-binary-* (the Tor that netlayer starts), set with TOR_BINARY:
+#   real         built from the Tor Project's signed Tor Expert Bundles by scripts/build-tor-binary.sh
+#                (Tor Browser 16.0.3, tor 0.4.9.17). Needed for any build that runs on a real network.
+#   placeholder  (default) jars with no Tor inside, marked META-INF/CAIRNPORT-PLACEHOLDER.txt, for the
+#                localhost test network (--useLocalhostForP2P=true never starts Tor) and for builds
+#                where torproject.org cannot be reached. Haveno's build refuses to package them unless
+#                told this is a localhost test build (-PcairnportTorPlaceholder=localhost-test), and the
+#                app refuses to start its bundled Tor from them.
 set -euo pipefail
+# Jars and zips store file modes: a fixed umask keeps the pinned hashes the same for every user.
+umask 022
+TOR_BINARY=${TOR_BINARY:-placeholder}
+case $TOR_BINARY in real|placeholder) ;; *) echo "build-jitpack-deps: TOR_BINARY must be real or placeholder" >&2; exit 2;; esac
 HAVENO=${1:?usage: build-jitpack-deps.sh <haveno checkout> [workdir]}
 WORK=${2:-$(mktemp -d)}
 OUT=${OUT:-$HAVENO/.localnet/m2}
@@ -69,18 +78,27 @@ fetch haveno-dex/jtorctl $V jtorctl
 repom "$WORK/jtorctl/pom.xml" com.github.haveno-dex jtorctl $V > "$WORK/jtorctl.pom"
 install com.github.haveno-dex jtorctl $V "$(ls "$WORK"/jtorctl/target/*.jar | grep -v sources | head -1)" "$WORK/jtorctl.pom"
 
-# tor-binary placeholders (no Tor inside; see header)
-V=749914fae0b268fc25b348940b3ae571c30f1894
-mkdir -p "$WORK/torbin/META-INF"
-printf 'Cairnport Phase 4 placeholder for com.github.haveno-dex.tor-binary %s.\nNo Tor binary is included. Tests use localhost P2P only.\n' $V > "$WORK/torbin/META-INF/CAIRNPORT-PLACEHOLDER.txt"
-(cd "$WORK/torbin" && find . -exec touch -d '2026-11-17 00:00:00Z' {} + && zip -X -q -r "$WORK/torbin.jar" META-INF)
-for a in tor-binary-geoip tor-binary-linux-aarch64 tor-binary-linux32 tor-binary-linux64 tor-binary-macos tor-binary-macos-aarch64 tor-binary-windows; do
-  install com.github.haveno-dex.tor-binary $a $V "$WORK/torbin.jar"
-done
+# tor-binary at the commit netlayer bedaba080a names (haveno-dex/tor-binary c83cd02: Tor Browser 16.0.3, tor 0.4.9.17)
+V=c83cd021c79c9249eb24811174fdabf3ded9daf0
+TORBIN=(tor-binary-geoip tor-binary-linux-aarch64 tor-binary-linux32 tor-binary-linux64 tor-binary-macos tor-binary-macos-aarch64 tor-binary-windows)
+if [[ $TOR_BINARY == real ]]; then
+  bash "$(cd "$(dirname "$0")" && pwd)/build-tor-binary.sh" "$OUT" "$WORK/tor-binary"
+  # also into the scratch repo, so the netlayer build below resolves them
+  mkdir -p "$M2/com/github/haveno-dex" && cp -r "$OUT/com/github/haveno-dex/tor-binary" "$M2/com/github/haveno-dex/"
+else
+  echo "build-jitpack-deps: tor-binary-* are PLACEHOLDERS with no Tor (localhost test network only; TOR_BINARY=real for a release)" >&2
+  mkdir -p "$WORK/torbin/META-INF"
+  printf 'Cairnport placeholder for com.github.haveno-dex.tor-binary %s.\nNo Tor binary is included. Localhost test network only (see scripts/build-jitpack-deps.sh).\n' $V > "$WORK/torbin/META-INF/CAIRNPORT-PLACEHOLDER.txt"
+  chmod 755 "$WORK/torbin/META-INF"; chmod 644 "$WORK/torbin/META-INF/CAIRNPORT-PLACEHOLDER.txt"
+  (cd "$WORK/torbin" && export TZ=UTC && find . -exec touch -d '2026-11-17 00:00:00Z' {} + && rm -f "$WORK/torbin.jar" && zip -X -q -r "$WORK/torbin.jar" META-INF)
+  for a in "${TORBIN[@]}"; do
+    install com.github.haveno-dex.tor-binary $a $V "$WORK/torbin.jar"
+  done
+fi
 
-# netlayer (haveno-dex) 34265d119d: tor, tor.native, tor.external
-V=34265d119d
-fetch haveno-dex/netlayer 34265d119dfe701234e2264ea46024016fb36941 netlayer
+# netlayer (haveno-dex) bedaba080a: tor, tor.native, tor.external (Tor Browser 16.0.3, tor 0.4.9.17)
+V=bedaba080a
+fetch haveno-dex/netlayer bedaba080a19b7ed5487a987e07cf92552904a23 netlayer
 python3 - "$WORK/netlayer" <<'PY'
 import sys, re, pathlib
 root = pathlib.Path(sys.argv[1])

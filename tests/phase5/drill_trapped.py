@@ -136,13 +136,19 @@ def run(procs):
         raise RuntimeError("create ended early: " + open(os.path.join(ROOT, "create.out")).read()[-800:])
     s = open(txset).read().strip()
     hv.log(CASE, "message 1: trader's set is an FCMP++ multisig set", bytes.fromhex(s[:62]) == b"Veylorah FCMP++ multisig tx set", s[:16])
+    # second sweep P-6: the arbitrator's own node names each deposit's payout address (GetCairnportStatus
+    # recovery_destinations); this drill's escrow is not a Haveno trade, so the binding is written as that node would
+    binding = os.path.join(ROOT, "status.json")
+    with open(binding, "w") as f:
+        json.dump({"settlement_status": "", "recovery_destinations": {dep: trader_main}}, f)
+    os.chmod(binding, 0o600)
     common = ["--wallet", wallet(A), "--workdir", wd["A"], "--import", tinfo, "--txset", txset, "--expect-deposit", dep,
-              "--min-amount", str(DEPOSIT - MAX_FEE)]
+              "--min-amount", str(DEPOSIT - MAX_FEE), "--binding", binding]
     # refusals before the real co-signature (none of them signs)
     rc, out = tool("sign-submit", *common, "--expect-to", trader_main, "--max-fee", str(MAX_FEE), check=False)
     hv.log(CASE, "older one-step sign-submit refuses an FCMP++ set", rc != 0 and "FCMP++ set" in out, out[-200:])
     rc, out = tool("cosign", *common, "--expect-to", funder, "--max-fee", str(MAX_FEE), "--out", cos + ".x", check=False)
-    hv.log(CASE, "cosign refuses a set that does not pay the expected address", rc != 0 and "are not all" in out, out[-200:])
+    hv.log(CASE, "cosign refuses a payout to another address than the depositor's", rc != 0 and "pay only to the depositor" in out, out[-200:])
     # --min-amount must be at least the deposit minus --max-fee, so the fee case sets both (first drill run passed the
     # wide --min-amount and was refused by that rule instead: FAIL row kept)
     low = [x if x != str(DEPOSIT - MAX_FEE) else str(DEPOSIT - 1000) for x in common]

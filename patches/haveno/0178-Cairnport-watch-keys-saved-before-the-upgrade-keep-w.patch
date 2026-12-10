@@ -1,0 +1,100 @@
+From 2b1f770853357ad9d1bec089e417d813edf94ad4 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 07:08:01 +0000
+Subject: [PATCH 178/183] Cairnport: watch keys saved before the upgrade keep
+ working without a new wait (review R4, P-5)
+
+Watch keys saved by a build from before the cooling period have no record of
+when they were set, so every seller's first trade after the upgrade was refused
+for a day.
+
+Once, on the first look after the upgrade, the keys then in the file count as
+set when the file was last written, but only if that was at least the cooling
+period ago: those keys were already in use, while a key planted in the last day
+still waits. The seeding runs before the app first rewrites the keys file and
+never again, so a key changed by hand later still waits the full period.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cairnport/CairnportPaymentWatcher.java    | 28 +++++++++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  | 19 +++++++++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index 63fba5ab9..1725b8bd0 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -873,6 +873,7 @@ public final class CairnportPaymentWatcher {
+      */
+     @Nullable
+     synchronized String watchKeyCoolingProblem(String accountId, String entry, long now) {
++        seedWatchKeySetOnce(now);
+         JsonObject state = readState();
+         if (!state.has("watchKeySet")) state.add("watchKeySet", new JsonObject());
+         JsonObject set = state.getAsJsonObject("watchKeySet");
+@@ -890,7 +891,34 @@ public final class CairnportPaymentWatcher {
+                 + " hours ago; it is used for new trades from " + new java.util.Date(readyAt);
+     }
+ 
++    /**
++     * Review R4 (P-5): watch keys saved by a build from before the cooling period have no record of when they were set,
++     * so every seller's first trade after the upgrade waited a day. Once, on the first look after the upgrade, the keys
++     * then in the file count as set when the file was last written, if that was at least the cooling period ago (they
++     * were already in use, and a key planted in the last day still waits).
++     */
++    private synchronized void seedWatchKeySetOnce(long now) {
++        JsonObject state = readState();
++        if (state.has("watchKeySetSeeded")) return;
++        state.addProperty("watchKeySetSeeded", now);
++        if (!state.has("watchKeySet")) state.add("watchKeySet", new JsonObject());
++        JsonObject set = state.getAsJsonObject("watchKeySet");
++        long written = keysFile.exists() ? keysFile.lastModified() : now;
++        if (written > 0 && written <= now - WATCH_KEY_COOLING_HOURS * 3_600_000L) {
++            for (Map.Entry<String, String> e : readKeys().entrySet()) {
++                if (set.has(e.getKey())) continue;
++                JsonObject record = new JsonObject();
++                record.addProperty("entry", e.getValue());
++                record.addProperty("at", written);
++                set.add(e.getKey(), record);
++                log.info("Cairnport: watch key of payment account {} was saved by an earlier version before {}; no waiting period", e.getKey(), new java.util.Date(written));
++            }
++        }
++        writeState(state);
++    }
++
+     private void putWatchKey(String accountId, String entry) {
++        seedWatchKeySetOnce(System.currentTimeMillis()); // before this change rewrites the keys file
+         synchronized (keysLock) {
+             Map<String, String> keys = readKeys();
+             String previous = keys.get(accountId);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 32c85b9ae..9e4e3c801 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -1335,4 +1335,23 @@ public class CairnportSecurityPassTest {
+         org.mockito.Mockito.when(t.getDate()).thenReturn(new java.util.Date(at));
+         return t;
+     }
++
++    @Test
++    public void r4WatchKeysFromBeforeTheUpgradeDoNotWaitAgain() throws Exception { // review R4 (P-5)
++        long day = CairnportPaymentWatcher.WATCH_KEY_COOLING_HOURS * 3_600_000L;
++        long now = System.currentTimeMillis();
++        for (boolean old : new boolean[] {true, false}) {
++            java.io.File dir = java.nio.file.Files.createTempDirectory("cp-seed").toFile();
++            java.io.File keys = new java.io.File(dir, "keys.json");
++            java.nio.file.Files.writeString(keys.toPath(), "{\"acc\":\"wpkh(xpubOLD/0/*)\"}");
++            assertTrue(keys.setLastModified(old ? now - day - 60_000 : now - 60_000));
++            CairnportPaymentWatcher w = new CairnportPaymentWatcher(List.of(), null, null, 1, 3, keys, new java.io.File(dir, "state.json"));
++            if (old) assertNull(w.watchKeyCoolingProblem("acc", "wpkh(xpubOLD/0/*)", now)); // in use for over a day
++            else assertNotNull(w.watchKeyCoolingProblem("acc", "wpkh(xpubOLD/0/*)", now)); // written within the day: waits
++            // the seeding happens once: a key changed later by hand still waits
++            java.nio.file.Files.writeString(keys.toPath(), "{\"acc\":\"wpkh(xpubNEW/0/*)\"}");
++            assertTrue(keys.setLastModified(now - 3 * day));
++            assertNotNull(w.watchKeyCoolingProblem("acc", "wpkh(xpubNEW/0/*)", now));
++        }
++    }
+ }
+-- 
+2.43.0
+

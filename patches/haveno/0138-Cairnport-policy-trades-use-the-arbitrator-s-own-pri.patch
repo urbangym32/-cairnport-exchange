@@ -1,0 +1,309 @@
+From fe554c7bcf12fab5f026c21ce3732d28ca747365 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:51:42 +0000
+Subject: [PATCH 138/183] Cairnport: policy trades use the arbitrator's own
+ price within 0.1%, and the market-data API lists only settled trades (second
+ sweep P-9, P-10)
+
+P-9: on a fixed-price (policy) market the maker and the arbitrator accepted any trade
+price within 0.5% of their own feed figure, so a modified taker could always pay up
+to 0.5% less, and one skewed feed could shift every trade by as much. The final price
+is already the arbitrator's own policy price (the arbitrator sets it and sends it to
+both traders); now, for policy offers, every node accepts a price (the taker's
+request at the maker and arbitrator, the arbitrator's final price at the maker and
+taker) only within 0.1% plus one rounding unit of its own policy price, either way,
+which covers feed timing between honest nodes and nothing more. Other offers keep
+the upstream check.
+
+P-10: trade statistics are unsigned, so any peer could publish statistics at a
+plausible price and add any volume to the market-data API for free. The API now
+lists prices, volume, high, low and trades only from trades this node took part in
+and saw settled with the trade amount going to the buyer (run it on an arbitrator
+node to cover every trade that arbitrator handled), in the same fuzzed form as the
+network's statistics. The network's statistics are only shown apart as
+unverified_base_volume and unverified_trade_count, and the ticker carries
+trade_count beside the volume.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/core/offer/Offer.java    | 31 ++++++++
+ .../cairnport/CairnportMarketDataApi.java     | 71 +++++++++++++++--
+ .../cairnport/CairnportSecurityPassTest.java  | 76 +++++++++++++++++++
+ 3 files changed, 170 insertions(+), 8 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/offer/Offer.java b/core/src/main/java/haveno/core/offer/Offer.java
+index 2aac2e168..444b7cda0 100644
+--- a/core/src/main/java/haveno/core/offer/Offer.java
++++ b/core/src/main/java/haveno/core/offer/Offer.java
+@@ -71,6 +71,11 @@ public class Offer implements NetworkPayload, PersistablePayload {
+     // The tolerance will get smaller once we have multiple price feeds avoiding fast price fluctuations
+     // from one provider.
+     private final static double PRICE_TOLERANCE = 0.005;
++    // second sweep P-9: a Cairnport policy (fixed USD) offer's trade price is the arbitrator's own policy price (the
++    // arbitrator sets the final price, ProcessInitTradeRequest); maker and taker accept it, and the arbitrator accepts the
++    // taker's request, only within this band (feed timing between nodes) plus one rounding unit, not the 0.5% band that
++    // let a modified client or one skewed feed shift every trade by up to 0.5%
++    static final double POLICY_PRICE_TOLERANCE = 0.001;
+ 
+     public static final String TRADE_PRICE_OUT_OF_TOLERANCE_MSG = "Trade price is too far away from our calculated offer price based on the market price.";
+     // Keep this wording stable because peers match it to preserve offers.
+@@ -261,6 +266,22 @@ public class Offer implements NetworkPayload, PersistablePayload {
+ 
+         double relation = (double) price / (double) offerPrice.getValue();
+         double deviation = Math.abs(1 - relation);
++        if (haveno.core.trade.cairnport.CairnportPolicyPricing.isPolicyOffer(this)
++                && !isPolicyTradePriceAcceptable(price, offerPrice.getValue())) {
++            if (refreshPriceOnFailure) {
++                try {
++                    priceFeedService.requestAllPrices();
++                } catch (Exception e) {
++                    log.warn("Error refreshing market prices to re-verify trade price for offer {}: {}", getShortId(), e.getMessage());
++                }
++                verifyTradePrice(price, false);
++                return;
++            }
++            String msg = TRADE_PRICE_OUT_OF_TOLERANCE_MSG + "\n" + "tradePrice=" + price + "\n" + "offerPrice=" + offerPrice.getValue()
++                    + "\n(Cairnport policy offer: the price must be the policy price, within " + (POLICY_PRICE_TOLERANCE * 100) + "% for feed timing)";
++            log.warn(msg);
++            throw new TradePriceOutOfToleranceException(msg);
++        }
+         log.info("Price at take-offer time: id={}, currency={}, tradePrice={}, offerPrice={}, deviation={}",
+                 getShortId(), getCounterCurrencyCode(), price, offerPrice.getValue(),
+                 deviation * 100 + "%");
+@@ -286,6 +307,16 @@ public class Offer implements NetworkPayload, PersistablePayload {
+         }
+     }
+ 
++    /**
++     * Second sweep P-9: for a policy offer a trade price may differ from this node's own policy price by at most
++     * {@link #POLICY_PRICE_TOLERANCE} plus one rounding unit, either way (two honest nodes differ only by feed timing).
++     */
++    public static boolean isPolicyTradePriceAcceptable(long tradePrice, long policyPrice) {
++        if (tradePrice <= 0 || policyPrice <= 0) return false;
++        long slack = (long) Math.floor(policyPrice * POLICY_PRICE_TOLERANCE) + 1;
++        return Math.abs(tradePrice - policyPrice) <= slack;
++    }
++
+     @Nullable
+     public Volume getVolumeByAmount(BigInteger amount, BigInteger minAmount, BigInteger maxAmount) {
+         Price price = getPrice();
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+index 10e0a65af..552548aed 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportMarketDataApi.java
+@@ -30,6 +30,7 @@ import haveno.core.monetary.Price;
+ import haveno.core.offer.Offer;
+ import haveno.core.offer.OfferBookService;
+ import haveno.core.offer.OfferDirection;
++import haveno.core.trade.Trade;
+ import haveno.core.trade.statistics.TradeStatistics3;
+ import haveno.core.trade.statistics.TradeStatisticsManager;
+ import lombok.extern.slf4j.Slf4j;
+@@ -69,8 +70,9 @@ import java.util.concurrent.ConcurrentHashMap;
+  * no request body, at most {@code cairnport.marketApiRatePerMinute} (default 60) requests per minute per address (IPv6
+  * per /64), answers cached for 10 s, at most 2 requests served at once, a slow client is cut off after 10 s.
+  *
+- * <p>Trade statistics are what the network publishes: Haveno fuzzes their price, amount and time slightly for privacy,
+- * and any peer can publish them, so trades priced far from the market's recent median are left out (review 10 M-3).
++ * <p>Second sweep P-10: the network's trade statistics are unsigned and any peer can publish them, so prices, volumes
++ * and trades listed come only from trades this node took part in and saw settled (run the API on an arbitrator node),
++ * in the statistics' fuzzed form; the network's statistics appear only as labelled unverified counts.
+  */
+ @Slf4j
+ @Singleton
+@@ -108,12 +110,52 @@ public class CairnportMarketDataApi {
+     private CairnportApiHttp server;
+     private int ratePerMinute = 60;
+ 
+-    @Inject
++    /** Second sweep P-10: this node's own finished trades (as a trader or as the arbitrator), the only verified volume. */
++    @Nullable
++    private final haveno.core.trade.ClosedTradableManager closedTradableManager;
++
+     public CairnportMarketDataApi(OfferBookService offerBookService, TradeStatisticsManager tradeStatisticsManager) {
++        this(offerBookService, tradeStatisticsManager, null);
++    }
++
++    @Inject
++    public CairnportMarketDataApi(OfferBookService offerBookService, TradeStatisticsManager tradeStatisticsManager,
++                                  @Nullable haveno.core.trade.ClosedTradableManager closedTradableManager) {
+         this.offerBookService = offerBookService;
+         this.tradeStatisticsManager = tradeStatisticsManager;
++        this.closedTradableManager = closedTradableManager;
+     }
+ 
++    /**
++     * Second sweep P-10: trade statistics carry no signature, so any peer can publish them and add volume for free. Only
++     * trades this node itself took part in and saw settled (run the API on an arbitrator node to cover every trade it
++     * arbitrated) are listed, each in the form the network's statistics have (same fuzzing of price, amount and time,
++     * so the API reveals no more than the statistics do); the network's statistics are only counted apart, labelled
++     * unverified. Newest first; {@code lastDayOnly} keeps the trades taken in the last 24 hours (by their real date).
++     */
++    List<TradeStatistics3> verifiedStatistics(String market, long now, boolean lastDayOnly) {
++        List<TradeStatistics3> out = new ArrayList<>();
++        if (closedTradableManager == null) return out;
++        for (Trade t : closedTradableManager.getClosedTrades()) {
++            try {
++                if (t.getOffer() == null || !market.equals(t.getOffer().getCounterCurrencyCode())) continue;
++                // the payout is published and the trade amount went to the buyer (not a refunded or failed trade)
++                if (!t.isPayoutPublished() || !t.shouldPublishTradeStatistics()) continue;
++                long at = t.getDate().getTime();
++                if (at > now + STATS_FUTURE_SKEW_MS || (lastDayOnly && now - at > DAY_MS)) continue;
++                TradeStatistics3 s = statisticOf.apply(t);
++                if (s != null && s.isValid() && s.getTradePrice().getValue() > 0) out.add(s);
++            } catch (RuntimeException e) {
++                log.debug("Cairnport market-data API: skipping trade {}: {}", t.getShortId(), e.getMessage());
++            }
++        }
++        out.sort(Comparator.comparingLong(TradeStatistics3::getDateAsLong).reversed());
++        return out;
++    }
++
++    /** The network statistic of one of this node's trades (as the seller or arbitrator publishes it). Tests replace it. */
++    java.util.function.Function<Trade, TradeStatistics3> statisticOf = t -> TradeStatistics3.fromV2(t, null, true);
++
+     /** Starts the API when {@code cairnport.marketApiPort} is set; otherwise does nothing. */
+     public synchronized void startIfConfigured() {
+         Integer port = Integer.getInteger("cairnport.marketApiPort");
+@@ -498,7 +540,8 @@ public class CairnportMarketDataApi {
+ 
+     private JsonArray trades(String market, int limit) {
+         JsonArray a = new JsonArray();
+-        statistics(market).stream().limit(limit).forEach(t -> {
++        // second sweep P-10: only trades this node saw settled; unsigned network statistics are not listed
++        verifiedStatistics(market, System.currentTimeMillis(), false).stream().limit(limit).forEach(t -> {
+             JsonObject o = new JsonObject();
+             o.addProperty("trade_id", Utilities.bytesAsHexString(t.getHash()));
+             o.addProperty("price", price(t.getTradePrice()));
+@@ -514,17 +557,26 @@ public class CairnportMarketDataApi {
+     private JsonArray tickers(long now) {
+         JsonArray a = new JsonArray();
+         for (String m : List.of(CairnportMarkets.BTC, CairnportMarkets.MONERO)) {
+-            List<TradeStatistics3> all = statistics(m);
++            // second sweep P-10: unsigned network statistics are only counted apart, labelled unverified
++            BigDecimal unverifiedBase = BigDecimal.ZERO;
++            int unverifiedCount = 0;
++            for (TradeStatistics3 t : statistics(m)) {
++                if (now - t.getDateAsLong() > DAY_MS) break;
++                unverifiedBase = unverifiedBase.add(new BigDecimal(t.getTradeAmount()).movePointLeft(12));
++                unverifiedCount++;
++            }
++            // price, volume, high and low: only trades this node saw settled
++            List<TradeStatistics3> verified = verifiedStatistics(m, now, true);
+             BigDecimal baseVol = BigDecimal.ZERO, targetVol = BigDecimal.ZERO;
+             Long high = null, low = null;
+-            for (TradeStatistics3 t : all) {
+-                if (now - t.getDateAsLong() > DAY_MS) break;
++            for (TradeStatistics3 t : verified) {
+                 long p = t.getTradePrice().getValue();
+                 high = high == null ? p : Math.max(high, p);
+                 low = low == null ? p : Math.min(low, p);
+                 baseVol = baseVol.add(new BigDecimal(t.getTradeAmount()).movePointLeft(12));
+                 targetVol = targetVol.add(new BigDecimal(coin(t.getTradeAmount(), t.getTradePrice())));
+             }
++            List<TradeStatistics3> latest = verifiedStatistics(m, now, false);
+             List<Priced> offers = offers(m);
+             Long ask = offers.stream().filter(o -> o.direction == OfferDirection.SELL).map(o -> o.price).min(Long::compare).orElse(null);
+             Long bid = offers.stream().filter(o -> o.direction == OfferDirection.BUY).map(o -> o.price).max(Long::compare).orElse(null);
+@@ -532,9 +584,12 @@ public class CairnportMarketDataApi {
+             o.addProperty("ticker_id", tickerId(m));
+             o.addProperty("base_currency", base());
+             o.addProperty("target_currency", CairnportMarkets.displayCode(m));
+-            o.addProperty("last_price", all.isEmpty() ? null : price(all.get(0).getTradePrice()));
++            o.addProperty("last_price", latest.isEmpty() ? null : price(latest.get(0).getTradePrice()));
+             o.addProperty("base_volume", baseVol.stripTrailingZeros().toPlainString());
+             o.addProperty("target_volume", targetVol.stripTrailingZeros().toPlainString());
++            o.addProperty("trade_count", verified.size());
++            o.addProperty("unverified_base_volume", unverifiedBase.stripTrailingZeros().toPlainString());
++            o.addProperty("unverified_trade_count", unverifiedCount);
+             o.addProperty("bid", bid == null ? null : units(bid));
+             o.addProperty("ask", ask == null ? null : units(ask));
+             o.addProperty("high", high == null ? null : units(high));
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index 6b200218d..1096b8a2d 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -794,4 +794,80 @@ public class CairnportSecurityPassTest {
+         assertTrue(CairnportDisputeGuard.check(own, null, true, amount, amount, "AWAITING_PAYMENT", false, now).isOk());
+         assertTrue(CairnportDisputeGuard.check(own, null, false, amount, amount, "AWAITING_PAYMENT", true, now).isOk());
+     }
++
++    @Test
++    public void p9PolicyTradePriceAllowsNoTakerDiscount() {
++        long policy = 1_000_000; // 0.01 coin per VEY
++        // the old 0.5% band: a modified buyer always sent policy x 0.995; now refused either way
++        assertFalse(Offer.isPolicyTradePriceAcceptable(995_000, policy));
++        assertFalse(Offer.isPolicyTradePriceAcceptable(1_005_000, policy));
++        assertFalse(Offer.isPolicyTradePriceAcceptable(998_998, policy));
++        assertFalse(Offer.isPolicyTradePriceAcceptable(1_001_002, policy));
++        // feed timing and rounding: at most 0.1% plus one unit
++        assertTrue(Offer.isPolicyTradePriceAcceptable(policy, policy));
++        assertTrue(Offer.isPolicyTradePriceAcceptable(999_000, policy));
++        assertTrue(Offer.isPolicyTradePriceAcceptable(1_001_001, policy));
++        // at the 400-unit floor one rounding unit still passes, two do not
++        assertTrue(Offer.isPolicyTradePriceAcceptable(401, 400));
++        assertFalse(Offer.isPolicyTradePriceAcceptable(402, 400));
++        assertFalse(Offer.isPolicyTradePriceAcceptable(0, 400));
++    }
++
++    @Test
++    public void p10UnsignedStatisticsAddNoListedVolume() {
++        haveno.core.offer.OfferBookService book = org.mockito.Mockito.mock(haveno.core.offer.OfferBookService.class);
++        org.mockito.Mockito.when(book.getOffers()).thenReturn(List.of());
++        haveno.core.trade.statistics.TradeStatisticsManager stats = org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatisticsManager.class);
++        long now = System.currentTimeMillis();
++        List<haveno.core.trade.statistics.TradeStatistics3> forged = new java.util.ArrayList<>();
++        for (int i = 0; i < 5; i++) {
++            haveno.core.trade.statistics.TradeStatistics3 t = org.mockito.Mockito.mock(haveno.core.trade.statistics.TradeStatistics3.class);
++            org.mockito.Mockito.when(t.getCurrency()).thenReturn("BTC");
++            org.mockito.Mockito.when(t.isValid()).thenReturn(true);
++            org.mockito.Mockito.when(t.getTradePrice()).thenReturn(haveno.core.monetary.Price.valueOf("BTC", 10_000L));
++            org.mockito.Mockito.when(t.getTradeAmount()).thenReturn(new BigInteger("1000000000000000")); // 1000 VEY each, for free
++            org.mockito.Mockito.when(t.getDateAsLong()).thenReturn(now - 1000L * (i + 1));
++            forged.add(t);
++        }
++        org.mockito.Mockito.when(stats.getTradeStatisticsListCopy()).thenReturn(forged);
++        haveno.core.trade.ClosedTradableManager closed = org.mockito.Mockito.mock(haveno.core.trade.ClosedTradableManager.class);
++        haveno.core.trade.Trade settled = settledTrade("BTC", true, true, now - 60_000L);
++        haveno.core.trade.Trade refunded = settledTrade("BTC", true, false, now - 60_000L); // amount went back to the seller
++        haveno.core.trade.Trade old = settledTrade("BTC", true, true, now - 2 * CairnportMarketDataApi.DAY_MS);
++        org.mockito.Mockito.when(closed.getClosedTrades()).thenReturn(List.of(settled, refunded, old));
++        CairnportMarketDataApi api = new CairnportMarketDataApi(book, stats, closed);
++        haveno.core.trade.statistics.TradeStatistics3 ownStat = new haveno.core.trade.statistics.TradeStatistics3("BTC", 20_000L,
++                2_000_000_000_000L, "BLOCK_CHAINS", now - 90_000L, "arb1", (java.util.Map<String, String>) null);
++        haveno.core.trade.statistics.TradeStatistics3 oldStat = new haveno.core.trade.statistics.TradeStatistics3("BTC", 30_000L,
++                1_000_000_000_000L, "BLOCK_CHAINS", now - 2 * CairnportMarketDataApi.DAY_MS, "arb1", (java.util.Map<String, String>) null);
++        api.statisticOf = t -> t == old ? oldStat : ownStat;
++        JsonObject ticker = JsonParser.parseString(api.route("/api/v1/tickers", java.util.Map.of(), now)).getAsJsonArray().get(0).getAsJsonObject();
++        assertEquals("2", ticker.get("base_volume").getAsString()); // only the trade this node saw settled, last 24 h
++        assertEquals(1, ticker.get("trade_count").getAsInt());
++        String own = java.math.BigDecimal.valueOf(ownStat.getTradePrice().getValue()).movePointLeft(8).setScale(8).toPlainString();
++        assertEquals(own, ticker.get("high").getAsString()); // forged statistics do not set high, low or last
++        assertEquals(own, ticker.get("low").getAsString());
++        assertEquals("5000", ticker.get("unverified_base_volume").getAsString()); // the statistics, labelled
++        assertEquals(5, ticker.get("unverified_trade_count").getAsInt());
++        com.google.gson.JsonArray trades = JsonParser.parseString(api.route("/api/v1/historical_trades", CairnportMarketDataApi.query("ticker_id="
++                + haveno.common.config.Config.baseCurrencyNetwork().getDisplayCode() + "_BTC"), now)).getAsJsonArray();
++        assertEquals(2, trades.size()); // the settled trades only, none of the five forged statistics
++        assertEquals("2", trades.get(0).getAsJsonObject().get("base_volume").getAsString());
++        // no closed trades known (not an arbitrator or trader node): nothing listed, whatever the statistics say
++        CairnportMarketDataApi bare = new CairnportMarketDataApi(book, stats);
++        JsonObject t2 = JsonParser.parseString(bare.route("/api/v1/tickers", java.util.Map.of(), now)).getAsJsonArray().get(0).getAsJsonObject();
++        assertEquals("0", t2.get("base_volume").getAsString());
++        assertTrue(t2.get("last_price").isJsonNull());
++    }
++
++    private static haveno.core.trade.Trade settledTrade(String market, boolean payout, boolean amountToBuyer, long at) {
++        haveno.core.trade.Trade t = org.mockito.Mockito.mock(haveno.core.trade.Trade.class);
++        Offer offer = org.mockito.Mockito.mock(Offer.class);
++        org.mockito.Mockito.when(offer.getCounterCurrencyCode()).thenReturn(market);
++        org.mockito.Mockito.when(t.getOffer()).thenReturn(offer);
++        org.mockito.Mockito.when(t.isPayoutPublished()).thenReturn(payout);
++        org.mockito.Mockito.when(t.shouldPublishTradeStatistics()).thenReturn(amountToBuyer);
++        org.mockito.Mockito.when(t.getDate()).thenReturn(new java.util.Date(at));
++        return t;
++    }
+ }
+-- 
+2.43.0
+

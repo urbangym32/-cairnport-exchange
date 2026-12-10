@@ -1,0 +1,771 @@
+From 042625872d75542c7045a1bc72fce2b90769f2df Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:34:28 +0000
+Subject: [PATCH 13/15] Cairnport: enforce signed checkpoints and limit deep
+ reorganizations (second sweep N-1)
+
+Nodes now enforce the signed checkpoint files from the previous commit and
+refuse to follow a deep reorganization on their own.
+
+Signed checkpoints:
+- The signer keys come from src/cairnport_vey_network.h. Test networks may
+  use --signed-checkpoint-key/--signed-checkpoint-threshold instead; on
+  mainnet that option is refused, so nobody can be talked into trusting an
+  extra key.
+- The daemon reads <data-dir>/signed_checkpoints.txt (or
+  --signed-checkpoints-file) at start and whenever it changes (checked
+  every minute), and accepts files over the new unrestricted-only JSON-RPC
+  set_signed_checkpoints, which saves an accepted file there.
+- A file must carry a sequence not below the accepted one and must not
+  lower the highest signed checkpoint; checkpoints that conflict with
+  existing ones are refused. Accepted checkpoints are enforced like
+  compiled-in ones: the node rolls back below a conflicting block and
+  refuses alternative blocks at or below the latest checkpoint.
+
+Deep reorganizations:
+- --max-reorg-depth (default 30 blocks, 0 = off; regtest/fakechain
+  default to 0). A chain with more work that would replace more blocks is
+  kept as alternative blocks and logged; the node stays on its chain until
+  an operator raises the limit (option or the unrestricted-only
+  set_max_reorg_depth RPC). Checkpoints still decide.
+
+get_info now reports signed_checkpoint_keys/_threshold/_sequence/_issued/
+_height/_hash, max_reorg_depth and the latest refused reorganization
+(refused_reorg_time/_height/_depth), so Haveno can show how far back the
+node's chain is final. RPC minor version 3.19.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/cairnport_vey_network.h             |   9 +-
+ src/cryptonote_core/blockchain.cpp      | 140 ++++++++++++++++++++++
+ src/cryptonote_core/blockchain.h        |  73 ++++++++++++
+ src/cryptonote_core/cryptonote_core.cpp | 149 ++++++++++++++++++++++++
+ src/cryptonote_core/cryptonote_core.h   |  28 +++++
+ src/rpc/core_rpc_server.cpp             |  41 +++++++
+ src/rpc/core_rpc_server.h               |   4 +
+ src/rpc/core_rpc_server_commands_defs.h |  75 +++++++++++-
+ 8 files changed, 517 insertions(+), 2 deletions(-)
+
+diff --git a/src/cairnport_vey_network.h b/src/cairnport_vey_network.h
+index ccc3ec6..9f8a1a3 100644
+--- a/src/cairnport_vey_network.h
++++ b/src/cairnport_vey_network.h
+@@ -22,6 +22,11 @@ namespace cairnport_vey
+   constexpr std::array<const char*, 3> stagenet_checkpoint_keys{{"", "", ""}};
+   constexpr std::size_t stagenet_checkpoint_threshold = 2;
+ 
++  // A node does not switch to another chain on its own when that pops more than this many
++  // blocks of its current chain (operator action needed: --max-reorg-depth or the
++  // set_max_reorg_depth RPC). 0 turns the limit off. FAKECHAIN (tests, regtest) defaults to 0.
++  constexpr unsigned long long default_max_reorg_depth = 30;
++
+   template<std::size_t N>
+   constexpr std::size_t count_set(const std::array<const char*, N>& slots)
+   {
+@@ -33,8 +38,10 @@ namespace cairnport_vey
+   }
+ 
+ #ifdef CAIRNPORT_VEY_MAINNET_RELEASE
+-  // Second sweep N-1: a mainnet release must not ship without enforced signed checkpoints.
++  // Second sweep N-1: a mainnet release must not ship without enforced signed checkpoints
++  // and the deep-reorg limit.
+   static_assert(count_set(mainnet_checkpoint_keys) == mainnet_checkpoint_keys.size(), "mainnet release: every checkpoint key slot must be set");
+   static_assert(mainnet_checkpoint_threshold >= 2 && mainnet_checkpoint_threshold <= mainnet_checkpoint_keys.size(), "mainnet release: checkpoint threshold must be at least 2 and at most the number of keys");
++  static_assert(default_max_reorg_depth > 0, "mainnet release: the deep-reorg limit must be on");
+ #endif
+ }
+diff --git a/src/cryptonote_core/blockchain.cpp b/src/cryptonote_core/blockchain.cpp
+index 685dcac..7100ec1 100644
+--- a/src/cryptonote_core/blockchain.cpp
++++ b/src/cryptonote_core/blockchain.cpp
+@@ -2364,6 +2364,45 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
+     }
+     else if(main_chain_cumulative_difficulty < bei.cumulative_difficulty) //check if difficulty bigger then in main chain
+     {
++      // Cairnport (second sweep N-1): a chain with more work that would replace more than
++      // m_max_reorg_depth blocks is kept as alternative blocks, not switched to, until an
++      // operator raises the limit. Rented hash can then no longer rewrite settled deposits
++      // on a running node.
++      // An alternative chain that contains a checkpointed block is the checkpointed chain:
++      // checkpoints decide, not the limit.
++      const uint64_t max_depth = m_max_reorg_depth;
++      const uint64_t split_height = alt_chain.front().height;
++      const uint64_t depth = m_db->height() - split_height;
++      const auto& points = m_checkpoints.get_points();
++      const auto passed = points.lower_bound(split_height);
++      bool alt_passed_checkpoint = false;
++      if (passed != points.end() && passed->first <= bei.height)
++      {
++        for (const auto& alt_block : alt_chain)
++        {
++          if (alt_block.height == passed->first)
++          {
++            alt_passed_checkpoint = get_block_hash(alt_block.bl) == passed->second;
++            break;
++          }
++        }
++      }
++      if (max_depth != 0 && depth > max_depth && !alt_passed_checkpoint)
++      {
++        {
++          boost::lock_guard<boost::mutex> lock(m_refused_reorg_lock);
++          m_last_refused_reorg.time = time(NULL);
++          m_last_refused_reorg.split_height = split_height;
++          m_last_refused_reorg.depth = depth;
++          m_last_refused_reorg.alt_height = bei.height;
++          m_last_refused_reorg.alt_top = id;
++        }
++        MCERROR("verify", "REFUSED REORGANIZATION: a chain with more work would replace " << depth << " blocks from height " << split_height
++            << " (limit " << max_depth << "). Kept as alternative chain, top " << id << " at height " << bei.height
++            << ". Check the network before raising the limit (--max-reorg-depth or the set_max_reorg_depth RPC).");
++        return true;
++      }
++
+       //do reorganize!
+       MGINFO_GREEN("###### REORGANIZE on height: " << alt_chain.front().height << " of " << m_db->height() - 1 << " with cum_difficulty " << m_db->get_block_cumulative_difficulty(m_db->height() - 1) << std::endl << " alternative blockchain size: " << alt_chain.size() << " with cum_difficulty " << bei.cumulative_difficulty);
+ 
+@@ -5391,6 +5430,107 @@ void Blockchain::set_enforce_dns_checkpoints(bool enforce_checkpoints)
+ {
+   m_enforce_dns_checkpoints = enforce_checkpoints;
+ }
++//------------------------------------------------------------------
++void Blockchain::set_signed_checkpoint_keys(const signed_checkpoints::key_set& keys)
++{
++  CRITICAL_REGION_LOCAL(m_blockchain_lock);
++  m_signed_checkpoint_keys = keys;
++  boost::lock_guard<boost::mutex> lock(m_signed_checkpoint_status_lock);
++  m_signed_checkpoint_status.keys = keys.keys.size();
++  m_signed_checkpoint_status.threshold = keys.threshold;
++}
++//------------------------------------------------------------------
++bool Blockchain::apply_signed_checkpoints(const std::string& text, bool& changed, std::string& error)
++{
++  changed = false;
++  signed_checkpoints::document doc;
++  if (!signed_checkpoints::parse(text, doc, error))
++    return false;
++
++  CRITICAL_REGION_LOCAL(m_blockchain_lock);
++  if (m_db->height() == 0)
++  {
++    error = "no genesis block yet";
++    return false;
++  }
++  if (!signed_checkpoints::verify(doc, m_signed_checkpoint_keys, m_nettype, m_db->get_block_hash_from_height(0), error))
++    return false;
++
++  const signed_checkpoint_status current = get_signed_checkpoint_status();
++  if (current.active)
++  {
++    if (doc.sequence < current.sequence)
++    {
++      error = "signed checkpoint file sequence " + std::to_string(doc.sequence) + " is older than the accepted " + std::to_string(current.sequence);
++      return false;
++    }
++    if (doc.sequence == current.sequence)
++    {
++      if (doc.body == m_signed_checkpoint_body)
++        return true;
++      error = "signed checkpoint file reuses sequence " + std::to_string(doc.sequence) + " with other checkpoints";
++      return false;
++    }
++    if (doc.top().height < current.height)
++    {
++      error = "signed checkpoint file would lower the highest signed checkpoint from " + std::to_string(current.height) + " to " + std::to_string(doc.top().height);
++      return false;
++    }
++  }
++
++  const auto& points = m_checkpoints.get_points();
++  for (const auto& e : doc.points)
++  {
++    const auto it = points.find(e.height);
++    if (it != points.end() && it->second != e.hash)
++    {
++      error = "signed checkpoint at height " + std::to_string(e.height) + " conflicts with an existing checkpoint";
++      MERROR("Refusing a validly signed checkpoint file that conflicts with existing checkpoints (height " << e.height << ")");
++      return false;
++    }
++  }
++  for (const auto& e : doc.points)
++  {
++    if (!m_checkpoints.add_checkpoint(e.height, epee::string_tools::pod_to_hex(e.hash)))
++    {
++      error = "failed to add signed checkpoint at height " + std::to_string(e.height);
++      return false;
++    }
++  }
++
++  {
++    boost::lock_guard<boost::mutex> lock(m_signed_checkpoint_status_lock);
++    m_signed_checkpoint_status.active = true;
++    m_signed_checkpoint_status.sequence = doc.sequence;
++    m_signed_checkpoint_status.issued = doc.issued;
++    m_signed_checkpoint_status.height = doc.top().height;
++    m_signed_checkpoint_status.hash = doc.top().hash;
++  }
++  m_signed_checkpoint_body = doc.body;
++  changed = true;
++  MGINFO_GREEN("Accepted signed checkpoints, sequence " << doc.sequence << ", highest " << doc.top().height << " " << doc.top().hash);
++
++  // Keep only a chain that contains the checkpoints (rolls back below a conflicting block).
++  check_against_checkpoints(m_checkpoints, true);
++  return true;
++}
++//------------------------------------------------------------------
++void Blockchain::set_max_reorg_depth(uint64_t depth)
++{
++  m_max_reorg_depth = depth;
++}
++//------------------------------------------------------------------
++Blockchain::refused_reorg_info Blockchain::get_last_refused_reorg() const
++{
++  boost::lock_guard<boost::mutex> lock(m_refused_reorg_lock);
++  return m_last_refused_reorg;
++}
++//------------------------------------------------------------------
++Blockchain::signed_checkpoint_status Blockchain::get_signed_checkpoint_status() const
++{
++  boost::lock_guard<boost::mutex> lock(m_signed_checkpoint_status_lock);
++  return m_signed_checkpoint_status;
++}
+ 
+ //------------------------------------------------------------------
+ void Blockchain::block_longhash_worker(uint64_t height, const epee::span<const block> &blocks, std::unordered_map<crypto::hash, crypto::hash> &map) const
+diff --git a/src/cryptonote_core/blockchain.h b/src/cryptonote_core/blockchain.h
+index 1c38169..2086f92 100644
+--- a/src/cryptonote_core/blockchain.h
++++ b/src/cryptonote_core/blockchain.h
+@@ -62,6 +62,7 @@
+ #include "cryptonote_basic/verification_context.h"
+ #include "crypto/hash.h"
+ #include "checkpoints/checkpoints.h"
++#include "checkpoints/signed_checkpoints.h"
+ #include "cryptonote_basic/hardfork.h"
+ #include "blockchain_db/blockchain_db.h"
+ 
+@@ -162,6 +163,70 @@ namespace cryptonote
+      */
+     void set_checkpoints(checkpoints&& chk_pts) { m_checkpoints = chk_pts; }
+ 
++    /**
++     * @brief the state of the signed checkpoints (second sweep N-1)
++     */
++    struct signed_checkpoint_status
++    {
++      bool active = false;      //!< a signed checkpoint file has been accepted
++      uint64_t sequence = 0;
++      uint64_t issued = 0;
++      uint64_t height = 0;      //!< the highest signed checkpoint
++      crypto::hash hash = crypto::null_hash;
++      size_t keys = 0;          //!< number of pinned signer keys (0: feature off)
++      size_t threshold = 0;
++    };
++
++    /**
++     * @brief sets the pinned signer keys for signed checkpoint files
++     */
++    void set_signed_checkpoint_keys(const signed_checkpoints::key_set& keys);
++
++    /**
++     * @brief verifies a signed checkpoint file and enforces its checkpoints
++     *
++     * The file must be signed by the configured threshold of pinned keys, for this network and
++     * genesis block, carry a sequence number not below the accepted one, and not lower the
++     * highest signed checkpoint. Its checkpoints must not conflict with existing ones. The local
++     * chain is rolled back if it does not contain them.
++     *
++     * @param text the file
++     * @param changed set when the file was newer than the accepted one
++     * @param error the reason on failure
++     *
++     * @return true if the file is valid (accepted now, or the same as the accepted one)
++     */
++    bool apply_signed_checkpoints(const std::string& text, bool& changed, std::string& error);
++
++    /**
++     * @brief returns the state of the signed checkpoints
++     */
++    signed_checkpoint_status get_signed_checkpoint_status() const;
++
++    /**
++     * @brief the latest reorganization this node refused because it was too deep
++     */
++    struct refused_reorg_info
++    {
++      uint64_t time = 0;          //!< when (unix time), 0 if none
++      uint64_t split_height = 0;  //!< first height that would have been replaced
++      uint64_t depth = 0;         //!< blocks of the current chain that would have been popped
++      uint64_t alt_height = 0;    //!< height of the refused chain's top block
++      crypto::hash alt_top = crypto::null_hash;
++    };
++
++    /**
++     * @brief limits automatic reorganizations (second sweep N-1)
++     *
++     * The node does not switch on its own to a chain with more work when that would pop more
++     * than `depth` blocks of its current chain; the other chain stays stored as alternative
++     * blocks, and raising the limit (operator action) lets the next block of that chain switch.
++     * Checkpoints still decide. 0 turns the limit off.
++     */
++    void set_max_reorg_depth(uint64_t depth);
++    uint64_t get_max_reorg_depth() const { return m_max_reorg_depth; }
++    refused_reorg_info get_last_refused_reorg() const;
++
+     /**
+      * @brief get blocks and transactions from blocks based on start height and count
+      *
+@@ -1284,6 +1349,14 @@ namespace cryptonote
+     checkpoints m_checkpoints;
+     bool m_enforce_dns_checkpoints;
+ 
++    signed_checkpoints::key_set m_signed_checkpoint_keys;
++    signed_checkpoint_status m_signed_checkpoint_status;
++    std::string m_signed_checkpoint_body;
++    mutable boost::mutex m_signed_checkpoint_status_lock;
++    std::atomic<uint64_t> m_max_reorg_depth{0};
++    refused_reorg_info m_last_refused_reorg;
++    mutable boost::mutex m_refused_reorg_lock;
++
+     HardFork *m_hardfork;
+ 
+     network_type m_nettype;
+diff --git a/src/cryptonote_core/cryptonote_core.cpp b/src/cryptonote_core/cryptonote_core.cpp
+index 02d9169..b429ea8 100644
+--- a/src/cryptonote_core/cryptonote_core.cpp
++++ b/src/cryptonote_core/cryptonote_core.cpp
+@@ -50,6 +50,7 @@ using namespace epee;
+ #include "file_io_utils.h"
+ #include <csignal>
+ #include "checkpoints/checkpoints.h"
++#include "cairnport_vey_network.h"
+ #include "ringct/rctTypes.h"
+ #include "blockchain_db/blockchain_db.h"
+ #include "common/notify.h"
+@@ -143,6 +144,25 @@ namespace cryptonote
+   , "checkpoints from DNS server will be enforced"
+   , false
+   };
++  static const command_line::arg_descriptor<uint64_t> arg_max_reorg_depth = {
++    "max-reorg-depth"
++  , "Do not switch automatically to another chain that would replace more than this many blocks (0: no limit; default 30, and 0 on regtest/fakechain)"
++  , cairnport_vey::default_max_reorg_depth
++  };
++  static const command_line::arg_descriptor<std::string> arg_signed_checkpoints_file = {
++    "signed-checkpoints-file"
++  , "File holding the latest signed checkpoints (default: signed_checkpoints.txt in the data directory). Re-read every minute; the set_signed_checkpoints RPC writes it"
++  , ""
++  };
++  static const command_line::arg_descriptor<std::vector<std::string>> arg_signed_checkpoint_key = {
++    "signed-checkpoint-key"
++  , "Ed25519 public key (hex) of a checkpoint signer. Test networks only: mainnet uses the compiled-in signer keys"
++  };
++  static const command_line::arg_descriptor<size_t> arg_signed_checkpoint_threshold = {
++    "signed-checkpoint-threshold"
++  , "Number of different --signed-checkpoint-key signers a checkpoint file needs"
++  , 2
++  };
+   static const command_line::arg_descriptor<uint64_t> arg_fast_block_sync = {
+     "fast-block-sync"
+   , "Sync up most of the way by using embedded, known block hashes."
+@@ -291,6 +311,116 @@ namespace cryptonote
+     return res;
+   }
+   //-----------------------------------------------------------------------------------
++  bool core::init_signed_checkpoints(const boost::program_options::variables_map& vm)
++  {
++    std::string error;
++    signed_checkpoints::key_set keys;
++    const std::vector<std::string> cli_keys = command_line::get_arg(vm, arg_signed_checkpoint_key);
++    if (!cli_keys.empty())
++    {
++      if (m_nettype == MAINNET)
++      {
++        MERROR("--signed-checkpoint-key is for test networks only; mainnet uses the compiled-in checkpoint signer keys");
++        return false;
++      }
++      if (!signed_checkpoints::make_key_set(cli_keys, command_line::get_arg(vm, arg_signed_checkpoint_threshold), false, keys, error))
++      {
++        MERROR("Bad signed checkpoint keys: " << error);
++        return false;
++      }
++    }
++    else if (!signed_checkpoints::default_key_set(m_nettype, keys, error))
++    {
++      MERROR("Bad compiled-in signed checkpoint keys: " << error);
++      return false;
++    }
++    m_blockchain_storage.set_signed_checkpoint_keys(keys);
++    if (keys.empty())
++    {
++      if (m_nettype == MAINNET)
++        MWARNING("No checkpoint signer keys are compiled in: signed checkpoints are off. Deep reorganizations are then limited only by --max-reorg-depth");
++      return true;
++    }
++
++    std::string path = command_line::get_arg(vm, arg_signed_checkpoints_file);
++    if (path.empty())
++      path = (boost::filesystem::path(m_config_folder) / "signed_checkpoints.txt").string();
++    m_signed_checkpoints_path = path;
++    MGINFO("Signed checkpoints: " << keys.threshold << " of " << keys.keys.size() << " signer keys, file " << path);
++    reload_signed_checkpoints_file();
++    return true;
++  }
++  //-----------------------------------------------------------------------------------
++  bool core::reload_signed_checkpoints_file()
++  {
++    if (m_signed_checkpoints_path.empty())
++      return true;
++    boost::lock_guard<boost::mutex> lock(m_signed_checkpoints_file_lock);
++    boost::system::error_code ec;
++    const boost::filesystem::path path(m_signed_checkpoints_path);
++    if (!boost::filesystem::exists(path, ec))
++      return true;
++    const std::time_t mtime = boost::filesystem::last_write_time(path, ec);
++    if (ec)
++      return true;
++    const uint64_t size = boost::filesystem::file_size(path, ec);
++    if (ec)
++      return true;
++    if (mtime == m_signed_checkpoints_mtime && size == m_signed_checkpoints_size)
++      return true;
++    m_signed_checkpoints_mtime = mtime;
++    m_signed_checkpoints_size = size;
++    if (size > signed_checkpoints::MAX_DOCUMENT_SIZE)
++    {
++      MERROR("Signed checkpoint file " << m_signed_checkpoints_path << " is too large");
++      return true;
++    }
++    std::string text;
++    if (!epee::file_io_utils::load_file_to_string(m_signed_checkpoints_path, text))
++    {
++      MERROR("Failed to read signed checkpoint file " << m_signed_checkpoints_path);
++      return true;
++    }
++    bool changed = false;
++    std::string error;
++    if (!m_blockchain_storage.apply_signed_checkpoints(text, changed, error))
++      MERROR("Signed checkpoint file " << m_signed_checkpoints_path << " refused: " << error);
++    return true;
++  }
++  //-----------------------------------------------------------------------------------
++  bool core::set_signed_checkpoints(const std::string& text, std::string& error)
++  {
++    if (m_signed_checkpoints_path.empty())
++    {
++      error = "signed checkpoints are off on this node (no signer keys)";
++      return false;
++    }
++    boost::lock_guard<boost::mutex> lock(m_signed_checkpoints_file_lock);
++    bool changed = false;
++    if (!m_blockchain_storage.apply_signed_checkpoints(text, changed, error))
++      return false;
++    if (!changed)
++      return true;
++    // Keep the accepted file across restarts (write, then rename over the old one).
++    const std::string tmp = m_signed_checkpoints_path + ".tmp";
++    boost::system::error_code ec;
++    if (!epee::file_io_utils::save_string_to_file(tmp, text))
++    {
++      error = "accepted, but failed to write " + tmp;
++      return false;
++    }
++    boost::filesystem::rename(tmp, m_signed_checkpoints_path, ec);
++    if (ec)
++    {
++      error = "accepted, but failed to replace " + m_signed_checkpoints_path + ": " + ec.message();
++      return false;
++    }
++    const boost::filesystem::path path(m_signed_checkpoints_path);
++    m_signed_checkpoints_mtime = boost::filesystem::last_write_time(path, ec);
++    m_signed_checkpoints_size = text.size();
++    return true;
++  }
++  //-----------------------------------------------------------------------------------
+   void core::stop()
+   {
+     m_miner.stop();
+@@ -325,6 +455,10 @@ namespace cryptonote
+     command_line::add_arg(desc, arg_test_dbg_lock_sleep);
+     command_line::add_arg(desc, arg_offline);
+     command_line::add_arg(desc, arg_disable_dns_checkpoints);
++    command_line::add_arg(desc, arg_max_reorg_depth);
++    command_line::add_arg(desc, arg_signed_checkpoints_file);
++    command_line::add_arg(desc, arg_signed_checkpoint_key);
++    command_line::add_arg(desc, arg_signed_checkpoint_threshold);
+     command_line::add_arg(desc, arg_block_download_max_size);
+     command_line::add_arg(desc, arg_span_limit);
+     command_line::add_arg(desc, arg_sync_pruned_blocks);
+@@ -712,6 +846,20 @@ namespace cryptonote
+     // with respect to what blocks we already have
+     const bool skip_dns_checkpoints = !command_line::get_arg(vm, arg_dns_checkpoints);
+     CHECK_AND_ASSERT_MES(update_checkpoints(skip_dns_checkpoints), false, "One or more checkpoints loaded from json or dns conflicted with existing checkpoints.");
++    CHECK_AND_ASSERT_MES(init_signed_checkpoints(vm), false, "Failed to set up signed checkpoints");
++
++    // Cairnport (second sweep N-1): limit automatic deep reorganizations.
++    uint64_t max_reorg_depth = command_line::get_arg(vm, arg_max_reorg_depth);
++    if (m_nettype == FAKECHAIN && command_line::is_arg_defaulted(vm, arg_max_reorg_depth))
++      max_reorg_depth = 0;
++    m_blockchain_storage.set_max_reorg_depth(max_reorg_depth);
++    if (max_reorg_depth == 0)
++    {
++      if (m_nettype != FAKECHAIN)
++        MWARNING("--max-reorg-depth 0: any reorganization with more work is followed automatically");
++    }
++    else
++      MGINFO("Automatic reorganizations limited to " << max_reorg_depth << " blocks");
+ 
+    // DNS versions checking
+     if (check_updates_string == "disabled" || not allow_dns)
+@@ -1624,6 +1772,7 @@ namespace cryptonote
+     m_block_rate_interval.do_call(boost::bind(&core::check_block_rate, this));
+     m_blockchain_pruning_interval.do_call(boost::bind(&core::update_blockchain_pruning, this));
+     m_diff_recalc_interval.do_call(boost::bind(&core::recalculate_difficulties, this));
++    m_signed_checkpoints_interval.do_call(boost::bind(&core::reload_signed_checkpoints_file, this));
+     m_miner.on_idle();
+     m_mempool.on_idle();
+     return true;
+diff --git a/src/cryptonote_core/cryptonote_core.h b/src/cryptonote_core/cryptonote_core.h
+index 4bd83f7..aada349 100644
+--- a/src/cryptonote_core/cryptonote_core.h
++++ b/src/cryptonote_core/cryptonote_core.h
+@@ -713,6 +713,17 @@ namespace cryptonote
+       */
+      bool update_checkpoints(const bool skip_dns = false);
+ 
++     /**
++      * @brief verifies a signed checkpoint file, enforces it and saves it in the data
++      * directory (second sweep N-1)
++      *
++      * @param text the signed checkpoint file
++      * @param error the reason on failure
++      *
++      * @return true if the file is valid (newly accepted or the same as the accepted one)
++      */
++     bool set_signed_checkpoints(const std::string& text, std::string& error);
++
+      /**
+       * @brief tells the daemon to wind down operations and stop running
+       *
+@@ -1021,6 +1032,18 @@ namespace cryptonote
+       */
+      bool check_disk_space();
+ 
++     /**
++      * @brief sets up the signed checkpoint keys and loads the signed checkpoint file
++      */
++     bool init_signed_checkpoints(const boost::program_options::variables_map& vm);
++
++     /**
++      * @brief re-reads the signed checkpoint file when it changed on disk
++      *
++      * @return true
++      */
++     bool reload_signed_checkpoints_file();
++
+      /**
+       * @brief checks block rate, and warns if it's too slow
+       *
+@@ -1065,6 +1088,11 @@ namespace cryptonote
+      std::atomic<bool> m_update_available;
+ 
+      std::string m_checkpoints_path; //!< path to json checkpoints file
++     std::string m_signed_checkpoints_path; //!< signed checkpoint file (empty: feature off)
++     std::time_t m_signed_checkpoints_mtime = 0;
++     uint64_t m_signed_checkpoints_size = 0;
++     boost::mutex m_signed_checkpoints_file_lock;
++     epee::math_helper::once_a_time_seconds<60, true> m_signed_checkpoints_interval; //!< interval for re-reading the signed checkpoint file
+      time_t m_last_dns_checkpoints_update; //!< time when dns checkpoints were last updated
+      time_t m_last_json_checkpoints_update; //!< time when json checkpoints were last updated
+ 
+diff --git a/src/rpc/core_rpc_server.cpp b/src/rpc/core_rpc_server.cpp
+index 48d52e3..299bfc7 100644
+--- a/src/rpc/core_rpc_server.cpp
++++ b/src/rpc/core_rpc_server.cpp
+@@ -344,6 +344,20 @@ namespace cryptonote
+     res.synchronized = check_core_ready();
+     res.busy_syncing = m_p2p.get_payload_object().is_busy_syncing();
+     res.restricted = restricted;
++    // Cairnport (second sweep N-1): the latest enforced signed checkpoint, so clients (Haveno)
++    // can tell how far back this node's chain is final.
++    const auto signed_status = m_core.get_blockchain_storage().get_signed_checkpoint_status();
++    res.signed_checkpoint_keys = signed_status.keys;
++    res.signed_checkpoint_threshold = signed_status.threshold;
++    res.signed_checkpoint_sequence = signed_status.sequence;
++    res.signed_checkpoint_issued = signed_status.issued;
++    res.signed_checkpoint_height = signed_status.height;
++    res.signed_checkpoint_hash = signed_status.active ? epee::string_tools::pod_to_hex(signed_status.hash) : std::string();
++    res.max_reorg_depth = m_core.get_blockchain_storage().get_max_reorg_depth();
++    const auto refused = m_core.get_blockchain_storage().get_last_refused_reorg();
++    res.refused_reorg_time = refused.time;
++    res.refused_reorg_height = refused.split_height;
++    res.refused_reorg_depth = refused.depth;
+ 
+     res.status = CORE_RPC_STATUS_OK;
+     return true;
+@@ -2569,6 +2583,33 @@ namespace cryptonote
+     return true;
+   }
+   //------------------------------------------------------------------------------------------------------------------------------
++  bool core_rpc_server::on_set_max_reorg_depth(const COMMAND_RPC_SET_MAX_REORG_DEPTH::request& req, COMMAND_RPC_SET_MAX_REORG_DEPTH::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
++  {
++    RPC_TRACKER(set_max_reorg_depth);
++    m_core.get_blockchain_storage().set_max_reorg_depth(req.max_reorg_depth);
++    MGINFO("Automatic reorganization limit set to " << req.max_reorg_depth << " blocks over RPC");
++    res.status = CORE_RPC_STATUS_OK;
++    return true;
++  }
++  //------------------------------------------------------------------------------------------------------------------------------
++  bool core_rpc_server::on_set_signed_checkpoints(const COMMAND_RPC_SET_SIGNED_CHECKPOINTS::request& req, COMMAND_RPC_SET_SIGNED_CHECKPOINTS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
++  {
++    RPC_TRACKER(set_signed_checkpoints);
++    std::string error;
++    if (!m_core.set_signed_checkpoints(req.checkpoints, error))
++    {
++      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
++      error_resp.message = error;
++      return false;
++    }
++    const auto status = m_core.get_blockchain_storage().get_signed_checkpoint_status();
++    res.sequence = status.sequence;
++    res.height = status.height;
++    res.hash = epee::string_tools::pod_to_hex(status.hash);
++    res.status = CORE_RPC_STATUS_OK;
++    return true;
++  }
++  //------------------------------------------------------------------------------------------------------------------------------
+   bool core_rpc_server::on_banned(const COMMAND_RPC_BANNED::request& req, COMMAND_RPC_BANNED::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+   {
+     PERF_TIMER(on_banned);
+diff --git a/src/rpc/core_rpc_server.h b/src/rpc/core_rpc_server.h
+index 389c936..aca4166 100644
+--- a/src/rpc/core_rpc_server.h
++++ b/src/rpc/core_rpc_server.h
+@@ -160,6 +160,8 @@ namespace cryptonote
+         MAP_JON_RPC_WE_IF("set_bans",            on_set_bans,                   COMMAND_RPC_SETBANS, !m_restricted)
+         MAP_JON_RPC_WE_IF("get_bans",            on_get_bans,                   COMMAND_RPC_GETBANS, !m_restricted)
+         MAP_JON_RPC_WE_IF("banned",              on_banned,                     COMMAND_RPC_BANNED, !m_restricted)
++        MAP_JON_RPC_WE_IF("set_signed_checkpoints", on_set_signed_checkpoints,  COMMAND_RPC_SET_SIGNED_CHECKPOINTS, !m_restricted)
++        MAP_JON_RPC_WE_IF("set_max_reorg_depth", on_set_max_reorg_depth,       COMMAND_RPC_SET_MAX_REORG_DEPTH, !m_restricted)
+         MAP_JON_RPC_WE_IF("flush_txpool",        on_flush_txpool,               COMMAND_RPC_FLUSH_TRANSACTION_POOL, !m_restricted)
+         MAP_JON_RPC_WE("get_output_histogram",   on_get_output_histogram,       COMMAND_RPC_GET_OUTPUT_HISTOGRAM)
+         MAP_JON_RPC_WE("get_version",            on_get_version,                COMMAND_RPC_GET_VERSION)
+@@ -232,6 +234,8 @@ namespace cryptonote
+     bool on_set_bans(const COMMAND_RPC_SETBANS::request& req, COMMAND_RPC_SETBANS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
+     bool on_get_bans(const COMMAND_RPC_GETBANS::request& req, COMMAND_RPC_GETBANS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
+     bool on_banned(const COMMAND_RPC_BANNED::request& req, COMMAND_RPC_BANNED::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
++    bool on_set_max_reorg_depth(const COMMAND_RPC_SET_MAX_REORG_DEPTH::request& req, COMMAND_RPC_SET_MAX_REORG_DEPTH::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
++    bool on_set_signed_checkpoints(const COMMAND_RPC_SET_SIGNED_CHECKPOINTS::request& req, COMMAND_RPC_SET_SIGNED_CHECKPOINTS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
+     bool on_flush_txpool(const COMMAND_RPC_FLUSH_TRANSACTION_POOL::request& req, COMMAND_RPC_FLUSH_TRANSACTION_POOL::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
+     bool on_get_output_histogram(const COMMAND_RPC_GET_OUTPUT_HISTOGRAM::request& req, COMMAND_RPC_GET_OUTPUT_HISTOGRAM::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
+     bool on_get_version(const COMMAND_RPC_GET_VERSION::request& req, COMMAND_RPC_GET_VERSION::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx = NULL);
+diff --git a/src/rpc/core_rpc_server_commands_defs.h b/src/rpc/core_rpc_server_commands_defs.h
+index 04a7c37..bd70ba8 100644
+--- a/src/rpc/core_rpc_server_commands_defs.h
++++ b/src/rpc/core_rpc_server_commands_defs.h
+@@ -103,7 +103,7 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
+ // Don't go over 32767 for any of these
+ // TODO: make sure this matches RPC version expected in wallet2::check_version when FCMP++ is ready
+ #define CORE_RPC_VERSION_MAJOR 3
+-#define CORE_RPC_VERSION_MINOR 18
++#define CORE_RPC_VERSION_MINOR 19
+ #define MAKE_CORE_RPC_VERSION(major,minor) (((major)<<16)|(minor))
+ #define CORE_RPC_VERSION MAKE_CORE_RPC_VERSION(CORE_RPC_VERSION_MAJOR, CORE_RPC_VERSION_MINOR)
+ 
+@@ -818,6 +818,16 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
+       std::string version;
+       bool synchronized;
+       bool restricted;
++      uint64_t signed_checkpoint_keys;
++      uint64_t signed_checkpoint_threshold;
++      uint64_t signed_checkpoint_sequence;
++      uint64_t signed_checkpoint_issued;
++      uint64_t signed_checkpoint_height;
++      std::string signed_checkpoint_hash;
++      uint64_t max_reorg_depth;
++      uint64_t refused_reorg_time;
++      uint64_t refused_reorg_height;
++      uint64_t refused_reorg_depth;
+ 
+       BEGIN_KV_SERIALIZE_MAP()
+         KV_SERIALIZE_PARENT(rpc_access_response_base)
+@@ -857,6 +867,16 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
+         KV_SERIALIZE(version)
+         KV_SERIALIZE(synchronized)
+         KV_SERIALIZE(restricted)
++        KV_SERIALIZE_OPT(signed_checkpoint_keys, (uint64_t)0)
++        KV_SERIALIZE_OPT(signed_checkpoint_threshold, (uint64_t)0)
++        KV_SERIALIZE_OPT(signed_checkpoint_sequence, (uint64_t)0)
++        KV_SERIALIZE_OPT(signed_checkpoint_issued, (uint64_t)0)
++        KV_SERIALIZE_OPT(signed_checkpoint_height, (uint64_t)0)
++        KV_SERIALIZE_OPT(signed_checkpoint_hash, std::string())
++        KV_SERIALIZE_OPT(max_reorg_depth, (uint64_t)0)
++        KV_SERIALIZE_OPT(refused_reorg_time, (uint64_t)0)
++        KV_SERIALIZE_OPT(refused_reorg_height, (uint64_t)0)
++        KV_SERIALIZE_OPT(refused_reorg_depth, (uint64_t)0)
+       END_KV_SERIALIZE_MAP()
+     };
+     typedef epee::misc_utils::struct_init<response_t> response;
+@@ -2103,6 +2123,59 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
+     typedef epee::misc_utils::struct_init<response_t> response;
+   };
+ 
++  // Cairnport (second sweep N-1): hand a signed checkpoint file to the daemon.
++  struct COMMAND_RPC_SET_SIGNED_CHECKPOINTS
++  {
++    struct request_t: public rpc_request_base
++    {
++      std::string checkpoints;
++
++      BEGIN_KV_SERIALIZE_MAP()
++        KV_SERIALIZE_PARENT(rpc_request_base)
++        KV_SERIALIZE(checkpoints)
++      END_KV_SERIALIZE_MAP()
++    };
++    typedef epee::misc_utils::struct_init<request_t> request;
++
++    struct response_t: public rpc_response_base
++    {
++      uint64_t sequence;
++      uint64_t height;
++      std::string hash;
++
++      BEGIN_KV_SERIALIZE_MAP()
++        KV_SERIALIZE_PARENT(rpc_response_base)
++        KV_SERIALIZE(sequence)
++        KV_SERIALIZE(height)
++        KV_SERIALIZE(hash)
++      END_KV_SERIALIZE_MAP()
++    };
++    typedef epee::misc_utils::struct_init<response_t> response;
++  };
++
++  // Cairnport (second sweep N-1): operator action after a refused deep reorganization.
++  struct COMMAND_RPC_SET_MAX_REORG_DEPTH
++  {
++    struct request_t: public rpc_request_base
++    {
++      uint64_t max_reorg_depth;
++
++      BEGIN_KV_SERIALIZE_MAP()
++        KV_SERIALIZE_PARENT(rpc_request_base)
++        KV_SERIALIZE(max_reorg_depth)
++      END_KV_SERIALIZE_MAP()
++    };
++    typedef epee::misc_utils::struct_init<request_t> request;
++
++    struct response_t: public rpc_response_base
++    {
++      BEGIN_KV_SERIALIZE_MAP()
++        KV_SERIALIZE_PARENT(rpc_response_base)
++      END_KV_SERIALIZE_MAP()
++    };
++    typedef epee::misc_utils::struct_init<response_t> response;
++  };
++
+   struct COMMAND_RPC_BANNED
+   {
+     struct request_t
+-- 
+2.43.0
+

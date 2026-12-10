@@ -1,0 +1,307 @@
+From 3b79a0d8db5d7df510a312de3f9063c445f2ddf3 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:48:40 +0000
+Subject: [PATCH 52/57] Cairnport: the seller's price moves at most 5 % per
+ hour unless changed by hand; no exchange feed prices VEY (second sweep P-3)
+
+The admin node pushed a new swap-seller price automatically from one price
+feed, anywhere within 20 % of the anchor. Whoever moved the thin XMR
+markets that feed reads, or controlled the one price node, could make the
+seller sell VEY up to about 19 % cheap (second sweep P-3).
+
+The seller now enforces the limit itself, whatever the admin node sends:
+- set_fixed_price takes an optional `manual` flag. Without it (the admin
+  node following its feeds), the new price may be at most 5 % away from
+  the price at the start of the current one-hour window; a second step
+  that adds up to more in the same hour is refused. A change made by hand
+  (`manual: true`) is not limited and starts a new window. The window
+  anchor is stored with the price (old files without it anchor at the
+  price in force).
+- The swap seller no longer starts with the live exchange feeds in any
+  mode: they quote XMR, not VEY, so a VEY seller always quotes the
+  operator's fixed price, changed only through the signed admin policy.
+
+The admin node side (two independent price nodes that agree within 1 %
+before any automatic push, and `manual: true` only for pushes made by
+hand) belongs to the Haveno admin service (CairnportSwapAdminService);
+until it sends `manual: true`, its pushes by hand are limited the same way.
+
+Test: automatic_price_moves_are_limited_per_hour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap-asb/src/main.rs           | 80 +++-------------------------------
+ swap-controller-api/src/lib.rs |  3 ++
+ swap-feed/src/lib.rs           |  4 +-
+ swap-feed/src/rate.rs          | 73 +++++++++++++++++++++++++++++++
+ swap/src/asb/rpc/server.rs     | 12 ++++-
+ 5 files changed, 95 insertions(+), 77 deletions(-)
+
+diff --git a/swap-asb/src/main.rs b/swap-asb/src/main.rs
+index 6468700..d2fd6b9 100644
+--- a/swap-asb/src/main.rs
++++ b/swap-asb/src/main.rs
+@@ -272,6 +272,8 @@ pub async fn main() -> Result<()> {
+                             policy_hash: String::new(),
+                             sequence: 0,
+                             set_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
++                            anchor_sat: fixed.to_sat(),
++                            anchor_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+                         }
+                     }
+                 };
+@@ -279,81 +281,11 @@ pub async fn main() -> Result<()> {
+                     std::sync::Arc::new(std::sync::RwLock::new(price));
+                 operator_price = Some((handle.clone(), price_file));
+                 ExchangeRate::operator_fixed(handle, config.maker.ask_spread)
+-            } else if cairnport_net::is_tor() {
+-                bail!("Cairnport Tor mode needs the operator fixed price (maker.cairnport_fixed_price_btc_per_vey): the live exchange price feeds connect outside Tor");
+             } else {
+-            // Connect to each enabled price feed. Each source is
+-                // independently toggleable via config; Exolix additionally
+-                // requires an API key.
+-                let kraken_price_updates = if config.maker.price_ticker_source_kraken_enabled {
+-                    Some(swap_feed::connect_kraken(
+-                        config.maker.price_ticker_ws_url_kraken.clone(),
+-                    )?)
+-                } else {
+-                    None
+-                };
+-                let bitfinex_price_updates = if config.maker.price_ticker_source_bitfinex_enabled {
+-                    Some(swap_feed::connect_bitfinex(
+-                        config.maker.price_ticker_ws_url_bitfinex.clone(),
+-                    )?)
+-                } else {
+-                    None
+-                };
+-                let htx_price_updates = if config.maker.price_ticker_source_htx_enabled {
+-                    Some(swap_feed::connect_htx(
+-                        config.maker.price_ticker_rest_url_htx.clone(),
+-                        reqwest::Client::new(),
+-                    )?)
+-                } else {
+-                    None
+-                };
+-                let hyperliquid_price_updates = if config.maker.price_ticker_source_hyperliquid_enabled
+-                {
+-                    Some(swap_feed::connect_hyperliquid(
+-                        config.maker.price_ticker_rest_url_hyperliquid.clone(),
+-                        reqwest::Client::new(),
+-                    )?)
+-                } else {
+-                    None
+-                };
+-                let exolix_poll_interval = std::time::Duration::from_secs(
+-                    config.maker.price_ticker_rest_poll_interval_exolix_secs,
+-                );
+-                let exolix_price_updates = config
+-                    .maker
+-                    .price_ticker_source_exolix_api_key
+-                    .as_ref()
+-                    .map(|api_key| {
+-                        swap_feed::connect_exolix(
+-                            config.maker.price_ticker_rest_url_exolix.clone(),
+-                            api_key.clone(),
+-                            exolix_poll_interval,
+-                            reqwest::Client::new(),
+-                        )
+-                    })
+-                    .transpose()?;
+-                tracing::info!(
+-                    kraken = kraken_price_updates.is_some(),
+-                    bitfinex = bitfinex_price_updates.is_some(),
+-                    exolix = exolix_price_updates.is_some(),
+-                    htx = htx_price_updates.is_some(),
+-                    hyperliquid = hyperliquid_price_updates.is_some(),
+-                    "Price feed sources",
+-                );
+-    
+-                let price_validity_duration =
+-                    std::time::Duration::from_secs(config.maker.price_ticker_validity_duration_secs);
+-                let kraken_rate = ExchangeRate::new(
+-                    config.maker.ask_spread,
+-                    kraken_price_updates,
+-                    bitfinex_price_updates,
+-                    exolix_price_updates,
+-                    htx_price_updates,
+-                    hyperliquid_price_updates,
+-                    price_validity_duration,
+-                )
+-                .context("Invalid price feed configuration")?;
+-                kraken_rate
++                // Cairnport (second sweep P-3): the exchange feeds quote XMR, not VEY, and one
++                // feed must never move the price by itself. A VEY seller always quotes the
++                // operator's fixed price, changed only through the signed admin policy.
++                bail!("A VEY seller needs the operator fixed price (maker.cairnport_fixed_price_btc_per_vey): there is no VEY market feed, and the XMR feeds must not price VEY");
+             };
+             let namespace = XmrBtcNamespace::from_is_testnet(testnet);
+ 
+diff --git a/swap-controller-api/src/lib.rs b/swap-controller-api/src/lib.rs
+index 6267ef3..b9bd67d 100644
+--- a/swap-controller-api/src/lib.rs
++++ b/swap-controller-api/src/lib.rs
+@@ -233,11 +233,14 @@ pub trait AsbApi {
+     async fn get_fixed_price(&self) -> Result<FixedPriceResponse, ErrorObjectOwned>;
+     /// Cairnport: change the fixed price for new quotes. Agreed swaps keep their price.
+     /// `sequence` must be higher than the one in force; `policy_hash` is 64 hex chars.
++    /// Without `manual: true` the price moves at most 5 % per hour (second sweep P-3); larger
++    /// moves must be made by hand.
+     #[method(name = "set_fixed_price")]
+     async fn set_fixed_price(
+         &self,
+         btc_per_vey_sat: u64,
+         policy_hash: String,
+         sequence: u64,
++        manual: Option<bool>,
+     ) -> Result<FixedPriceResponse, ErrorObjectOwned>;
+ }
+diff --git a/swap-feed/src/lib.rs b/swap-feed/src/lib.rs
+index 03e0515..34090ed 100644
+--- a/swap-feed/src/lib.rs
++++ b/swap-feed/src/lib.rs
+@@ -9,8 +9,8 @@ pub mod traits;
+ // Re-exports for convenience
+ pub use kraken::{Error as KrakenError, PriceUpdates, connect};
+ pub use rate::{
+-    ExchangeRate, FixedRate, OperatorPrice, OperatorPriceHandle, Rate, load_operator_price,
+-    persist_operator_price,
++    ExchangeRate, FixedRate, MAX_AUTOMATIC_MOVE_PERMILLE, MOVE_WINDOW_SECS, OperatorPrice,
++    OperatorPriceHandle, Rate, check_price_move, load_operator_price, persist_operator_price,
+ };
+ pub use traits::LatestRate;
+ 
+diff --git a/swap-feed/src/rate.rs b/swap-feed/src/rate.rs
+index 34ec285..0d2ff4b 100644
+--- a/swap-feed/src/rate.rs
++++ b/swap-feed/src/rate.rs
+@@ -20,6 +20,49 @@ pub struct OperatorPrice {
+     pub sequence: u64,
+     /// Unix time the price came into force.
+     pub set_at: i64,
++    /// Cairnport (second sweep P-3): price at the start of the current move window, and when that
++    /// window started. Automatic changes may move at most `MAX_AUTOMATIC_MOVE_PERMILLE` from it.
++    #[serde(default)]
++    pub anchor_sat: u64,
++    #[serde(default)]
++    pub anchor_at: i64,
++}
++
++/// Cairnport (second sweep P-3): an automatic price change (the admin node following its price
++/// feeds) may move the price at most this much (per mille, 5 %) within `MOVE_WINDOW_SECS` of the
++/// price at the start of the window. Larger moves must be made by hand (`manual`).
++pub const MAX_AUTOMATIC_MOVE_PERMILLE: u64 = 50;
++pub const MOVE_WINDOW_SECS: i64 = 60 * 60;
++
++/// Cairnport (second sweep P-3): checks a price change against the move limit and returns the
++/// anchor (price, time) to store with the new price.
++pub fn check_price_move(
++    current: &OperatorPrice,
++    new_sat: u64,
++    now: i64,
++    manual: bool,
++) -> std::result::Result<(u64, i64), String> {
++    if manual {
++        // A change made by hand starts a new window at the new price.
++        return Ok((new_sat, now));
++    }
++    let (anchor_sat, anchor_at) = if current.anchor_sat == 0
++        || now.saturating_sub(current.anchor_at) >= MOVE_WINDOW_SECS
++        || now < current.anchor_at
++    {
++        (current.ask_sat, now)
++    } else {
++        (current.anchor_sat, current.anchor_at)
++    };
++    let diff = u128::from(new_sat.abs_diff(anchor_sat));
++    if diff * 1000 > u128::from(anchor_sat) * u128::from(MAX_AUTOMATIC_MOVE_PERMILLE) {
++        return Err(format!(
++            "an automatic price change may move at most {}.{} % per hour (from {anchor_sat} sat to {new_sat} sat is more); make this change by hand",
++            MAX_AUTOMATIC_MOVE_PERMILLE / 10,
++            MAX_AUTOMATIC_MOVE_PERMILLE % 10
++        ));
++    }
++    Ok((anchor_sat, anchor_at))
+ }
+ 
+ pub type OperatorPriceHandle = Arc<RwLock<OperatorPrice>>;
+@@ -404,6 +447,36 @@ mod tests {
+     const ONE: Decimal = Decimal::from_parts(1, 0, 0, false, 0);
+     const TEST_VALIDITY: Duration = Duration::from_secs(10 * 60);
+ 
++    fn price(ask_sat: u64, anchor_sat: u64, anchor_at: i64) -> OperatorPrice {
++        OperatorPrice {
++            ask_sat,
++            policy_hash: String::new(),
++            sequence: 1,
++            set_at: anchor_at,
++            anchor_sat,
++            anchor_at,
++        }
++    }
++
++    #[test]
++    fn automatic_price_moves_are_limited_per_hour() {
++        let t = 1_000_000;
++        let p = price(100_000, 100_000, t);
++        // Within 5 % of the anchor: allowed, anchor kept.
++        assert_eq!(check_price_move(&p, 105_000, t + 60, false), Ok((100_000, t)));
++        // A second step that adds up to more than 5 % in the same hour: refused.
++        let p2 = price(105_000, 100_000, t);
++        assert!(check_price_move(&p2, 106_000, t + 120, false).is_err());
++        // A 19 % move (one bad feed) is refused; by hand it passes and starts a new window.
++        assert!(check_price_move(&p, 81_000, t + 60, false).is_err());
++        assert_eq!(check_price_move(&p, 81_000, t + 60, true), Ok((81_000, t + 60)));
++        // After an hour the window starts again from the price in force.
++        assert_eq!(check_price_move(&p2, 110_000, t + 3_600, false), Ok((105_000, t + 3_600)));
++        // A file from before this rule (no anchor) anchors at the price in force.
++        assert!(check_price_move(&price(100_000, 0, 0), 104_000, t, false).is_ok());
++        assert!(check_price_move(&price(100_000, 0, 0), 120_000, t, false).is_err());
++    }
++
+     #[test]
+     fn sell_quote() {
+         let asking_price = bitcoin::Amount::from_btc(0.002_500).unwrap();
+diff --git a/swap/src/asb/rpc/server.rs b/swap/src/asb/rpc/server.rs
+index 36eb3b9..d782387 100644
+--- a/swap/src/asb/rpc/server.rs
++++ b/swap/src/asb/rpc/server.rs
+@@ -481,6 +481,7 @@ impl AsbApiServer for RpcImpl {
+         btc_per_vey_sat: u64,
+         policy_hash: String,
+         sequence: u64,
++        manual: Option<bool>,
+     ) -> Result<FixedPriceResponse, ErrorObjectOwned> {
+         let (handle, path) = self
+             .operator_price
+@@ -516,11 +517,19 @@ impl AsbApiServer for RpcImpl {
+                 current.sequence
+             )));
+         }
++        let now = time::OffsetDateTime::now_utc().unix_timestamp();
++        // Second sweep P-3: an automatic change (the admin node following its feeds) moves the
++        // price at most 5 % per hour; anything larger must be made by hand.
++        let (anchor_sat, anchor_at) =
++            swap_feed::check_price_move(&current, btc_per_vey_sat, now, manual == Some(true))
++                .map_err(price_error)?;
+         let new = swap_feed::OperatorPrice {
+             ask_sat: btc_per_vey_sat,
+             policy_hash,
+             sequence,
+-            set_at: time::OffsetDateTime::now_utc().unix_timestamp(),
++            set_at: now,
++            anchor_sat,
++            anchor_at,
+         };
+         // Persist first: a restart must never fall back to an older price.
+         swap_feed::persist_operator_price(path, &new).into_json_rpc_result()?;
+@@ -531,6 +540,7 @@ impl AsbApiServer for RpcImpl {
+             new_sat = new.ask_sat,
+             policy_hash = %new.policy_hash,
+             sequence = new.sequence,
++            manual = manual == Some(true),
+             "Cairnport operator price changed; new quotes and swap setups use it, agreed swaps keep theirs"
+         );
+         Ok(to_fixed_price_response(&new))
+-- 
+2.43.0
+

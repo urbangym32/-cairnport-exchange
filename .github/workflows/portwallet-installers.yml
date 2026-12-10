@@ -9,7 +9,24 @@
 #
 # Runs by hand (Actions > Portwallet installers > Run workflow), on tags portwallet-v*, and on pull
 # requests that change the build inputs. macOS runner minutes cost more on private repositories.
-# Installers are not code-signed yet (needs Cairnport's Apple Developer and Windows signing accounts).
+# 4. release:    a separate job recomputes every installer's SHA-256 from the uploaded files, checks
+#                them against each build job's list, writes one SHA256SUMS.txt, signs it when a
+#                release key is configured, and records GitHub build provenance (attestations).
+#
+# Release builds are pushes of a tag portwallet-v* only. Only they get the "release" environment
+# (whose secrets are the signing keys; Cairnport sets it up with required reviewers and a
+# deployment rule that allows only portwallet-v* tags, see docs/wallet/INSTALLERS.md), run the
+# signing steps, and get GitHub attestations. Every other run (pull requests, manual runs from any
+# ref) builds unsigned, unattested installers whose artifact names end in "-dev-unsigned".
+# Code signing also needs the signing secrets; without them the signing steps are skipped.
+#
+# Trust inputs (second sweep EP-5): the Bitcoin checkpoint and Cairnport's Electrum servers come
+# from reviewed files in the tagged source (swap/portwallet/release-inputs/), never from mutable
+# repository variables. A variable that is still set must equal the file, or the build fails. The
+# checkpoint's full header is checked (proof of work against its own bits, the wallet's minimum
+# difficulty, its age), release tags fetch it again from two independent block explorers, the
+# trust-anchor manifest must match (scripts/check-trust-anchors.py), and the baked values are
+# written to RELEASE-INPUTS.txt, which goes into the signed SHA256SUMS.txt.
 name: Portwallet installers
 
 on:
@@ -18,7 +35,7 @@ on:
       tor_version:
         description: "Tor Browser release whose Tor Expert Bundle to ship"
         required: false
-        default: "15.0.3"
+        default: "16.0.3"
   push:
     tags: ["portwallet-v*"]
   pull_request:
@@ -27,6 +44,11 @@ on:
       - "swap/portwallet/**"
       - "swap/patches/eigenwallet/**"
       - "patches/veylorah-fcmp/**"
+      - "scripts/lib/verify-tor-sig.sh"
+      - "scripts/release-inputs.py"
+      - "scripts/check-trust-anchors.py"
+      - "swap/portwallet/release-inputs/**"
+      - "security/**"
 
 permissions:
   contents: read
@@ -36,9 +58,22 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # "true" only for a pushed portwallet-v* tag (see the top of this file).
+  RELEASE_BUILD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v') }}
+  # Appended to every artifact name of a non-release run.
+  ARTIFACT_SUFFIX: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')) && '-dev-unsigned' || '' }}
   VEYLORAH_REPO: https://github.com/Veylorahlab/veylorah
   VEYLORAH_COMMIT: 806e8a8cd3b2ab0c6a1811bec77461189ed5c85d
-  TOR_VERSION: ${{ github.event.inputs.tor_version || '15.0.3' }}
+  TOR_VERSION: ${{ github.event.inputs.tor_version || '16.0.3' }}
+  # Oldest Tor Browser release whose Tor may ship (security releases, review D-2/E4). Raise it
+  # whenever the Tor Project publishes a Tor security release; the build fails below it.
+  TOR_MIN_VERSION: "16.0.3"
+  # Exact tool versions (review D-8/E10).
+  # Node 22 LTS security release (nodejs.org/dist/index.json); check it whenever TOR_MIN_VERSION
+  # is reviewed.
+  NODE_VERSION: "22.24.0"
+  DPRINT_VERSION: "0.50.2"
+  TYPESHARE_VERSION: "1.13.3"
 
 jobs:
   wallet-rpc:
@@ -102,6 +137,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: cairnport
+          persist-credentials: false
       - name: Veylorah source at the pinned commit + Cairnport patches
         run: |
           set -euo pipefail
@@ -111,8 +147,11 @@ jobs:
           git -c advice.detachedHead=false checkout -q "$VEYLORAH_COMMIT"
           git submodule update -q --init --recursive --depth 1
           for p in ../cairnport/patches/veylorah-fcmp/0*.patch; do patch -p1 --forward --batch --fuzz=0 < "$p"; done
+      # Only pull-request test builds use the cache. Tag and manual runs, whose installers people
+      # download, always build from scratch, so a poisoned cache entry can never reach them.
       - name: Restore depends cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4 # zizmor: ignore[cache-poisoning] pull requests only, see the comment above
         with:
           path: veylorah/contrib/depends/built
           key: vey-depends-${{ matrix.host }}-${{ env.VEYLORAH_COMMIT }}-${{ hashFiles('cairnport/patches/veylorah-fcmp/*.patch') }}
@@ -136,9 +175,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Fetch and verify
         run: |
           set -euo pipefail
+          if [ "$(printf '%s\n%s\n' "$TOR_MIN_VERSION" "$TOR_VERSION" | sort -V | head -1)" != "$TOR_MIN_VERSION" ]; then
+            echo "::error::Tor Browser $TOR_VERSION is older than the minimum $TOR_MIN_VERSION"; exit 1
+          fi
+          # The signature check itself first (offline, throwaway keys: revoked or expired signing
+          # (sub)keys refused, an expired old subkey ignored). Same check as the Haveno tor-binary build.
+          swap/portwallet/test-fetch-tor.sh
           for p in linux-x86_64 windows-x86_64 macos-aarch64 macos-x86_64; do
             swap/portwallet/fetch-tor.sh "$TOR_VERSION" "$p" "tor-$p"
           done
@@ -148,10 +195,61 @@ jobs:
           path: tor-*/
           if-no-files-found: error
 
+  release-inputs:
+    name: Release trust inputs (reviewed files)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Review M-3: the checker and the signer keys come from the parent commit, not from the
+      # commit being built, and a release build needs a signed manifest.
+      - name: Trust anchors match the reviewed, signed manifest
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/anchors"; mkdir -p "$tmp"
+          base=HEAD^
+          if git cat-file -e "$base:scripts/check-trust-anchors.py" 2>/dev/null; then
+            git show "$base:scripts/check-trust-anchors.py" > "$tmp/check-trust-anchors.py"
+          else
+            echo "::warning::$base has no trust-anchor checker yet; using this commit's copy"
+            cp scripts/check-trust-anchors.py "$tmp/check-trust-anchors.py"
+          fi
+          git show "$base:security/allowed_signers" > "$tmp/allowed_signers" 2>/dev/null || : > "$tmp/allowed_signers"
+          req=""
+          if [ "$RELEASE_BUILD" = true ]; then req=--require-signature; fi
+          python3 -I "$tmp/check-trust-anchors.py" --root . --signers "$tmp/allowed_signers" $req
+      - name: Check the files and compare them with any repository variable
+        env:
+          VAR_BTC: ${{ vars.CAIRNPORT_BTC_CHECKPOINTS }}
+          VAR_ELECTRUM: ${{ vars.CAIRNPORT_ELECTRUM_MAINNET }}
+          # Review L-3: optional; if set, each must equal its reviewed file.
+          VAR_NOTICE_KEY: ${{ vars.CAIRNPORT_RELEASE_NOTICE_KEY }}
+          VAR_NOTICE_URL: ${{ vars.CAIRNPORT_RELEASE_NOTICE_URL }}
+          VAR_SELLERS: ${{ vars.CAIRNPORT_VERIFIED_SELLERS }}
+        run: |
+          set -euo pipefail
+          rel=""
+          if [ "$RELEASE_BUILD" = true ] || [ "$GITHUB_REF_TYPE" = tag ]; then rel=--release; fi
+          python3 -I scripts/release-inputs.py env $rel --github-env "$RUNNER_TEMP/inputs.env" --var-btc "$VAR_BTC" --var-electrum "$VAR_ELECTRUM" \
+            --var-notice-key "$VAR_NOTICE_KEY" --var-notice-url "$VAR_NOTICE_URL" --var-sellers "$VAR_SELLERS"
+          python3 -I scripts/release-inputs.py manifest RELEASE-INPUTS.txt
+      - name: Fetch the checkpoint again from two independent block explorers (release tags)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')
+        run: python3 -I scripts/release-inputs.py crosscheck
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-inputs${{ env.ARTIFACT_SUFFIX }}
+          path: RELEASE-INPUTS.txt
+          if-no-files-found: error
+
   app:
     name: Portwallet ${{ matrix.target }}
-    needs: [wallet-rpc, tor]
+    needs: [wallet-rpc, tor, release-inputs]
     runs-on: ${{ matrix.runner }}
+    # Signing secrets live in the protected "release" environment, which only tag pushes use.
+    environment: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')) && 'release' || '' }}
     defaults:
       run:
         shell: bash
@@ -196,27 +294,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: cairnport
+          persist-credentials: false
       - name: Linux build packages
         if: startsWith(matrix.runner, 'ubuntu')
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libjavascriptcoregtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf protobuf-compiler \
+            libjavascriptcoregtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             nsis lld llvm g++-mingw-w64-x86-64 file
-      - name: macOS build packages
-        if: startsWith(matrix.runner, 'macos')
-        run: brew install protobuf
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: lts/*
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, pinned
         with:
           toolchain: "1.92.0"
           targets: ${{ matrix.target }}
       - name: Binding generators (same versions as eigenwallet's own CI)
         run: |
-          cargo install typeshare-cli --version 1.13.3 --locked
-          npm install --global dprint@0.50
+          cargo install typeshare-cli --version "$TYPESHARE_VERSION" --locked
+          npm install --global "dprint@$DPRINT_VERSION"
       - name: Portwallet source (eigenwallet 5.1.0 + Cairnport patches)
         run: cairnport/swap/portwallet/prepare-tree.sh "$RUNNER_TEMP/pw"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -227,14 +324,55 @@ jobs:
         with:
           name: tor
           path: ${{ runner.temp }}/tor
+      - name: "macOS signing: keychain (release tags only, when the Apple secrets exist)"
+        if: startsWith(matrix.runner, 'macos') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "No Apple signing secrets: the macOS app stays unsigned."; exit 0
+          fi
+          kc="$RUNNER_TEMP/sign.keychain-db"
+          # A random password, unrelated to the certificate's (the keychain is deleted at the end).
+          kcpw=$(openssl rand -hex 32); echo "::add-mask::$kcpw"
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/cert.p12"' EXIT
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          # -x: the private key can be used for signing but never exported from the keychain.
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -x -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
+          # shellcheck disable=SC2046 # the existing keychain list, one word each
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          echo "MACOS_SIGNING=1" >> "$GITHUB_ENV"
       - name: Place wallet-rpc and Tor; pin the wallet-rpc hash
         shell: bash
+        env:
+          # Used only when the keychain step (release tags only) set MACOS_SIGNING.
+          APPLE_SIGNING_IDENTITY: ${{ env.RELEASE_BUILD == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           core="$RUNNER_TEMP/pw/core"; rb="$core/release-bin"
           mkdir -p "$rb/tor"
-          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          ext=""; case "$MATRIX_TARGET" in *windows*) ext=".exe" ;; esac
           src="$RUNNER_TEMP/rpc/veylorah-wallet-rpc$ext"
+          # macOS: wallet-rpc and Tor are signed (hardened runtime) before the hash is taken, so
+          # the hash compiled into the app is that of the signed wallet-rpc it ships.
+          if [ "${MACOS_SIGNING:-}" = 1 ]; then
+            chmod +x "$src"
+            codesign --force --timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$src"
+            for f in "$RUNNER_TEMP/tor/tor-${{ matrix.tor }}/"* "$RUNNER_TEMP/tor/tor-${{ matrix.tor }}/pluggable_transports/"*; do
+              [ -f "$f" ] || continue
+              case "$f" in *.txt|*.json|*/geoip|*/geoip6) ;; *) codesign --force --timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$f" ;; esac
+            done
+          fi
           dst="$rb/veylorah-wallet-rpc-${{ matrix.target }}$ext"
           cp "$src" "$dst"; chmod +x "$dst"
           if [[ "${{ matrix.bundles }}" == *appimage* ]]; then
@@ -242,11 +380,29 @@ jobs:
             # makes its change a no-op, so the hash pinned below matches the installed file.
             patchelf --set-rpath '$ORIGIN/../lib' "$dst"
           fi
-          cp -p "$RUNNER_TEMP/tor/tor-${{ matrix.tor }}/"* "$rb/tor/"
+          cp -pR "$RUNNER_TEMP/tor/tor-${{ matrix.tor }}/"* "$rb/tor/"
           chmod +x "$rb/tor/tor$ext"
+          # Pluggable transports for bridges (second sweep TOR-1); artifacts lose the exec bit.
+          chmod +x "$rb/tor/pluggable_transports/lyrebird$ext" "$rb/tor/pluggable_transports/snowflake-client$ext"
+          test -f "$rb/tor/pluggable_transports/pt_config.json"
           h=$( (sha256sum "$dst" 2>/dev/null || shasum -a 256 "$dst") | awk '{print $1}')
           echo "PORTWALLET_VEY_WALLET_RPC_SHA256=$h" >> "$GITHUB_ENV"
           echo "wallet-rpc sha256 $h"; cat "$rb/tor/VERSION.txt"
+      - name: Release trust inputs from the reviewed files (second sweep EP-5)
+        env:
+          VAR_BTC: ${{ vars.CAIRNPORT_BTC_CHECKPOINTS }}
+          VAR_ELECTRUM: ${{ vars.CAIRNPORT_ELECTRUM_MAINNET }}
+          # Review L-3: optional; if set, each must equal its reviewed file.
+          VAR_NOTICE_KEY: ${{ vars.CAIRNPORT_RELEASE_NOTICE_KEY }}
+          VAR_NOTICE_URL: ${{ vars.CAIRNPORT_RELEASE_NOTICE_URL }}
+          VAR_SELLERS: ${{ vars.CAIRNPORT_VERIFIED_SELLERS }}
+        run: |
+          set -euo pipefail
+          rel=""
+          if [ "$RELEASE_BUILD" = true ] || [ "$GITHUB_REF_TYPE" = tag ]; then rel=--release; fi
+          python3 -I cairnport/scripts/release-inputs.py --root cairnport env $rel --github-env "$GITHUB_ENV" \
+            --var-btc "$VAR_BTC" --var-electrum "$VAR_ELECTRUM" \
+            --var-notice-key "$VAR_NOTICE_KEY" --var-notice-url "$VAR_NOTICE_URL" --var-sellers "$VAR_SELLERS"
       - name: Windows cross toolchain
         if: contains(matrix.target, 'windows')
         run: |
@@ -258,12 +414,48 @@ jobs:
         working-directory: ${{ runner.temp }}/pw/core
         env:
           RUST_MIN_STACK: "67108864"
-          # Cairnport's own Electrum servers (deploy/electrum), set as a repository variable.
-          VITE_CAIRNPORT_ELECTRUM_MAINNET: ${{ vars.CAIRNPORT_ELECTRUM_MAINNET }}
+          # VITE_CAIRNPORT_ELECTRUM_MAINNET (Cairnport's own Electrum servers; the app always adds
+          # independent public servers beside them) and CAIRNPORT_BTC_CHECKPOINTS (Bitcoin mainnet
+          # checkpoint "height:blockhash"; with CAIRNPORT_RELEASE set, bitcoin-wallet/build.rs fails
+          # without a recent one) come from the previous step, read from
+          # swap/portwallet/release-inputs/ (docs/wallet/INSTALLERS.md).
+          CAIRNPORT_RELEASE: ${{ env.RELEASE_BUILD == 'true' && '1' || '' }}
           MATRIX_BUNDLES: ${{ matrix.bundles }}
         run: |
+          set -euo pipefail
+          if [ -z "$CAIRNPORT_BTC_CHECKPOINTS" ]; then
+            if [ "$RELEASE_BUILD" = true ] || [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::swap/portwallet/release-inputs/btc-checkpoints.txt holds no checkpoint (needed for a release; see docs/wallet/INSTALLERS.md)"; exit 1
+            fi
+            echo "::warning::No Bitcoin checkpoint in swap/portwallet/release-inputs/btc-checkpoints.txt: development build without one"
+          fi
+          if [ "$RELEASE_BUILD" = true ] && [ "$CAIRNPORT_RELEASE" != 1 ]; then
+            echo "::error::Release build without CAIRNPORT_RELEASE=1"; exit 1
+          fi
+          # Review L-3: the release notice key/URL and the verified sellers (from
+          # swap/portwallet/release-inputs/); src-tauri/build.rs also refuses a release without them.
+          if [ "$RELEASE_BUILD" = true ] || [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ -z "${CAIRNPORT_RELEASE_NOTICE_KEY:-}" ] || [ -z "${CAIRNPORT_RELEASE_NOTICE_URL:-}" ] || [ -z "${CAIRNPORT_VERIFIED_SELLERS:-}" ]; then
+              echo "::error::release-notice.txt and verified-sellers.txt in swap/portwallet/release-inputs/ must be filled for a release"; exit 1
+            fi
+          fi
+          # A release (or any tag build) must not silently fall back to the development server
+          # list. Other runs may: their artifacts are named "-dev-unsigned" (ARTIFACT_SUFFIX).
+          if [ -z "$VITE_CAIRNPORT_ELECTRUM_MAINNET" ]; then
+            if [ "$RELEASE_BUILD" = true ] || [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::swap/portwallet/release-inputs/electrum-mainnet.txt lists no server (needed for a release)"; exit 1
+            fi
+            echo "::warning::No server in swap/portwallet/release-inputs/electrum-mainnet.txt: development build with upstream's Electrum list"
+          fi
+          # Yarn comes through corepack at the version and sha512 in package.json "packageManager".
           corepack enable
-          (cd src-gui && yarn install --immutable)
+          # Install without running any package's install scripts (--mode=skip-build): Yarn keeps
+          # no checksum for the platform-specific packages (Tauri CLI, esbuild, rollup, swc), so
+          # check them against src-gui/native-packages.json first; only then run the packages'
+          # build scripts (yarn rebuild) and anything else from node_modules.
+          (cd src-gui && yarn install --immutable --mode=skip-build)
+          node src-gui/scripts/verify-native-packages.mjs
+          (cd src-gui && yarn rebuild)
           # Yarn 4 does not run "prebuild", so make the generated TypeScript bindings here.
           (cd src-gui && yarn run gen-bindings)
           # The bundle list goes in through config: when cross-building for Windows,
@@ -284,6 +476,21 @@ jobs:
           # NO_STRIP: stripping would change wallet-rpc and break its pinned hash.
           NO_STRIP=true LD_LIBRARY_PATH="$PWD/release-bin/tor" src-gui/node_modules/.bin/tauri bundle \
             --target ${{ matrix.target }} --bundles appimage --config src-tauri/tauri.release.conf.json
+      - name: The shipped built-in bridges all pass the app's bridge grammar (review L-8)
+        if: contains(matrix.target, 'linux')
+        working-directory: ${{ runner.temp }}/pw/core
+        env:
+          RUST_MIN_STACK: "67108864"
+        run: |
+          set -euo pipefail
+          # Every built-in line of pt_config.json must parse; otherwise a Tor Browser update that
+          # changes them would silently leave users with no bridges of that transport.
+          for p in linux-x86_64 windows-x86_64 macos-aarch64 macos-x86_64; do
+            f="$RUNNER_TEMP/tor/tor-$p/pluggable_transports/pt_config.json"
+            echo "== $f"
+            CAIRNPORT_PT_CONFIG="$f" cargo test --locked --release --target ${{ matrix.target }} -p portwallet --lib \
+              tor_bridges::tests::shipped_pt_config_keeps_every_builtin_bridge -- --ignored --exact
+          done
       - name: "Windows: only system DLLs may be needed"
         if: contains(matrix.target, 'windows')
         working-directory: ${{ runner.temp }}/pw/core
@@ -307,32 +514,108 @@ jobs:
             *linux*)
               dpkg-deb -x deb/*.deb "$x/deb"; check "$(find "$x/deb" -name veylorah-wallet-rpc -type f)"
               test -x "$(find "$x/deb" -path '*/tor/tor' -type f)"
+              test -x "$(find "$x/deb" -path '*/tor/pluggable_transports/lyrebird' -type f)"
+              test -x "$(find "$x/deb" -path '*/tor/pluggable_transports/snowflake-client' -type f)"
               ai=$(ls appimage/*.AppImage); chmod +x "$ai"; (cd "$x" && "$OLDPWD/$ai" --appimage-extract >/dev/null)
               check "$(find "$x/squashfs-root" -name veylorah-wallet-rpc -type f | head -1)"
-              test -x "$(find "$x/squashfs-root" -path '*/tor/tor' -type f | head -1)" ;;
+              test -x "$(find "$x/squashfs-root" -path '*/tor/tor' -type f | head -1)"
+              test -x "$(find "$x/squashfs-root" -path '*/tor/pluggable_transports/lyrebird' -type f | head -1)" ;;
             *darwin*)
               check macos/*.app/Contents/MacOS/veylorah-wallet-rpc
-              test -x macos/*.app/Contents/Resources/tor/tor ;;
+              test -x macos/*.app/Contents/Resources/tor/tor
+              test -x macos/*.app/Contents/Resources/tor/pluggable_transports/lyrebird
+              test -x macos/*.app/Contents/Resources/tor/pluggable_transports/snowflake-client ;;
             *windows*)
               sudo apt-get install -y p7zip-full >/dev/null
               7z x -y -o"$x/nsis" nsis/*-setup.exe >/dev/null
               check "$(find "$x/nsis" -iname 'veylorah-wallet-rpc.exe' -type f | head -1)"
               test -f "$(find "$x/nsis" -ipath '*tor/tor.exe' -type f | head -1)"
+              test -f "$(find "$x/nsis" -ipath '*tor/pluggable_transports/lyrebird.exe' -type f | head -1)"
               f=$(find "$x/nsis" -iname 'WebView2Loader.dll' | head -1); [ -n "$f" ] || echo "::warning::WebView2Loader.dll not found in the installer" ;;
           esac
 
+      - name: "Windows signing: installer (release tags only, when the certificate secrets exist)"
+        if: contains(matrix.target, 'windows') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')
+        working-directory: ${{ runner.temp }}/pw/core/target/${{ matrix.target }}/release/bundle
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WINDOWS_CERTIFICATE" ]; then
+            echo "No Windows signing secrets: the installer stays unsigned."; exit 0
+          fi
+          sudo apt-get install -y osslsigncode >/dev/null
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/cert.pfx" "$RUNNER_TEMP/cert.pw"' EXIT
+          echo "$WINDOWS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.pfx"
+          printf '%s' "$WINDOWS_CERTIFICATE_PASSWORD" > "$RUNNER_TEMP/cert.pw"
+          for f in nsis/*-setup.exe; do
+            osslsigncode sign -pkcs12 "$RUNNER_TEMP/cert.pfx" -readpass "$RUNNER_TEMP/cert.pw" \
+              -n Portwallet -h sha256 -ts http://timestamp.digicert.com -in "$f" -out "$f.signed"
+            mv "$f.signed" "$f"
+            osslsigncode verify -in "$f" | grep -q "Signature verification: ok" || { echo "::error::$f signature check failed"; exit 1; }
+          done
+      - name: "macOS signing: app, disk image, notarization (release tags only, when the Apple secrets exist)"
+        if: startsWith(matrix.runner, 'macos') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')
+        working-directory: ${{ runner.temp }}/pw/core/target/${{ matrix.target }}/release/bundle
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # Notarization with an App Store Connect API key (a file, never on a command line).
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [ "${MACOS_SIGNING:-}" != 1 ]; then echo "macOS app stays unsigned."; exit 0; fi
+          # eigenwallet's own entitlements (JIT for the web view), as in tauri.conf.json.
+          app=$(ls -d macos/*.app); ent="$RUNNER_TEMP/pw/core/src-tauri/Entitlements.plist"
+          [ -f "$ent" ] || { echo "::error::$ent is missing: the app cannot be signed with its entitlements"; exit 1; }
+          want="$PORTWALLET_VEY_WALLET_RPC_SHA256"
+          # Inside out: the Tor files and wallet-rpc are already signed (before the hash pin);
+          # signing the app seals them without changing them.
+          codesign --force --timestamp --options runtime --entitlements "$ent" --sign "$APPLE_SIGNING_IDENTITY" "$app"
+          codesign --verify --strict --deep "$app"
+          got=$(shasum -a 256 "$app/Contents/MacOS/veylorah-wallet-rpc" | awk '{print $1}')
+          [ "$got" = "$want" ] || { echo "::error::signing changed wallet-rpc ($got != $want)"; exit 1; }
+          # A new disk image with the signed app (Tauri's one holds the unsigned app). It keeps
+          # the drag-to-install layout (the app beside a link to /Applications); Tauri's window
+          # size and icon positions are not reproduced.
+          name=$(basename "$(ls dmg/*.dmg)"); rm -f dmg/*.dmg
+          stage=$(mktemp -d); ditto "$app" "$stage/$(basename "$app")"; ln -s /Applications "$stage/Applications"
+          hdiutil create -volname Portwallet -srcfolder "$stage" -ov -format UDZO "dmg/$name"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dmg/$name"
+          if [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ]; then
+            umask 077
+            key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY_ID.p8"
+            trap 'rm -f "$key"' EXIT
+            printf '%s\n' "$APPLE_API_KEY" > "$key"
+            xcrun notarytool submit "dmg/$name" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait
+            xcrun stapler staple "dmg/$name"
+          else
+            echo "::warning::Signed but not notarized (APPLE_API_KEY/APPLE_API_KEY_ID/APPLE_API_ISSUER not set)"
+          fi
+      - name: "macOS signing: remove the keychain"
+        if: always() && startsWith(matrix.runner, 'macos')
+        run: |
+          if [ -f "$RUNNER_TEMP/sign.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/sign.keychain-db" || true; fi
+          rm -f "$RUNNER_TEMP/cert.p12"
       - name: Collect installers
         shell: bash
         run: |
           set -euo pipefail
           b="$RUNNER_TEMP/pw/core/target/${{ matrix.target }}/release/bundle"
           mkdir -p out
-          find "$b" -maxdepth 2 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) -exec cp {} out/ \;
-          ls out | grep -q . || { echo "::error::no installer produced"; exit 1; }
-          (cd out && (sha256sum * 2>/dev/null || shasum -a 256 *) > SHA256SUMS-${{ matrix.target }}.txt; cat SHA256SUMS-*)
+          find "$b" -maxdepth 2 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) -print0 |
+            while IFS= read -r -d '' f; do
+              [ ! -e "out/$(basename "$f")" ] || { echo "::error::two installers named $(basename "$f")"; exit 1; }
+              cp -n "$f" out/
+            done
+          [ -n "$(find out -mindepth 1 -maxdepth 1 -type f)" ] || { echo "::error::no installer produced"; exit 1; }
+          (cd out && (sha256sum -- * 2>/dev/null || shasum -a 256 -- *) > SHA256SUMS-${{ matrix.target }}.txt; cat SHA256SUMS-*)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: portwallet-${{ matrix.target }}
+          name: portwallet-${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}
           path: out/
           if-no-files-found: error
       - name: Show the end of the output on failure
@@ -341,3 +624,113 @@ jobs:
           unset BASH_ENV
           tail -n 80 "$RUNNER_TEMP/steps.log" 2>/dev/null | cut -c1-400 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}' > "$RUNNER_TEMP/tail.txt" || true
           echo "::error title=Last output::$(cut -c1-60000 "$RUNNER_TEMP/tail.txt")"
+
+  # Checks and seals what the build jobs uploaded, in a job of its own: the checksums are
+  # recomputed here from the downloaded files and must match each build job's list exactly (same
+  # set of names, no duplicates, no paths). This is a consistency check of what was uploaded: the
+  # files themselves still come from the build jobs. On a release tag, the list is signed when a
+  # release key is configured, and GitHub attests each file (build provenance; check with
+  # "gh attestation verify <file> --repo <owner>/<repo> --signer-workflow
+  # <owner>/<repo>/.github/workflows/portwallet-installers.yml --source-ref refs/tags/portwallet-vX.Y.Z").
+  release:
+    name: Checksums, signature and provenance
+    needs: [app, release-inputs]
+    runs-on: ubuntu-latest
+    # The release key is an environment secret of the protected "release" environment (tags only).
+    environment: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')) && 'release' || '' }}
+    # Only this job may request the OIDC token and write attestations.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: portwallet-*${{ env.ARTIFACT_SUFFIX }}
+          path: dl
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-inputs${{ env.ARTIFACT_SUFFIX }}
+          path: inputs
+      - name: Recompute and compare checksums
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          mkdir release
+          n=0
+          for d in dl/portwallet-*/; do
+            n=$((n + 1))
+            lists=$(find "$d" -mindepth 1 -maxdepth 1 -name 'SHA256SUMS-*.txt' -type f)
+            [ "$(printf '%s\n' "$lists" | grep -c .)" = 1 ] || { echo "::error::$d must hold exactly one SHA256SUMS-*.txt"; exit 1; }
+            list=$lists
+            # Only plain files directly in the artifact.
+            if find "$d" -mindepth 1 ! -type f | grep -q .; then echo "::error::$d holds something other than plain files"; exit 1; fi
+            # Every line "<sha256>  <name>" (or " *<name>"); a name is one file name: no "/" or
+            # "\", not "." or "..", not the list itself.
+            if grep -vqE '^[0-9a-f]{64} [ *][^/\\]+$' "$list"; then echo "::error::$list has a malformed line or a path"; exit 1; fi
+            names=$(sed -E 's/^[0-9a-f]{64} [ *]//' "$list" | sort)
+            if printf '%s\n' "$names" | grep -qxE '\.|\.\.|SHA256SUMS-.*'; then echo "::error::$list names a forbidden file"; exit 1; fi
+            dups=$(printf '%s\n' "$names" | uniq -d)
+            [ -z "$dups" ] || { echo "::error::$list names a file twice: $dups"; exit 1; }
+            files=$(find "$d" -mindepth 1 -maxdepth 1 -type f ! -name 'SHA256SUMS-*.txt' -printf '%f\n' | sort)
+            [ -n "$files" ] || { echo "::error::$d holds no installer"; exit 1; }
+            [ "$names" = "$files" ] || { echo "::error::$list does not name exactly the files of $d"; diff <(printf '%s\n' "$names") <(printf '%s\n' "$files") || true; exit 1; }
+            (cd "$d" && sha256sum -c --strict "$(basename "$list")") || { echo "::error::$list does not match the files"; exit 1; }
+            while IFS= read -r f; do
+              [ ! -e "release/$f" ] || { echo "::error::two artifacts hold a file named $f"; exit 1; }
+              cp -n -- "$d$f" "release/$f"
+              cmp -s -- "$d$f" "release/$f" || { echo "::error::copy of $f differs"; exit 1; }
+            done <<< "$files"
+          done
+          [ "$n" = 4 ] || { echo "::error::expected the installers of 4 build jobs, found $n"; exit 1; }
+          # The trust inputs baked into this release (second sweep EP-5), covered by SHA256SUMS.txt.
+          [ ! -e release/RELEASE-INPUTS.txt ] || { echo "::error::an artifact holds a file named RELEASE-INPUTS.txt"; exit 1; }
+          cp inputs/RELEASE-INPUTS.txt release/RELEASE-INPUTS.txt
+          (cd release && sha256sum -- * > ../SHA256SUMS.txt) && mv SHA256SUMS.txt release/
+          cat release/SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt (release tags only, when a release key exists)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')
+        env:
+          RELEASE_GPG_KEY: ${{ secrets.CAIRNPORT_RELEASE_GPG_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.CAIRNPORT_RELEASE_GPG_PASSPHRASE }}
+          RELEASE_MINISIGN_KEY: ${{ secrets.CAIRNPORT_RELEASE_MINISIGN_KEY }}
+          RELEASE_MINISIGN_PASSWORD: ${{ secrets.CAIRNPORT_RELEASE_MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -rf "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/gpg.pw" "$RUNNER_TEMP/minisign.key"' EXIT
+          if [ -n "$RELEASE_GPG_KEY" ]; then
+            export GNUPGHOME="$RUNNER_TEMP/gnupg"; mkdir -p "$GNUPGHOME"
+            echo "$RELEASE_GPG_KEY" | gpg --batch --import
+            printf '%s' "$RELEASE_GPG_PASSPHRASE" > "$RUNNER_TEMP/gpg.pw"
+            gpg --batch --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/gpg.pw" \
+              --armor --detach-sign -o release/SHA256SUMS.txt.asc release/SHA256SUMS.txt
+            gpg --batch --verify release/SHA256SUMS.txt.asc release/SHA256SUMS.txt
+          else
+            echo "No CAIRNPORT_RELEASE_GPG_KEY: SHA256SUMS.txt is not GPG-signed."
+          fi
+          if [ -n "$RELEASE_MINISIGN_KEY" ]; then
+            sudo apt-get update >/dev/null && sudo apt-get install -y minisign >/dev/null
+            printf '%s\n' "$RELEASE_MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
+            printf '%s\n' "$RELEASE_MINISIGN_PASSWORD" | minisign -S -s "$RUNNER_TEMP/minisign.key" -m release/SHA256SUMS.txt
+          else
+            echo "No CAIRNPORT_RELEASE_MINISIGN_KEY: SHA256SUMS.txt is not minisign-signed."
+          fi
+      - name: Build provenance (GitHub attestation, release tags only)
+        # Only release builds are attested, so an attestation always means "built by this
+        # workflow from a portwallet-v* tag" (check with --signer-workflow and --source-ref).
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/*.deb
+            release/*.AppImage
+            release/*.dmg
+            release/*-setup.exe
+            release/RELEASE-INPUTS.txt
+            release/SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: portwallet-release${{ env.ARTIFACT_SUFFIX }}
+          path: release/
+          if-no-files-found: error

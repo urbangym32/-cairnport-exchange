@@ -1,0 +1,203 @@
+From 2ff80b97a2a689d58f00afbd3d16269c86195138 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 03:56:04 +0000
+Subject: [PATCH 137/183] Cairnport: hold a market while its price or mode
+ change waits for a co-signer, and refuse far-ahead price records (second
+ sweep P-4)
+
+A price or mode record that needs a second admin was visible to every node as
+PENDING for up to 72 hours, and a record dated up to 10 minutes ahead as FUTURE.
+Anyone reading the store could trade ahead of a known price change (buy the open
+market at the old price, sell at the coming fixed price).
+
+- While a SET_MARKET_POLICY record for a market waits for its co-signature, new
+  offers, offer signing and takes on that market are refused (a built-in short
+  pause). The hold ends when the record applies, or after 6 hours at the latest,
+  and one admin can start at most one hold a day, so a stolen PRICING key cannot
+  hold a market for long. Running trades and releases are not affected.
+- Price, mode and fee records may be dated at most 60 seconds ahead of a node's
+  clock; a record dated later waits unseen in the node's pool (not stored, not
+  relayed) until its time, instead of being shown as FUTURE for 10 minutes.
+- Takes keep using the policy in force at trade time; offers made under an old
+  policy already expire and a take in progress fails before any deposit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../admin/CairnportAdminAdmission.java        |  2 +-
+ .../cairnport/admin/CairnportAdminPause.java  |  9 ++++-
+ .../cairnport/admin/CairnportAdminRules.java  |  7 ++++
+ .../cairnport/admin/CairnportAdminState.java  | 31 ++++++++++++++-
+ .../cairnport/admin/CairnportAdminTest.java   | 38 +++++++++++++++++++
+ 5 files changed, 84 insertions(+), 3 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index d3a7a1997..09a68e6d4 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -299,7 +299,7 @@ final class CairnportAdminAdmission {
+ 
+     /** Whether the record may be taken in now, should wait for a record that makes it placeable, or is refused. */
+     Verdict judge(CairnportAdminRecord r, long now) {
+-        if (r.getCreatedAt() > now + CairnportAdminRules.MAX_FUTURE_SKEW_MS) return Verdict.WAIT;
++        if (r.getCreatedAt() > now + CairnportAdminRules.maxFutureSkew(r.getRecordType())) return Verdict.WAIT; // second sweep P-4: policy records barely ahead
+         if (r.isRootRecord()) {
+             String root = r.getSignerHex();
+             if (perRoot.getOrDefault(root, 0) >= MAX_ROOT_PER_KEY) return Verdict.REFUSE;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java
+index 8d3c11b64..f57701fdb 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminPause.java
+@@ -51,7 +51,14 @@ public final class CairnportAdminPause {
+         String counter = offer.getOfferPayload().getCounterCurrencyCode();
+         String market = "XMR".equals(base) ? counter : base;
+         CairnportAdminState.Pause p = getPause(market);
+-        if (p == null) return;
++        if (p == null) {
++            // second sweep P-4: nobody trades on a known, not yet applied price or mode change
++            CairnportAdminService admin = CairnportAdminService.getInstance();
++            CairnportAdminState.Pause hold = admin == null ? null : admin.getState().getPriceHold(market, System.currentTimeMillis());
++            if (hold != null) throw new CairnportTradeSafety.Refused("Cairnport: a price or mode change for " + CairnportAdminRules.marketDisplayName(market)
++                    + " is waiting for its second admin; new offers and trades wait until it applies or until " + new java.util.Date(hold.getUntil()) + "; cannot " + action);
++            return;
++        }
+         throw new CairnportTradeSafety.Refused("Cairnport: trading in " + CairnportAdminRules.marketDisplayName(market)
+                 + " is paused by the operator until " + new java.util.Date(p.getUntil()) + " (" + p.getReason() + "); cannot " + action);
+     }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index b9c498673..bb8380cf1 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -55,6 +55,13 @@ public final class CairnportAdminRules {
+     public static final int MAX_VALUE_LENGTH = 512;
+     public static final int MAX_BODY_BYTES = 4096;
+     public static final long MAX_FUTURE_SKEW_MS = 10 * 60 * 1000;
++    /** Second sweep P-4: price, mode and fee records may be dated ahead only by clock skew; later ones wait unseen. */
++    public static final long MAX_POLICY_FUTURE_SKEW_MS = 60 * 1000;
++
++    /** How far ahead of a node's clock a record of this type may be dated and still be taken in (else it waits, unrelayed). */
++    public static long maxFutureSkew(@javax.annotation.Nullable AdminRecordType type) {
++        return type == AdminRecordType.SET_MARKET_POLICY || type == AdminRecordType.SET_FEE_POLICY ? MAX_POLICY_FUTURE_SKEW_MS : MAX_FUTURE_SKEW_MS;
++    }
+     public static final BigDecimal MAX_USD_PRICE = new BigDecimal("1000000000");
+     public static final int MAX_USD_DECIMALS = 8;
+     /** A new fixed price may be at most this many times the previous one, or at least its inverse. */
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 27e9d9c73..41dfb3bef 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -76,6 +76,9 @@ public final class CairnportAdminState {
+ 
+     public enum Mode { FIXED, MARKET }
+ 
++    /** Second sweep P-4: longest hold of new offers and takes while a price or mode change waits for its co-signature. */
++    public static final long PRICE_HOLD_MS = CairnportAdminRules.MAX_SINGLE_PAUSE_MINUTES * 60_000L;
++
+     /** A fixed price must be within the price step of every fixed price applied in this window before it. */
+     public static final long PRICE_STEP_WINDOW_MS = 60 * 60 * 1000L;
+ 
+@@ -176,6 +179,8 @@ public final class CairnportAdminState {
+     private final Map<String, TierPolicy> tierPolicies = new TreeMap<>();
+     /** Pauses applied and not ended by a resume (expired ones too; see {@link #getPause}). */
+     private final List<Pause> pauses = new ArrayList<>();
++    /** Second sweep P-4: holds of new offers and takes while a price or mode change waits for its co-signature. */
++    private final List<Pause> priceHolds = new ArrayList<>();
+     /** High-risk records waiting for a co-signature, by record hash. */
+     private final Map<String, PendingRecord> pending = new TreeMap<>();
+     /** Root approvals by certificate hash. */
+@@ -282,7 +287,9 @@ public final class CairnportAdminState {
+         List<CairnportAdminRecord> ordered = new ArrayList<>(linked);
+         ordered.sort(APPLY_ORDER);
+         for (CairnportAdminRecord r : ordered) {
+-            if (r.getCreatedAt() > horizon) { status.put(r, Status.FUTURE); detail.put(r, "dated in the future"); continue; }
++            if (r.getCreatedAt() > horizon || r.getCreatedAt() > now + CairnportAdminRules.maxFutureSkew(r.getRecordType())) {
++                status.put(r, Status.FUTURE); detail.put(r, "dated in the future"); continue;
++            }
+             if (r.getRecordType() == AdminRecordType.ROOT_REVOKE) {
+                 CairnportAdminRecord counting = countingRevocation.get(r.getBody().get("adminPubKey").toLowerCase());
+                 if (counting == null) {
+@@ -346,6 +353,19 @@ public final class CairnportAdminState {
+             if (now > expires) { status.put(r, Status.REFUSED); detail.put(r, "not co-signed within 72 hours"); continue; }
+             s.pending.put(r.getHashHex(), new PendingRecord(r, List.copyOf(s.pendingSigners.get(r.getHashHex())), expires));
+         }
++        // second sweep P-4: a price or mode change waiting for its co-signature is public, so new offers and takes on its
++        // market stop until it applies, for at most PRICE_HOLD_MS, and one admin starts such a hold at most once a day
++        List<CairnportAdminRecord> waiting = new ArrayList<>(s.pendingRecords.values());
++        waiting.sort(APPLY_ORDER);
++        Map<String, Long> lastHold = new HashMap<>();
++        for (CairnportAdminRecord r : waiting) {
++            if (r.getRecordType() != AdminRecordType.SET_MARKET_POLICY || status.get(r) != Status.PENDING) continue;
++            Long last = lastHold.get(r.getSignerHex());
++            if (last != null && r.getCreatedAt() - last < CairnportAdminRules.PAUSE_COOLDOWN_MS) continue;
++            lastHold.put(r.getSignerHex(), r.getCreatedAt());
++            s.priceHolds.add(new Pause(r.getBody().get("market"), "a price or mode change is waiting for its co-signature",
++                    r.getCreatedAt(), r.getCreatedAt() + PRICE_HOLD_MS, List.of(r.getSignerHex()), r.getHashHex(), false));
++        }
+ 
+         for (CairnportAdminRecord r : records) {
+             s.auditLog.add(new AuditEntry(r, status.getOrDefault(r, Status.UNLINKED), detail.getOrDefault(r, "")));
+@@ -853,6 +873,15 @@ public final class CairnportAdminState {
+         return best;
+     }
+ 
++    /** Second sweep P-4: the hold in force at {@code now} on {@code market} because a price or mode change awaits co-signature, or null. */
++    @Nullable
++    public Pause getPriceHold(String market, long now) {
++        for (Pause p : priceHolds) {
++            if (p.getScope().equals(market) && now >= p.getFrom() && now < p.getUntil() && pending.containsKey(p.getRecordHash()) && !isVoided(p)) return p;
++        }
++        return null;
++    }
++
+     public boolean isPaused(String market) {
+         return getPause(market) != null;
+     }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index 39247720e..75c814800 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -2326,4 +2326,42 @@ public class CairnportAdminTest {
+         CairnportAdminRecord lying = f3.signHw(AdminRecordType.FILTER_APPROVE, Map.of("filterHash", CairnportGovernance.filterHash(wider), "content", "seedNodes=bad.onion:2002", "reason", "x"));
+         assertNotNull(CairnportGovernance.filterRefusal(wider, CairnportAdminState.compute(List.of(lying, cosignHw(f4, lying)), f4.time + 1000)));
+     }
++
++    @Test
++    public void p4PendingPriceChangeHoldsTheMarketAndFuturePricesWait() {
++        Admin p1 = new Admin(AdminRole.PRICING);
++        Admin p2 = new Admin(AdminRole.PRICING);
++        // a switch of mode (here FIXED to MARKET) needs a co-signer; while it waits, nobody trades on what it will do
++        CairnportAdminRecord sw = p1.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "BTC", "mode", "MARKET"));
++        CairnportAdminState s = CairnportAdminState.compute(List.of(sw), sw.getCreatedAt() + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, sw));
++        assertNotNull(s.getPriceHold("BTC", sw.getCreatedAt() + 1000));
++        assertNull(s.getPriceHold("XMRM", sw.getCreatedAt() + 1000));
++        // the hold ends by itself after PRICE_HOLD_MS, though the record may still be co-signed later
++        long late = sw.getCreatedAt() + CairnportAdminState.PRICE_HOLD_MS + 1000;
++        assertNull(CairnportAdminState.compute(List.of(sw), late).getPriceHold("BTC", late));
++        // and it ends when the change applies
++        p2.time = sw.getCreatedAt();
++        CairnportAdminRecord co = p2.sign(AdminRecordType.COSIGN, Map.of("target", sw.getHashHex(), "reason", "ok"));
++        s = CairnportAdminState.compute(List.of(sw, co), co.getCreatedAt() + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, sw));
++        assertNull(s.getPriceHold("BTC", co.getCreatedAt() + 1000));
++        // one admin starts at most one hold a day (a stolen key cannot hold a market for long)
++        Admin p3 = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord h1 = p3.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "XMRM", "mode", "MARKET"));
++        p3.time += CairnportAdminState.PRICE_HOLD_MS + 1000;
++        CairnportAdminRecord h2 = p3.sign(AdminRecordType.SET_MARKET_POLICY, Map.of("market", "XMRM", "mode", "MARKET"));
++        s = CairnportAdminState.compute(List.of(h1, h2), h2.getCreatedAt() + 1000);
++        assertEquals(CairnportAdminState.Status.PENDING, statusOf(s, h2));
++        assertNull(s.getPriceHold("XMRM", h2.getCreatedAt() + 1000));
++        // a price record dated more than a minute ahead is not taken in early, nor does it count yet
++        Admin p4 = new Admin(AdminRole.PRICING);
++        CairnportAdminRecord ahead = p4.sign(AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++        long now = ahead.getCreatedAt() - 2 * 60 * 1000;
++        assertEquals(CairnportAdminState.Status.FUTURE, statusOf(CairnportAdminState.compute(List.of(ahead), now), ahead));
++        assertEquals(CairnportAdminAdmission.Verdict.WAIT, new CairnportAdminAdmission().judge(ahead, now));
++        // other records keep the usual allowance for clock skew
++        CairnportAdminRecord note = p4.sign(AdminRecordType.NOTE, Map.of("text", "hi"));
++        assertNotEquals(CairnportAdminAdmission.Verdict.WAIT, new CairnportAdminAdmission().judge(note, note.getCreatedAt() - 2 * 60 * 1000));
++    }
+ }
+-- 
+2.43.0
+

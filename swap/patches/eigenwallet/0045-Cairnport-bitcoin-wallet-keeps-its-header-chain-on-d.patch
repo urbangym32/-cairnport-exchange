@@ -1,0 +1,1621 @@
+From 3f1a0d6f63ecafa352199f43bdd03e145f434ead Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 01:56:31 +0000
+Subject: [PATCH 45/46] Cairnport: bitcoin-wallet keeps its header chain on
+ disk, checkpoint from the build, no reset on far tips (review N-1 to N-5,
+ N-7)
+
+N-1: mainnet checkpoints also come from the build environment
+(CAIRNPORT_BTC_CHECKPOINTS, "height:hash[,height:hash]", checked by
+build.rs: 64 hex digit block hash, height above 900000). A build with
+CAIRNPORT_RELEASE set fails without a checkpoint, or when the newest one
+is far from the expected tip. The chain the wallet follows is written to
+the wallet directory (newest 2016 headers, checksum, written to a new
+file and renamed) and read back on start, so a restart resumes from it
+instead of taking the first chain a server offers. A server that claims
+a tip far above ours no longer makes the wallet start over: the headers
+in between are fetched (each batch checked before the next is asked
+for) and followed only if they connect to our chain with more work.
+Servers that are behind, ahead by more than we fetch, or on a chain
+that does not connect are not made to wait; a warning says when most
+servers are on another chain.
+
+N-2: Merkle proofs wait for every server up to the deadline and stop
+early only with a proof that checks out; a server that answers for
+another height waits two minutes.
+
+N-3: older headers are kept up to a limit and dropped by least recent
+use instead of all at once; a server that is slow on a large fetch is
+not made to wait; with the chain on disk, blocks more than two
+retarget periods below the first chain this wallet followed are not
+fetched back.
+
+N-4: the heights tried for a transaction are taken from each server in
+turn (servers with valid proofs first), also from servers that answered
+after the last check returned; up to 10 heights within our headers and
+2 below them.
+
+N-5: the future-time rule uses the network's time (the latest of our
+clock, our tip's time and the median of the servers' tip times);
+a header that is too new does not make its server wait; a clock more
+than two hours behind is reported once.
+
+N-7: claimed heights of 2^30 and above are refused; no overflow in the
+header fetch error message.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/build.rs            | 118 ++++
+ bitcoin-wallet/src/header_chain.rs | 166 +++++-
+ bitcoin-wallet/src/wallet.rs       | 872 ++++++++++++++++++++++++++---
+ 3 files changed, 1044 insertions(+), 112 deletions(-)
+ create mode 100644 bitcoin-wallet/build.rs
+
+diff --git a/bitcoin-wallet/build.rs b/bitcoin-wallet/build.rs
+new file mode 100644
+index 0000000..63dfa16
+--- /dev/null
++++ b/bitcoin-wallet/build.rs
+@@ -0,0 +1,118 @@
++//! Cairnport: mainnet checkpoints from the build environment (review N-1).
++//!
++//! `CAIRNPORT_BTC_CHECKPOINTS` holds checkpoints as `height:hash[,height:hash]` (hash: the block
++//! hash in the usual 64 hex digit form, height above 900000). They are added to the list in
++//! `src/header_chain.rs`. A build with `CAIRNPORT_RELEASE` set (and not empty or "0") fails
++//! unless there is a mainnet checkpoint that is recent (see `check_recent`). The release
++//! workflow sets both; see docs/wallet/INSTALLERS.md in the Cairnport repository.
++
++use std::fmt::Write as _;
++
++/// Lowest height accepted for a mainnet checkpoint from the environment.
++const MIN_HEIGHT: u32 = 900_000;
++
++fn parse(list: &str) -> Result<Vec<(u32, String)>, String> {
++    let mut out = Vec::new();
++    for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
++        let (height, hash) = entry
++            .split_once(':')
++            .ok_or_else(|| format!("checkpoint '{entry}' is not height:hash"))?;
++        let height: u32 = height
++            .trim()
++            .parse()
++            .map_err(|_| format!("checkpoint '{entry}': the height is not a number"))?;
++        let hash = hash.trim().to_ascii_lowercase();
++        if height <= MIN_HEIGHT {
++            return Err(format!("checkpoint '{entry}': the height must be above {MIN_HEIGHT}"));
++        }
++        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err(format!("checkpoint '{entry}': the hash must be 64 hex digits"));
++        }
++        // Every mainnet block hash above this height starts with many zero digits.
++        if !hash.starts_with("00000000") {
++            return Err(format!(
++                "checkpoint '{entry}': this is not a mainnet block hash (it must start with zeros; \
++                 use the block hash, not a transaction id or the hash in reversed byte order)"
++            ));
++        }
++        out.push((height, hash));
++    }
++    Ok(out)
++}
++
++/// The newest checkpoint must not be far below the tip expected at build time (about eight to
++/// twelve weeks of blocks), nor far above it (a typo).
++fn check_recent(height: u32) -> Result<(), String> {
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0);
++    // Block 840,000 was mined at 1713571767; one block per 600 s on average.
++    let expected = 840_000u64 + now.saturating_sub(1_713_571_767) / 600;
++    let height = u64::from(height);
++    if height + 12 * 7 * 144 < expected {
++        return Err(format!(
++            "the newest mainnet checkpoint ({height}) is far below the expected tip (about {expected}); \
++             take a new one shortly before each release"
++        ));
++    }
++    if height > expected + 12 * 7 * 144 {
++        return Err(format!(
++            "the newest mainnet checkpoint ({height}) is far above the expected tip (about {expected}); check the height"
++        ));
++    }
++    Ok(())
++}
++
++fn main() {
++    println!("cargo:rerun-if-env-changed=CAIRNPORT_BTC_CHECKPOINTS");
++    println!("cargo:rerun-if-env-changed=CAIRNPORT_RELEASE");
++    println!("cargo:rerun-if-changed=src/header_chain.rs");
++
++    let release = std::env::var("CAIRNPORT_RELEASE")
++        .map(|v| !v.trim().is_empty() && v.trim() != "0")
++        .unwrap_or(false);
++    let raw = std::env::var("CAIRNPORT_BTC_CHECKPOINTS").unwrap_or_default();
++    let checkpoints = match parse(&raw) {
++        Ok(list) => list,
++        Err(e) => panic!("CAIRNPORT_BTC_CHECKPOINTS: {e}"),
++    };
++
++    // Checkpoints written into the source count too.
++    let source = std::fs::read_to_string("src/header_chain.rs").unwrap_or_default();
++    let in_source = source
++        .split("pub const MAINNET_CHECKPOINTS: &[(u32, &str)] = &[")
++        .nth(1)
++        .and_then(|rest| rest.split("];").next())
++        .map(|list| list.matches('(').count() > 0)
++        .unwrap_or(false);
++
++    if release {
++        match checkpoints.iter().map(|(h, _)| *h).max() {
++            Some(newest) => {
++                if let Err(e) = check_recent(newest) {
++                    panic!("Release build: {e}");
++                }
++            }
++            None if in_source => {}
++            None => panic!(
++                "Release build (CAIRNPORT_RELEASE is set) without a Bitcoin mainnet checkpoint: set \
++                 CAIRNPORT_BTC_CHECKPOINTS=height:blockhash (a block about 100 or more blocks below \
++                 the tip, its hash confirmed on at least three independent sources; see \
++                 docs/wallet/INSTALLERS.md in the Cairnport repository)"
++            ),
++        }
++    }
++
++    let mut out = String::from("/// Mainnet checkpoints from `CAIRNPORT_BTC_CHECKPOINTS` at build time (see build.rs).\n");
++    out.push_str("pub const ENV_MAINNET_CHECKPOINTS: &[(u32, &str)] = &[\n");
++    for (height, hash) in &checkpoints {
++        let _ = writeln!(out, "    ({height}, \"{hash}\"),");
++    }
++    out.push_str("];\n");
++    let _ = writeln!(out, "/// Whether this is a release build (`CAIRNPORT_RELEASE`).");
++    let _ = writeln!(out, "pub const RELEASE_BUILD: bool = {release};");
++
++    let dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
++    std::fs::write(std::path::Path::new(&dir).join("checkpoints.rs"), out).expect("write checkpoints.rs");
++}
+diff --git a/bitcoin-wallet/src/header_chain.rs b/bitcoin-wallet/src/header_chain.rs
+index b20fdf2..35de5e6 100644
+--- a/bitcoin-wallet/src/header_chain.rs
++++ b/bitcoin-wallet/src/header_chain.rs
+@@ -19,7 +19,9 @@
+ //! - the height a server claims for its tip is checked against the BIP34 height
+ //!   in the coinbase of that block (Merkle proof to the header), except on regtest;
+ //! - every new header: its time is above the median time of the 11 headers before it
+-//!   (when we have them) and at most two hours in the future.
++//!   (when we have them) and at most two hours ahead of the network's time (the later
++//!   of our clock and the times of the chain we follow and of the servers' tips,
++//!   review N-5).
+ //!
+ //! Which chain is followed (review R-1): a server's chain only replaces ours when
+ //! it connects to ours (it contains one of our headers, found by walking back at
+@@ -28,7 +30,8 @@
+ //! above our tip would otherwise always win. With a checkpoint for the network,
+ //! the first chain must start at the checkpoint (see [`MAINNET_CHECKPOINTS`]);
+ //! without one, the first chain is the one whose last [`BOOTSTRAP_WINDOW`] headers
+-//! have the most work.
++//! have the most work. The chain is kept on disk (see [`HeaderChain::to_bytes`]), so
++//! that a restart resumes from it instead of starting over (review N-1).
+ 
+ use anyhow::{Context, Result, bail, ensure};
+ use bdk_electrum::electrum_client::GetMerkleRes;
+@@ -56,7 +59,7 @@ pub const BOOTSTRAP_WINDOW: u32 = 144;
+ /// Deepest fork from our chain that is followed.
+ pub const MAX_REORG_DEPTH: u32 = 144;
+ 
+-/// Most seconds a header's time may be ahead of our clock (Bitcoin Core: 2 hours).
++/// Most seconds a header's time may be ahead of the network's time (Bitcoin Core: 2 hours).
+ pub const MAX_FUTURE_BLOCK_TIME: u32 = 2 * 60 * 60;
+ 
+ /// Number of headers whose median time a new header's time must exceed.
+@@ -64,22 +67,27 @@ pub const MEDIAN_TIME_SPAN: usize = 11;
+ 
+ /// Mainnet checkpoints: (height, block hash). The highest one is used.
+ ///
+-/// Release procedure: shortly before a release, pick a block that is at least
+-/// 100 blocks deep, take its height and hash from two independent sources (your
+-/// own `bitcoind`: `bitcoin-cli getblockhash <height>`, and a block explorer), and
+-/// add it here. Bootstrapping fetches every header from the checkpoint to the tip,
+-/// so keep it recent (a year of blocks is about 52,000 headers, 4 MB). A build
+-/// with the environment variable `CAIRNPORT_RELEASE` set fails while this list is
+-/// empty, and `release_checkpoint_is_recent` fails when the newest entry is more
+-/// than about eight weeks older than the build.
++/// Release procedure (review N-1): the release build takes its checkpoint from the
++/// environment variable `CAIRNPORT_BTC_CHECKPOINTS` (`height:hash[,height:hash]`, see
++/// `build.rs`; the release workflow passes a repository variable), and those are used
++/// together with this list. Shortly before a release, pick a block about 100 or more
++/// blocks below the tip and confirm its hash on at least three independent sources
++/// (your own `bitcoind`: `bitcoin-cli getblockhash <height>`, and two block explorers).
++/// Bootstrapping fetches every header from the checkpoint to the tip, so keep it
++/// recent (a year of blocks is about 52,000 headers, 4 MB). A build with
++/// `CAIRNPORT_RELEASE` set fails without a checkpoint, or when the newest one from the
++/// environment is far from the expected tip.
+ pub const MAINNET_CHECKPOINTS: &[(u32, &str)] = &[];
+ 
++// ENV_MAINNET_CHECKPOINTS and RELEASE_BUILD, written by build.rs.
++include!(concat!(env!("OUT_DIR"), "/checkpoints.rs"));
++
+ /// Testnet (testnet3/testnet4) and signet checkpoints. Optional.
+ pub const TESTNET_CHECKPOINTS: &[(u32, &str)] = &[];
+ 
+ const _: () = assert!(
+-    option_env!("CAIRNPORT_RELEASE").is_none() || !MAINNET_CHECKPOINTS.is_empty(),
+-    "Release builds need a mainnet checkpoint: see MAINNET_CHECKPOINTS in bitcoin-wallet/src/header_chain.rs"
++    !RELEASE_BUILD || !MAINNET_CHECKPOINTS.is_empty() || !ENV_MAINNET_CHECKPOINTS.is_empty(),
++    "Release builds need a mainnet checkpoint: set CAIRNPORT_BTC_CHECKPOINTS (see bitcoin-wallet/build.rs)"
+ );
+ 
+ /// A block every chain we follow must contain.
+@@ -90,7 +98,11 @@ pub struct Checkpoint {
+ }
+ 
+ fn newest_checkpoint(list: &[(u32, &str)]) -> Option<Checkpoint> {
+-    list.iter()
++    newest_of(list.iter())
++}
++
++fn newest_of<'a>(list: impl Iterator<Item = &'a (u32, &'a str)>) -> Option<Checkpoint> {
++    list
+         .map(|(height, hash)| Checkpoint {
+             height: *height,
+             hash: hash.parse().expect("checkpoint hashes in the source are valid"),
+@@ -135,7 +147,7 @@ impl ChainParams {
+                 min_work_target: Some(mainnet_min_work_target()),
+                 bits_rule: BitsRule::Retarget,
+                 check_bip34: true,
+-                checkpoint: newest_checkpoint(MAINNET_CHECKPOINTS),
++                checkpoint: newest_of(MAINNET_CHECKPOINTS.iter().chain(ENV_MAINNET_CHECKPOINTS.iter())),
+             },
+             Network::Signet => Self {
+                 pow_limit: Target::MAX_ATTAINABLE_SIGNET,
+@@ -274,6 +286,23 @@ impl ChainParams {
+         Ok(())
+     }
+ 
++    /// Checks a chain read back from disk: the headers link to each other, carry valid
++    /// proof of work and follow the difficulty rules. The minimum difficulty is not
++    /// applied again (a later release may raise it above headers checked earlier).
++    pub fn check_stored(&self, chain: &HeaderChain) -> Result<()> {
++        let relaxed = ChainParams {
++            min_work_target: None,
++            ..self.clone()
++        };
++        relaxed.check_segment(None, chain.base_height, &chain.headers)?;
++        if let Some(checkpoint) = self.checkpoint
++            && let Some(hash) = chain.hash_at(checkpoint.height)
++        {
++            ensure!(hash == checkpoint.hash, "The stored chain does not contain the checkpoint block");
++        }
++        Ok(())
++    }
++
+     /// Checks a run of headers that starts at `start_height`. `prev` is the header before
+     /// the run, if it is known; otherwise the first header is only checked on its own.
+     pub fn check_segment(&self, prev: Option<&Header>, start_height: u32, headers: &[Header]) -> Result<()> {
+@@ -293,6 +322,19 @@ impl ChainParams {
+     }
+ }
+ 
++/// A header's time is more than [`MAX_FUTURE_BLOCK_TIME`] ahead (review N-5: this can also
++/// be our clock running slow, so the server that sent it is not at fault).
++#[derive(Debug)]
++pub struct HeaderTooNew(pub String);
++
++impl std::fmt::Display for HeaderTooNew {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(&self.0)
++    }
++}
++
++impl std::error::Error for HeaderTooNew {}
++
+ /// Checks header times: above the median of the [`MEDIAN_TIME_SPAN`] headers before
+ /// (only checked once that many are known), and at most [`MAX_FUTURE_BLOCK_TIME`]
+ /// ahead of `now`.
+@@ -306,10 +348,11 @@ pub fn check_times(context: &[Header], start_height: u32, headers: &[Header], no
+         .collect();
+     for (offset, header) in headers.iter().enumerate() {
+         let height = start_height + offset as u32;
+-        ensure!(
+-            header.time <= now.saturating_add(MAX_FUTURE_BLOCK_TIME),
+-            "Header at height {height} has a time more than two hours in the future"
+-        );
++        if header.time > now.saturating_add(MAX_FUTURE_BLOCK_TIME) {
++            return Err(anyhow::Error::new(HeaderTooNew(format!(
++                "Header at height {height} has a time more than two hours ahead of the network's time"
++            ))));
++        }
+         if window.len() == MEDIAN_TIME_SPAN {
+             let mut sorted = window.clone();
+             sorted.sort_unstable();
+@@ -351,6 +394,9 @@ fn halve(mut le: [u8; 32]) -> [u8; 32] {
+     le
+ }
+ 
++/// First bytes of a stored header chain (see [`HeaderChain::to_bytes`]).
++const STORE_MAGIC: &[u8; 8] = b"CPHDRS01";
++
+ /// A run of headers that link to each other, with the height of the first one.
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct HeaderChain {
+@@ -449,6 +495,56 @@ impl HeaderChain {
+         }
+     }
+ 
++    /// The chain in a simple file format: a magic, the network's magic bytes, `since` (a
++    /// height the caller keeps with the chain), the base height, the number of headers,
++    /// the 80-byte headers, and a SHA-256 of all that. At most the newest `max_len`
++    /// headers are written.
++    pub fn to_bytes(&self, network: Network, max_len: usize, since: u32) -> Vec<u8> {
++        use bitcoin::hashes::{Hash, sha256};
++        let skip = self.headers.len().saturating_sub(max_len);
++        let headers = &self.headers[skip..];
++        let mut out = Vec::with_capacity(24 + headers.len() * 80 + 32);
++        out.extend_from_slice(STORE_MAGIC);
++        out.extend_from_slice(&network.magic().to_bytes());
++        out.extend_from_slice(&since.to_le_bytes());
++        out.extend_from_slice(&(self.base_height + skip as u32).to_le_bytes());
++        out.extend_from_slice(&(headers.len() as u32).to_le_bytes());
++        for header in headers {
++            out.extend_from_slice(&bitcoin::consensus::serialize(header));
++        }
++        let digest = sha256::Hash::hash(&out);
++        out.extend_from_slice(digest.as_byte_array());
++        out
++    }
++
++    /// Reads a chain written by [`Self::to_bytes`] for `network`, with its `since`. The
++    /// caller checks the headers.
++    pub fn from_bytes(bytes: &[u8], network: Network) -> Result<(Self, u32)> {
++        use bitcoin::hashes::{Hash, sha256};
++        ensure!(bytes.len() >= 24 + 80 + 32, "Stored header chain is too short");
++        let (body, digest) = bytes.split_at(bytes.len() - 32);
++        ensure!(
++            sha256::Hash::hash(body).as_byte_array() == digest,
++            "Stored header chain is damaged (checksum)"
++        );
++        ensure!(&body[..8] == STORE_MAGIC, "Not a stored header chain");
++        ensure!(body[8..12] == network.magic().to_bytes(), "Stored header chain is for another network");
++        let since = u32::from_le_bytes(body[12..16].try_into().expect("4 bytes"));
++        let base_height = u32::from_le_bytes(body[16..20].try_into().expect("4 bytes"));
++        let count = u32::from_le_bytes(body[20..24].try_into().expect("4 bytes")) as usize;
++        let rest = &body[24..];
++        ensure!(count >= 1 && rest.len() == count * 80, "Stored header chain has a wrong length");
++        ensure!(
++            base_height.checked_add(count as u32).is_some(),
++            "Stored header chain has an impossible height"
++        );
++        let headers = rest
++            .chunks(80)
++            .map(|chunk| bitcoin::consensus::deserialize::<Header>(chunk).context("Invalid stored header"))
++            .collect::<Result<Vec<_>>>()?;
++        Ok((Self::new(base_height, headers)?, since))
++    }
++
+     /// The height of the newest block both chains contain, if they connect: they
+     /// share a header, or one starts right on top of the other's tip.
+     pub fn fork_height(&self, other: &HeaderChain) -> Option<u32> {
+@@ -840,6 +936,32 @@ mod tests {
+         assert!(params.check_linked_back(&broken, &next).is_err());
+     }
+ 
++    /// Review N-1: the chain we follow is stored and read back; damage and another network are refused.
++    #[test]
++    fn stored_chain_round_trips() {
++        let params = test_params();
++        let stored = HeaderChain::new(100, chain(30, TEST_BITS, 1)).unwrap();
++        let bytes = stored.to_bytes(Network::Regtest, 20, 77);
++        let (read, since) = HeaderChain::from_bytes(&bytes, Network::Regtest).unwrap();
++        assert_eq!(since, 77);
++        assert_eq!(read.base_height(), 110);
++        assert_eq!(read.tip(), stored.tip());
++        params.check_stored(&read).unwrap();
++
++        assert!(HeaderChain::from_bytes(&bytes, Network::Bitcoin).is_err());
++        let mut damaged = bytes.clone();
++        damaged[40] ^= 1;
++        assert!(HeaderChain::from_bytes(&damaged, Network::Regtest).is_err());
++        assert!(HeaderChain::from_bytes(&bytes[..50], Network::Regtest).is_err());
++
++        // Headers that do not link are refused when checked.
++        let mut headers = chain(30, TEST_BITS, 1);
++        headers.swap(3, 4);
++        let broken = HeaderChain::new(0, headers).unwrap();
++        let (broken, _) = HeaderChain::from_bytes(&broken.to_bytes(Network::Regtest, 100, 0), Network::Regtest).unwrap();
++        assert!(params.check_stored(&broken).is_err());
++    }
++
+     #[test]
+     fn checkpoint_lists_parse() {
+         assert!(newest_checkpoint(MAINNET_CHECKPOINTS).is_some() || MAINNET_CHECKPOINTS.is_empty());
+@@ -855,10 +977,12 @@ mod tests {
+     /// at most about eight weeks older than the build.
+     #[test]
+     fn release_checkpoint_is_recent() {
+-        if std::env::var_os("CAIRNPORT_RELEASE").is_none() {
++        if !RELEASE_BUILD && std::env::var_os("CAIRNPORT_RELEASE").is_none() {
+             return;
+         }
+-        let checkpoint = newest_checkpoint(MAINNET_CHECKPOINTS).expect("release builds need a mainnet checkpoint");
++        let checkpoint = ChainParams::for_network(Network::Bitcoin)
++            .checkpoint
++            .expect("release builds need a mainnet checkpoint");
+         // Block 840,000 was mined at 1713571767; one block per 600 s on average.
+         let now = std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index 7eefe86..7c57280 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -233,6 +233,32 @@ pub struct Client {
+     header_fetch_deadline: Duration,
+     /// Servers whose tip in the last update was a block of the chain we follow (review R-7).
+     on_our_chain: Arc<SyncMutex<HashSet<usize>>>,
++    /// Where the chain we follow is kept between runs (review N-1), if anywhere.
++    header_store: Arc<SyncMutex<Option<HeaderStore>>>,
++    /// When each range of [`Self::deep_headers`] was last used (review N-3), by range number.
++    deep_used: Arc<SyncMutex<HashMap<u32, u64>>>,
++    /// Counter for [`Self::deep_used`].
++    deep_clock: Arc<std::sync::atomic::AtomicU64>,
++    /// The last script history answer of each server, with its time (review N-4).
++    server_history: Arc<SyncMutex<HashMap<ScriptBuf, BTreeMap<usize, (Instant, Vec<GetHistoryRes>)>>>>,
++    /// Valid Merkle proofs each server sent, less the invalid ones (review N-4).
++    server_score: Arc<SyncMutex<HashMap<usize, i64>>>,
++    /// This computer's clock (tests set another one).
++    local_clock: fn() -> u32,
++    /// Set once the user was warned that this computer's clock is behind (review N-5).
++    clock_warned: Arc<std::sync::atomic::AtomicBool>,
++}
++
++/// The file the chain we follow is kept in (review N-1).
++#[derive(Clone, Debug)]
++struct HeaderStore {
++    path: PathBuf,
++    network: Network,
++    /// Base height of the first chain this wallet followed; older blocks are not fetched
++    /// back beyond [`BACKFILL_BEFORE_FIRST_RUN`] (review N-3).
++    since: Option<u32>,
++    /// Tip of the chain last written.
++    saved_tip: Option<bitcoin::BlockHash>,
+ }
+ 
+ /// Headers fetched from a server before we follow any chain, if there is no checkpoint.
+@@ -241,24 +267,58 @@ const HEADER_WINDOW: u32 = crate::header_chain::BOOTSTRAP_WINDOW;
+ const HEADER_REORG_LOOKBACK: u32 = 12;
+ /// Most headers kept in the chain we follow; older ones are dropped.
+ const MAX_HEADER_CHAIN_LEN: usize = 10_080;
+-/// Most headers a server's chain may add on top of ours in one update. If no server
+-/// claims a tip within this distance, we start over as if we followed no chain.
+-const MAX_CATCH_UP: u32 = MAX_HEADER_CHAIN_LEN as u32;
++/// Most headers of the chain we follow written to disk (review N-1).
++const STORED_HEADERS: usize = 2016;
++/// Most headers a server's chain may add on top of ours (review N-1: the gap is fetched,
++/// we never start over because a server claims a far tip).
++const MAX_CATCH_UP: u32 = 210_000;
+ /// Most headers fetched below the chain we follow to check an old block (review R-9).
+ const MAX_BACKFILL: u32 = 210_000;
++/// How far below the first chain this wallet followed (kept on disk) older blocks are still
++/// fetched back (review N-3): a swap of this wallet cannot be in a block much older than that.
++const BACKFILL_BEFORE_FIRST_RUN: u32 = 2 * 2016;
++/// Most headers kept below the chain we follow (review N-3); least recently used ranges go first.
++const MAX_DEEP_HEADERS: usize = 2 * 2016 * 8;
+ /// Most headers fetched from the checkpoint to a tip.
+ const MAX_CHECKPOINT_DISTANCE: u32 = 210_000;
++/// Heights above this are refused: BIP34 heights of real blocks stay far below it (review N-7).
++const MAX_PLAUSIBLE_HEIGHT: u32 = 1 << 30;
+ /// Time a server gets to deliver headers: this, plus [`HEADER_BATCH_DEADLINE`] per 2016 headers.
+ const HEADER_FETCH_DEADLINE: Duration = Duration::from_secs(30);
+ const HEADER_BATCH_DEADLINE: Duration = Duration::from_secs(20);
+ /// How long a server whose chain failed the checks, or that was too slow, is not asked for headers.
+ const SERVER_BACKOFF: Duration = Duration::from_secs(120);
+-/// Most block heights tried for one transaction (review R-2).
+-const MAX_CLAIMED_HEIGHTS: usize = 6;
++/// Most block heights tried for one transaction among the headers we keep (review R-2, N-4).
++const MAX_CLAIMED_HEIGHTS: usize = 10;
++/// Most block heights tried for one transaction below the headers we keep, which needs older
++/// headers fetched (review R-2, N-3).
++const MAX_DEEP_CLAIMED_HEIGHTS: usize = 2;
++/// How long a server's last script history answer is used for the heights tried (review N-4).
++const SERVER_HISTORY_MAX_AGE: Duration = Duration::from_secs(15 * 60);
+ /// Most history entries of one transaction taken from one server (review R-2).
+ const MAX_CLAIMS_PER_SERVER: usize = 2;
+ 
+ 
++/// Writes `bytes` to `path` so that a crash leaves either the old or the new file: a new
++/// file next to it, flushed to disk, then renamed over it.
++fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
++    use std::io::Write as _;
++    let tmp = path.with_extension("tmp");
++    {
++        let mut file = std::fs::File::create(&tmp)?;
++        file.write_all(bytes)?;
++        file.sync_all()?;
++    }
++    std::fs::rename(&tmp, path)?;
++    #[cfg(unix)]
++    if let Some(dir) = path.parent()
++        && let Ok(dir) = std::fs::File::open(dir)
++    {
++        let _ = dir.sync_all();
++    }
++    Ok(())
++}
++
+ fn unix_time_now() -> u32 {
+     std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+@@ -278,6 +338,62 @@ impl std::fmt::Display for ServerUnreachable {
+ 
+ impl std::error::Error for ServerUnreachable {}
+ 
++/// A server's chain is not one we follow now, but that is not the server's fault: it is behind
++/// us, ahead by more than we fetch, or on another branch; or our clock is behind (review N-1, N-5).
++/// Such a server is not made to wait.
++#[derive(Debug)]
++struct NotAtFault(String);
++
++impl std::fmt::Display for NotAtFault {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(&self.0)
++    }
++}
++
++impl std::error::Error for NotAtFault {}
++
++fn not_at_fault(message: impl Into<String>) -> anyhow::Error {
++    anyhow::Error::new(NotAtFault(message.into()))
++}
++
++/// Whether a failed check of a server's chain is the server's fault (it then waits a while).
++fn server_at_fault(error: &anyhow::Error) -> bool {
++    error.downcast_ref::<ServerUnreachable>().is_none()
++        && error.downcast_ref::<NotAtFault>().is_none()
++        && error.downcast_ref::<crate::header_chain::HeaderTooNew>().is_none()
++}
++
++/// The block heights to try for a transaction (review N-4): each server's claims in turn
++/// (its first claim, then every server's second), servers with more valid proofs first, so
++/// that colluding servers cannot crowd out the one honest claim. `per_server` holds each
++/// server's heights in its own order.
++fn claims_round_robin(mut per_server: Vec<(usize, Vec<u32>)>, score: impl Fn(usize) -> i64) -> Vec<u32> {
++    per_server.sort_by_key(|(idx, _)| (std::cmp::Reverse(score(*idx)), *idx));
++    let mut lists: Vec<Vec<u32>> = per_server
++        .into_iter()
++        .map(|(_, heights)| {
++            let mut own: Vec<u32> = Vec::new();
++            for height in heights {
++                if height > 0 && !own.contains(&height) && own.len() < MAX_CLAIMS_PER_SERVER {
++                    own.push(height);
++                }
++            }
++            own
++        })
++        .collect();
++    let mut order = Vec::new();
++    for round in 0..MAX_CLAIMS_PER_SERVER {
++        for list in lists.iter_mut() {
++            if let Some(height) = list.get(round)
++                && !order.contains(height)
++            {
++                order.push(*height);
++            }
++        }
++    }
++    order
++}
++
+ /// Merges the script histories of several servers (one list per server).
+ ///
+ /// Every distinct (txid, height) pair is kept: the servers may disagree about the
+@@ -368,6 +484,9 @@ impl<Seed: BitcoinWalletSeed> WalletBuilder<Seed> {
+                     .await
+                     .context("Failed to create wallet directory")?;
+ 
++                // Review N-1: the checked Bitcoin header chain is kept between runs.
++                client.use_header_store(wallet_dir.join(format!("header-chain-{}.bin", config.network)), config.network);
++
+                 let open_connection = || -> Result<Connection> {
+                     Connection::open(&wallet_path).context(format!(
+                         "Failed to open SQLite database at {:?}",
+@@ -2425,9 +2544,116 @@ impl Client {
+             server_backoff: Arc::new(SyncMutex::new(HashMap::new())),
+             header_fetch_deadline: HEADER_FETCH_DEADLINE,
+             on_our_chain: Arc::new(SyncMutex::new(HashSet::new())),
++            header_store: Arc::new(SyncMutex::new(None)),
++            deep_used: Arc::new(SyncMutex::new(HashMap::new())),
++            deep_clock: Arc::new(std::sync::atomic::AtomicU64::new(0)),
++            server_history: Arc::new(SyncMutex::new(HashMap::new())),
++            server_score: Arc::new(SyncMutex::new(HashMap::new())),
++            local_clock: unix_time_now,
++            clock_warned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+         })
+     }
+ 
++    /// Keeps the chain we follow in `path` (review N-1), and resumes from the chain stored
++    /// there: a restart does not start over from whatever chain the servers offer first.
++    ///
++    /// The stored chain is used if its headers pass the checks and, with a checkpoint, it
++    /// is not older than the checkpoint (then the checkpoint is used). Call before the
++    /// first update.
++    pub fn use_header_store(&self, path: PathBuf, network: Network) {
++        let mut store = HeaderStore {
++            path,
++            network,
++            since: None,
++            saved_tip: None,
++        };
++        match std::fs::read(&store.path) {
++            Ok(bytes) => match self.stored_chain(&bytes, network) {
++                Ok((chain, since)) => {
++                    tracing::info!(
++                        block_height = chain.tip_height(),
++                        "Resuming the Bitcoin header chain kept from the last run"
++                    );
++                    store.since = Some(since);
++                    store.saved_tip = Some(chain.tip().block_hash());
++                    *self.latest_block_height.lock().expect("latest_block_height mutex poisoned") =
++                        BlockHeight::from(chain.tip_height());
++                    match self.header_chain.try_lock() {
++                        Ok(mut guard) => *guard = Some(chain),
++                        Err(_) => tracing::warn!("Header chain in use; not resuming the stored one"),
++                    }
++                }
++                Err(error) => tracing::warn!(
++                    path = %store.path.display(),
++                    error = %format!("{error:#}"),
++                    "Not using the stored Bitcoin header chain"
++                ),
++            },
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++            Err(error) => tracing::warn!(path = %store.path.display(), %error, "Could not read the stored Bitcoin header chain"),
++        }
++        *self.header_store.lock().expect("header_store mutex poisoned") = Some(store);
++    }
++
++    fn stored_chain(&self, bytes: &[u8], network: Network) -> Result<(crate::header_chain::HeaderChain, u32)> {
++        let (chain, since) = crate::header_chain::HeaderChain::from_bytes(bytes, network)?;
++        ensure!(chain.tip_height() < MAX_PLAUSIBLE_HEIGHT, "Stored chain has an impossible height");
++        self.chain_params.check_stored(&chain)?;
++        if let Some(checkpoint) = self.chain_params.checkpoint {
++            ensure!(
++                chain.tip_height() >= checkpoint.height,
++                "The stored chain ends below this release's checkpoint; starting from the checkpoint"
++            );
++        }
++        Ok((chain, since))
++    }
++
++    /// Writes the chain we follow if its tip changed (atomically: a new file, then renamed).
++    fn save_header_chain(&self, chain: &crate::header_chain::HeaderChain) {
++        let (path, bytes) = {
++            let mut guard = self.header_store.lock().expect("header_store mutex poisoned");
++            let Some(store) = guard.as_mut() else {
++                return;
++            };
++            let tip = chain.tip().block_hash();
++            if store.saved_tip == Some(tip) {
++                return;
++            }
++            let since = *store.since.get_or_insert(chain.base_height());
++            store.saved_tip = Some(tip);
++            (store.path.clone(), chain.to_bytes(store.network, STORED_HEADERS, since))
++        };
++        if let Err(error) = write_atomically(&path, &bytes) {
++            tracing::warn!(path = %path.display(), %error, "Could not store the Bitcoin header chain");
++            if let Some(store) = self.header_store.lock().expect("header_store mutex poisoned").as_mut() {
++                store.saved_tip = None;
++            }
++        }
++    }
++
++    /// The network's time for the future-time rule (review N-5): the latest of our clock, the
++    /// time of our tip and the median of the tip times the servers reported. A clock
++    /// that runs slow then does not make every new header look too new. Warns once if our
++    /// clock is more than two hours behind.
++    fn network_time(&self, ours: Option<&crate::header_chain::HeaderChain>, reported: &[u32]) -> u32 {
++        let local = (self.local_clock)();
++        let mut times = reported.to_vec();
++        times.sort_unstable();
++        let median = times.get(times.len() / 2).copied().unwrap_or(0);
++        let tip_time = ours.map(|chain| chain.tip().time).unwrap_or(0);
++        let network = local.max(median).max(tip_time);
++        if network > local.saturating_add(crate::header_chain::MAX_FUTURE_BLOCK_TIME)
++            && !self.clock_warned.swap(true, std::sync::atomic::Ordering::Relaxed)
++        {
++            tracing::warn!(
++                behind_seconds = network - local,
++                "This computer's clock is more than two hours behind the Bitcoin network's time. \
++                 Set the clock right: other programs and Tor need it too."
++            );
++        }
++        network
++    }
++
+     /// Update the client state, if the refresh duration has passed.
+     ///
+     /// Optionally force an update even if the sync interval has not passed.
+@@ -2525,11 +2751,14 @@ impl Client {
+         for (idx, result) in tips {
+             match result {
+                 Ok(notification) => match u32::try_from(notification.height) {
+-                    Ok(height) => {
++                    Ok(height) if height < MAX_PLAUSIBLE_HEIGHT => {
+                         reported.push((idx, height, notification.header.block_hash()));
+                         candidates.push((idx, height, notification.header))
+                     }
+-                    Err(_) => tracing::warn!(server = %self.server_url(idx), "Electrum server reported an impossible block height"),
++                    _ => {
++                        tracing::warn!(server = %self.server_url(idx), "Electrum server reported an impossible block height");
++                        self.back_off(idx);
++                    }
+                 },
+                 Err(error) => errors.push(error),
+             }
+@@ -2545,21 +2774,11 @@ impl Client {
+         // Highest claim first: it is the one most likely to extend our chain.
+         candidates.sort_by(|a, b| b.1.cmp(&a.1));
+ 
+-        let mut snapshot = self.header_chain.lock().await.clone();
+-        // If no server claims a tip within reach of ours (we were offline for a long
+-        // time), start over as if we followed no chain.
+-        if let Some(chain) = &snapshot
+-            && candidates
+-                .iter()
+-                .all(|(_, height, _)| *height > chain.tip_height() + MAX_CATCH_UP)
+-        {
+-            tracing::warn!(
+-                block_height = chain.tip_height(),
+-                "No Electrum server reports a tip close to the chain we follow; fetching the chain again"
+-            );
+-            snapshot = None;
+-        }
+-        let now = unix_time_now();
++        // Review N-1: we never start over because servers claim a tip far above ours. A chain
++        // only replaces ours if it connects to it, and the headers in between are fetched.
++        let snapshot = self.header_chain.lock().await.clone();
++        let reported_times: Vec<u32> = candidates.iter().map(|(_, _, header)| header.time).collect();
++        let now = self.network_time(snapshot.as_ref(), &reported_times);
+ 
+         let mut seen = HashSet::new();
+         let mut to_check = Vec::new();
+@@ -2591,6 +2810,8 @@ impl Client {
+ 
+         let mut best = snapshot.clone();
+         let mut rejections = Vec::new();
++        let mut not_followed = 0usize;
++        let asked = checked.len();
+         for (idx, height, result) in checked {
+             let error = match result {
+                 Ok(Ok(candidate)) => {
+@@ -2622,8 +2843,18 @@ impl Client {
+                     continue;
+                 }
+                 Ok(Err(error)) => {
+-                    if error.downcast_ref::<ServerUnreachable>().is_none() {
++                    if server_at_fault(&error) {
+                         self.back_off(idx);
++                    } else {
++                        tracing::debug!(
++                            server = %self.server_url(idx),
++                            claimed_height = height,
++                            error = %format!("{error:#}"),
++                            "Not following the chain of an Electrum server"
++                        );
++                        rejections.push(format!("{}: {error:#}", self.server_url(idx)));
++                        not_followed += 1;
++                        continue;
+                     }
+                     format!("{error:#}")
+                 }
+@@ -2642,7 +2873,17 @@ impl Client {
+             rejections.push(format!("{}: {error}", self.server_url(idx)));
+         }
+ 
+-        let Some(chain) = best else {
++        if snapshot.is_some() && asked >= 2 && not_followed * 2 > asked {
++            tracing::warn!(
++                servers = asked,
++                not_followed,
++                "Most Electrum servers offer a chain that does not connect to the one this wallet follows. \
++                 The wallet keeps its chain (it only follows chains that connect to it and have more work); \
++                 if this does not pass, check the configured servers."
++            );
++        }
++
++        let Some(mut chain) = best else {
+             bail!(
+                 "No Electrum server offered a chain tip with valid proof of work: {}",
+                 rejections.join("; ")
+@@ -2656,6 +2897,7 @@ impl Client {
+                 Some(current) => current.fork_height(&chain).is_none(),
+                 None => false,
+             };
++            chain.trim(MAX_HEADER_CHAIN_LEN);
+             if replaced {
+                 // Older headers were checked against the chain we no longer follow.
+                 self.deep_headers.lock().expect("deep_headers mutex poisoned").clear();
+@@ -2666,8 +2908,9 @@ impl Client {
+                 .filter(|(_, height, hash)| chain.hash_at(*height) == Some(*hash))
+                 .map(|(idx, _, _)| *idx)
+                 .collect();
+-            *guard = Some(chain);
++            *guard = Some(chain.clone());
+         }
++        self.save_header_chain(&chain);
+ 
+         let mut current = self
+             .latest_block_height
+@@ -2742,7 +2985,13 @@ impl Client {
+                 .call_on(idx, move |client| client.inner.block_headers(from as usize, want as usize))
+                 .await
+                 .map_err(|e| anyhow::Error::new(ServerUnreachable(e.to_string())))
+-                .with_context(|| format!("Failed to fetch headers {from}..{} from {}", from + want, self.server_url(idx)))?;
++                .with_context(|| {
++                    format!(
++                        "Failed to fetch headers {from}..{} from {}",
++                        u64::from(from) + u64::from(want),
++                        self.server_url(idx)
++                    )
++                })?;
+             ensure!(
+                 response.headers.len() as u32 == want,
+                 "Electrum server returned {} headers where {want} were asked for",
+@@ -2779,26 +3028,25 @@ impl Client {
+         params.check_header(&tip)?;
+ 
+         if let Some(current) = current {
+-            ensure!(
+-                height <= current.tip_height() + MAX_CATCH_UP,
+-                "The server claims a tip {} blocks above ours",
+-                height - current.tip_height()
+-            );
++            // Review N-1: a tip far above ours is followed by fetching the headers in between (in
++            // batches, each checked before the next is fetched), as long as they connect to ours.
++            if height > current.tip_height() && height - current.tip_height() > MAX_CATCH_UP {
++                return Err(not_at_fault(format!(
++                    "The server claims a tip {} blocks above ours, more than this wallet fetches",
++                    height - current.tip_height()
++                )));
++            }
+             let lowest = current.base_height() + 1;
+             let mut start = current
+                 .tip_height()
+                 .min(height)
+                 .saturating_sub(HEADER_REORG_LOOKBACK)
+                 .max(lowest);
+-            ensure!(
+-                start <= height,
+-                "The server claims a tip below the headers we keep"
+-            );
+-            let mut segment = self.fetch_headers(idx, start, height - start + 1).await?;
+-            ensure!(
+-                segment.last().map(|h| h.block_hash()) == Some(tip.block_hash()),
+-                "The headers do not end in the tip the server reported"
+-            );
++            if start > height {
++                return Err(not_at_fault("The server claims a tip below the headers we keep"));
++            }
++            let first_count = (height - start + 1).min(2016);
++            let mut segment = self.fetch_headers(idx, start, first_count).await?;
+             if current.hash_at(start - 1) != Some(segment[0].prev_blockhash) {
+                 // Walk back to find where the server's chain leaves ours.
+                 let deeper = current
+@@ -2806,10 +3054,9 @@ impl Client {
+                     .min(height)
+                     .saturating_sub(MAX_REORG_DEPTH)
+                     .max(lowest);
+-                ensure!(
+-                    deeper < start,
+-                    "The server's chain does not connect to the chain we follow"
+-                );
++                if deeper >= start {
++                    return Err(not_at_fault("The server's chain does not connect to the chain we follow"));
++                }
+                 let mut older = self.fetch_headers(idx, deeper, start - deeper).await?;
+                 ensure!(
+                     older.last().map(|h| h.block_hash()) == Some(segment[0].prev_blockhash),
+@@ -2818,16 +3065,35 @@ impl Client {
+                 older.append(&mut segment);
+                 segment = older;
+                 start = deeper;
+-                ensure!(
+-                    current.hash_at(start - 1) == Some(segment[0].prev_blockhash),
+-                    "The server's chain does not connect to the chain we follow within {MAX_REORG_DEPTH} blocks"
+-                );
++                if current.hash_at(start - 1) != Some(segment[0].prev_blockhash) {
++                    return Err(not_at_fault(format!(
++                        "The server's chain does not connect to the chain we follow within {MAX_REORG_DEPTH} blocks"
++                    )));
++                }
+             }
+             let context = current.headers_ending_at(start - 1, MEDIAN_TIME_SPAN);
+             params.check_new_headers(&context, start, &segment, now, Some(current.tip()))?;
++            // The rest of a long gap, one checked batch at a time.
++            while start + (segment.len() as u32) <= height {
++                let from = start + segment.len() as u32;
++                let batch = self.fetch_headers(idx, from, (height - from + 1).min(2016)).await?;
++                let context_start = segment.len().saturating_sub(MEDIAN_TIME_SPAN);
++                let mut context = segment[context_start..].to_vec();
++                if context.len() < MEDIAN_TIME_SPAN {
++                    let mut below = current.headers_ending_at(start - 1, MEDIAN_TIME_SPAN - context.len());
++                    below.append(&mut context);
++                    context = below;
++                }
++                params.check_new_headers(&context, from, &batch, now, Some(current.tip()))?;
++                segment.extend(batch);
++            }
++            ensure!(
++                segment.last().map(|h| h.block_hash()) == Some(tip.block_hash()),
++                "The headers do not end in the tip the server reported"
++            );
+             let mut chain = current.truncated(start - 1);
+             chain.extend(segment);
+-            chain.trim(MAX_HEADER_CHAIN_LEN);
++            // Not trimmed yet: it must still overlap ours to be compared (trimmed once followed).
+             return Ok(chain);
+         }
+ 
+@@ -2910,8 +3176,9 @@ impl Client {
+     /// Older than the chain we follow (review R-9): the headers from `height` up to
+     /// our oldest header, or up to the nearest older header already checked this way,
+     /// are fetched and must link to it by hash. They are kept, so this is done once.
+-    /// At most [`MAX_BACKFILL`] headers below our chain are fetched. Nothing is locked
+-    /// while the servers are asked (review R-2).
++    /// At most [`MAX_BACKFILL`] headers below our chain are fetched, and, once the chain is
++    /// kept on disk, none more than [`BACKFILL_BEFORE_FIRST_RUN`] below the first chain this
++    /// wallet followed (review N-3). Nothing is locked while the servers are asked (review R-2).
+     async fn checked_header_at(&self, height: u32) -> Option<(bitcoin::block::Header, u32)> {
+         let (base, first, tip) = {
+             let guard = self.header_chain.lock().await;
+@@ -2925,7 +3192,7 @@ impl Client {
+             (chain.base_height(), *chain.first(), chain.tip_height())
+         };
+ 
+-        if base - height > MAX_BACKFILL {
++        if base - height > MAX_BACKFILL || self.backfill_floor().is_some_and(|floor| height < floor) {
+             tracing::debug!(height, "Block is older than the headers we fetch");
+             return None;
+         }
+@@ -2933,6 +3200,7 @@ impl Client {
+         let (anchor_height, anchor) = {
+             let deep = self.deep_headers.lock().expect("deep_headers mutex poisoned");
+             if let Some(header) = deep.get(&height) {
++                self.touch_deep(height);
+                 return Some((*header, tip));
+             }
+             deep.range(height + 1..base)
+@@ -2954,8 +3222,10 @@ impl Client {
+                     continue;
+                 }
+                 Err(_) => {
++                    // Review N-3: a large fetch can be slow on an honest server too; it is not
++                    // made to wait for this, the pool only stops sending it requests until the
++                    // running one ends.
+                     tracing::warn!(server = %self.server_url(idx), "Electrum server did not deliver older headers in time");
+-                    self.back_off(idx);
+                     self.inner.give_up_on(idx);
+                     continue;
+                 }
+@@ -2963,11 +3233,7 @@ impl Client {
+             match self.chain_params.check_linked_back(&segment, &anchor) {
+                 Ok(()) => {
+                     let header = segment[0];
+-                    let mut deep = self.deep_headers.lock().expect("deep_headers mutex poisoned");
+-                    if deep.len() + segment.len() > MAX_BACKFILL as usize {
+-                        deep.clear();
+-                    }
+-                    deep.extend(segment.into_iter().enumerate().map(|(offset, h)| (height + offset as u32, h)));
++                    self.keep_deep_headers(height, segment);
+                     return Some((header, tip));
+                 }
+                 Err(error) => {
+@@ -2983,14 +3249,62 @@ impl Client {
+         None
+     }
+ 
++    /// Lowest height fetched back, once the chain is kept on disk (review N-3).
++    fn backfill_floor(&self) -> Option<u32> {
++        let store = self.header_store.lock().expect("header_store mutex poisoned");
++        store
++            .as_ref()
++            .and_then(|store| store.since)
++            .map(|since| since.saturating_sub(BACKFILL_BEFORE_FIRST_RUN))
++    }
++
++    /// Marks the range of `height` in the older headers as used now.
++    fn touch_deep(&self, height: u32) {
++        let now = self.deep_clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        self.deep_used
++            .lock()
++            .expect("deep_used mutex poisoned")
++            .insert(height / crate::header_chain::DIFFCHANGE_INTERVAL, now);
++    }
++
++    /// Keeps older headers that start at `height` (review N-3): when there are too many, the
++    /// least recently used ranges of 2016 heights are dropped, not all of them.
++    fn keep_deep_headers(&self, height: u32, segment: Vec<bitcoin::block::Header>) {
++        let range = crate::header_chain::DIFFCHANGE_INTERVAL;
++        let first = height / range;
++        let last = (height + segment.len() as u32 - 1) / range;
++        let now = self.deep_clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let mut deep = self.deep_headers.lock().expect("deep_headers mutex poisoned");
++        let mut used = self.deep_used.lock().expect("deep_used mutex poisoned");
++        deep.extend(segment.into_iter().enumerate().map(|(offset, h)| (height + offset as u32, h)));
++        for bucket in first..=last {
++            used.insert(bucket, now);
++        }
++        while deep.len() > MAX_DEEP_HEADERS {
++            let Some((&oldest, _)) = used
++                .iter()
++                .filter(|(bucket, _)| !(first..=last).contains(*bucket))
++                .min_by_key(|(_, when)| **when)
++            else {
++                break;
++            };
++            used.remove(&oldest);
++            let keys: Vec<u32> = deep.range(oldest * range..(oldest + 1).saturating_mul(range)).map(|(h, _)| *h).collect();
++            for key in keys {
++                deep.remove(&key);
++            }
++        }
++    }
++
+     /// Confirmations of `txid`, if any server gives a Merkle proof that puts it into a
+     /// block of the chain we follow. `heights` are the block heights servers reported,
+     /// the ones more servers agree on first.
+     ///
+-    /// Review R-2: only heights at or below our tip are tried, at most
+-    /// [`MAX_CLAIMED_HEIGHTS`] of them (heights within the headers we keep first), and
+-    /// all at the same time, so a server that lists many false heights cannot hold up
+-    /// the real one.
++    /// Review R-2, N-4: only heights at or below our tip are tried, at most
++    /// [`MAX_CLAIMED_HEIGHTS`] within the headers we keep and [`MAX_DEEP_CLAIMED_HEIGHTS`]
++    /// below them (those need older headers fetched), in the order given (see
++    /// [`claims_round_robin`]), and all at the same time, so a server that lists many
++    /// false heights cannot hold up the real one.
+     async fn proven_confirmations(&self, txid: Txid, heights: &[u32]) -> Option<Confirmed> {
+         let cached = self
+             .merkle_proofs
+@@ -3015,10 +3329,14 @@ impl Client {
+             let chain = guard.as_ref()?;
+             (chain.base_height(), chain.tip_height())
+         };
+-        let mut heights: Vec<u32> = heights.iter().copied().filter(|height| *height <= tip).collect();
+-        // Stable: keeps the servers' order within each group.
+-        heights.sort_by_key(|height| *height < base);
++        let (mut heights, mut deep): (Vec<u32>, Vec<u32>) = heights
++            .iter()
++            .copied()
++            .filter(|height| *height <= tip)
++            .partition(|height| *height >= base);
+         heights.truncate(MAX_CLAIMED_HEIGHTS);
++        deep.truncate(MAX_DEEP_CLAIMED_HEIGHTS);
++        heights.extend(deep);
+ 
+         let mut attempts: futures::stream::FuturesUnordered<_> = heights
+             .into_iter()
+@@ -3038,14 +3356,24 @@ impl Client {
+     }
+ 
+     /// A Merkle proof of `txid` in the block at `height` of the chain we follow, from any server.
++    ///
++    /// Review N-2: every server gets until the deadline of the pool's `call_each` to answer; the
++    /// call ends early only with a proof that checks out against a header we already have, so a
++    /// server that answers at once with something useless cannot cut off the others. A server
++    /// that answers for another height, or with a proof that does not check out, waits a while.
+     async fn proof_at_height(&self, txid: Txid, height: u32) -> Option<(u32, bitcoin::block::Header, u32)> {
++        let known = self.known_header_at(height).await;
+         let skip_backed_off = (0..self.inner.client_count()).any(|idx| !self.is_backed_off(idx));
+         let results = self
+             .inner
+-            .call_each_where(
++            .call_each_until(
+                 "transaction_get_merkle",
+                 |idx| !(skip_backed_off && self.is_backed_off(idx)),
+                 move |client| client.inner.transaction_get_merkle(&txid, height as usize),
++                |_, proof: &bdk_electrum::electrum_client::GetMerkleRes| {
++                    proof.block_height == height as usize
++                        && known.is_some_and(|(header, _)| crate::header_chain::merkle_proof_is_valid(&txid, &header, proof))
++                },
+             )
+             .await;
+ 
+@@ -3055,21 +3383,97 @@ impl Client {
+             };
+             // Only the height that was asked for: the server cannot send us after headers elsewhere.
+             if proof.block_height != height as usize {
++                tracing::debug!(%txid, server = %self.server_url(idx), height, answered = proof.block_height, "Electrum server answered a Merkle proof request for another height");
++                self.back_off(idx);
+                 continue;
+             }
+-            let Some((header, tip)) = self.checked_header_at(height).await else {
++            let Some((header, tip)) = (match known {
++                Some(found) => Some(found),
++                None => self.checked_header_at(height).await,
++            }) else {
+                 continue;
+             };
+             if !crate::header_chain::merkle_proof_is_valid(&txid, &header, &proof) {
+                 tracing::warn!(%txid, server = %self.server_url(idx), "Electrum server sent an invalid Merkle proof");
+                 self.back_off(idx);
++                *self.server_score.lock().expect("server_score mutex poisoned").entry(idx).or_default() -= 1;
+                 continue;
+             }
++            *self.server_score.lock().expect("server_score mutex poisoned").entry(idx).or_default() += 1;
+             return Some((height, header, tip));
+         }
+         None
+     }
+ 
++    /// The checked header at `height` if we have it without asking any server.
++    async fn known_header_at(&self, height: u32) -> Option<(bitcoin::block::Header, u32)> {
++        let tip = {
++            let guard = self.header_chain.lock().await;
++            let chain = guard.as_ref()?;
++            if height > chain.tip_height() {
++                return None;
++            }
++            if let Some(header) = chain.get(height) {
++                return Some((*header, chain.tip_height()));
++            }
++            chain.tip_height()
++        };
++        let header = *self.deep_headers.lock().expect("deep_headers mutex poisoned").get(&height)?;
++        self.touch_deep(height);
++        Some((header, tip))
++    }
++
++    /// The block heights servers claim for `txid` (on `script`), in the order to try them
++    /// (review N-4): each server's own claims from its last answer (also from servers that
++    /// answered after the last status check returned), taken in turns, servers with more
++    /// valid proofs first; then any other height in `merged`.
++    fn claimed_heights(&self, script: &ScriptBuf, txid: Txid, merged: &[u32]) -> Vec<u32> {
++        let per_server: Vec<(usize, Vec<u32>)> = {
++            let mut history = self.server_history.lock().expect("server_history mutex poisoned");
++            let Some(servers) = history.get_mut(script) else {
++                return merged.to_vec();
++            };
++            servers.retain(|_, (when, _)| when.elapsed() < SERVER_HISTORY_MAX_AGE);
++            servers
++                .iter()
++                .map(|(idx, (_, items))| {
++                    let heights = items
++                        .iter()
++                        .filter(|item| item.tx_hash == txid)
++                        .filter_map(|item| u32::try_from(item.height).ok())
++                        .collect();
++                    (*idx, heights)
++                })
++                .collect()
++        };
++        let score = self.server_score.lock().expect("server_score mutex poisoned").clone();
++        let mut heights = claims_round_robin(per_server, |idx| score.get(&idx).copied().unwrap_or(0));
++        for height in merged {
++            if !heights.contains(height) {
++                heights.push(*height);
++            }
++        }
++        heights
++    }
++
++    /// Records each server's script history answers as they arrive (review N-4).
++    fn history_recorder<T, F>(&self, scripts: Vec<ScriptBuf>, per_script: F) -> impl Fn(usize, &Result<T, bdk_electrum::electrum_client::Error>) + Send + Sync + 'static
++    where
++        F: Fn(&T) -> Vec<Vec<GetHistoryRes>> + Send + Sync + 'static,
++    {
++        let server_history = self.server_history.clone();
++        move |idx, result| {
++            let Ok(answer) = result else {
++                return;
++            };
++            let lists = per_script(answer);
++            let mut history = server_history.lock().expect("server_history mutex poisoned");
++            for (script, items) in scripts.iter().zip(lists) {
++                history.entry(script.clone()).or_default().insert(idx, (Instant::now(), items));
++            }
++        }
++    }
++
+     /// Update the script histories.
+     async fn update_script_histories(&self) -> Result<()> {
+         let scripts: Vec<_> = self.script_history.read().await.keys().cloned().collect();
+@@ -3080,17 +3484,24 @@ impl Client {
+         }
+ 
+         // Concurrently fetch the script histories from the electrum servers
+-        let results = self
++        let results: Vec<_> = self
+             .inner
+-            .join_quorum("batch_script_get_history", {
+-                let scripts = scripts.clone();
++            .join_quorum_observed(
++                "batch_script_get_history",
++                {
++                    let scripts = scripts.clone();
+ 
+-                move |client| {
+-                    let script_refs: Vec<_> = scripts.iter().map(|s| s.as_script()).collect();
+-                    client.inner.batch_script_get_history(script_refs)
+-                }
+-            })
+-            .await?;
++                    move |client| {
++                        let script_refs: Vec<_> = scripts.iter().map(|s| s.as_script()).collect();
++                        client.inner.batch_script_get_history(script_refs)
++                    }
++                },
++                self.history_recorder(scripts.clone(), |answer: &Vec<Vec<GetHistoryRes>>| answer.clone()),
++            )
++            .await?
++            .into_iter()
++            .map(|(_, result)| result)
++            .collect();
+ 
+         let successful_results: Vec<Vec<Vec<GetHistoryRes>>> = results
+             .iter()
+@@ -3127,12 +3538,17 @@ impl Client {
+         let script_clone = script_buf.clone();
+ 
+         // Call the electrum servers in parallel to get the script history.
+-        let results = self
++        let results: Vec<_> = self
+             .inner
+-            .join_quorum("script_get_history", move |client| {
+-                client.inner.script_get_history(script_clone.as_script())
+-            })
+-            .await?;
++            .join_quorum_observed(
++                "script_get_history",
++                move |client| client.inner.script_get_history(script_clone.as_script()),
++                self.history_recorder(vec![script_buf.clone()], |answer: &Vec<GetHistoryRes>| vec![answer.clone()]),
++            )
++            .await?
++            .into_iter()
++            .map(|(_, result)| result)
++            .collect();
+ 
+         // Collect all successful history entries from all servers.
+         let mut all_history_items: Vec<Vec<GetHistoryRes>> = Vec::new();
+@@ -3228,35 +3644,39 @@ impl Client {
+             .filter(|entry| entry.tx_hash == txid)
+             .collect();
+ 
+-        if history_of_tx.is_empty() {
+-            // If there is no history of the transaction, it is unseen.
+-            return Ok(ScriptStatus::Unseen);
+-        }
+-
+         // Every block height some server reported. Servers can disagree, and a
+         // lying server can claim any height, so each claim needs a Merkle proof.
+         // The history is ordered by how many servers report an entry.
+-        let mut claimed_heights: Vec<u32> = Vec::new();
++        let mut merged_heights: Vec<u32> = Vec::new();
+         for height in history_of_tx
+             .iter()
+             .filter_map(|entry| u32::try_from(entry.height).ok())
+             .filter(|height| *height > 0)
+         {
+-            if !claimed_heights.contains(&height) {
+-                claimed_heights.push(height);
++            if !merged_heights.contains(&height) {
++                merged_heights.push(height);
+             }
+         }
++        let seen = !history_of_tx.is_empty();
+         drop(history_guard);
+ 
++        // Review N-4: also the claims of servers that answered after the quorum, each server in turn.
++        let claimed_heights = self.claimed_heights(&script_buf, txid, &merged_heights);
++
+         if claimed_heights.is_empty() {
+-            // If the height is 0 or less, the transaction is still in the mempool.
+-            return Ok(ScriptStatus::InMempool);
++            // If there is no history of the transaction, it is unseen; if the height is 0 or
++            // less, the transaction is still in the mempool.
++            return Ok(if seen { ScriptStatus::InMempool } else { ScriptStatus::Unseen });
+         }
+ 
+         if let Some(confirmed) = self.proven_confirmations(txid, &claimed_heights).await {
+             return Ok(ScriptStatus::Confirmed(confirmed));
+         }
+ 
++        if !seen {
++            return Ok(ScriptStatus::Unseen);
++        }
++
+         // A server says the transaction is in a block, but no server can prove it
+         // against the chain we follow: it counts as unconfirmed.
+         tracing::warn!(
+@@ -5196,6 +5616,10 @@ mod lying_electrum_tests {
+         extra_txs: Vec<Transaction>,
+         /// Sends answers to `blockchain.block.headers` one byte at a time, for a few seconds.
+         trickle_headers: bool,
++        /// Waits this long before answering `blockchain.headers.subscribe`.
++        subscribe_delay: Option<Duration>,
++        /// Waits this long before answering `blockchain.transaction.get_merkle`.
++        merkle_delay: Option<Duration>,
+     }
+ 
+     impl FakeServer {
+@@ -5296,6 +5720,14 @@ mod lying_electrum_tests {
+                             let Ok(line) = line else { return };
+                             let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
+                             let server = state.lock().unwrap().clone();
++                            let delay = match request["method"].as_str() {
++                                Some("blockchain.headers.subscribe") => server.subscribe_delay,
++                                Some("blockchain.transaction.get_merkle") => server.merkle_delay,
++                                _ => None,
++                            };
++                            if let Some(delay) = delay {
++                                std::thread::sleep(delay);
++                            }
+                             if server.trickle_headers && request["method"] == "blockchain.block.headers" {
+                                 // Never finishes the answer; gives up after a while so the test can end.
+                                 let response = server.respond(&request).to_string();
+@@ -5735,4 +6167,262 @@ mod lying_electrum_tests {
+         let answering = client.electrum_urls_on_our_chain().await.unwrap();
+         assert_eq!(answering, vec![honest_url, stale_url]);
+     }
++    /// A window of `len` blocks from `start` on that links only to itself, with coinbases
++    /// that carry the right BIP34 heights.
++    fn mine_window(start: u32, len: u32, bits: u32, tag: u8) -> FakeServer {
++        let mut server = FakeServer {
++            height_shift: start,
++            ..Default::default()
++        };
++        for offset in 0..len {
++            let prev = server.headers.last().map(Header::block_hash).unwrap_or(BlockHash::all_zeros());
++            let txs = vec![coinbase(start + offset, tag)];
++            let txids: Vec<Txid> = txs.iter().map(|t| t.compute_txid()).collect();
++            server.headers.push(mine(prev, merkle_root(&txids), bits, 1_600_000_000 + start + offset));
++            server.blocks.push(txs);
++        }
++        server
++    }
++
++    fn temp_store(name: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!("cairnport-header-store-{}-{name}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        dir.join("header-chain-regtest.bin")
++    }
++
++    /// Review N-1: before we follow any chain, a liar that answers at once does not win just
++    /// because the honest servers need more than a few seconds.
++    #[tokio::test]
++    async fn fast_liar_does_not_win_the_first_round_over_slower_honest_servers() {
++        let mut params = test_params();
++        // Without the minimum-work rule, only the work comparison protects us.
++        params.min_work_target = None;
++        let mut honest = mine_chain(150, TEST_BITS, 1, &[]);
++        honest.subscribe_delay = Some(Duration::from_secs(7));
++        let honest_tip = honest.headers[149].block_hash();
++        let (honest_a, _) = honest.clone().spawn();
++        let (honest_b, _) = honest.spawn();
++        let (liar, _) = mine_chain(150, EASY_BITS, 7, &[]).spawn();
++        let client = client(&[liar, honest_a, honest_b], params).await;
++        client.update_block_height().await.unwrap();
++        assert_eq!(tip(&client), 149);
++        assert_eq!(client.header_chain.lock().await.as_ref().unwrap().tip().block_hash(), honest_tip);
++    }
++
++    /// Review N-2: a liar that answers a Merkle proof request at once (for another height)
++    /// does not cut off an honest server that answers later; the liar waits a while.
++    #[tokio::test]
++    async fn fast_wrong_proof_does_not_cut_off_a_slower_honest_one() {
++        let tx = watched_tx(10);
++        let txid = tx.compute_txid();
++        let mut honest = mine_chain(20, TEST_BITS, 1, &[(10, tx.clone())]);
++        honest.history = vec![(txid, 10)];
++        let mut liar = honest.clone();
++        // The liar has the transaction in another block and answers for that block.
++        liar.blocks[10].retain(|t| t.compute_txid() != txid);
++        liar.blocks[15].push(tx.clone());
++        honest.merkle_delay = Some(Duration::from_secs(7));
++        let (liar_url, _) = liar.spawn();
++        let (honest_url, _) = honest.spawn();
++        let client = client(&[liar_url, honest_url], test_params()).await;
++
++        let status = client.status_of_script(&(txid, watched_script()), true).await.unwrap();
++        let ScriptStatus::Confirmed(confirmed) = status else {
++            panic!("expected Confirmed, got {status:?}");
++        };
++        assert_eq!(confirmed.confirmations(), 10);
++        assert!(client.is_backed_off(0), "a server that answers for another height waits");
++        assert!(!client.is_backed_off(1));
++    }
++
++    /// Review N-1: the chain we follow is kept on disk; after a restart a liar alone (whose
++    /// window has more work than ours) cannot replace it.
++    #[tokio::test]
++    async fn restart_resumes_the_stored_chain() {
++        let store = temp_store("restart");
++        let honest = mine_chain(30, TEST_BITS, 1, &[]);
++        let honest_tip = honest.headers[29].block_hash();
++        let (honest_url, honest_handle) = honest.spawn();
++        let first = client(&[honest_url.clone()], test_params()).await;
++        first.use_header_store(store.clone(), Network::Regtest);
++        first.update_block_height().await.unwrap();
++        assert_eq!(tip(&first), 29);
++        assert!(store.exists());
++        drop(first);
++
++        let (liar_url, _) = mine_window(1_000, 144, TEST_BITS, 7).spawn();
++        let second = client(&[liar_url.clone()], test_params()).await;
++        second.use_header_store(store.clone(), Network::Regtest);
++        assert_eq!(tip(&second), 29, "the stored chain is resumed before any server is asked");
++        let _ = second.update_block_height().await;
++        assert_eq!(tip(&second), 29);
++        assert_eq!(second.header_chain.lock().await.as_ref().unwrap().tip().block_hash(), honest_tip);
++
++        // A fresh client without the stored chain would have followed the liar.
++        let fresh = client(&[liar_url.clone()], test_params()).await;
++        fresh.update_block_height().await.unwrap();
++        assert_eq!(tip(&fresh), 1_143);
++
++        // The resumed chain keeps following the honest server.
++        push_block(&mut honest_handle.lock().unwrap(), TEST_BITS, 1, vec![]);
++        let third = client(&[liar_url, honest_url], test_params()).await;
++        third.use_header_store(store.clone(), Network::Regtest);
++        third.update_block_height().await.unwrap();
++        assert_eq!(tip(&third), 30);
++        let (stored, _) = crate::header_chain::HeaderChain::from_bytes(&std::fs::read(&store).unwrap(), Network::Regtest).unwrap();
++        assert_eq!(stored.tip_height(), 30);
++
++        // A damaged file is not used.
++        std::fs::write(&store, b"damaged").unwrap();
++        let fourth = client(&["tcp://127.0.0.1:1".to_string()], test_params()).await;
++        fourth.use_header_store(store.clone(), Network::Regtest);
++        assert!(fourth.header_chain.lock().await.is_none());
++        let _ = std::fs::remove_dir_all(store.parent().unwrap());
++    }
++
++    /// Review N-1: a server that claims a tip far above ours does not make us start over.
++    #[tokio::test]
++    async fn far_tip_claim_does_not_reset_the_chain() {
++        let honest = mine_chain(20, TEST_BITS, 1, &[]);
++        let honest_tip = honest.headers[19].block_hash();
++        let (url, handle) = honest.spawn();
++        let client = client(&[url], test_params()).await;
++        client.update_block_height().await.unwrap();
++        assert_eq!(tip(&client), 19);
++
++        // Now the only server offers a window of valid headers 20,000 blocks above, with
++        // matching BIP34 heights, that does not connect to our chain.
++        *handle.lock().unwrap() = mine_window(20_000, 144, TEST_BITS, 7);
++        let _ = client.update_block_height().await;
++        assert_eq!(tip(&client), 19);
++        assert_eq!(client.header_chain.lock().await.as_ref().unwrap().tip().block_hash(), honest_tip);
++        assert!(!client.is_backed_off(0), "a server on another chain is not made to wait");
++    }
++
++    /// Review N-1: a real tip more than a day of headers above ours is followed by fetching
++    /// the gap, not by starting over.
++    #[tokio::test]
++    async fn long_gap_is_fetched_and_connects() {
++        let honest = mine_chain(20, TEST_BITS, 1, &[]);
++        let (url, handle) = honest.clone().spawn();
++        let client = client(&[url], test_params()).await;
++        client.update_block_height().await.unwrap();
++        let old_hash = honest.headers[19].block_hash();
++        {
++            let mut server = handle.lock().unwrap();
++            for _ in 0..10_200 {
++                push_block(&mut server, TEST_BITS, 1, vec![]);
++            }
++        }
++        client.update_block_height().await.unwrap();
++        assert_eq!(tip(&client), 10_219);
++        let chain = client.header_chain.lock().await.clone().unwrap();
++        assert!(chain.base_height() < 10_219 - HEADER_WINDOW, "the gap was fetched, not a new window");
++        assert_eq!(chain.len(), MAX_HEADER_CHAIN_LEN);
++        assert_eq!(chain.get(chain.base_height()).unwrap().block_hash(), handle.lock().unwrap().headers[chain.base_height() as usize].block_hash());
++        let _ = old_hash;
++    }
++
++    /// Review N-5: a clock that runs hours slow does not stop the chain.
++    #[tokio::test]
++    async fn slow_clock_does_not_freeze_the_chain() {
++        fn slow_clock() -> u32 {
++            // Ten hours before the test chain's first block.
++            1_600_000_000 - 10 * 3600
++        }
++        let (url, handle) = mine_chain(20, TEST_BITS, 1, &[]).spawn();
++        let mut client = client(&[url], test_params()).await;
++        client.local_clock = slow_clock;
++        client.update_block_height().await.unwrap();
++        assert_eq!(tip(&client), 19);
++        push_block(&mut handle.lock().unwrap(), TEST_BITS, 1, vec![]);
++        client.update_block_height().await.unwrap();
++        assert_eq!(tip(&client), 20);
++        assert!(!client.is_backed_off(0));
++    }
++
++    /// Review N-7: a tip claimed near the end of the height range is refused, without overflow.
++    #[tokio::test]
++    async fn absurd_tip_height_is_refused_without_overflow() {
++        let honest = mine_chain(5, TEST_BITS, 1, &[]);
++        let liar = FakeServer {
++            tip: Some((u32::MAX - 3, honest.headers[4])),
++            ..honest
++        };
++        let (url, _) = liar.spawn();
++        let client = client(&[url], test_params()).await;
++        assert!(client.update_block_height().await.is_err());
++        assert!(client.is_backed_off(0));
++    }
++
++    /// Review N-4: three colluding servers with two higher claims each cannot push out the
++    /// one honest server's claim; servers with valid proofs go first.
++    #[test]
++    fn claims_are_taken_in_turns_per_server() {
++        let per_server = vec![
++            (0, vec![50, 49]),
++            (1, vec![48, 47]),
++            (2, vec![46, 45]),
++            (3, vec![7]),
++        ];
++        let order = claims_round_robin(per_server.clone(), |_| 0);
++        assert_eq!(&order[..4], &[50, 48, 46, 7]);
++        let order = claims_round_robin(per_server, |idx| if idx == 3 { 5 } else { 0 });
++        assert_eq!(order[0], 7);
++        // Old merge: by agreement, then highest; the cap of six would cut the honest claim.
++        let txid = watched_tx(1).compute_txid();
++        let entry = |height: i32| GetHistoryRes { height, tx_hash: txid, fee: None };
++        let merged = merge_histories(vec![
++            vec![entry(50), entry(49)],
++            vec![entry(48), entry(47)],
++            vec![entry(46), entry(45)],
++            vec![entry(7)],
++        ]);
++        assert_eq!(merged.last().unwrap().height, 7);
++    }
++
++    /// Review N-3: older headers are dropped by least recent use, not all at once.
++    #[tokio::test]
++    async fn older_headers_are_evicted_least_recently_used_first() {
++        let (url, _) = mine_chain(3, TEST_BITS, 1, &[]).spawn();
++        let client = client(&[url], test_params()).await;
++        let header = mine_chain(1, TEST_BITS, 1, &[]).headers[0];
++        let range = crate::header_chain::DIFFCHANGE_INTERVAL;
++        let buckets = (MAX_DEEP_HEADERS as u32) / range;
++        for bucket in 0..buckets {
++            client.keep_deep_headers(bucket * range, vec![header; range as usize]);
++        }
++        client.touch_deep(0);
++        client.keep_deep_headers(buckets * range, vec![header; range as usize]);
++        let deep = client.deep_headers.lock().unwrap();
++        assert_eq!(deep.len(), MAX_DEEP_HEADERS);
++        assert!(deep.contains_key(&0), "recently used range kept");
++        assert!(!deep.contains_key(&range), "least recently used range dropped");
++        assert!(deep.contains_key(&(buckets * range)));
++    }
++
++    /// Review N-3: with the chain kept on disk, blocks far below the first chain this wallet
++    /// followed are not fetched back.
++    #[tokio::test]
++    async fn no_backfill_far_below_the_first_chain() {
++        let tx = watched_tx(11);
++        let txid = tx.compute_txid();
++        let mut server = FakeServer::default();
++        for height in 0..5_000u32 {
++            let extra = if height == 10 { vec![tx.clone()] } else { vec![] };
++            push_block(&mut server, TEST_BITS, 1, extra);
++        }
++        server.history = vec![(txid, 10)];
++        let (url, _) = server.spawn();
++        let client = client(&[url], test_params()).await;
++        let store = temp_store("floor");
++        client.use_header_store(store.clone(), Network::Regtest);
++        client.update_block_height().await.unwrap();
++        assert_eq!(client.backfill_floor(), Some(5_000 - HEADER_WINDOW - BACKFILL_BEFORE_FIRST_RUN));
++        let status = client.status_of_script(&(txid, watched_script()), true).await.unwrap();
++        assert!(matches!(status, ScriptStatus::InMempool), "got {status:?}");
++        assert!(client.deep_headers.lock().unwrap().is_empty());
++        let _ = std::fs::remove_dir_all(store.parent().unwrap());
++    }
+ }
+-- 
+2.43.0
+
