@@ -1,7 +1,7 @@
 # Haveno jars: building them in CI, twice, and comparing
 
 Status: implemented as `.github/workflows/haveno-jars.yml` (gap G-E5; manual runs and tags `haveno-v*`).
-It has not run on GitHub yet: the first run needs the wallet-binaries pin below. Until a release is made
+It has not run on GitHub yet; the wallet-binaries pin it needs is in place (below). Until a release is made
 from it, the Haveno daemon, seednode and desktop jars are still built on a developer machine
 (`build/haveno/HAVENO-BUILDS.txt`, `build/haveno/HAVENO-SHA256SUMS`), and nothing outside that machine
 shows that the published jars come from `patches/haveno/` (review E5). The VEY core image already has a
@@ -18,17 +18,45 @@ is uploaded when they differ); `release` (tags only, protected `release` environ
 `SHA256SUMS.txt` and records build provenance. Top-level `permissions: contents: read`, every checkout
 with `persist-credentials: false`, every action pinned by commit.
 
-**Before the first run (needs a Haveno patch).** Haveno's `havenoDeps` (patches/haveno 0048) refuses any
-wallet-binaries archive whose SHA-256 is not the pinned `abacab42…`, a developer-machine archive of
-Veylorah 806e8a8 + veylorah-fcmp 0001-0010. The CI archive is built from Veylorah 56207ef +
-veylorah-fcmp 0001-0018 (with `-DVEYLORAH_PUBLIC_FCMP_TESTNET=ON`, the testnet fork heights 120/140 the
-pinned archive has too), so the first run stops at `havenoDeps` and prints the archive's hash
-(`BINS-SHA256SUMS` in the `wallet-bins` artifacts, the same on both sides). Pin that hash in a new Haveno
-patch (and the wallet-rpc hash in `tools/recover_trapped.py` and `tests/phase5/setup5.py`), then run the
-workflow again. From then on the jars carry wallet binaries that anyone can rebuild. The same patch must
-add the real Tor jars' hashes to `gradle/verification-metadata.xml` (`scripts/build-tor-binary.sh --pin`,
-docs/TOR.md): the workflow builds with `TOR_BINARY=real`, and today only the placeholder jars are pinned,
-so Gradle's dependency verification would refuse the real ones.
+**Wallet-binaries pin (gap G-VEYBASE).** Haveno's `havenoDeps` (`build.gradle`) refuses any wallet-binaries
+archive whose SHA-256 is not the pinned one. The pin is now the archive this workflow's `wallet-bins` job builds:
+Veylorah 56207ef + `patches/veylorah-fcmp` 0001-0018 (0018: FCMP++ partial key image proofs, multisig export
+format v3, which trade protocol versions 4 and 5 assume), `-DVEYLORAH_PUBLIC_FCMP_TESTNET=ON` (testnet heights:
+miner privacy 60, v17 120, v18 140; the public FCMP++ testnet's network id and genesis), built in
+`ubuntu:22.04@sha256:b000e69a…` with Rust 1.93 and Veylorah's `depends`, packed with the job's `tar`/`gzip -n`
+line. The previous pin (`abacab42…`, a developer-machine archive of Veylorah 806e8a8 + veylorah-fcmp 0001-0010)
+is gone.
+
+| File | SHA-256 |
+|---|---|
+| `cairnport-vey-bins-linux-x86_64.tar.gz` | `39dc4e431de12c6aafdd9fddf3574fb17c2c4dee4c89ec558061361a09456247` |
+| `monerod` (veylorahd) | `07415fc40e55bd303e4cd080a40f36eb2111c0ba4c6149d9215ed146bd70d5a2` |
+| `monero-wallet-rpc` (veylorah-wallet-rpc) | `6e1b7e10da168b77a4d6a90b104f491cd6176c3fb03d34a5d05307ec9152466a` |
+
+It was built twice from clean on a developer machine, in the workflow's container image and under the workflow's
+paths (`/__w/-cairnport-exchange/-cairnport-exchange/veylorah`, `HOME=/github/home`), with the same commands
+(`-j4`, both at once) and `SOURCE_DATE_EPOCH=1794873600`, which the job sets so that OpenSSL's "built on" date is
+fixed; both archives were byte for byte the same. `tools/recover_trapped.py` and `tests/phase5/setup5.py`
+pin the wallet-rpc hash above.
+
+**Where the Haveno build gets the archive.** Nowhere on the network: `havenoDeps` reads
+`<haveno>/.localnet/cairnport-vey-bins-linux-x86_64.tar.gz` and fails if it is missing or does not match the pin
+(Haveno's own download code is not used). In this workflow the `jars` job copies its own side's `wallet-bins`
+artifact there. On a developer machine, copy the archive there yourself (`docs/TESTNET.md`).
+
+**What has to be published (Dave).**
+1. Nothing has to be uploaded for the workflow: each run rebuilds the archive and `havenoDeps` checks it.
+   Run it once (`workflow_dispatch`) after the patch is in. Both sides' `BINS-SHA256SUMS` must show the
+   archive hash above. If they agree with each other but not with the pin, the GitHub build differs from the
+   developer build (for example an `ubuntu:22.04` package update moved gcc or binutils): compare the two
+   archives' binaries with diffoscope before changing the pin, and pin the new hash only once it is understood.
+2. For the release, attach `cairnport-vey-bins-linux-x86_64.tar.gz` and its `BINS-SHA256SUMS` (from the
+   `wallet-bins-a` artifact) to the `haveno-v*` GitHub release next to the jars, so that developer builds and
+   `docs/TESTNET.md` can take the exact archive the jars carry. A copy of the developer-built archive is in the
+   project's `release-artifacts/` folder; check it against the hash above before use.
+3. Still open from before: the real Tor jars' hashes in `gradle/verification-metadata.xml`
+   (`scripts/build-tor-binary.sh --pin`, docs/TOR.md). The workflow builds with `TOR_BINARY=real`, and today
+   only the placeholder jars are pinned, so Gradle's dependency verification would refuse the real ones.
 
 ## Inputs (all already pinned)
 

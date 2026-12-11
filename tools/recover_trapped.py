@@ -224,7 +224,7 @@ def write_private(path, data):
 
 # wallet-rpc builds this tool may run (SEC-A3 M2): sha256 of the pinned binaries. --rpc-bin-sha256 adds another.
 PINNED_RPC_SHA256 = {
-    "88701f6852806812ee485a80f42ecd33ca953d1f352b151171509e843a2261c1": "FCMP++ build (veylorah-fcmp 0001-0010, bins abacab42)",
+    "6e1b7e10da168b77a4d6a90b104f491cd6176c3fb03d34a5d05307ec9152466a": "FCMP++ build (Veylorah 56207ef + veylorah-fcmp 0001-0018, bins 39dc4e43)",
     "6a5c5eeeb2cb09db81d1d36f660068dc82dd19c9ef98b7af2728bdf22727563a": "pre-FCMP++ build (build/wallet-bins-SHA256SUMS)",
 }
 
