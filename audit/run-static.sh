@@ -69,8 +69,16 @@ if need cargo-audit "Rust advisories"; then
     if ! jq -e .vulnerabilities "$f" >/dev/null 2>&1; then row "RustSec: $t" FAIL "cargo-audit did not finish, see $(basename "${f%.json}").log"; continue; fi
     v=$(jq '.vulnerabilities.count' "$f" 2>/dev/null || echo "?")
     wn=$(jq '[.warnings[]?[]?] | length' "$f" 2>/dev/null || echo "?")
+    # Advisories triaged in writing (docs/security/RUSTSEC-TRIAGE.md) are listed, one "ID crate@version" per
+    # line, in docs/security/rustsec-accepted.txt of the checked code. Only an exact ID and crate version match
+    # counts, so a new advisory or a changed version fails again until someone triages it.
+    acc=$R/docs/security/rustsec-accepted.txt
+    open=$(jq -r '.vulnerabilities.list[]? | "\(.advisory.id) \(.package.name)@\(.package.version)"' "$f" 2>/dev/null | sort -u \
+      | { if [[ -f $acc ]]; then grep -vxF -f <(grep -v '^#' "$acc" | awk 'NF>=2{print $1" "$2}'); else cat; fi; } || true)
+    n_open=$(printf '%s' "$open" | grep -c . || true)
     if [[ $v == 0 ]]; then row "RustSec: $t" PASS "cargo-audit: 0 vulnerabilities ($wn unmaintained/yanked warnings to note)"
-    else row "RustSec: $t" FAIL "cargo-audit: $v vulnerabilities, see $(basename "$f")"; fi
+    elif [[ $n_open == 0 ]]; then row "RustSec: $t" PASS "cargo-audit: $v vulnerabilities, all triaged in writing (docs/security/RUSTSEC-TRIAGE.md)"
+    else row "RustSec: $t" FAIL "cargo-audit: $n_open of $v not triaged: $(printf '%s' "$open" | awk '{print $1}' | tr '\n' ' ')see $(basename "$f")"; fi
   done
 fi
 

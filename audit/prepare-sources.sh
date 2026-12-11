@@ -11,7 +11,8 @@
 # Result:
 #   WORKDIR/haveno        Haveno v1.13.0 + patches/haveno (exchange)
 #   WORKDIR/monero-java   monero-java 6cdb4efd + patches/monero-java
-#   WORKDIR/veylorah      Veylorah 806e8a8 + patches/veylorah-fcmp (VEY node + wallet-rpc)
+#   WORKDIR/veylorah      Veylorah (the commit the branch's installer workflow pins; 56207ef today)
+#                         + patches/veylorah-fcmp (VEY node + wallet-rpc)
 #   WORKDIR/swap/core     eigenwallet 93839a2 + swap/patches/eigenwallet (BTC<->VEY swaps + Portwallet)
 #   WORKDIR/swap-xmr/core same, plus swap/patches/eigenwallet-xmr (BTC<->XMR swaps)
 set -euo pipefail
@@ -48,9 +49,15 @@ if fetch https://github.com/woodser/monero-java 6cdb4efd12ac8c978008345cbad4f961
   for p in "$R"/patches/monero-java/0*.patch; do git -C "$W/monero-java" apply "$p"; done
 fi
 
-echo "== Veylorah 806e8a8 + patches/veylorah-fcmp"
-if fetch https://github.com/Veylorahlab/veylorah 806e8a8cd3b2ab0c6a1811bec77461189ed5c85d "$W/veylorah"; then
+# The Veylorah commit the checked code builds on: the one its installer workflow pins (one place to
+# change), so the scan never runs on an older VEY tree than the one shipped.
+VEY_COMMIT=$(sed -n 's/^ *VEYLORAH_COMMIT: *\([0-9a-f]\{40\}\).*/\1/p' "$R/.github/workflows/portwallet-installers.yml" | head -1)
+VEY_COMMIT=${VEY_COMMIT:-56207ef217bfeb130a64c80162cc3ad2fbf3268a}
+echo "== Veylorah ${VEY_COMMIT:0:7} + patches/veylorah-fcmp"
+if fetch https://github.com/Veylorahlab/veylorah "$VEY_COMMIT" "$W/veylorah"; then
   for p in "$R"/patches/veylorah-fcmp/0*.patch; do (cd "$W/veylorah" && patch -p1 --forward --batch --fuzz=0 -s < "$p"); done
+elif [[ $(git -C "$W/veylorah" rev-parse HEAD) != "$VEY_COMMIT" ]]; then
+  echo "$W/veylorah is not Veylorah ${VEY_COMMIT:0:7}: delete it and run again" >&2; exit 1
 fi
 
 echo "== eigenwallet (swaps + Portwallet)"
@@ -71,7 +78,7 @@ cat > "$W/SOURCES.txt" <<TXT
 Prepared $(date -u +%FT%TZ) from cairnport-exchange ${2:-this checkout} $(git -C "$R" rev-parse --short HEAD)
 haveno       $(git -C "$W/haveno" rev-parse --short HEAD)  (v1.13.0 + $(ls "$R"/patches/haveno/0*.patch | wc -l) patches)
 monero-java  6cdb4efd + $(ls "$R"/patches/monero-java/0*.patch | wc -l) patches
-veylorah     806e8a8 + $(ls "$R"/patches/veylorah-fcmp/0*.patch | wc -l) patches
+veylorah     ${VEY_COMMIT:0:7} + $(ls "$R"/patches/veylorah-fcmp/0*.patch | wc -l) patches
 swap         $(git -C "$W/swap/core" rev-parse --short HEAD)  (eigenwallet 93839a2 + $(ls "$R"/swap/patches/eigenwallet/0*.patch | wc -l) patches)
 swap-xmr     $(git -C "$W/swap-xmr/core" rev-parse --short HEAD)  (eigenwallet 0001-0013 + $(ls "$R"/swap/patches/eigenwallet-xmr/0*.patch | wc -l) XMR patches)
 TXT
