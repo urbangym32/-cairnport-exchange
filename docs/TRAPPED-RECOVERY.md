@@ -102,7 +102,7 @@ So the trader's `create` keeps running until the arbitrator's file arrives:
 
 Every signer's share announcement must be in the wallet before an FCMP++ set can be built or signed. A Haveno
 escrow wallet already has them from the trade (since Haveno 0042 they travel with the deposit messages, so this
-holds even when one deposit never reached the chain). For any other escrow, pass every other signer's export:
+holds even when one deposit never reached the chain; since Haveno 0217 a trader sends its deposit only once it holds the other trader's and the arbitrator's announcements, taken from their own signed contract responses, so an arbitrator that withholds its announcement can stop a trade but never freeze its deposits, review R7-1). For any other escrow, pass every other signer's export:
 `--import arb.info seller.info`.
 
 If the trader's `create` is stopped before the file arrives, nothing was signed by the trader: run `create` again

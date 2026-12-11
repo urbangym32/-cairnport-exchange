@@ -188,7 +188,7 @@ mainnet the engine refuses an unpinned wallet-rpc.
   gateway's Tor (10.152.152.10:9050) instead of Tor over Tor.
 - **Lock depth grows with the amount** (patch 0047). Before sending the signature that lets the
   seller take the Bitcoin, the buyer waits until the seller's VEY lock is deep enough that
-  rewriting it with rented hash costs at least twice the swap: at least 25 blocks, more for
+  rewriting it with rented hash costs at least twice the swap: at least 31 blocks (past the node's deep-reorganisation limit, review R7-4), more for
   larger swaps. Swaps that would not fit before the cancel timelock with margin (slow VEY
   blocks, fast BTC blocks) are refused before any Bitcoin is locked; the approval screen says
   how many confirmations and roughly how long.
@@ -316,7 +316,7 @@ Seller: `cairnport-swap-seller` at 0.0001 BTC/VEY.
   says that the other side probably runs a different release. Announce the release date to
   sellers first; sellers switch, then apps.
 - **Swaps in flight at the upgrade** keep the timelock they were set up with (30), but the new
-  release waits for the new lock depth (at least 25 VEY confirmations, more for large swaps).
+  release waits for the new lock depth (at least 31 VEY confirmations, more for large swaps).
   A large swap that no longer fits before its cancel time ends in cancel and refund instead of
   completing. Funds are safe. Finish or refund running swaps before upgrading.
 - **No downgrade.** From patch 0055 swap states are stored encrypted. An older build cannot read
