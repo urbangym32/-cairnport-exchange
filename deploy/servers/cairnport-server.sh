@@ -65,6 +65,7 @@ install_packages() {
     apt-get install -y -q tor vanguards nftables openjdk-21-jre-headless curl ca-certificates git
     local tv jv
     tv="$(tor --version | head -n1 | sed -E 's/^Tor version ([0-9.]+).*/\1/')"
+    tv="${tv%.}"
     version_ge "$tv" "$MIN_TOR" || die "Tor $tv is too old (need $MIN_TOR or newer)"
     tor --list-modules | grep -q '^pow: yes' || die "this Tor was built without onion-service proof of work"
     jv="$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.runtime.version = \([0-9.]*\).*/\1/p' | head -n1)"
@@ -139,7 +140,7 @@ install_if_changed() { # install_if_changed SRC DEST: 0 if changed
 
 cmd_prepare() {
     local with_price=0 vey_port
-    vey_port="$(sed -n 's/^VEY_RPC_PORT=\([0-9]*\)$/\1/p' "$FW_CONF" 2>/dev/null)"
+    vey_port="$(sed -n 's/^VEY_RPC_PORT=\([0-9]*\)$/\1/p' "$FW_CONF" 2>/dev/null || true)"
     vey_port="${vey_port:-58089}"
     id cairnport-price >/dev/null 2>&1 && with_price=1   # once a price node, always (remove it with "remove")
     while [ $# -gt 0 ]; do
@@ -268,7 +269,7 @@ EOF
 
 cmd_seed() {
     local jar="" sums="" mkey="" allow_unsigned=0 vey_port heap="2g"
-    vey_port="$(sed -n 's/^VEY_RPC_PORT=\([0-9]*\)$/\1/p' "$FW_CONF" 2>/dev/null)"
+    vey_port="$(sed -n 's/^VEY_RPC_PORT=\([0-9]*\)$/\1/p' "$FW_CONF" 2>/dev/null || true)"
     [ -n "$vey_port" ] || die "run 'prepare' first"
     while [ $# -gt 0 ]; do
         case "$1" in
