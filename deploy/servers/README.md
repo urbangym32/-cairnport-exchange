@@ -19,13 +19,16 @@ nodes by the onion addresses built into each release.
 
 It adds only its own pieces:
 
-- **Users:** `cairnport-seed`, `cairnport-price`.
+- **Users:** `cairnport-seed`, `cairnport-price`, and `cairnport-build` (builds the price node; nothing runs as it).
 - **Two separate Tor programs:** `tor@cpseed` (for the seed node) and `tor@cpprice` (for the price
   node), each with the vanguards add-on (`cairnport-vanguards@...`). The server's own Tor
   (`tor.service`, used by VEY) and its settings are not changed. One side effect of Ubuntu's Tor
   packaging: restarting `tor.service` also restarts the two Cairnport Tors (they come back by themselves).
 - **Firewall:** its own tables (`inet cairnport`, `ip cairnport_nat`) via `cairnport-firewall.service`.
-  It only acts on the two Cairnport users and on ports 2002 and 8078. Other rules stay as they are.
+  It only acts on the Cairnport users and on incoming connections to ports 2002 and 8078 from outside the
+  server. Other rules stay as they are. If something else flushes all firewall rules (for example a stock
+  `/etc/nftables.conf` being loaded), the seed and price node refuse to start again until
+  `sudo systemctl restart cairnport-firewall` has put the rules back.
 - **Folders:** `/etc/cairnport`, `/opt/cairnport`, `/var/lib/cairnport-seed`, `/var/lib/cairnport-price`,
   `/var/lib/tor-instances/cpseed`, `/var/lib/tor-instances/cpprice`.
 - **Local ports (loopback only):** 9160-9161 (seed Tor), 9170-9172 (price Tor), 2002 (seed), 8078 (price).
@@ -36,11 +39,16 @@ The only link is that each seed node reads the VEY node on its own server, over 
 
 ## How "Tor only" is enforced
 
-- The **seed node** may only talk to its own server (127.0.0.1): its own Tor and its own VEY node.
-  The firewall drops anything else it tries, including DNS lookups.
+- The **seed node** may only reach three local ports: its own Tor (9160, 9161) and the VEY node's
+  restricted RPC (58089). Not the VEY full-control RPC (58081), not the pool wallet, nothing else on the
+  server, and nothing outside it. DNS lookups are dropped.
 - The **price node** has to read prices from exchanges on the normal internet. The firewall hands every
   connection it makes to Tor (`TransPort`) and every DNS lookup to Tor (`DNSPort`), so it reaches the
-  exchanges through Tor exits and never directly. IPv6 and other traffic from it is dropped.
+  exchanges through Tor exits and never directly. It cannot reach any other program on the server.
+  IPv6 and other traffic from it is dropped, and it cannot ask systemd-resolved to look names up for it.
+  The systemd unit also allows it loopback only, in case the firewall is flushed while it runs.
+- The price node is **built** by a separate user with the same Tor-only rules. That user may also reach
+  high local ports for Gradle's own build process, but never a port another program listens on.
 - Anything dropped is counted. `status` shows the counters; they should stay at 0.
 
 ## Step 1: copy the kit to each server
@@ -59,6 +67,10 @@ Log in to each one (`ssh administrator@...`), then:
     sudo ./cairnport-server.sh prepare --price     # on cairnport and seed
     sudo ./cairnport-server.sh prepare             # on peer
 
+The seed node will use the VEY node's restricted RPC on port 58089. If you pick another port for it, add
+`--vey-rpc-port N` (58081 is refused: that is the full-control port). Running `prepare` again later is safe:
+it keeps the price node if the server has one, and it only restarts a Cairnport Tor if its settings changed.
+
 This takes a few minutes. At the end it prints the server's onion addresses, for example:
 
     seed  abcdef...xyz.onion:2002
@@ -71,7 +83,7 @@ and the pinned price nodes. They are also kept in `/etc/cairnport/onions.txt`.
 
     sudo ./cairnport-server.sh backup-keys
 
-It writes one file under `/root/` and prints how to copy it to your PC. Keep it offline (USB stick or
+It writes one file in your home folder (readable only by you) and prints how to copy it to your PC. Keep it offline (USB stick or
 password manager), then delete it on the server with the `shred` line it prints. Never put these keys on
 another server: whoever holds a key can pretend to be that node. If a server dies, restoring its key on
 the replacement keeps the same onion address, so no app update is needed.
@@ -80,8 +92,8 @@ the replacement keeps the same onion address, so no app update is needed.
 
     sudo ./cairnport-server.sh price
 
-This downloads the price node source at a pinned commit (through Tor), checks the commit, builds it
-and starts it. The first build takes 15-30 minutes. When it is done:
+This stops the price node if it runs, downloads its source at a pinned commit (through Tor), checks the
+commit, builds it and starts it. The first build takes 15-30 minutes. When it is done:
 
     sudo ./cairnport-server.sh status
 
@@ -94,18 +106,18 @@ The seed nodes need two things that do not exist yet:
 
 1. **The VEY mainnet build of the app**, with the seed and price onions from step 2 pinned in it.
    Its release has `seednode.jar`, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`.
-2. **A restricted RPC port on each server's VEY node**, 58089 on 127.0.0.1, added when that node
-   is upgraded to the FCMP++ release (`--rpc-restricted-bind-ip 127.0.0.1 --rpc-restricted-bind-port 58089`).
-   The seed node only needs the restricted RPC. It never uses 58081, which gives full control and stays
-   closed to everything but the server itself.
+2. **A restricted RPC port on each server's VEY node**, 58089, added when that node is upgraded to the
+   FCMP++ release (`--rpc-restricted-bind-port 58089`). Whether it is also public or behind an onion for
+   others does not matter here: the seed reaches it on 127.0.0.1. The seed node never uses 58081, which
+   gives full control and stays closed to everything but the server itself.
 
 Then copy the three release files to the server and run:
 
     sudo ./cairnport-server.sh seed --jar seednode.jar --sums SHA256SUMS.txt --minisign-key <release public key>
 
-It checks the release signature and the jar's hash, checks that a VEY mainnet node answers on
-127.0.0.1:58089 (`--vey-rpc http://127.0.0.1:PORT` to use another loopback port), and starts the seed
-node. `status` shows its last log lines.
+It checks the release signature (required; the signing key is made in the key ceremony, `docs/RELEASE-SIGNING.md`)
+and the jar's hash, checks that a VEY mainnet node answers on its restricted port, and starts the seed node.
+`status` shows its last log lines.
 
 For a new release, run the same command with the new files. Each version is kept in
 `/opt/cairnport/seednode/<hash>`, so going back is the same command with the old files.
@@ -128,6 +140,14 @@ For a new release, run the same command with the new files. Each version is kept
 | each Tor + vanguards | about 100 MB | small |
 
 The `cairnport` server (8 GB, with the pool) has room for both; build the price node there at a quiet time.
+
+## Before the seeds can start: release blockers in the app
+
+The mainnet network is in the app (patch 0218), but it stays closed for trading until a release pins:
+the seed onions and price node onions from step 2, at least 3 arbitrators, the admin root keys, the fee
+and burn addresses, and the release signing key. The release must also bundle VEY wallet programs built
+for mainnet (today's bundled ones are built with the public testnet's fork heights). Swaps are off on
+mainnet until a reviewed release turns them on.
 
 ## Known limits
 

@@ -2,9 +2,10 @@
 # Cairnport server kit: seed node and price node on an Ubuntu 26.04 server, Tor only.
 # See deploy/servers/README.md. Run as root (sudo) from this folder:
 #
-#   sudo ./cairnport-server.sh prepare [--price]     packages, users, Tor instances, firewall; prints the onions
+#   sudo ./cairnport-server.sh prepare [--price] [--vey-rpc-port N]
+#                                                     packages, users, Tor instances, firewall; prints the onions
 #   sudo ./cairnport-server.sh price                 build and start the price node (after prepare --price)
-#   sudo ./cairnport-server.sh seed --jar FILE --sums FILE [--minisign-key KEY] [--vey-rpc URL]
+#   sudo ./cairnport-server.sh seed --jar FILE --sums FILE --minisign-key KEY
 #                                                     install and start the seed node from a release
 #   sudo ./cairnport-server.sh status                what runs, the onions, leak counters, price check
 #   sudo ./cairnport-server.sh backup-keys           copy the onion keys to one file to take off the server
@@ -41,7 +42,7 @@ version_ge() { # version_ge A B: A >= B
 
 port_free_or_ours() { # port_free_or_ours PORT INSTANCE
     local owner
-    owner="$(ss -Hltnp "sport = :$1" 2>/dev/null || true)"
+    owner="$(ss -Hltunp "sport = :$1" 2>/dev/null || true)"
     [ -z "$owner" ] && return 0
     # the port is ours if our own Tor instance holds it
     grep -q '(("tor",' <<<"$owner" && systemctl is-active --quiet "tor@$2" && return 0
@@ -84,10 +85,13 @@ make_tor_instance() { # make_tor_instance NAME CONTROL_PORT TORRC PORTS...
         tor-instance-create "$name"
     fi
     for p in "$@"; do port_free_or_ours "$p" "$name"; done
-    install -m 0644 "$FILES/$torrc" "/etc/tor/instances/$name/torrc"
     printf 'CONTROL_PORT=%s\n' "$cport" > "$ETC/vanguards-$name.env"
-    systemctl enable --now "tor@$name.service"
-    systemctl restart "tor@$name.service"
+    if install_if_changed "$FILES/$torrc" "/etc/tor/instances/$name/torrc"; then
+        systemctl enable "tor@$name.service"
+        systemctl restart "tor@$name.service"   # a changed torrc (first run, or a kit update)
+    else
+        systemctl enable --now "tor@$name.service"
+    fi
     systemctl enable --now "cairnport-vanguards@$name.service"
 }
 
@@ -100,38 +104,83 @@ wait_for_onion() { # wait_for_onion FILE
     die "Tor did not create $1 (see: journalctl -u tor@...)"
 }
 
+FW_CONF="$ETC/firewall.conf"
+
+render_firewall() { # writes and loads the firewall from files/cairnport-firewall.nft.in and $FW_CONF
+    local port price=0
+    port="$(sed -n 's/^VEY_RPC_PORT=\([0-9]*\)$/\1/p' "$FW_CONF")"
+    [ -n "$port" ] || die "no VEY_RPC_PORT in $FW_CONF"
+    # the price rules follow whether this server has a price node at all, never a command-line flag (review H2)
+    id cairnport-price >/dev/null 2>&1 && price=1
+    if [ $price = 1 ]; then
+        sed -e "s/@VEY_RPC_PORT@/$port/g" -e 's/^@PRICE@//' "$FILES/cairnport-firewall.nft.in" > "$ETC/cairnport-firewall.nft.new"
+    else
+        sed -e "s/@VEY_RPC_PORT@/$port/g" -e '/^@PRICE@/d' "$FILES/cairnport-firewall.nft.in" > "$ETC/cairnport-firewall.nft.new"
+    fi
+    nft -c -f "$ETC/cairnport-firewall.nft.new" || die "firewall rules did not pass nft's check"
+    mv "$ETC/cairnport-firewall.nft.new" "$ETC/cairnport-firewall.nft"
+    chmod 0644 "$ETC/cairnport-firewall.nft"
+    install -m 0644 "$FILES/cairnport-firewall.service" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable cairnport-firewall.service
+    # reload the rules in place; restarting the unit would also restart the seed and price node
+    if systemctl is-active --quiet cairnport-firewall.service; then
+        nft -f "$ETC/cairnport-firewall.nft"
+    else
+        systemctl start cairnport-firewall.service
+    fi
+}
+
+install_if_changed() { # install_if_changed SRC DEST: 0 if changed
+    if [ -f "$2" ] && cmp -s "$1" "$2"; then return 1; fi
+    install -m 0644 "$1" "$2"
+    return 0
+}
+
 cmd_prepare() {
-    local with_price=0
+    local with_price=0 vey_port
+    vey_port="$(sed -n 's/^VEY_RPC_PORT=\([0-9]*\)$/\1/p' "$FW_CONF" 2>/dev/null)"
+    vey_port="${vey_port:-58089}"
+    id cairnport-price >/dev/null 2>&1 && with_price=1   # once a price node, always (remove it with "remove")
     while [ $# -gt 0 ]; do
         case "$1" in
             --price) with_price=1 ;;
+            --vey-rpc-port) vey_port="$2"; shift ;;
             *) die "unknown option for prepare: $1" ;;
         esac
         shift
     done
+    case "$vey_port" in ''|*[!0-9]*) die "--vey-rpc-port must be a number" ;; esac
+    [ "$vey_port" != 58081 ] || die "58081 is the VEY node's full-control RPC; give the seed the restricted port (58089)"
     check_os
     install_packages
     install -d -m 0755 "$ETC" "$OPT"
 
+    say "Checking that Cairnport's ports are free"
+    # 2002 and 8078 may be held by our own seed and price node on a re-run
+    if ss -Hltn "sport = :2002" | grep -q . && ! systemctl is-active --quiet cairnport-seed; then
+        die "port 2002 is used by another program"
+    fi
+    if [ $with_price = 1 ] && ss -Hltn "sport = :8078" | grep -q . && ! systemctl is-active --quiet cairnport-price; then
+        die "port 8078 is used by another program"
+    fi
+
     say "Creating users"
     make_user cairnport-seed /var/lib/cairnport-seed
-    [ $with_price = 1 ] && make_user cairnport-price /var/lib/cairnport-price
+    if [ $with_price = 1 ]; then
+        make_user cairnport-price /var/lib/cairnport-price
+        make_user cairnport-build /var/lib/cairnport-build
+        # the running price node must not be able to leave settings for its next start (review M)
+        install -d -o root -g root -m 0755 /var/lib/cairnport-price/.config
+    fi
 
     say "Installing the Cairnport firewall (its own tables; other rules stay as they are)"
-    install -m 0644 "$FILES/cairnport-firewall.nft" "$ETC/cairnport-firewall.nft"
-    if [ $with_price = 0 ]; then
-        # no price user on this server: drop its rules (nft refuses rules for unknown users)
-        sed -i '/cairnport-price/d' "$ETC/cairnport-firewall.nft"
-        sed -i 's/tcp dport { 2002, 8078 }/tcp dport 2002/' "$ETC/cairnport-firewall.nft"
-    fi
-    nft -c -f "$ETC/cairnport-firewall.nft" || die "firewall rules did not pass nft's check"
-    install -m 0644 "$FILES/cairnport-firewall.service" /etc/systemd/system/
+    printf 'VEY_RPC_PORT=%s\n' "$vey_port" > "$FW_CONF"
+    render_firewall
     install -m 0644 "$FILES/cairnport-vanguards@.service" /etc/systemd/system/
     install -m 0644 "$FILES/cairnport-seed.service" /etc/systemd/system/
     [ $with_price = 1 ] && install -m 0644 "$FILES/cairnport-price.service" /etc/systemd/system/
     systemctl daemon-reload
-    systemctl enable cairnport-firewall.service
-    systemctl restart cairnport-firewall.service
 
     say "Starting Cairnport's own Tor for the seed node (tor@cpseed)"
     make_tor_instance cpseed 9161 torrc.cpseed 9160 9161
@@ -161,32 +210,48 @@ write_onions() {
     chmod 0644 "$ETC/onions.txt"
 }
 
-as_price() { # run a command as cairnport-price (its traffic goes through Tor, see the firewall)
-    runuser -u cairnport-price -- env HOME=/var/lib/cairnport-price "$@"
+as_build() { # run a command as cairnport-build: its traffic goes through Tor (firewall), and it cannot use
+              # systemd-resolved, avahi or dbus to look names up in the clear
+    systemd-run --quiet --wait --pipe --collect --uid=cairnport-build --gid=cairnport-build \
+        -p WorkingDirectory=/var/lib/cairnport-build \
+        -p 'InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/dbus' \
+        -p ProtectHome=yes -p PrivateTmp=yes -p NoNewPrivileges=yes \
+        --setenv=HOME=/var/lib/cairnport-build \
+        --setenv=GRADLE_USER_HOME=/var/lib/cairnport-build/gradle \
+        --setenv=JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true \
+        -- "$@"
 }
 
 cmd_price() {
     id cairnport-price >/dev/null 2>&1 || die "run 'prepare --price' first"
+    id cairnport-build >/dev/null 2>&1 || die "run 'prepare --price' again (this kit builds as cairnport-build)"
     systemctl is-active --quiet tor@cpprice || die "tor@cpprice is not running; run 'prepare --price' first"
+    nft list table ip cairnport_nat 2>/dev/null | grep -q "redirect to :9170" || die "the Cairnport firewall is not loaded; run 'prepare --price'"
+    systemctl stop cairnport-price.service 2>/dev/null || true
+    # the build may reach local ports 32768-60999 (its own Gradle daemon), but never one another program
+    # listens on: those go into the firewall's build_deny set now (and stay there)
+    local ports
+    ports="$(ss -Hltn | awk '{n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)"
+    if [ -n "$ports" ]; then nft add element inet cairnport build_deny "{ $ports }"; fi
     say "Building the price node from pinned source (downloads go through Tor; this can take 15-30 minutes)"
     apt-get install -y -q openjdk-21-jdk-headless
-    install -d -o cairnport-price -g cairnport-price -m 0755 "$OPT/pricenode"
+    install -d -o root -g root -m 0755 "$OPT/pricenode"
     local src="$OPT/pricenode/src"
-    if [ ! -d "$src/.git" ]; then
-        as_price git clone --no-checkout "$PRICENODE_REPO" "$src"
+    if [ -d "$src" ]; then
+        chown -R cairnport-build:cairnport-build "$src"   # a rebuild (it is root-owned between builds)
     else
-        chown -R cairnport-price:cairnport-price "$src"   # a rebuild (it is root-owned between builds)
+        install -d -o cairnport-build -g cairnport-build -m 0755 "$src"
     fi
-    as_price git -C "$src" fetch --quiet origin "$PRICENODE_COMMIT"
-    as_price git -C "$src" -c advice.detachedHead=false checkout --quiet --force "$PRICENODE_COMMIT"
-    as_price git -C "$src" submodule update --init --recursive
-    [ "$(as_price git -C "$src" rev-parse HEAD)" = "$PRICENODE_COMMIT" ] || die "price node source is not at the pinned commit"
-    [ "$(as_price git -C "$src/haveno" rev-parse HEAD)" = "$PRICENODE_SUB_HAVENO" ] || die "price node 'haveno' submodule is not at the pinned commit"
-    [ "$(as_price git -C "$src/haveno-gradle" rev-parse HEAD)" = "$PRICENODE_SUB_GRADLE" ] || die "price node 'haveno-gradle' submodule is not at the pinned commit"
-    # Gradle and Java must reach the internet only through Tor, which the firewall does for this user;
-    # Java is told to use IPv4 because the firewall drops IPv6 for this user.
-    as_price env JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true GRADLE_USER_HOME=/var/lib/cairnport-price/gradle \
-        sh -c "cd '$src' && ./gradlew --no-daemon build -x test < /dev/null"
+    [ -d "$src/.git" ] || as_build git clone --no-checkout "$PRICENODE_REPO" "$src"
+    as_build git -C "$src" fetch --quiet origin "$PRICENODE_COMMIT"
+    as_build git -C "$src" -c advice.detachedHead=false checkout --quiet --force "$PRICENODE_COMMIT"
+    as_build git -C "$src" submodule update --init --recursive
+    [ "$(as_build git -C "$src" rev-parse HEAD)" = "$PRICENODE_COMMIT" ] || die "price node source is not at the pinned commit"
+    [ "$(as_build git -C "$src/haveno" rev-parse HEAD)" = "$PRICENODE_SUB_HAVENO" ] || die "price node 'haveno' submodule is not at the pinned commit"
+    [ "$(as_build git -C "$src/haveno-gradle" rev-parse HEAD)" = "$PRICENODE_SUB_GRADLE" ] || die "price node 'haveno-gradle' submodule is not at the pinned commit"
+    # built by cairnport-build (not the user the price node runs as), so the running price node cannot change
+    # what the next build uses; Java uses IPv4 because the firewall drops IPv6 for this user
+    as_build sh -c "cd '$src' && ./gradlew --no-daemon build -x test < /dev/null"
     [ -x "$src/haveno-pricenode" ] || die "the build did not produce $src/haveno-pricenode"
     chown -R root:root "$src"   # the running service cannot change its own code
 
@@ -202,13 +267,15 @@ EOF
 }
 
 cmd_seed() {
-    local jar="" sums="" mkey="" vey_rpc="http://127.0.0.1:58089" heap="2g"
+    local jar="" sums="" mkey="" allow_unsigned=0 vey_port heap="2g"
+    vey_port="$(sed -n 's/^VEY_RPC_PORT=\([0-9]*\)$/\1/p' "$FW_CONF" 2>/dev/null)"
+    [ -n "$vey_port" ] || die "run 'prepare' first"
     while [ $# -gt 0 ]; do
         case "$1" in
             --jar) jar="$2"; shift ;;
             --sums) sums="$2"; shift ;;
             --minisign-key) mkey="$2"; shift ;;
-            --vey-rpc) vey_rpc="$2"; shift ;;
+            --allow-unsigned-release) allow_unsigned=1 ;;
             --heap) heap="$2"; shift ;;
             *) die "unknown option for seed: $1" ;;
         esac
@@ -217,17 +284,16 @@ cmd_seed() {
     [ -f "$jar" ] || die "give the release seednode.jar with --jar"
     [ -f "$sums" ] || die "give the release SHA256SUMS.txt with --sums"
     [ -s /var/lib/tor-instances/cpseed/seed/hostname ] || die "run 'prepare' first"
-    case "$vey_rpc" in
-        http://127.0.0.1:*|http://localhost:*) ;;
-        *) die "--vey-rpc must be this server's own VEY node on loopback (http://127.0.0.1:PORT)" ;;
-    esac
+    local vey_rpc="http://127.0.0.1:$vey_port"   # the port the firewall lets the seed reach (prepare --vey-rpc-port)
 
     if [ -n "$mkey" ]; then
         command -v minisign >/dev/null || apt-get install -y -q minisign
         [ -f "$sums.minisig" ] || die "no $sums.minisig next to the sums file"
         minisign -V -P "$mkey" -m "$sums" || die "the release signature does not verify"
+    elif [ $allow_unsigned = 1 ]; then
+        say "WARNING: --allow-unsigned-release: the release signature was NOT checked, only the hash in $sums."
     else
-        say "WARNING: no --minisign-key given, so the release signature was not checked (only the hash)."
+        die "give the release signing key with --minisign-key (the hash alone proves nothing if the sums file is swapped)"
     fi
     local want got
     want="$(awk '$2=="seednode.jar"||$2=="*seednode.jar"{print $1}' "$sums")"
@@ -238,7 +304,7 @@ cmd_seed() {
     say "Checking the VEY node at $vey_rpc"
     local info
     info="$(curl -s --max-time 10 "$vey_rpc/get_info" || true)"
-    grep -q '"mainnet": *true' <<<"$info" || die "no VEY mainnet node answered at $vey_rpc/get_info (use --vey-rpc http://127.0.0.1:PORT)"
+    grep -q '"mainnet": *true' <<<"$info" || die "no VEY mainnet node answered at $vey_rpc/get_info (set its restricted RPC port with 'prepare --vey-rpc-port N')"
 
     local dir="$OPT/seednode/$got"
     install -d -m 0755 "$OPT/seednode" "$dir"
@@ -290,17 +356,20 @@ cmd_status() {
 
 cmd_backup_keys() {
     local out
-    out="/root/cairnport-onion-keys-$(hostname)-$(date -u +%Y%m%d).tar"
     local dirs=()
     [ -d /var/lib/tor-instances/cpseed/seed ] && dirs+=(var/lib/tor-instances/cpseed/seed)
     [ -d /var/lib/tor-instances/cpprice/price ] && dirs+=(var/lib/tor-instances/cpprice/price)
     [ ${#dirs[@]} -gt 0 ] || die "no Cairnport onion keys on this server yet"
+    local owner="${SUDO_USER:-root}" home
+    home="$(getent passwd "$owner" | cut -d: -f6)"
+    out="$home/cairnport-onion-keys-$(hostname)-$(date -u +%Y%m%d).tar"
     (umask 077; tar -C / -cf "$out" "${dirs[@]}")
+    chown "$owner": "$out"
     chmod 0600 "$out"
-    say "Onion keys written to $out"
-    echo "Copy it to an offline place (USB stick, password manager), then delete it here:"
-    echo "    scp administrator@<this server>:$out .      (from your PC, after: sudo chown administrator $out)"
-    echo "    sudo shred -u $out"
+    say "Onion keys written to $out (readable only by $owner)"
+    echo "From your PC, copy it to an offline place (USB stick, password manager):"
+    echo "    scp $owner@<this server>:$(basename "$out") ."
+    echo "then delete it here:  shred -u $out"
     echo "Never copy these keys to another server: whoever holds them can pretend to be this node."
 }
 
@@ -328,7 +397,7 @@ main() {
         status) cmd_status "$@" ;;
         backup-keys) cmd_backup_keys "$@" ;;
         remove) cmd_remove "$@" ;;
-        *) sed -n '2,16p' "$0"; exit 1 ;;
+        *) sed -n '2,17p' "$0"; exit 1 ;;
     esac
 }
 
