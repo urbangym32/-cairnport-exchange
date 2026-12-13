@@ -148,6 +148,9 @@ cat > "$WORK/jsonrpc4j/cairnport-pom.xml" <<'POM'
     <dependency><groupId>org.springframework</groupId><artifactId>spring-web</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
     <dependency><groupId>org.springframework</groupId><artifactId>spring-webmvc</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
   </dependencies>
+  <!-- Maven's default compiler plugin (3.1) ignores maven.compiler.release and compiles with -source/-target 5,
+       which Java 21 refuses. Pin a plugin version that honours release=8. -->
+  <build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin></plugins></build>
 </project>
 POM
 (cd "$WORK/jsonrpc4j" && "${MVN[@]}" -f cairnport-pom.xml package)
