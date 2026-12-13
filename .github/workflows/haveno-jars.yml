@@ -58,6 +58,11 @@ jobs:
       image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
       env:
         DEBIAN_FRONTEND: noninteractive
+    # The binaries record the source path (debug info, __FILE__), so the source always sits at this fixed path,
+    # the workspace path of urbangym32/-cairnport-exchange, where the pinned archive was built. A fork or mirror
+    # with another repository name then still builds the pinned bytes.
+    env:
+      VEY_SRC: /__w/-cairnport-exchange/-cairnport-exchange/veylorah
     strategy:
       fail-fast: false
       matrix:
@@ -84,16 +89,16 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory '*'
-          git init -q veylorah && cd veylorah
+          mkdir -p "$VEY_SRC" && git init -q "$VEY_SRC" && cd "$VEY_SRC"
           git fetch -q --depth 1 "$VEYLORAH_REPO" "$VEYLORAH_COMMIT"
           git -c advice.detachedHead=false checkout -q "$VEYLORAH_COMMIT"
           test "$(git rev-parse HEAD)" = "$VEYLORAH_COMMIT"
           git submodule update -q --init --recursive --depth 1
-          for p in ../cairnport/patches/veylorah-fcmp/0*.patch; do patch -p1 --forward --batch --fuzz=0 < "$p"; done
+          for p in "$GITHUB_WORKSPACE"/cairnport/patches/veylorah-fcmp/0*.patch; do patch -p1 --forward --batch --fuzz=0 < "$p"; done
       # Veylorah's "make depends", with the public FCMP++ testnet's fork heights (v17 at 120, v18 at 140): the
       # exchange runs only on the VEY testnet today, and the archive Haveno pins was built with these heights.
       - name: Build (Veylorah depends, static, public FCMP++ testnet heights)
-        working-directory: veylorah
+        working-directory: ${{ env.VEY_SRC }}
         # OpenSSL writes its build time ("built on: ...") into the binaries unless SOURCE_DATE_EPOCH is set; fixed to
         # the archive's tar mtime (2026-11-17 00:00 UTC) so two builds give the same bytes.
         env:
@@ -102,14 +107,14 @@ jobs:
           set -euo pipefail
           make -C contrib/depends HOST=x86_64-unknown-linux-gnu -j"$(nproc)"
           mkdir -p build/x86_64-unknown-linux-gnu/release && cd build/x86_64-unknown-linux-gnu/release
-          USE_DEVICE_TREZOR_MANDATORY=1 cmake -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/veylorah/contrib/depends/x86_64-unknown-linux-gnu/share/toolchain.cmake" \
+          USE_DEVICE_TREZOR_MANDATORY=1 cmake -DCMAKE_TOOLCHAIN_FILE="$VEY_SRC/contrib/depends/x86_64-unknown-linux-gnu/share/toolchain.cmake" \
             -DVEYLORAH_PUBLIC_FCMP_TESTNET=ON ../../..
           make -j"$(nproc)" daemon wallet_rpc_server
       - name: Pack cairnport-vey-bins-linux-x86_64.tar.gz (deterministic)
         run: |
           set -euo pipefail
           mkdir -p pack out
-          b=veylorah/build/x86_64-unknown-linux-gnu/release/bin
+          b=$VEY_SRC/build/x86_64-unknown-linux-gnu/release/bin
           install -m 0755 "$b/veylorahd" pack/monerod
           install -m 0755 "$b/veylorah-wallet-rpc" pack/monero-wallet-rpc
           tar --sort=name --mtime='2026-11-17 00:00:00Z' --owner=0 --group=0 --numeric-owner \
@@ -195,8 +200,11 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
-          bash cairnport/scripts/build-jitpack-deps.sh "$PWD/haveno" "$RUNNER_TEMP/jitpack"
-          bash cairnport/scripts/build-monero-java.sh "$PWD/haveno" "$RUNNER_TEMP/monero-java"
+          # Maven Central answers runners' bursts with HTTP 429 now and then, and Maven 3.8 does not retry
+          # that. Both scripts can run again over their own work dirs, so retry each one a few times.
+          retry() { local i; for i in 1 2 3 4; do "$@" && return 0; echo "attempt $i failed; retrying in $((i * 60)) s" >&2; sleep $((i * 60)); done; "$@"; }
+          retry bash cairnport/scripts/build-jitpack-deps.sh "$PWD/haveno" "$RUNNER_TEMP/jitpack"
+          retry bash cairnport/scripts/build-monero-java.sh "$PWD/haveno" "$RUNNER_TEMP/monero-java"
           # havenoDeps (build.gradle) refuses this archive unless it matches the SHA-256 pinned there.
           install -m 0644 bins/cairnport-vey-bins-linux-x86_64.tar.gz haveno/.localnet/
       - name: Build the jars
@@ -211,7 +219,11 @@ jobs:
           set -euo pipefail
           mkdir out
           for m in daemon seednode desktop; do
-            python3 -I cairnport/scripts/normalize-jar.py "haveno/$m/build/libs/$m-all.jar" "out/$m.jar"
+            # desktop sets a project version, so its jar is desktop-<version>-all.jar; take the one fat jar.
+            jars=(haveno/$m/build/libs/$m-*all.jar haveno/$m/build/libs/$m-all.jar)
+            jars=($( { ls -1 "${jars[@]}" 2>/dev/null || true; } | sort -u))
+            [ "${#jars[@]}" -eq 1 ] || { echo "expected one $m fat jar, found: ${jars[*]:-none}" >&2; exit 1; }
+            python3 -I cairnport/scripts/normalize-jar.py "${jars[0]}" "out/$m.jar"
           done
           cp bins/BINS-SHA256SUMS out/BINS-SHA256SUMS
           echo "$HAVENO_SERIES" > out/HAVENO-SERIES
