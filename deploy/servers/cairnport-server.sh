@@ -324,6 +324,15 @@ EOF
     say "Seed node started from release $got. Check with: sudo ./cairnport-server.sh status"
 }
 
+price_summary() { # price_summary LABEL JSON: how many prices, and whether USD and BTC (what Cairnport uses) are there
+    local n have=""
+    n="$(grep -o '"counterCurrencyCode"' <<<"$2" | wc -l)"
+    for c in USD BTC; do
+        grep -qE "\"(base|counter)CurrencyCode\" *: *\"$c\"" <<<"$2" && have="$have $c"
+    done
+    echo "Price node ($1): $n prices served${have:+, including$have}"
+}
+
 cmd_status() {
     local s
     for s in cairnport-firewall tor@cpseed cairnport-vanguards@cpseed cairnport-seed tor@cpprice cairnport-vanguards@cpprice cairnport-price; do
@@ -338,14 +347,13 @@ cmd_status() {
     nft list counter inet cairnport price_leak 2>/dev/null | grep packets || true
     if systemctl is-active --quiet cairnport-price 2>/dev/null; then
         echo
-        local n
-        n="$(curl -s --max-time 10 http://127.0.0.1:8078/getAllMarketPrices | grep -o '"currencyCode"' | wc -l || true)"
-        echo "Price node (local): $n prices served"
-        local onion
+        local body onion
+        body="$(curl -s --max-time 10 http://127.0.0.1:8078/getAllMarketPrices || true)"
+        price_summary "local" "$body"
         onion="$(cat /var/lib/tor-instances/cpprice/price/hostname 2>/dev/null || true)"
         if [ -n "$onion" ] && systemctl is-active --quiet tor@cpseed; then
-            n="$(curl -s --max-time 120 --socks5-hostname 127.0.0.1:9160 "http://$onion/getAllMarketPrices" | grep -o '"currencyCode"' | wc -l || true)"
-            echo "Price node (over its onion): $n prices served"
+            body="$(curl -s --max-time 120 --socks5-hostname 127.0.0.1:9160 "http://$onion/getAllMarketPrices" || true)"
+            price_summary "over its onion" "$body"
         fi
     fi
     if systemctl is-active --quiet cairnport-seed 2>/dev/null; then
