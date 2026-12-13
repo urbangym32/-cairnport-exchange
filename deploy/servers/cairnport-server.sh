@@ -216,7 +216,7 @@ as_build() { # run a command as cairnport-build: its traffic goes through Tor (f
     systemd-run --quiet --wait --pipe --collect --uid=cairnport-build --gid=cairnport-build \
         -p WorkingDirectory=/var/lib/cairnport-build \
         -p 'InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/dbus' \
-        -p ProtectHome=yes -p PrivateTmp=yes -p NoNewPrivileges=yes \
+        -p ProtectHome=yes -p PrivateTmp=yes -p NoNewPrivileges=yes -p RestrictNetworkInterfaces=lo \
         --setenv=HOME=/var/lib/cairnport-build \
         --setenv=GRADLE_USER_HOME=/var/lib/cairnport-build/gradle \
         --setenv=JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true \
@@ -229,6 +229,15 @@ cmd_price() {
     systemctl is-active --quiet tor@cpprice || die "tor@cpprice is not running; run 'prepare --price' first"
     nft list table ip cairnport_nat 2>/dev/null | grep -q "redirect to :9170" || die "the Cairnport firewall is not loaded; run 'prepare --price'"
     systemctl stop cairnport-price.service 2>/dev/null || true
+    # the price node runs with RestrictNetworkInterfaces=lo (it may only send and receive on loopback, so it
+    # stays off the internet even if the firewall tables are flushed while it runs); check that Tor still works
+    # under that lock before relying on it
+    say "Checking that the price node's user reaches the internet only as a Tor exit"
+    local ip
+    ip="$(systemd-run --quiet --wait --pipe --collect --uid=cairnport-price -p RestrictNetworkInterfaces=lo \
+          -p 'InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/dbus' \
+          curl -s -m 60 https://check.torproject.org/api/ip || true)"
+    grep -q '"IsTor":true' <<<"$ip" || die "the price node's user did not come out of a Tor exit under its lock (got: ${ip:-nothing}); nothing was changed"
     # the build may reach local ports 32768-60999 (its own Gradle daemon), but never one another program
     # listens on: those go into the firewall's build_deny set now (and stay there)
     local ports
@@ -326,7 +335,7 @@ EOF
 
 price_summary() { # price_summary LABEL JSON: how many prices, and whether USD and BTC (what Cairnport uses) are there
     local n have=""
-    n="$(grep -o '"counterCurrencyCode"' <<<"$2" | wc -l)"
+    n="$( { grep -o '"counterCurrencyCode"' <<<"$2" || true; } | wc -l)"
     for c in USD BTC; do
         grep -qE "\"(base|counter)CurrencyCode\" *: *\"$c\"" <<<"$2" && have="$have $c"
     done
