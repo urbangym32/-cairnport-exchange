@@ -38,6 +38,7 @@ fetch() { # repo commit dir
   echo "$1 $got" >> "$WORK/SOURCES.txt"
 }
 
+NORMALIZE="$(cd "$(dirname "$0")" && pwd)/normalize-jar.py"
 install() { # group artifact version jar [pom]
   local args=(-Dfile="$4" -DgroupId="$1" -DartifactId="$2" -Dversion="$3" -Dpackaging=jar -DlocalRepositoryPath="$OUT")
   if [[ -n "${5:-}" ]]; then args+=(-DpomFile="$5"); else args+=(-DgeneratePom=true); fi
@@ -46,6 +47,10 @@ install() { # group artifact version jar [pom]
   args=("${args[@]/-DlocalRepositoryPath=$OUT/-DlocalRepositoryPath=$M2}")
   mvn -B -q install:install-file "${args[@]}" -Dmaven.repo.local="$M2"
 }
+
+# Maven-built jars carry build-time zip timestamps (and pom.properties dates), so normalize them
+# like bitcoinj: any rebuild then gives the hash pinned in verification-metadata.xml.
+norm() { python3 -I "$NORMALIZE" --maven "$1" "$WORK/$2-normalized.jar"; echo "$WORK/$2-normalized.jar"; }
 
 repom() { # pom group artifact version -> rewritten pom on stdout (project coordinates only)
   python3 - "$@" <<'PY'
@@ -69,14 +74,14 @@ fetch bisq-network/jsocks 8bfc68c58d443b0ea03a8e8ec352e120fd020127 jsocks
 (cd "$WORK/jsocks" && "${MVN[@]}" package)
 V=8bfc68c58d443b0ea03a8e8ec352e120fd020127
 repom "$WORK/jsocks/pom.xml" com.github.bisq-network jsocks $V > "$WORK/jsocks.pom"
-install com.github.bisq-network jsocks $V "$(ls "$WORK"/jsocks/target/*.jar | grep -v sources | head -1)" "$WORK/jsocks.pom"
+install com.github.bisq-network jsocks $V "$(norm "$(ls "$WORK"/jsocks/target/*.jar | grep -v sources | head -1)" jsocks)" "$WORK/jsocks.pom"
 
 # jtorctl (haveno-dex) d38f9e8
 V=d38f9e8b9598dec3eeda8c6139bdfd66e27b8bd1
 fetch haveno-dex/jtorctl $V jtorctl
 (cd "$WORK/jtorctl" && "${MVN[@]}" package)
 repom "$WORK/jtorctl/pom.xml" com.github.haveno-dex jtorctl $V > "$WORK/jtorctl.pom"
-install com.github.haveno-dex jtorctl $V "$(ls "$WORK"/jtorctl/target/*.jar | grep -v sources | head -1)" "$WORK/jtorctl.pom"
+install com.github.haveno-dex jtorctl $V "$(norm "$(ls "$WORK"/jtorctl/target/*.jar | grep -v sources | head -1)" jtorctl)" "$WORK/jtorctl.pom"
 
 # tor-binary at the commit netlayer bedaba080a names (haveno-dex/tor-binary c83cd02: Tor Browser 16.0.3, tor 0.4.9.17)
 V=c83cd021c79c9249eb24811174fdabf3ded9daf0
@@ -123,7 +128,7 @@ s = re.sub(r'(<modelVersion>4.0.0</modelVersion>\s*)<groupId>[^<]*</groupId>', r
 s = re.sub(r'<groupId>com.github.haveno-dex</groupId>(\s*<artifactId>tor)', r'<groupId>com.github.haveno-dex.netlayer</groupId>\1', s)
 print(s)
 PY
-  install com.github.haveno-dex.netlayer $m $V "$jar" "$WORK/$m.pom"
+  install com.github.haveno-dex.netlayer $m $V "$(norm "$jar" "netlayer-$m")" "$WORK/$m.pom"
 done
 
 # jsonrpc4j (bisq-network) tag 1.6.0.bisq.1. Its Gradle 6 wrapper cannot run on Java 21, so it is
@@ -154,7 +159,7 @@ cat > "$WORK/jsonrpc4j/cairnport-pom.xml" <<'POM'
 </project>
 POM
 (cd "$WORK/jsonrpc4j" && "${MVN[@]}" -f cairnport-pom.xml package)
-install com.github.bisq-network jsonrpc4j 1.6.0.bisq.1 "$WORK/jsonrpc4j/target/jsonrpc4j-1.6.0.bisq.1.jar" "$WORK/jsonrpc4j/cairnport-pom.xml"
+install com.github.bisq-network jsonrpc4j 1.6.0.bisq.1 "$(norm "$WORK/jsonrpc4j/target/jsonrpc4j-1.6.0.bisq.1.jar" jsonrpc4j)" "$WORK/jsonrpc4j/cairnport-pom.xml"
 
 # bitcoinj (bisq-network) 23ce3ee, core module published as com.github.bisq-network:bitcoinj
 V=23ce3ee46df2fa3297dcceea98d93ed5ca028ade
