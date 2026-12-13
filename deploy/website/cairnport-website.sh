@@ -100,7 +100,9 @@ cmd_prepare() {
 
     if [ ! -e "$WWW/current" ]; then
         say "No website published yet: publishing the copy that came with this kit"
-        cmd_publish_inner "$(find_site "")"
+        local bundled
+        bundled="$(find_site "")" || exit 1
+        cmd_publish_inner "$bundled"
     fi
 
     say "Starting the website (cairnport-web.service, 127.0.0.1:$WEB_PORT only)"
@@ -130,17 +132,28 @@ cmd_prepare() {
 
 find_site() { # find_site DIR_OR_EMPTY: prints the folder with the built site
     local d
-    for d in "$1" "$HERE/site" "$HERE/../../website/site"; do
-        [ -n "$d" ] && [ -f "$d/index.html" ] && { (cd "$d" && pwd); return 0; }
+    if [ -n "$1" ]; then
+        # an explicit --site must be right: never fall back to the bundled copy (Codex review)
+        [ -f "$1/index.html" ] || die "--site $1 has no index.html"
+        (cd "$1" && pwd); return 0
+    fi
+    for d in "$HERE/site" "$HERE/../../website/site"; do
+        [ -f "$d/index.html" ] && { (cd "$d" && pwd); return 0; }
     done
     die "no built site found (give --site DIR, or copy website/site next to this script as ./site)"
 }
 
+# Pages, styles and pictures, plus the release files the download page serves (installers, sums, signatures)
+SITE_TYPES=( -name '*.html' -o -name '*.css' -o -name '*.png' -o -name '*.jpg' -o -name '*.webp'
+             -o -name '*.txt' -o -name '*.minisig' -o -name '*.asc' -o -name '*.sig'
+             -o -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb'
+             -o -name '*.rpm' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.jar' )
+
 check_site() { # refuse anything that would run code or load from elsewhere (same rules as website/check.sh)
     local d="$1"
     if find "$d" -type l | grep -q .; then die "the site folder contains symlinks"; fi
-    if find "$d" -type f ! \( -name '*.html' -o -name '*.css' -o -name '*.png' -o -name '*.jpg' -o -name '*.webp' -o -name '*.txt' -o -name '*.minisig' -o -name '*.asc' \) | grep -q .; then
-        find "$d" -type f ! \( -name '*.html' -o -name '*.css' -o -name '*.png' -o -name '*.jpg' -o -name '*.webp' -o -name '*.txt' -o -name '*.minisig' -o -name '*.asc' \) >&2
+    if find "$d" -type f ! \( "${SITE_TYPES[@]}" \) | grep -q .; then
+        find "$d" -type f ! \( "${SITE_TYPES[@]}" \) >&2
         die "the site has files of a kind it should not (above)"
     fi
     if grep -r -l -i -E '<script|javascript:|<iframe|<form|<svg|<object|<embed' "$d" --include='*.html' >&2; then
@@ -156,6 +169,8 @@ check_site() { # refuse anything that would run code or load from elsewhere (sam
 
 cmd_publish_inner() { # cmd_publish_inner SITE_DIR
     local src="$1" id dest
+    # never copy from an empty or wrong path (an empty one would mean "/")
+    { [ -n "$src" ] && [ "$src" != / ] && [ -f "$src/index.html" ]; } || die "no site to publish at '$src'"
     check_site "$src"
     id="$(cd "$src" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)"
     dest="$WWW/versions/$(date -u +%Y%m%dT%H%M%SZ)-$id"
@@ -191,7 +206,9 @@ cmd_publish() {
         shift
     done
     [ -d "$WWW/versions" ] || die "run 'prepare' first"
-    cmd_publish_inner "$(find_site "$site")"
+    local src
+    src="$(find_site "$site")" || exit 1     # die inside $(...) only ends the subshell
+    cmd_publish_inner "$src"
     # keep the newest 10 versions (and whatever current and previous point at)
     local keep cur prev v
     cur="$(readlink -f "$WWW/current")"; prev="$(readlink -f "$WWW/previous" 2>/dev/null || true)"
