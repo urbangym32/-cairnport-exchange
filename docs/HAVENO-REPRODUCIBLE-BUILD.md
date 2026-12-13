@@ -43,7 +43,9 @@ stack) still pins the earlier `6e1b7e10…`.
 wallet-rpc refuses mainnet). Run the workflow with `network: mainnet` (or push a tag containing `mainnet`) to build
 the wallet binaries from the FCMP++ mainnet release v0.19.0.0-fcmp24000 (`481e659`) without the testnet option;
 the jars are then built with `-PcairnportVeyNetwork=mainnet`, which needs its own pin in `havenoDeps`
-(patches/haveno 0222; empty until the first mainnet CI build, so a mainnet build fails until then). The signed
+(patches/haveno 0222: archive `2847469ad95c4e5d837d6e093daf91e45afe9b8052a4285ed739d90cadde6225`, monerod
+`5988d492a9c1e60bad1cc5a17d6778d17b1f028f0a0740d151e2f3166e7b3c1c`, monero-wallet-rpc
+`56ccae0185a8fb1d3de1a6a8820809bfc0377a0080e13ad7b2556f94992ff2f6`, the same on both CI sides). The signed
 release lists the network in `VEY-NETWORK`.
 
 **Where the Haveno build gets the archive.** Nowhere on the network: `havenoDeps` reads
