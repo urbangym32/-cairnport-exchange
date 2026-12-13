@@ -39,6 +39,13 @@ paths (`/__w/-cairnport-exchange/-cairnport-exchange/veylorah`, `HOME=/github/ho
 fixed; both archives were byte for byte the same. `tools/recover_trapped.py` knows both wallet-rpc builds; `tests/phase5/setup5.py` (the local test
 stack) still pins the earlier `6e1b7e10…`.
 
+**Testnet and mainnet builds.** The table above is the testnet archive (public FCMP++ testnet heights; its
+wallet-rpc refuses mainnet). Run the workflow with `network: mainnet` (or push a tag containing `mainnet`) to build
+the wallet binaries from the FCMP++ mainnet release v0.19.0.0-fcmp24000 (`481e659`) without the testnet option;
+the jars are then built with `-PcairnportVeyNetwork=mainnet`, which needs its own pin in `havenoDeps`
+(patches/haveno 0222; empty until the first mainnet CI build, so a mainnet build fails until then). The signed
+release lists the network in `VEY-NETWORK`.
+
 **Where the Haveno build gets the archive.** Nowhere on the network: `havenoDeps` reads
 `<haveno>/.localnet/cairnport-vey-bins-linux-x86_64.tar.gz` and fails if it is missing or does not match the pin
 (Haveno's own download code is not used). In this workflow the `jars` job copies its own side's `wallet-bins`
