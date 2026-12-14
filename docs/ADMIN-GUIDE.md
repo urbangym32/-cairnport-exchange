@@ -107,6 +107,57 @@ smaller set of roles, for a new key.
 Paste the printed record into **Admin > Admins > Send a root record** on any node, or send it with the API
 (`RelayAdminRecord`).
 
+## Switching the root keys
+
+The build pins the first root key set (`CairnportAdminRules`, for example `VEY_MAINNET_ROOT_PUB_KEYS`). The root key
+holders can move the network to a new set without a release, for example from Electrum wallets to hardware wallets, or
+to replace a lost or exposed key. A switch names the new set in full (3 to 5 keys) and is signed by two keys of the set
+in force. Once two matching switches are on the network, every node uses the new set, and the old keys can no longer
+issue or approve certificates or switch again. Only their revocations keep counting (two keys of one set): a switch
+never brings a revoked admin back, and two old keys together can still revoke an admin (take power away, never grant
+it). That is one more reason to destroy the old keys (step 5).
+
+0. Only switch once (nearly) every node runs a release that knows root key switches (the first: Haveno patch 0223).
+   An older node cannot read the switch and keeps trusting the old keys; before launch every node runs such a release
+   anyway, later publish a minimum version first.
+1. Each new holder makes their key (`KEY-CEREMONY.md`) and reads out the public key; write the new set down.
+2. Two holders of the set in force each sign the same switch. The step is one more than the step the Admins tab shows
+   ("Root keys in force (step N ...)"); the first switch after a release is step 1 unless the release says otherwise.
+   With a hardware wallet or Electrum (`--root-pub`), the tool prints the line to sign; it shows every new key in full:
+   compare each one, character by character, with what you wrote down.
+
+       java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool rotate --root-pub <YOUR_ROOT_KEY> --network VEY_MAINNET \
+            --step 1 --new-keys <KEY1>,<KEY2>,<KEY3> --reason "move to hardware wallets"
+
+   Sign the printed line with "Sign message", then run the same command again with `--at <TIME> --signature <BASE64>`.
+   For a later switch (step 2 and up) add `--current-keys <the set in force>`.
+3. Send both printed records (Admin > Admins > Send a root record). The Admins tab then shows the new set and step.
+4. Two keys of the new set approve every admin certificate again, dated at the certificate's issue time so that the
+   admin's earlier records (arbitrator admissions, prices, tiers) keep counting:
+
+       java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --root-pub <NEW_ROOT_KEY> --network VEY_MAINNET \
+            --cert <CERTIFICATE> --keep-date yes
+
+   Until then those admins count for nothing: their prices, fees, confirmation tiers, arbitrator admissions, filters
+   and pauses drop out of every node's state (a running pause ends). The new keys' approvals cannot be sent before the
+   switch (nodes cannot read the new keys' records until they hold it), but they can be signed in advance (`--keep-date
+   yes` gives them the certificate's date): sign them before the switch, switch in a quiet hour, and send them right
+   after step 3. A pause that must stay on is started again once its admin is approved again. Revocations carry over: a revocation that
+   two keys of an earlier set backed keeps counting, so a switch never brings a revoked admin back.
+5. Destroy the old keys (wipe the wallets, destroy the seed backups) and write it down in the offline folder.
+
+**Two switches at once fail closed.** If two different switches for the same step both have two signatures (holders
+who disagree, or stolen keys), no root key counts on any node: admins and arbitrators stop counting until a release pins
+a root key set again (with `VEY_MAINNET_ROOT_KEYS_STEP` raised to that set's step, so older switches are ignored). The
+Admins tab shows "ROOT KEY CONFLICT". So one stolen key can never switch, and two keys that were switched out (step 5
+not done) can at worst stop the admin records counting or revoke admins, never take over. Do step 5. A node restarted during a conflict
+drops the records of keys the conflict leaves unknown; after the release that ends it they are fetched again from
+peers that kept them, or signed again. A release that pins a new set also drops the earlier sets from the chain:
+revocations that only earlier keys backed stop counting then, so the new keys sign them again before that release.
+
+A node that has not yet seen a switch cannot read the new keys' records; once the switch arrives it asks its peers for
+the network's data again and takes them in.
+
 ## Hardware keys
 
 A root key or an admin key can stay on a hardware wallet that signs Bitcoin messages ("Sign message"). The key
@@ -396,7 +447,7 @@ The Audit log screen filters and exports CSV. Records cannot be edited or delete
 ## Limits no admin can change
 
 Fixed price above zero, at most 10 times up or down within an hour, at most 8 decimals; fees between 0% and 2%; markets
-BTC and XMR only; two root keys to appoint or remove admins; co-signing rules and the pause limits; the pinned
+BTC and XMR only; two root keys to appoint or remove admins or to switch the root keys; co-signing rules and the pause limits; the pinned
 arbitrators and price nodes; the arbitrator removal limits; the alert text rules; at most 50 bans in
 force per admin; the network fee rule (15% over expected, 0.2 VEY backstop, 2% of the amount for deposits and
 recovery). Changing these needs a new release.
