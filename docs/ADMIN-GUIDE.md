@@ -112,8 +112,10 @@ Paste the printed record into **Admin > Admins > Send a root record** on any nod
 The build pins the first root key set (`CairnportAdminRules`, for example `VEY_MAINNET_ROOT_PUB_KEYS`). The root key
 holders can move the network to a new set without a release, for example from Electrum wallets to hardware wallets, or
 to replace a lost or exposed key. A switch names the new set in full (3 to 5 keys) and is signed by two keys of the set
-in force. Once two matching switches are on the network, every node uses the new set, and the old keys count for
-nothing: no certificate, approval or revocation of theirs counts any more.
+in force. Once two matching switches are on the network, every node uses the new set, and the old keys can no longer
+issue or approve certificates or switch again. Only their revocations keep counting (two keys of one set): a switch
+never brings a revoked admin back, and two old keys together can still revoke an admin (take power away, never grant
+it). That is one more reason to destroy the old keys (step 5).
 
 0. Only switch once (nearly) every node runs a release that knows root key switches (the first: Haveno patch 0223).
    An older node cannot read the switch and keeps trusting the old keys; before launch every node runs such a release
@@ -138,8 +140,9 @@ nothing: no certificate, approval or revocation of theirs counts any more.
 
    Until then those admins count for nothing: their prices, fees, confirmation tiers, arbitrator admissions, filters
    and pauses drop out of every node's state (a running pause ends). The new keys' approvals cannot be sent before the
-   switch (nodes cannot read the new keys' records until they hold it), so prepare every `approve-cert` line in
-   advance, switch in a quiet hour, and send the approvals right after step 3. Revocations carry over: a revocation that
+   switch (nodes cannot read the new keys' records until they hold it), but they can be signed in advance (`--keep-date
+   yes` gives them the certificate's date): sign them before the switch, switch in a quiet hour, and send them right
+   after step 3. A pause that must stay on is started again once its admin is approved again. Revocations carry over: a revocation that
    two keys of an earlier set backed keeps counting, so a switch never brings a revoked admin back.
 5. Destroy the old keys (wipe the wallets, destroy the seed backups) and write it down in the offline folder.
 
@@ -147,9 +150,10 @@ nothing: no certificate, approval or revocation of theirs counts any more.
 who disagree, or stolen keys), no root key counts on any node: admins and arbitrators stop counting until a release pins
 a root key set again (with `VEY_MAINNET_ROOT_KEYS_STEP` raised to that set's step, so older switches are ignored). The
 Admins tab shows "ROOT KEY CONFLICT". So one stolen key can never switch, and two keys that were switched out (step 5
-not done) can at worst stop the admin records counting, never take over. Do step 5. A node restarted during a conflict
+not done) can at worst stop the admin records counting or revoke admins, never take over. Do step 5. A node restarted during a conflict
 drops the records of keys the conflict leaves unknown; after the release that ends it they are fetched again from
-peers that kept them, or signed again.
+peers that kept them, or signed again. A release that pins a new set also drops the earlier sets from the chain:
+revocations that only earlier keys backed stop counting then, so the new keys sign them again before that release.
 
 A node that has not yet seen a switch cannot read the new keys' records; once the switch arrives it asks its peers for
 the network's data again and takes them in.
