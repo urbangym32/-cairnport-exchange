@@ -1,0 +1,1198 @@
+From 8cf37d584549cdd3bf1f46202d540f774db5ded7 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Mon, 14 Dec 2026 14:05:02 +0000
+Subject: [PATCH] Cairnport: root key switch (two keys of the set in force move
+ the network to a new root key set)
+
+The root keys were fixed in the build, so replacing one (moving from software wallets to hardware
+wallets, or after a lost or exposed key) needed a release. A new root record, ROOT_ROTATE, names the
+next set in full (3 to 5 keys, sorted), its step and the hash of the set it replaces. It takes effect
+once two different keys of the set in force signed the same switch; from then on only the new set
+issues, approves and revokes (CairnportRootChain, used by CairnportAdminState and the admission).
+
+- Fail closed: two different switches at one step, each with two signatures, leave no root key in
+  force until a release re-pins the keys (VEY_*_ROOT_KEYS_STEP ignores switches up to that step).
+- Keys a switch named parse like pinned ones (CairnportAdminRules.isRootKey) once the node holds the
+  switch; the store re-reads its records from disk until no new keys appear, and a node that takes in
+  a switch asks the network's data again (records of the new keys it could not parse before).
+- Old approvals and revocations stop counting; the new keys approve certificates again, dated at the
+  issue time (approve-cert --keep-date yes), so the admins' earlier records keep counting.
+- Offline tool: rotate (with --root-pub prints the line for the device, which shows every new key);
+  a hardware signature for a key the tool does not know as a root key is now checked against
+  --root-pub. Admin > Admins shows the root key set in force, its step, or the conflict.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminRecordType.java |   9 +-
+ .../admin/CairnportAdminAdmission.java        |  57 +++-
+ .../cairnport/admin/CairnportAdminRecord.java |   2 +-
+ .../admin/CairnportAdminRecordStore.java      |  33 ++-
+ .../cairnport/admin/CairnportAdminRules.java  |  98 ++++++-
+ .../admin/CairnportAdminService.java          |   4 +-
+ .../cairnport/admin/CairnportAdminState.java  |  39 ++-
+ .../cairnport/admin/CairnportAdminTool.java   |  50 +++-
+ .../cairnport/admin/CairnportRootChain.java   | 242 ++++++++++++++++
+ .../cairnport/admin/CairnportAdminTest.java   | 272 ++++++++++++++++++
+ .../main/cairnportadmin/AdminView.java        |  14 +-
+ 11 files changed, 793 insertions(+), 27 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/cairnport/admin/CairnportRootChain.java
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+index 0a401a6..da84f5e 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+@@ -39,6 +39,13 @@ public enum AdminRecordType {
+      * certificate does not count. A hardware-signed (v2) approval must carry it.
+      */
+     ROOT_APPROVE_CERT(null, Set.of("adminPubKey", "certHash", "certSummary"), Set.of("adminPubKey", "certHash")),
++    /**
++     * Root keys: switch to a new root key set. Body: step (the number of the set this makes, one more than the set in
++     * force), fromSet (the hash of the set in force, {@link CairnportRootChain#setHash}), newKeys (the new set in full:
++     * {@link CairnportAdminRules#MIN_ROOT_KEYS} to {@link CairnportAdminRules#MAX_ROOT_KEYS} compressed keys, sorted),
++     * reason. Takes effect once enough keys of the set in force signed the same switch ({@link CairnportRootChain}).
++     */
++    ROOT_ROTATE(null, Set.of("step", "fromSet", "newKeys", "reason"), Set.of("step", "fromSet", "newKeys")),
+     /** First record of an admin, published when the certificate is imported, so the appointment is in the log. */
+     ADMIN_ACTIVATED(null, Set.of("label"), Set.of()),
+     /** Fixed USD price and mode for one market. Body: market, mode (FIXED or MARKET), usdPrice (FIXED only), note. */
+@@ -131,7 +138,7 @@ public enum AdminRecordType {
+     }
+ 
+     public boolean isRootOnly() {
+-        return this == ROOT_REVOKE || this == ROOT_APPROVE_CERT;
++        return this == ROOT_REVOKE || this == ROOT_APPROVE_CERT || this == ROOT_ROTATE;
+     }
+ 
+     /** True if an admin holding {@code roles} may sign this type. */
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+index 09a68e6..51523c3 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminAdmission.java
+@@ -138,6 +138,11 @@ final class CairnportAdminAdmission {
+     /** "signer:hash" of records a held record of the same signer chains to. */
+     private final Set<String> namedByChain = new HashSet<>();
+     private final LinkedHashMap<String, CairnportAdminRecord> waiting = new LinkedHashMap<>();
++    /** Root key switches held, and the root key chain they make (only the set in force approves and revokes). */
++    private final List<CairnportAdminRecord> rotations = new ArrayList<>();
++    private CairnportRootChain chain = CairnportRootChain.compute(List.of(), Long.MAX_VALUE);
++    /** The chain moved on since the waiting records were last judged. */
++    private boolean chainMoved;
+     private final Map<String, Integer> waitingSize = new HashMap<>();
+     /** Waiting records by signer, oldest first, and their bytes. */
+     private final Map<String, LinkedHashSet<String>> waitingBySigner = new HashMap<>();
+@@ -165,6 +170,16 @@ final class CairnportAdminAdmission {
+     /** {@link #MAX_KNOWN_IN_REQUEST}, smaller in tests. */
+     int maxKnownInRequest = MAX_KNOWN_IN_REQUEST;
+ 
++    CairnportAdminAdmission() {
++        // a new store starts from the pinned root keys; the switches it takes in name any further keys
++        CairnportAdminRules.setSwitchedInRootKeys(Set.of());
++    }
++
++    /** The root key chain as the held switches make it. */
++    synchronized CairnportRootChain rootChain() {
++        return chain;
++    }
++
+     /**
+      * Review R-5: re-checks the records already in the store (read from disk, possibly from an older build that let a
+      * flood in) with the same rules as records from the network. Returns the records to keep; the others are dropped
+@@ -273,6 +288,16 @@ final class CairnportAdminAdmission {
+                 CairnportAdminRecord prev = waiting.get(prevHex);
+                 if (prev != null && judge(prev, now) == Verdict.TAKE) work.add(prev);
+                 else if (prev == null && !held.contains(prevHex)) undecline(prevHex);
++            } else if (r.getRecordType() == AdminRecordType.ROOT_ROTATE) {
++                if (chainMoved) {
++                    chainMoved = false;
++                    // the root key set changed: approvals and revocations count differently now, so every waiting record
++                    // is judged again; records of keys this node could not parse before are asked for again
++                    for (CairnportAdminRecord w : new ArrayList<>(waiting.values())) {
++                        if (!held.contains(w.getHashHex()) && judge(w, now) == Verdict.TAKE) work.add(w);
++                    }
++                    refetches.add(new Refetch("root-key-switch", true, true));
++                }
+             } else if (r.getRecordType() == AdminRecordType.ROOT_REVOKE || r.getRecordType() == AdminRecordType.ROOT_APPROVE_CERT) {
+                 if (r.getRecordType() == AdminRecordType.ROOT_REVOKE) {
+                     String named = r.getBody().get("lastValidHash").toLowerCase();
+@@ -311,7 +336,7 @@ final class CairnportAdminAdmission {
+         if (perSigner.getOrDefault(signer, 0) >= MAX_PER_SIGNER) return Verdict.REFUSE;
+         int atSeq = perSeq.getOrDefault(signer, Map.of()).getOrDefault(r.getSeq(), 0);
+         if (isNamed(r)) return atSeq < MAX_PER_SEQ_NAMED ? Verdict.TAKE : Verdict.REFUSE;
+-        if (revokers.getOrDefault(signer, Set.of()).size() >= CairnportAdminRules.rootThreshold()) return Verdict.WAIT; // only what the revocation keeps
++        if (revokedEnough(signer)) return Verdict.WAIT; // only what the revocation keeps
+         if (!isApproved(r.getCert())) return Verdict.WAIT;
+         if (atSeq >= MAX_PER_SEQ) return Verdict.REFUSE;
+         if (perSignerDay.getOrDefault(signer + ":" + Math.floorDiv(r.getCreatedAt(), DAY_MS), 0) >= MAX_PER_SIGNER_PER_DAY) return Verdict.REFUSE;
+@@ -324,24 +349,34 @@ final class CairnportAdminAdmission {
+      * when it took effect is {@link CairnportAdminState}'s business.
+      */
+     private boolean isApproved(CairnportAdminCert c) {
++        // root key switches: only keys of the set in force count, and a root key is never an admin key
++        if (chain.getKnown().contains(c.getAdminPubKeyHex())) return false;
+         Set<String> roots = new HashSet<>();
+-        roots.add(AdminCrypto.hex(c.getRootPubKey()));
++        if (chain.isCurrentKey(AdminCrypto.hex(c.getRootPubKey()))) roots.add(AdminCrypto.hex(c.getRootPubKey()));
+         for (CairnportAdminRecord a : approvals.getOrDefault(c.getCertHashHex(), List.of())) {
+-            if (CairnportAdminState.approvalMatches(a, c)) roots.add(a.getSignerHex());
++            if (CairnportAdminState.approvalMatches(a, c) && chain.isCurrentKey(a.getSignerHex())) roots.add(a.getSignerHex());
+         }
+-        return roots.size() >= CairnportAdminRules.rootThreshold();
++        return roots.size() >= chain.threshold();
++    }
++
++    /** Enough keys of the root key set in force revoked this admin key. */
++    private boolean revokedEnough(String signer) {
++        int n = 0;
++        for (String k : revokers.getOrDefault(signer, Set.of())) if (chain.isCurrentKey(k)) n++;
++        return n >= chain.threshold();
+     }
+ 
+     /** A held record of the same admin chains to it, or a revocation backed by enough root keys names it. */
+     private boolean isNamed(CairnportAdminRecord r) {
+         String signer = r.getSignerHex();
+         if (namedByChain.contains(signer + ":" + r.getHashHex())) return true;
+-        return revokers.getOrDefault(signer, Set.of()).size() >= CairnportAdminRules.rootThreshold()
++        return revokedEnough(signer)
+                 && revokeNamed.getOrDefault(signer, Set.of()).contains(r.getHashHex());
+     }
+ 
+     private static String rootTarget(CairnportAdminRecord r) {
+-        String target = r.getRecordType() == AdminRecordType.ROOT_REVOKE ? r.getBody().get("adminPubKey") : r.getBody().get("certHash");
++        String target = r.getRecordType() == AdminRecordType.ROOT_REVOKE ? r.getBody().get("adminPubKey")
++                : r.getRecordType() == AdminRecordType.ROOT_ROTATE ? r.getBody().get("step") : r.getBody().get("certHash");
+         return r.getSignerHex() + ":" + r.getType() + ":" + (target == null ? "" : target.toLowerCase());
+     }
+ 
+@@ -357,6 +392,16 @@ final class CairnportAdminAdmission {
+                 revokeNamed.computeIfAbsent(admin, k -> new HashSet<>()).add(r.getBody().get("lastValidHash").toLowerCase());
+             } else if (r.getRecordType() == AdminRecordType.ROOT_APPROVE_CERT) {
+                 approvals.computeIfAbsent(r.getBody().get("certHash").toLowerCase(), k -> new ArrayList<>()).add(r);
++            } else if (r.getRecordType() == AdminRecordType.ROOT_ROTATE) {
++                rotations.add(r);
++                CairnportRootChain next = CairnportRootChain.compute(rotations, Long.MAX_VALUE);
++                if (!next.getSets().equals(chain.getSets()) || next.isConflict() != chain.isConflict()) {
++                    chain = next;
++                    chainMoved = true;
++                    Set<String> switchedIn = new HashSet<>(next.getKnown());
++                    switchedIn.removeAll(next.getSets().get(0));
++                    CairnportAdminRules.setSwitchedInRootKeys(switchedIn);
++                }
+             }
+             return;
+         }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 0be5849..0b15d6a 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -227,7 +227,7 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         } else if (seq == 1 ? prevHash.length != 0 : prevHash.length != HASH_LENGTH) return "bad prevHash";
+         if (createdAt <= 0 || createdAt > 32503680000000L) return "bad time";
+         if (cert == null) {
+-            if (!t.isRootOnly()) return "a root key signs only revocations and certificate approvals";
++            if (!t.isRootOnly()) return "a root key signs only revocations, certificate approvals and root key switches";
+             if (!CairnportAdminRules.isRootKey(signerPubKey)) return "not a root key";
+         } else {
+             if (t.isRootOnly()) return "admins cannot sign " + t;
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java
+index 7d1689e..73c450d 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecordStore.java
+@@ -22,8 +22,10 @@ package haveno.core.cairnport.admin;
+ import com.google.protobuf.Message;
+ import haveno.network.p2p.storage.payload.InvalidPersistableNetworkPayloadException;
+ import haveno.network.p2p.storage.persistence.PersistableNetworkPayloadStore;
++import java.util.ArrayList;
++import java.util.HashSet;
+ import java.util.List;
+-import java.util.Objects;
++import java.util.Set;
+ import java.util.stream.Collectors;
+ import lombok.extern.slf4j.Slf4j;
+ 
+@@ -49,14 +51,35 @@ public class CairnportAdminRecordStore extends PersistableNetworkPayloadStore<Ca
+     }
+ 
+     public static CairnportAdminRecordStore fromProto(protobuf.CairnportAdminRecordStore proto) {
+-        List<CairnportAdminRecord> list = proto.getItemsList().stream().map(p -> {
++        List<CairnportAdminRecord> list = new ArrayList<>();
++        List<protobuf.CairnportAdminRecord> left = new ArrayList<>(proto.getItemsList());
++        // root key switches: records of keys a switch made root keys parse only once that switch is known, so the store is
++        // read again while each pass makes more keys known (one pass per switch at most)
++        while (true) {
++            List<protobuf.CairnportAdminRecord> failed = new ArrayList<>();
++            for (protobuf.CairnportAdminRecord p : left) {
++                try {
++                    list.add(CairnportAdminRecord.fromProto(p));
++                } catch (InvalidPersistableNetworkPayloadException e) {
++                    failed.add(p);
++                }
++            }
++            Set<String> before = CairnportAdminRules.getSwitchedInRootKeys();
++            CairnportRootChain chain = CairnportRootChain.compute(list, Long.MAX_VALUE);
++            Set<String> switchedIn = new HashSet<>(chain.getKnown());
++            switchedIn.removeAll(chain.getSets().get(0));
++            switchedIn.addAll(before);
++            left = failed;
++            if (failed.isEmpty() || switchedIn.equals(before)) break;
++            CairnportAdminRules.setSwitchedInRootKeys(switchedIn);
++        }
++        for (protobuf.CairnportAdminRecord p : left) {
+             try {
+-                return CairnportAdminRecord.fromProto(p);
++                CairnportAdminRecord.fromProto(p);
+             } catch (InvalidPersistableNetworkPayloadException e) {
+                 log.warn("Dropping an invalid Cairnport admin record from disk: {}", e.getMessage());
+-                return null;
+             }
+-        }).filter(Objects::nonNull).collect(Collectors.toList());
++        }
+         return new CairnportAdminRecordStore(list);
+     }
+ }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index d6094fb..4427728 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -56,6 +56,18 @@ public final class CairnportAdminRules {
+      */
+     public static final List<String> VEY_MAINNET_ROOT_PUB_KEYS = List.of();
+ 
++    /**
++     * The step the pinned root keys above stand at, per network. 0: the first set. A release that re-pins the root keys
++     * after switches ({@link AdminRecordType#ROOT_ROTATE}), or to end a conflict between two switches, pins the new set
++     * above and raises this, so switches at or below it are ignored.
++     */
++    public static final long VEY_TESTNET_ROOT_KEYS_STEP = 0;
++    public static final long VEY_MAINNET_ROOT_KEYS_STEP = 0;
++
++    /** Fewest and most keys a root key switch may name; the new set needs {@link #rootThreshold(int)} (2) of them. */
++    public static final int MIN_ROOT_KEYS = 3;
++    public static final int MAX_ROOT_KEYS = 5;
++
+     /** Markets an admin may set a policy for: the counter currency code (VEY is the base). */
+     public static final List<String> MARKETS = List.of("BTC", "XMRM");
+ 
+@@ -181,6 +193,58 @@ public final class CairnportAdminRules {
+         return keys;
+     }
+ 
++    /** The step of the pinned root keys on this node's network (see {@link #VEY_MAINNET_ROOT_KEYS_STEP}). */
++    public static long rootKeysStep() {
++        if (testRootKeysOverride != null && "true".equals(System.getProperty("cairnport.unitTest"))) return testRootKeysStep;
++        BaseCurrencyNetwork net;
++        try {
++            net = Config.baseCurrencyNetwork();
++        } catch (Exception e) {
++            net = null;
++        }
++        if (net == BaseCurrencyNetwork.VEY_TESTNET) return VEY_TESTNET_ROOT_KEYS_STEP;
++        if (net == BaseCurrencyNetwork.VEY_MAINNET) return VEY_MAINNET_ROOT_KEYS_STEP;
++        return 0;
++    }
++
++    /** The pinned root keys of a network as the build ships them (no test or harness keys), for the offline tool. */
++    public static List<String> pinnedRootKeysFor(BaseCurrencyNetwork net) {
++        if (net == BaseCurrencyNetwork.VEY_TESTNET) return VEY_TESTNET_ROOT_PUB_KEYS;
++        if (net == BaseCurrencyNetwork.VEY_MAINNET) return VEY_MAINNET_ROOT_PUB_KEYS;
++        return List.of();
++    }
++
++    /** The step of a network's pinned root keys as the build ships them, for the offline tool. */
++    public static long rootKeysStepFor(BaseCurrencyNetwork net) {
++        if (net == BaseCurrencyNetwork.VEY_TESTNET) return VEY_TESTNET_ROOT_KEYS_STEP;
++        if (net == BaseCurrencyNetwork.VEY_MAINNET) return VEY_MAINNET_ROOT_KEYS_STEP;
++        return 0;
++    }
++
++    private static volatile long testRootKeysStep;
++
++    /** Unit tests only (with the unit-test flag and test root keys). */
++    public static void setTestRootKeysStep(long step) {
++        testRootKeysStep = step;
++    }
++
++    /**
++     * Keys that root key switches made root keys on this node's chain, as far as the records it holds show (set by the
++     * admission, {@link CairnportAdminAdmission}). Records and certificates signed by them parse like those of the pinned
++     * keys; whether a key counts now is worked out from the records ({@link CairnportRootChain}).
++     */
++    private static volatile Set<String> switchedInRootKeys = Set.of();
++
++    static void setSwitchedInRootKeys(Set<String> keys) {
++        Set<String> next = Set.copyOf(keys);
++        if (!next.equals(switchedInRootKeys)) log.info("Cairnport: root keys known from switches: {}", next.size());
++        switchedInRootKeys = next;
++    }
++
++    static Set<String> getSwitchedInRootKeys() {
++        return switchedInRootKeys;
++    }
++
+     // ---------------------------------------------------------------------------------------------------------------
+     // Stage 3: multisig and emergency pause
+     // ---------------------------------------------------------------------------------------------------------------
+@@ -241,6 +305,25 @@ public final class CairnportAdminRules {
+         return Math.max(1, Math.min(2, keys));
+     }
+ 
++    /**
++     * The threshold for a root key set of {@code keys} keys (a set a switch made): 2, or 1 for a single key on the isolated
++     * testnet and in unit tests (see {@link #rootThreshold()}).
++     */
++    public static int rootThreshold(int keys) {
++        if (testRootThreshold != null && "true".equals(System.getProperty("cairnport.unitTest"))) return testRootThreshold;
++        if (keys < 2) {
++            boolean unitTestKeys = testRootKeysOverride != null && "true".equals(System.getProperty("cairnport.unitTest"));
++            BaseCurrencyNetwork net;
++            try {
++                net = Config.baseCurrencyNetwork();
++            } catch (Exception e) {
++                net = null;
++            }
++            if (!unitTestKeys && net != BaseCurrencyNetwork.VEY_TESTNET) return 2;
++        }
++        return Math.max(1, Math.min(2, keys));
++    }
++
+     /** Fewest confirmations allowed for an automatic release, per market (the payments rules: 3 BTC, 10 XMR). */
+     public static int minConfirmations(String market) {
+         return "XMRM".equals(market) ? 20 : 3; // second sweep P-7: Monero saw an 18-block reorganisation
+@@ -297,9 +380,13 @@ public final class CairnportAdminRules {
+         return b.toString();
+     }
+ 
++    /**
++     * True if the key is a pinned root key or one that a root key switch on this node's chain named (it may have been
++     * switched out since: whether it counts now is {@link CairnportRootChain}'s business).
++     */
+     public static boolean isRootKey(byte[] pubKey) {
+         String hex = AdminCrypto.hex(pubKey);
+-        return rootPubKeys().stream().anyMatch(k -> k.equalsIgnoreCase(hex));
++        return rootPubKeys().stream().anyMatch(k -> k.equalsIgnoreCase(hex)) || switchedInRootKeys.contains(hex);
+     }
+ 
+     /** Highest record number an admin may use (review A1 C1: no overflow anywhere). */
+@@ -408,6 +495,15 @@ public final class CairnportAdminRules {
+                 if (e2 != null) return "taker fee: " + e2;
+                 return null;
+             }
++            case ROOT_ROTATE: {
++                // root key switch: step, the hash of the set it replaces, and the new set in full (shown on the device)
++                String step = body.get("step");
++                if (!step.matches("[1-9][0-9]{0,5}")) return "step is a whole number from 1";
++                if (!body.get("fromSet").matches("[0-9a-f]{64}")) return "fromSet is 64 lower-case hex characters";
++                if (CairnportRootChain.parseKeys(body.get("newKeys")) == null)
++                    return "newKeys is " + MIN_ROOT_KEYS + " to " + MAX_ROOT_KEYS + " different compressed public keys, lower case, sorted, comma separated";
++                return null;
++            }
+             case ROOT_APPROVE_CERT: {
+                 try {
+                     if (AdminCrypto.unhex(body.get("adminPubKey")).length != 33) return "bad admin key";
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index bd5640b..18a2095 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -474,7 +474,7 @@ public class CairnportAdminService {
+             recompute();
+             CairnportAdminState.CertApproval ap = state.approvalOf(cert);
+             if (ap.getApprovedAt() == null) throw new IllegalArgumentException("Certificate refused: not yet approved by enough root keys ("
+-                    + ap.getRootKeys().size() + " of " + CairnportAdminRules.rootThreshold() + "); relay the second root key's approval first");
++                    + ap.getRootKeys().size() + " of " + state.getRootChain().threshold() + "); relay the second root key's approval first");
+             if (keyStore.isExternal()) {
+                 // a hardware key signs ADMIN_ACTIVATED itself: prepare(ADMIN_ACTIVATED) next
+                 keyStore.writeCert(cert);
+@@ -847,7 +847,7 @@ public class CairnportAdminService {
+         CairnportAdminState.CertApproval ap = state.approvalOf(cert);
+         if (type != AdminRecordType.ADMIN_ACTIVATED && (ap == null || ap.getApprovedAt() == null))
+             throw new SecurityException("Your certificate is not yet approved by enough root keys (" + (ap == null ? 1 : ap.getRootKeys().size())
+-                    + " of " + CairnportAdminRules.rootThreshold() + ")");
++                    + " of " + state.getRootChain().threshold() + ")");
+         String bodyErr = CairnportAdminRules.validateBody(type, body);
+         if (bodyErr != null) throw new IllegalArgumentException(bodyErr);
+         if (type == AdminRecordType.COSIGN) {
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index 2e57df9..7862245 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -215,6 +215,8 @@ public final class CairnportAdminState {
+     private final transient Map<String, CairnportAdminRecord> pendingRecords = new HashMap<>();
+     private final transient Map<String, List<String>> pendingSigners = new HashMap<>();
+     private long computedAt;
++    /** The root key set in force, after the root key switches this node holds (see {@link CairnportRootChain}). */
++    private transient CairnportRootChain rootChain;
+     /** Admins named by a root revocation that fewer than rootThreshold() root keys back yet (no effect on the state). */
+     private final Set<String> revocationPending = new HashSet<>();
+     private final transient Set<String> rollbackPastFork = new HashSet<>();
+@@ -231,7 +233,9 @@ public final class CairnportAdminState {
+     private CairnportAdminState() {}
+ 
+     public static CairnportAdminState empty() {
+-        return new CairnportAdminState();
++        CairnportAdminState s = new CairnportAdminState();
++        s.rootChain = CairnportRootChain.compute(List.of(), Long.MAX_VALUE);
++        return s;
+     }
+ 
+     public static CairnportAdminState compute(Collection<CairnportAdminRecord> records, long now) {
+@@ -260,6 +264,8 @@ public final class CairnportAdminState {
+         roots.sort(APPLY_ORDER);
+         Map<String, CairnportAdminRecord> byHashAll = new HashMap<>();
+         for (CairnportAdminRecord r : records) byHashAll.put(r.getHashHex(), r);
++        // root key switches: only the set in force signs, approves and revokes from here on (keys switched out count for nothing)
++        s.rootChain = CairnportRootChain.compute(roots, horizon);
+         // Revocations (review A6 P2): undoing an admin's earlier records needs rootThreshold() different root keys.
+         // The rollback that counts is the strictest one that enough root keys back: a root key naming a stricter
+         // (or the same) last valid record backs it. Fewer root keys change nothing but one-admin pauses (review A8).
+@@ -267,9 +273,10 @@ public final class CairnportAdminState {
+         for (CairnportAdminRecord r : roots) {
+             linked.add(r);
+             if (r.getRecordType() != AdminRecordType.ROOT_REVOKE || r.getCreatedAt() > horizon) continue;
++            if (!s.rootChain.isCurrentKey(r.getSignerHex())) continue;
+             revokesByAdmin.computeIfAbsent(r.getBody().get("adminPubKey").toLowerCase(), k -> new ArrayList<>()).add(r);
+         }
+-        int rootThreshold = CairnportAdminRules.rootThreshold();
++        int rootThreshold = s.rootChain.threshold();
+         Map<String, CairnportAdminRecord> countingRevocation = new HashMap<>();
+         for (Map.Entry<String, List<CairnportAdminRecord>> e : revokesByAdmin.entrySet()) {
+             String key = e.getKey();
+@@ -320,6 +327,17 @@ public final class CairnportAdminState {
+             if ((!pauseAhead && r.getCreatedAt() > horizon) || r.getCreatedAt() > now + CairnportAdminRules.maxFutureSkew(r.getRecordType())) {
+                 status.put(r, Status.FUTURE); detail.put(r, "dated in the future"); continue;
+             }
++            if (r.getRecordType() == AdminRecordType.ROOT_ROTATE) {
++                status.put(r, s.rootChain.isApplied(r) ? Status.APPLIED : Status.LOGGED);
++                String note = s.rootChain.noteFor(r);
++                if (note != null) detail.put(r, note);
++                continue;
++            }
++            if (r.isRootRecord() && !s.rootChain.isCurrentKey(r.getSignerHex())) {
++                status.put(r, Status.LOGGED);
++                detail.put(r, "signed by a key that is not in the root key set in force (step " + s.rootChain.getStep() + ")");
++                continue;
++            }
+             if (r.getRecordType() == AdminRecordType.ROOT_REVOKE) {
+                 CairnportAdminRecord counting = countingRevocation.get(r.getBody().get("adminPubKey").toLowerCase());
+                 if (counting == null) {
+@@ -338,7 +356,7 @@ public final class CairnportAdminState {
+                 if (ap == null || ap.getApprovedAt() == null || r.getCreatedAt() < ap.getApprovedAt()) {
+                     status.put(r, Status.UNAPPROVED);
+                     detail.put(r, "made before enough root keys approved this admin (" + (ap == null ? 0 : ap.getRootKeys().size())
+-                            + " of " + CairnportAdminRules.rootThreshold() + ")");
++                            + " of " + s.rootChain.threshold() + " keys of the root key set in force)");
+                     continue;
+                 }
+             }
+@@ -595,6 +613,7 @@ public final class CairnportAdminState {
+         approvals.clear();
+         for (CairnportAdminRecord r : roots) {
+             if (r.getRecordType() != AdminRecordType.ROOT_APPROVE_CERT || r.getCreatedAt() > horizon) continue;
++            if (!rootChain.isCurrentKey(r.getSignerHex())) continue;
+             approvals.computeIfAbsent(r.getBody().get("certHash").toLowerCase(), k -> new ArrayList<>()).add(r);
+         }
+         for (Map.Entry<String, CairnportAdminCert> e : certs.entrySet()) certApprovals.put(e.getKey(), approvalOf(e.getValue()));
+@@ -602,13 +621,16 @@ public final class CairnportAdminState {
+ 
+     /** Root approvals of any certificate, including one no record carries yet (an import check, review A7 N6). */
+     public CertApproval approvalOf(CairnportAdminCert cert) {
+-        int threshold = CairnportAdminRules.rootThreshold();
++        int threshold = rootChain.threshold();
+         String certHash = cert.getCertHashHex();
+         {
+             TreeMap<Long, List<String>> byTime = new TreeMap<>();
+-            byTime.computeIfAbsent(cert.getIssuedAt(), k -> new ArrayList<>()).add(AdminCrypto.hex(cert.getRootPubKey()));
++            // root key switches: the issuing key and the approvers count only while in the set in force
++            if (rootChain.getKnown().contains(cert.getAdminPubKeyHex())) return new CertApproval(List.of(), null); // a root key is never an admin key
++            if (rootChain.isCurrentKey(AdminCrypto.hex(cert.getRootPubKey())))
++                byTime.computeIfAbsent(cert.getIssuedAt(), k -> new ArrayList<>()).add(AdminCrypto.hex(cert.getRootPubKey()));
+             for (CairnportAdminRecord a : approvals.getOrDefault(certHash, List.of())) {
+-                if (!approvalMatches(a, cert)) continue;
++                if (!approvalMatches(a, cert) || !rootChain.isCurrentKey(a.getSignerHex())) continue;
+                 byTime.computeIfAbsent(a.getCreatedAt(), k -> new ArrayList<>()).add(a.getSignerHex());
+             }
+             List<String> keys = new ArrayList<>();
+@@ -1055,6 +1077,11 @@ public final class CairnportAdminState {
+         return List.copyOf(approvedAlerts);
+     }
+ 
++    /** The root key set in force (see {@link CairnportRootChain}). */
++    public CairnportRootChain getRootChain() {
++        return rootChain;
++    }
++
+     /** True if the admin key has been revoked by the root key (its new records never count). */
+     public boolean isRevoked(String adminPubKeyHex) {
+         return revocations.containsKey(adminPubKeyHex.toLowerCase());
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+index d90cd9b..7e3962d 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminTool.java
+@@ -39,9 +39,19 @@ import org.bitcoinj.core.ECKey;
+  *        --label "Dave (pricing)" --roles PRICING,FEES --days 90
+  *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool revoke --dir ROOT_DIR --network VEY_TESTNET --admin-pub HEX \
+  *        --last-valid-hash HASH|none --reason "lost laptop"
+- *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --dir ROOT_DIR --network VEY_TESTNET --cert BASE64
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool approve-cert --dir ROOT_DIR --network VEY_TESTNET --cert BASE64 \
++ *        [--keep-date yes]
++ *   java -cp daemon-all.jar haveno.core.cairnport.admin.CairnportAdminTool rotate --root-pub HEX --network VEY_MAINNET --step 1 \
++ *        --new-keys HEX,HEX,HEX [--current-keys HEX,HEX,HEX] --reason "move to hardware wallets"
+  * </pre>
+  *
++ * Root key switch (rotate): two keys of the set in force each sign the same switch to a new set (step = one more than
++ * the set in force; the Admins tab shows the step). For the first switch the tool takes the set in force from the build
++ * (--network); for a later one give it with --current-keys. Once both switches are relayed, only the new keys count.
++ * The new keys then approve each admin certificate again (approve-cert --keep-date yes dates the approval at the
++ * certificate's issue time, so the admin's earlier records keep counting) and sign again any revocation that should
++ * stay. See docs/ADMIN-GUIDE.md, "Switching the root keys".
++ *
+  * Stage 3 (root multisig): where the network has two or more root keys, a certificate counts only once a second root
+  * key has approved it (approve-cert prints a record to relay), and only for records made after that. A root key on a
+  * hardware wallet: give --root-pub HEX instead of --dir. The tool prints a line to sign with "Sign message" on the
+@@ -82,6 +92,7 @@ public final class CairnportAdminTool {
+         boolean hardware = o.containsKey("root-pub");
+         CairnportAdminKeyStore store = hardware ? null : new CairnportAdminKeyStore(new File(req(o, "dir")));
+         long at = o.containsKey("at") ? Long.parseLong(o.get("at")) : System.currentTimeMillis();
++        boolean keepDate = "yes".equalsIgnoreCase(o.get("keep-date"));
+         switch (args[0]) {
+             case "keygen": {
+                 if (hardware) usage();
+@@ -142,9 +153,41 @@ public final class CairnportAdminTool {
+                 body.put("adminPubKey", cert.getAdminPubKeyHex());
+                 body.put("certHash", cert.getCertHashHex());
+                 body.put("certSummary", cert.summary()); // review R-8: shown on a hardware root key's screen
++                // after a root key switch: date the new key's approval at the issue time, so the admin's earlier records keep counting
++                if (keepDate && !o.containsKey("at")) at = cert.getIssuedAt();
+                 rootRecord(store, o, at, AdminRecordType.ROOT_APPROVE_CERT, body);
+                 break;
+             }
++            case "rotate": {
++                java.util.List<String> next = CairnportRootChain.parseKeys(CairnportRootChain.keysText(java.util.List.of(req(o, "new-keys").split(","))));
++                if (next == null) throw new IllegalArgumentException("--new-keys must be " + CairnportAdminRules.MIN_ROOT_KEYS + " to "
++                        + CairnportAdminRules.MAX_ROOT_KEYS + " different compressed public keys (66 hex characters each), comma separated");
++                long step = Long.parseLong(req(o, "step"));
++                java.util.List<String> current;
++                if (o.containsKey("current-keys")) {
++                    current = CairnportRootChain.parseKeys(CairnportRootChain.keysText(java.util.List.of(o.get("current-keys").split(","))));
++                    if (current == null) current = CairnportRootChain.canonical(java.util.List.of(o.get("current-keys").split(",")));
++                } else {
++                    haveno.common.config.BaseCurrencyNetwork net = haveno.common.config.BaseCurrencyNetwork.valueOf(AdminCrypto.networkOverride);
++                    if (step != CairnportAdminRules.rootKeysStepFor(net) + 1)
++                        throw new IllegalArgumentException("The build pins the root keys at step " + CairnportAdminRules.rootKeysStepFor(net)
++                                + "; for step " + step + " give the set in force with --current-keys");
++                    current = CairnportRootChain.canonical(CairnportAdminRules.pinnedRootKeysFor(net));
++                }
++                if (current.isEmpty()) throw new IllegalArgumentException("No root key set in force; give it with --current-keys");
++                if (current.equals(next)) throw new IllegalArgumentException("The new set is the set in force");
++                String signer = store == null ? req(o, "root-pub").trim().toLowerCase() : null;
++                if (signer != null && !current.contains(signer)) throw new IllegalArgumentException("--root-pub is not in the set in force");
++                Map<String, String> body = new HashMap<>();
++                body.put("step", Long.toString(step));
++                body.put("fromSet", CairnportRootChain.setHash(current));
++                body.put("newKeys", String.join(",", next));
++                body.put("reason", o.getOrDefault("reason", ""));
++                System.err.println("Switching the root keys at step " + (step - 1) + " (" + String.join(", ", current) + ")");
++                System.err.println("to step " + step + ": " + String.join(", ", next));
++                rootRecord(store, o, at, AdminRecordType.ROOT_ROTATE, body);
++                break;
++            }
+             default:
+                 usage();
+         }
+@@ -168,6 +211,9 @@ public final class CairnportAdminTool {
+             r = new CairnportAdminRecord(rootPub, null, 1, null, at, type.name(), body, Base64.getDecoder().decode(o.get("signature").trim()));
+             String err = r.validate();
+             if (err != null && !err.equals("not a root key")) throw new IllegalStateException("Signed record refused: " + err);
++            // the device signed what the tool printed: check the signature is from --root-pub over that text
++            if (err != null && !AdminCrypto.verify(rootPub, CairnportAdminRecord.signingBytesFor(rootPub, null, 1, null, at, type, body), r.getSignature(), CairnportAdminRecord.hardwareMessageFor(rootPub, null, 1, null, at, type, body)))
++                throw new IllegalStateException("Signed record refused: bad signature");
+         } else {
+             r = CairnportAdminRecord.create(unlock(store), null, 1, null, at, type, body);
+         }
+@@ -227,7 +273,7 @@ public final class CairnportAdminTool {
+     }
+ 
+     private static void usage() {
+-        System.err.println("usage: CairnportAdminTool keygen|issue-cert|revoke|approve-cert --dir ROOT_DIR|--root-pub HEX --network NETWORK [options]; see the class comment");
++        System.err.println("usage: CairnportAdminTool keygen|issue-cert|revoke|approve-cert|rotate --dir ROOT_DIR|--root-pub HEX --network NETWORK [options]; see the class comment");
+         System.exit(2);
+     }
+ }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportRootChain.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportRootChain.java
+new file mode 100644
+index 0000000..17fae53
+--- /dev/null
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportRootChain.java
+@@ -0,0 +1,242 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.cairnport.admin;
++
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
++import java.util.TreeSet;
++import javax.annotation.Nullable;
++
++/**
++ * The root key set in force, worked out from the root key switches ({@link AdminRecordType#ROOT_ROTATE}) a node holds.
++ *
++ * <p>The build pins the first set ({@link CairnportAdminRules#rootPubKeys()}) and the step it stands at
++ * ({@link CairnportAdminRules#rootKeysStep()}, 0 unless a release re-pins a later set). A switch to step {@code n+1}
++ * names the new set in full ({@code newKeys}) and the hash of the set it replaces ({@code fromSet}). It takes effect when
++ * {@link CairnportAdminRules#rootThreshold(int)} different keys of the set at step {@code n} have signed switches with the
++ * same {@code step}, {@code fromSet} and {@code newKeys}. From then on only the new set counts: for certificate approvals,
++ * certificates' issuing keys, revocations and the next switch.
++ *
++ * <p>Deterministic: the result depends only on the records, never on their dates (except that records dated beyond the
++ * caller's horizon are left out, like other root records) or the order they arrived in.
++ *
++ * <p>Fail closed: if two different switches at the same step both have enough signatures (two root key holders cannot
++ * agree, or keys were stolen), no root set is in force ({@link #isConflict()}): no certificate and no revocation counts
++ * until a release pins a new set at a later step. One stolen key can never switch on its own, and keys switched out
++ * can at worst stop the admin records counting this way, never take control.
++ */
++public final class CairnportRootChain {
++
++    /** The sets in order; {@code sets.get(0)} is the pinned set at {@link #getBaseStep()}. */
++    private final List<List<String>> sets;
++    private final long baseStep;
++    @Nullable
++    private final String conflict;
++    /** Switch record hash to why it does or does not count (for the audit log). */
++    private final Map<String, String> notes;
++    /** Hashes of the switch records that took effect. */
++    private final Set<String> applied;
++
++    private CairnportRootChain(List<List<String>> sets, long baseStep, @Nullable String conflict, Map<String, String> notes, Set<String> applied) {
++        this.sets = sets;
++        this.baseStep = baseStep;
++        this.conflict = conflict;
++        this.notes = notes;
++        this.applied = applied;
++    }
++
++    /** The chain from the build's pinned set and the switch records among {@code records} (other records are ignored). */
++    public static CairnportRootChain compute(Collection<CairnportAdminRecord> records, long horizon) {
++        return compute(records, horizon, CairnportAdminRules.rootPubKeys(), CairnportAdminRules.rootKeysStep());
++    }
++
++    static CairnportRootChain compute(Collection<CairnportAdminRecord> records, long horizon, List<String> pinned, long baseStep) {
++        List<List<String>> sets = new ArrayList<>();
++        sets.add(canonical(pinned));
++        Map<String, String> notes = new HashMap<>();
++        Set<String> applied = new LinkedHashSet<>();
++        // switches by step
++        TreeMap<Long, List<CairnportAdminRecord>> byStep = new TreeMap<>();
++        for (CairnportAdminRecord r : records) {
++            if (!r.isRootRecord() || r.getRecordType() != AdminRecordType.ROOT_ROTATE) continue;
++            if (r.getCreatedAt() > horizon) { notes.put(r.getHashHex(), "dated in the future"); continue; }
++            long step;
++            try {
++                step = Long.parseLong(r.getBody().get("step"));
++            } catch (Exception e) {
++                notes.put(r.getHashHex(), "bad step");
++                continue;
++            }
++            if (step <= baseStep) { notes.put(r.getHashHex(), "for step " + step + "; this release pins the root keys at step " + baseStep); continue; }
++            byStep.computeIfAbsent(step, k -> new ArrayList<>()).add(r);
++        }
++        String conflict = null;
++        long step = baseStep;
++        while (true) {
++            List<String> cur = sets.get(sets.size() - 1);
++            List<CairnportAdminRecord> candidates = byStep.getOrDefault(step + 1, List.of());
++            if (candidates.isEmpty()) break;
++            String fromSet = setHash(cur);
++            int threshold = CairnportAdminRules.rootThreshold(cur.size());
++            // new set (canonical text) to the keys of the current set that signed it, and the records
++            TreeMap<String, Set<String>> signers = new TreeMap<>();
++            Map<String, List<CairnportAdminRecord>> recs = new HashMap<>();
++            for (CairnportAdminRecord r : candidates) {
++                Map<String, String> b = r.getBody();
++                if (!fromSet.equalsIgnoreCase(b.get("fromSet"))) { notes.put(r.getHashHex(), "names another root key set than the one in force at step " + step); continue; }
++                if (!cur.contains(r.getSignerHex())) { notes.put(r.getHashHex(), "signed by a key that is not a root key at step " + step); continue; }
++                List<String> next = parseKeys(b.get("newKeys"));
++                if (next == null) { notes.put(r.getHashHex(), "malformed newKeys"); continue; }
++                if (next.equals(cur)) { notes.put(r.getHashHex(), "the new set is the set already in force"); continue; }
++                String key = String.join(",", next);
++                signers.computeIfAbsent(key, k -> new TreeSet<>()).add(r.getSignerHex());
++                recs.computeIfAbsent(key, k -> new ArrayList<>()).add(r);
++            }
++            List<String> backed = new ArrayList<>();
++            for (Map.Entry<String, Set<String>> e : signers.entrySet()) if (e.getValue().size() >= threshold) backed.add(e.getKey());
++            for (Map.Entry<String, List<CairnportAdminRecord>> e : recs.entrySet()) {
++                if (backed.contains(e.getKey())) continue;
++                for (CairnportAdminRecord r : e.getValue())
++                    notes.put(r.getHashHex(), "waiting for more root keys: a switch needs " + threshold + " keys of the set in force ("
++                            + signers.get(e.getKey()).size() + " so far)");
++            }
++            if (backed.isEmpty()) break;
++            if (backed.size() > 1) {
++                conflict = "two different root key switches at step " + (step + 1) + " both have enough signatures; no root key counts "
++                        + "until a release pins the root keys again";
++                for (String k : backed) for (CairnportAdminRecord r : recs.get(k)) notes.put(r.getHashHex(), conflict);
++                break;
++            }
++            String k = backed.get(0);
++            sets.add(parseKeys(k));
++            step++;
++            for (CairnportAdminRecord r : recs.get(k)) {
++                applied.add(r.getHashHex());
++                notes.put(r.getHashHex(), "root keys switched to step " + step);
++            }
++        }
++        return new CairnportRootChain(Collections.unmodifiableList(sets), baseStep, conflict, notes, applied);
++    }
++
++    /** The keys in force (lower-case hex, sorted); empty while two switches conflict. */
++    public List<String> getCurrent() {
++        return conflict != null ? List.of() : sets.get(sets.size() - 1);
++    }
++
++    /** The step of the set in force (the pinned step plus the switches that took effect). */
++    public long getStep() {
++        return baseStep + sets.size() - 1;
++    }
++
++    public long getBaseStep() {
++        return baseStep;
++    }
++
++    public boolean isConflict() {
++        return conflict != null;
++    }
++
++    @Nullable
++    public String getConflict() {
++        return conflict;
++    }
++
++    /** Every key that is or was a root key on this chain (so a later switch by them can still be seen and relayed). */
++    public Set<String> getKnown() {
++        Set<String> all = new TreeSet<>();
++        for (List<String> s : sets) all.addAll(s);
++        return all;
++    }
++
++    /** All sets in order, the pinned one first. */
++    public List<List<String>> getSets() {
++        return sets;
++    }
++
++    public boolean isCurrentKey(String hex) {
++        return hex != null && getCurrent().contains(hex.toLowerCase());
++    }
++
++    public int threshold() {
++        List<String> cur = getCurrent();
++        return cur.isEmpty() ? Integer.MAX_VALUE : CairnportAdminRules.rootThreshold(cur.size());
++    }
++
++    public boolean isApplied(CairnportAdminRecord r) {
++        return applied.contains(r.getHashHex());
++    }
++
++    @Nullable
++    public String noteFor(CairnportAdminRecord r) {
++        return notes.get(r.getHashHex());
++    }
++
++    /** The hash a switch names as {@code fromSet}: sha256 over the set's keys, sorted, lower case. */
++    public static String setHash(Collection<String> keys) {
++        AdminCrypto.Canon c = new AdminCrypto.Canon("cairnport-root-set-v1");
++        List<String> sorted = canonical(keys);
++        c.num(sorted.size());
++        for (String k : sorted) c.str(k);
++        return AdminCrypto.hex(AdminCrypto.sha256(c.bytes()));
++    }
++
++    /** The canonical text of a key set as a switch carries it: sorted, lower case, comma separated. */
++    public static String keysText(Collection<String> keys) {
++        return String.join(",", canonical(keys));
++    }
++
++    static List<String> canonical(Collection<String> keys) {
++        TreeSet<String> s = new TreeSet<>();
++        for (String k : keys) s.add(k.trim().toLowerCase());
++        return List.copyOf(s);
++    }
++
++    /**
++     * The keys of a {@code newKeys} value, or null unless it is {@link CairnportAdminRules#MIN_ROOT_KEYS} to
++     * {@link CairnportAdminRules#MAX_ROOT_KEYS} different compressed public keys, lower case, sorted, comma separated.
++     */
++    @Nullable
++    static List<String> parseKeys(@Nullable String text) {
++        if (text == null) return null;
++        String[] parts = text.split(",", -1);
++        if (parts.length < CairnportAdminRules.MIN_ROOT_KEYS || parts.length > CairnportAdminRules.MAX_ROOT_KEYS) return null;
++        List<String> out = new ArrayList<>();
++        String last = null;
++        for (String p : parts) {
++            if (!p.matches("0[23][0-9a-f]{64}")) return null;
++            if (last != null && p.compareTo(last) <= 0) return null; // sorted, no repeats: one text per set
++            try {
++                CairnportAdminKeyStore.checkPublicKey(AdminCrypto.unhex(p));
++            } catch (Exception e) {
++                return null; // not a point on the curve
++            }
++            out.add(p);
++            last = p;
++        }
++        return out;
++    }
++}
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index a2b2fe8..87a488d 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -2870,4 +2870,276 @@ public class CairnportAdminTest {
+         assertTrue(haveno.core.cairnport.swaps.CairnportSwapUserService.SELLER_ONION_OPTIONS.contains("PoWDefensesEnabled=1"));
+         assertTrue(haveno.core.cairnport.swaps.CairnportSwapUserService.SELLER_ONION_OPTIONS.stream().anyMatch(o -> o.startsWith("MaxStreams=")));
+     }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Root key switches (ROOT_ROTATE): two keys of the set in force move the network to a new root key set
++    // -------------------------------------------------------------------------------------------------------------
++
++    static final class RootSet {
++        final List<ECKey> keys = List.of(new ECKey(), new ECKey(), new ECKey());
++
++        List<String> hex() {
++            List<String> out = new ArrayList<>();
++            for (ECKey k : keys) out.add(k.getPublicKeyAsHex());
++            return CairnportRootChain.canonical(out);
++        }
++    }
++
++    static CairnportAdminRecord rotate(ECKey signer, long step, List<String> from, List<String> to, long at) {
++        Map<String, String> body = Map.of("step", Long.toString(step), "fromSet", CairnportRootChain.setHash(from),
++                "newKeys", CairnportRootChain.keysText(to), "reason", "move to hardware wallets");
++        return CairnportAdminRecord.create(signer, null, 1, null, at, AdminRecordType.ROOT_ROTATE, body);
++    }
++
++    static CairnportAdminRecord approve(ECKey rootKey, CairnportAdminCert cert, long at) {
++        return CairnportAdminRecord.create(rootKey, null, 1, null, at, AdminRecordType.ROOT_APPROVE_CERT,
++                Map.of("adminPubKey", cert.getAdminPubKeyHex(), "certHash", cert.getCertHashHex(), "certSummary", cert.summary()));
++    }
++
++    /** Runs {@code body} with a three-key pinned root set (and resets the test hooks afterwards). */
++    static void withRootSet(RootSet set, long step, Runnable body) {
++        CairnportAdminRules.setTestRootKeys(set.hex());
++        CairnportAdminRules.setTestRootKeysStep(step);
++        try {
++            body.run();
++        } finally {
++            CairnportAdminRules.setTestRootKeysStep(0);
++            CairnportAdminRules.setTestRootKeys(List.of(root.getPublicKeyAsHex()));
++            CairnportAdminRules.setSwitchedInRootKeys(Set.of());
++        }
++    }
++
++    @Test
++    public void rootSwitchNeedsTwoKeysOfTheSetInForceAndKeepsAdminsAfterReapproval() {
++        RootSet old = new RootSet();
++        RootSet next = new RootSet();
++        withRootSet(old, 0, () -> {
++            ECKey adminKey = new ECKey();
++            CairnportAdminCert cert = CairnportAdminCert.issue(old.keys.get(0), adminKey.getPubKey(), "pricing", EnumSet.of(AdminRole.PRICING), T0 - DAY, T0 + 30 * DAY);
++            CairnportAdminRecord app = approve(old.keys.get(1), cert, T0 - DAY);
++            CairnportAdminRecord policy = CairnportAdminRecord.create(adminKey, cert, 1, null, T0, AdminRecordType.SET_MARKET_POLICY, price("BTC", "10"));
++            assertNull(policy.validate());
++            CairnportAdminState s = CairnportAdminState.compute(List.of(app, policy), T0 + DAY);
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, policy));
++            assertEquals(0, s.getRootChain().getStep());
++
++            // one key of the set in force switches nothing
++            CairnportAdminRecord sw1 = rotate(old.keys.get(0), 1, old.hex(), next.hex(), T0 + 2000);
++            assertNull(sw1.validate());
++            s = CairnportAdminState.compute(List.of(app, policy, sw1), T0 + DAY);
++            assertEquals(0, s.getRootChain().getStep());
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, policy));
++            assertEquals(CairnportAdminState.Status.LOGGED, statusOf(s, sw1));
++
++            // a second key of the set in force: the new set is in force, the old approvals no longer count
++            CairnportAdminRecord sw2 = rotate(old.keys.get(2), 1, old.hex(), next.hex(), T0 + 3000);
++            s = CairnportAdminState.compute(List.of(app, policy, sw1, sw2), T0 + DAY);
++            assertEquals(1, s.getRootChain().getStep());
++            assertEquals(next.hex(), s.getRootChain().getCurrent());
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, sw1));
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, sw2));
++            assertEquals(CairnportAdminState.Status.UNAPPROVED, statusOf(s, policy));
++            assertNull(s.getMarketPolicy("BTC"));
++
++            // two new keys approve the same certificate, dated at its issue time: the admin's earlier records count again
++            CairnportAdminRecord re1 = approve(next.keys.get(0), cert, cert.getIssuedAt());
++            CairnportAdminRecord re2 = approve(next.keys.get(1), cert, cert.getIssuedAt());
++            s = CairnportAdminState.compute(List.of(app, policy, sw1, sw2, re1), T0 + DAY);
++            assertEquals(CairnportAdminState.Status.UNAPPROVED, statusOf(s, policy)); // one new key is not enough
++            s = CairnportAdminState.compute(List.of(app, policy, sw1, sw2, re1, re2), T0 + DAY);
++            assertEquals(CairnportAdminState.Status.APPLIED, statusOf(s, policy));
++            assertEquals(cert.getIssuedAt(), s.getCertApproval(cert).getApprovedAt());
++            assertEquals(new BigDecimal("10"), s.getMarketPolicy("BTC").getUsdPrice());
++
++            // a key switched out can no longer approve: a certificate it issues and approves with another old key never counts
++            ECKey rogue = new ECKey();
++            CairnportAdminCert rogueCert = CairnportAdminCert.issue(old.keys.get(0), rogue.getPubKey(), "rogue", EnumSet.of(AdminRole.FEES), T0 - DAY, T0 + 30 * DAY);
++            CairnportAdminRecord rogueApp = approve(old.keys.get(1), rogueCert, T0);
++            CairnportAdminRecord fee = CairnportAdminRecord.create(rogue, rogueCert, 1, null, T0 + 5000, AdminRecordType.NOTE, Map.of("text", "hello"));
++            s = CairnportAdminState.compute(List.of(sw1, sw2, rogueApp, fee), T0 + DAY);
++            assertEquals(CairnportAdminState.Status.UNAPPROVED, statusOf(s, fee));
++            assertEquals(CairnportAdminState.Status.LOGGED, statusOf(s, rogueApp));
++        });
++    }
++
++    @Test
++    public void rootSwitchRefusesOutsidersWrongSetsAndMalformedKeys() {
++        RootSet old = new RootSet();
++        RootSet next = new RootSet();
++        withRootSet(old, 0, () -> {
++            ECKey outsider = new ECKey();
++            // a key outside every root set cannot even make a valid switch record
++            assertEquals("not a root key", rotate(outsider, 1, old.hex(), next.hex(), T0).validate());
++            // a switch that names another set than the one in force does not count, even from two keys
++            List<String> wrong = new ArrayList<>(old.hex());
++            wrong.set(0, outsider.getPublicKeyAsHex());
++            CairnportAdminRecord a = rotate(old.keys.get(0), 1, wrong, next.hex(), T0);
++            CairnportAdminRecord b = rotate(old.keys.get(1), 1, wrong, next.hex(), T0);
++            assertEquals(0, CairnportAdminState.compute(List.of(a, b), T0 + DAY).getRootChain().getStep());
++            // a switch that skips a step does not count
++            CairnportAdminRecord c = rotate(old.keys.get(0), 2, old.hex(), next.hex(), T0);
++            CairnportAdminRecord d = rotate(old.keys.get(1), 2, old.hex(), next.hex(), T0);
++            assertEquals(0, CairnportAdminState.compute(List.of(c, d), T0 + DAY).getRootChain().getStep());
++            // two signatures by one key are one key
++            CairnportAdminRecord e = rotate(old.keys.get(0), 1, old.hex(), next.hex(), T0 + 1);
++            CairnportAdminRecord f = rotate(old.keys.get(0), 1, old.hex(), next.hex(), T0 + 2);
++            assertEquals(0, CairnportAdminState.compute(List.of(e, f), T0 + DAY).getRootChain().getStep());
++            // body checks: fewer than three keys, unsorted, repeated, not on the curve
++            Map<String, String> base = new HashMap<>(Map.of("step", "1", "fromSet", CairnportRootChain.setHash(old.hex()), "reason", "x"));
++            List<String> n = next.hex();
++            base.put("newKeys", n.get(0) + "," + n.get(1));
++            assertNotNull(CairnportAdminRules.validateBody(AdminRecordType.ROOT_ROTATE, base));
++            base.put("newKeys", n.get(2) + "," + n.get(1) + "," + n.get(0));
++            assertNotNull(CairnportAdminRules.validateBody(AdminRecordType.ROOT_ROTATE, base));
++            base.put("newKeys", n.get(0) + "," + n.get(0) + "," + n.get(1));
++            assertNotNull(CairnportAdminRules.validateBody(AdminRecordType.ROOT_ROTATE, base));
++            base.put("newKeys", CairnportRootChain.keysText(List.of("02" + "ff".repeat(32), n.get(1), n.get(2)))); // x above the field size
++            assertNotNull(CairnportAdminRules.validateBody(AdminRecordType.ROOT_ROTATE, base));
++            assertNull(CairnportRootChain.parseKeys(CairnportRootChain.keysText(List.of("02" + "ff".repeat(32), n.get(1), n.get(2)))));
++            assertNotNull(CairnportRootChain.parseKeys(CairnportRootChain.keysText(n)));
++            base.put("newKeys", CairnportRootChain.keysText(n));
++            assertNull(CairnportAdminRules.validateBody(AdminRecordType.ROOT_ROTATE, base));
++            base.put("step", "0");
++            assertNotNull(CairnportAdminRules.validateBody(AdminRecordType.ROOT_ROTATE, base));
++            // an admin can never sign a switch
++            Admin adm = new Admin(AdminRole.PRICING);
++            assertNotNull(adm.sign(AdminRecordType.ROOT_ROTATE, Map.of("step", "1", "fromSet", CairnportRootChain.setHash(old.hex()), "newKeys", CairnportRootChain.keysText(n))).validate());
++            // a hardware root key sees the whole new set on its screen, even with five keys
++            List<String> five = new ArrayList<>(n);
++            five.add(new ECKey().getPublicKeyAsHex());
++            five.add(new ECKey().getPublicKeyAsHex());
++            Map<String, String> body5 = Map.of("step", "1", "fromSet", CairnportRootChain.setHash(old.hex()), "newKeys", CairnportRootChain.keysText(five), "reason", "x");
++            String text = CairnportAdminRecord.hardwareMessageFor(old.keys.get(0).getPubKey(), null, 1, null, T0, AdminRecordType.ROOT_ROTATE, body5);
++            assertTrue(text.length() <= AdminCrypto.MAX_DEVICE_TEXT, text);
++            for (String k : five) assertTrue(text.contains(k));
++            CairnportAdminRecord hw = new CairnportAdminRecord(old.keys.get(0).getPubKey(), null, 1, null, T0, AdminRecordType.ROOT_ROTATE.name(), body5,
++                    AdminCrypto.signTextAsHardware(old.keys.get(0), text));
++            assertNull(hw.validate());
++        });
++    }
++
++    @Test
++    public void conflictingRootSwitchesFailClosed() {
++        RootSet old = new RootSet();
++        RootSet a = new RootSet();
++        RootSet b = new RootSet();
++        withRootSet(old, 0, () -> {
++            ECKey adminKey = new ECKey();
++            CairnportAdminCert cert = CairnportAdminCert.issue(old.keys.get(0), adminKey.getPubKey(), "notes", EnumSet.of(AdminRole.AUDITOR), T0 - DAY, T0 + 30 * DAY);
++            CairnportAdminRecord app = approve(old.keys.get(1), cert, T0 - DAY);
++            CairnportAdminRecord note = CairnportAdminRecord.create(adminKey, cert, 1, null, T0, AdminRecordType.NOTE, Map.of("text", "x"));
++            CairnportAdminRecord a1 = rotate(old.keys.get(0), 1, old.hex(), a.hex(), T0);
++            CairnportAdminRecord a2 = rotate(old.keys.get(1), 1, old.hex(), a.hex(), T0);
++            CairnportAdminRecord b1 = rotate(old.keys.get(1), 1, old.hex(), b.hex(), T0 + 1);
++            CairnportAdminRecord b2 = rotate(old.keys.get(2), 1, old.hex(), b.hex(), T0 + 1);
++            // switch A alone counts; re-approved by A the admin counts
++            CairnportAdminRecord ra1 = approve(a.keys.get(0), cert, cert.getIssuedAt());
++            CairnportAdminRecord ra2 = approve(a.keys.get(1), cert, cert.getIssuedAt());
++            CairnportAdminState s = CairnportAdminState.compute(List.of(app, note, a1, a2, ra1, ra2), T0 + DAY);
++            assertEquals(a.hex(), s.getRootChain().getCurrent());
++            assertEquals(CairnportAdminState.Status.LOGGED, statusOf(s, note)); // a NOTE is logged, not a policy change: it counts
++            // a second, different switch at the same step with enough old keys: no root key counts, so no admin counts
++            s = CairnportAdminState.compute(List.of(app, note, a1, a2, ra1, ra2, b1, b2), T0 + DAY);
++            assertTrue(s.getRootChain().isConflict());
++            assertTrue(s.getRootChain().getCurrent().isEmpty());
++            assertEquals(CairnportAdminState.Status.UNAPPROVED, statusOf(s, note));
++            // whatever order the records come in
++            List<CairnportAdminRecord> shuffled = new ArrayList<>(List.of(b2, ra2, a1, note, b1, app, ra1, a2));
++            assertTrue(CairnportAdminState.compute(shuffled, T0 + DAY).getRootChain().isConflict());
++            // a release pins set A at step 1: the old switches no longer matter and A's approvals count
++            CairnportAdminRules.setTestRootKeys(a.hex());
++            CairnportAdminRules.setTestRootKeysStep(1);
++            s = CairnportAdminState.compute(List.of(app, note, a1, a2, ra1, ra2, b1, b2), T0 + DAY);
++            assertFalse(s.getRootChain().isConflict());
++            assertEquals(1, s.getRootChain().getStep());
++            assertEquals(CairnportAdminState.Status.LOGGED, statusOf(s, note));
++            assertEquals(CairnportAdminState.Status.LOGGED, statusOf(s, b1));
++        });
++    }
++
++    @Test
++    public void rootSwitchMovesRevocationsAndChainsOn() {
++        RootSet old = new RootSet();
++        RootSet next = new RootSet();
++        RootSet third = new RootSet();
++        withRootSet(old, 0, () -> {
++            ECKey adminKey = new ECKey();
++            CairnportAdminCert cert = CairnportAdminCert.issue(old.keys.get(0), adminKey.getPubKey(), "notes", EnumSet.of(AdminRole.AUDITOR), T0 - DAY, T0 + 30 * DAY);
++            CairnportAdminRecord app = approve(old.keys.get(1), cert, T0 - DAY);
++            CairnportAdminRecord re1 = approve(next.keys.get(0), cert, cert.getIssuedAt());
++            CairnportAdminRecord re2 = approve(next.keys.get(1), cert, cert.getIssuedAt());
++            Map<String, String> revBody = Map.of("adminPubKey", adminKey.getPublicKeyAsHex(), "lastValidHash", "none", "reason", "left");
++            CairnportAdminRecord oldRev1 = CairnportAdminRecord.create(old.keys.get(0), null, 1, null, T0, AdminRecordType.ROOT_REVOKE, revBody);
++            CairnportAdminRecord oldRev2 = CairnportAdminRecord.create(old.keys.get(1), null, 1, null, T0, AdminRecordType.ROOT_REVOKE, revBody);
++            CairnportAdminRecord sw1 = rotate(old.keys.get(0), 1, old.hex(), next.hex(), T0);
++            CairnportAdminRecord sw2 = rotate(old.keys.get(1), 1, old.hex(), next.hex(), T0);
++            // before the switch the old keys revoke; after it their revocation no longer counts
++            assertTrue(CairnportAdminState.compute(List.of(app, oldRev1, oldRev2), T0 + DAY).isRevoked(adminKey.getPublicKeyAsHex()));
++            CairnportAdminState s = CairnportAdminState.compute(List.of(app, oldRev1, oldRev2, sw1, sw2, re1, re2), T0 + DAY);
++            assertFalse(s.isRevoked(adminKey.getPublicKeyAsHex()));
++            assertFalse(s.isRevocationPending(adminKey.getPublicKeyAsHex()));
++            // the new keys revoke
++            CairnportAdminRecord newRev1 = CairnportAdminRecord.create(next.keys.get(1), null, 1, null, T0, AdminRecordType.ROOT_REVOKE, revBody);
++            CairnportAdminRecord newRev2 = CairnportAdminRecord.create(next.keys.get(2), null, 1, null, T0, AdminRecordType.ROOT_REVOKE, revBody);
++            s = CairnportAdminState.compute(List.of(app, sw1, sw2, re1, re2, newRev1, newRev2), T0 + DAY);
++            assertTrue(s.isRevoked(adminKey.getPublicKeyAsHex()));
++            // step 2: two keys of the step 1 set switch again; old keys cannot
++            CairnportAdminRecord o1 = rotate(old.keys.get(0), 2, next.hex(), third.hex(), T0);
++            CairnportAdminRecord o2 = rotate(old.keys.get(1), 2, next.hex(), third.hex(), T0);
++            assertEquals(1, CairnportAdminState.compute(List.of(sw1, sw2, o1, o2), T0 + DAY).getRootChain().getStep());
++            CairnportAdminRecord t1 = rotate(next.keys.get(0), 2, next.hex(), third.hex(), T0);
++            CairnportAdminRecord t2 = rotate(next.keys.get(2), 2, next.hex(), third.hex(), T0);
++            CairnportRootChain chain = CairnportAdminState.compute(List.of(t2, sw1, t1, sw2), T0 + DAY).getRootChain();
++            assertEquals(2, chain.getStep());
++            assertEquals(third.hex(), chain.getCurrent());
++            assertTrue(chain.getKnown().containsAll(old.hex()));
++            // a root key, old or new, is never an admin key
++            CairnportAdminCert selfCert = CairnportAdminCert.issue(third.keys.get(0), next.keys.get(0).getPubKey(), "self", EnumSet.of(AdminRole.AUDITOR), T0 - DAY, T0 + DAY);
++            CairnportAdminRecord selfApp = approve(third.keys.get(1), selfCert, T0);
++            assertNull(CairnportAdminState.compute(List.of(t2, sw1, t1, sw2, selfApp), T0 + DAY).approvalOf(selfCert).getApprovedAt());
++        });
++    }
++
++    @Test
++    public void rootSwitchAdmissionAndReadingFromDisk() throws Exception {
++        RootSet old = new RootSet();
++        RootSet next = new RootSet();
++        withRootSet(old, 0, () -> {
++            ECKey adminKey = new ECKey();
++            CairnportAdminCert cert = CairnportAdminCert.issue(old.keys.get(0), adminKey.getPubKey(), "notes", EnumSet.of(AdminRole.AUDITOR), T0 - DAY, T0 + 30 * DAY);
++            CairnportAdminRecord app = approve(old.keys.get(1), cert, T0 - DAY);
++            CairnportAdminRecord sw1 = rotate(old.keys.get(0), 1, old.hex(), next.hex(), T0);
++            CairnportAdminRecord sw2 = rotate(old.keys.get(1), 1, old.hex(), next.hex(), T0);
++            CairnportAdminRecord re1 = approve(next.keys.get(0), cert, cert.getIssuedAt());
++            CairnportAdminRecord re2 = approve(next.keys.get(1), cert, cert.getIssuedAt());
++            CairnportAdminRecord note = CairnportAdminRecord.create(adminKey, cert, 1, null, T0 + 1000, AdminRecordType.NOTE, Map.of("text", "x"));
++            long now = T0 + DAY;
++            CairnportAdminAdmission adm = new CairnportAdminAdmission();
++            // before the switch is known, a new key's records do not parse
++            assertEquals("not a root key", re1.validate());
++            assertThrows(InvalidPersistableNetworkPayloadException.class, () -> roundTrip(re1));
++            assertEquals(List.of(app), adm.offer(app, now));
++            assertEquals(List.of(sw1), adm.offer(sw1, now));
++            assertTrue(adm.takeRefetches().isEmpty());
++            assertEquals(List.of(sw2), adm.offer(sw2, now));
++            // the switch took effect: the new keys parse, and the network's data is asked for again to fetch their records
++            assertEquals(1, adm.rootChain().getStep());
++            assertNull(re1.validate());
++            assertEquals(re1, roundTrip(re1));
++            List<CairnportAdminAdmission.Refetch> refetches = adm.takeRefetches();
++            assertEquals(1, refetches.size());
++            assertTrue(refetches.get(0).root && refetches.get(0).critical);
++            // the admin's records wait until two new keys approved the certificate again
++            assertTrue(adm.offer(note, now).isEmpty());
++            assertEquals(1, adm.waitingCount());
++            assertEquals(List.of(re1), adm.offer(re1, now));
++            assertEquals(List.of(re2, note), adm.offer(re2, now));
++            // reading the store from disk takes the switches in first, whatever the order on disk
++            CairnportAdminRules.setSwitchedInRootKeys(Set.of());
++            protobuf.CairnportAdminRecordStore proto = protobuf.CairnportAdminRecordStore.newBuilder()
++                    .addItems(note.toProtoRecord()).addItems(re2.toProtoRecord()).addItems(re1.toProtoRecord())
++                    .addItems(sw2.toProtoRecord()).addItems(sw1.toProtoRecord()).addItems(app.toProtoRecord()).build();
++            assertEquals(6, CairnportAdminRecordStore.fromProto(proto).getMap().size());
++        });
++    }
+ }
+diff --git a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+index 6a141a0..dd40a41 100644
+--- a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
++++ b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+@@ -30,6 +30,7 @@ import haveno.core.cairnport.admin.CairnportAdminRecord;
+ import haveno.core.cairnport.admin.CairnportAdminRules;
+ import haveno.core.cairnport.admin.CairnportAdminService;
+ import haveno.core.cairnport.admin.CairnportAdminState;
++import haveno.core.cairnport.admin.CairnportRootChain;
+ import haveno.core.offer.Offer;
+ import haveno.core.offer.OfferBookService;
+ import haveno.core.support.dispute.Dispute;
+@@ -514,8 +515,9 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+         TableView<Map<String, String>> table = new TableView<>();
+         for (String c : List.of("Admin", "Key", "Roles", "Certificate until", "Root approval", "Records", "Last action", "State")) col(table, c, m -> m.get(c));
+         table.setPrefHeight(220);
++        Label rootKeys = text("");
+         TextArea relay = new TextArea();
+-        relay.setPromptText("Paste a record made with the root key tool (e.g. a revocation) to send it to the network");
++        relay.setPromptText("Paste a record made with the root key tool (e.g. a revocation or a root key switch) to send it to the network");
+         relay.setPrefRowCount(3);
+         relay.setWrapText(true);
+         Button send = new Button("Send record");
+@@ -538,7 +540,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                     x.put("Certificate until", r.getCert() == null ? "" : date(r.getCert().getExpiresAt()));
+                     CairnportAdminState.CertApproval ap = r.getCert() == null ? null : s.getCertApproval(r.getCert());
+                     x.put("Root approval", r.getCert() == null ? "" : ap == null || ap.getApprovedAt() == null
+-                            ? "waiting (" + (ap == null ? 1 : ap.getRootKeys().size()) + " of " + CairnportAdminRules.rootThreshold() + ")" : "since " + date(ap.getApprovedAt()));
++                            ? "waiting (" + (ap == null ? 1 : ap.getRootKeys().size()) + " of " + s.getRootChain().threshold() + ")" : "since " + date(ap.getApprovedAt()));
+                     x.put("Last action", date(r.getCreatedAt()));
+                     x.put("Records", "0");
+                     x.put("State", s.getForkedSigners().contains(k) ? "CHAIN FORK" : s.isRevoked(k) ? "revoked"
+@@ -549,8 +551,14 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                 m.put("Records", String.valueOf(Integer.parseInt(m.get("Records")) + 1));
+             }
+             setKeep(table, new ArrayList<>(rows.values()));
++            // root key switches: which root key set is in force (or that two switches conflict)
++            CairnportRootChain chain = s.getRootChain();
++            rootKeys.setText(chain.isConflict() ? "ROOT KEY CONFLICT: " + chain.getConflict()
++                    : "Root keys in force (step " + chain.getStep() + ", any " + chain.threshold() + " of " + chain.getCurrent().size() + "): "
++                    + String.join(", ", chain.getCurrent()));
+         });
+-        return page(section("Admins seen on the network", text("An admin appears here after their first signed record. Only the root key holder can appoint or revoke an admin, with the offline tool (docs/ADMIN-GUIDE.md)."), table),
++        return page(section("Root keys", rootKeys),
++                section("Admins seen on the network", text("An admin appears here after their first signed record. Only the root key holder can appoint or revoke an admin, with the offline tool (docs/ADMIN-GUIDE.md)."), table),
+                 section("Send a root record", relay, send));
+     }
+ 
+-- 
+2.43.0
+
