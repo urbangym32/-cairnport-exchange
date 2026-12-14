@@ -78,7 +78,8 @@ For root keys and checkpoint signer keys:
    on a video call with at least one other holder, who writes it down. Not a screenshot, not a
    copy-paste in chat: those are the channel an attacker would change.
 3. The key goes into the code (`CairnportAdminRules` for root keys, `cairnport_vey_network.h`
-   for checkpoint keys) in a signed commit. A second holder compares the committed key with
+   for checkpoint keys) in a signed commit, or, for a root key after launch, into a root key switch
+   (`ADMIN-GUIDE.md`, "Switching the root keys"). A second holder compares the committed key with
    what they wrote down, character by character, and approves the change.
 4. Record the date, the key's first and last 8 characters, and who checked it in the offline
    folder.
@@ -179,7 +180,9 @@ Write the contact tree before mainnet and keep a printed copy:
 
 - Admin certificates: at most 90 days (the tool allows 400; use 90). Revoke on renewal.
 - Root and checkpoint keys: replace when a holder leaves, when a device is lost or may have been
-  tampered with, and otherwise every two years.
+  tampered with, and otherwise every two years. Root keys are replaced without a release by a root key switch
+  signed by two keys of the set in force (`ADMIN-GUIDE.md`, "Switching the root keys"); each new key goes through
+  the ceremony above (read out by voice, written down by a second holder) before anyone signs the switch.
 - Release signing keys: every two years, or at once on any sign of exposure. Publish the new
   fingerprint through two channels before the first release signed with it.
 - Onion keys: only when exposed (an onion address change needs an app release).
