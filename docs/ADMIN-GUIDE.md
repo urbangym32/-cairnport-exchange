@@ -261,8 +261,10 @@ These used to need one privilege key, held in software. Now (second sweep P-1, r
 
 - **Arbitrators.** An arbitrator counts only if the build pins its identity (`host:port|sha256 of its signature key`,
   `CairnportGovernance.PINNED_ARBITRATORS`) **and** a co-signed `ARBITRATOR_ADD` admits it. The arbitrator node
-  registers without any key (`RegisterDisputeAgent`) and logs the identity to pin and admit. An arbitrator also needs
-  an account password and its own BTC and XMR nodes.
+  registers without any key (`RegisterDisputeAgent`, or the desktop's Account tab, Ctrl+R) and logs the identity to pin
+  and admit. Every node also writes its own identity line to `cairnport-arbitrator-identity-<NETWORK>.txt` in its app
+  data folder as soon as its onion is up, so a future arbitrator can send it before the network and its seeds exist
+  (patches/haveno 0224). An arbitrator also needs an account password and its own BTC and XMR nodes.
 - **Removing arbitrators.** One admin may remove one arbitrator alone, and has at most one such removal in force at a
   time (the allowance comes back when that arbitrator is admitted again). Removing one of the last two arbitrators,
   or a second one, needs a co-signer. So one stolen key can take out at most one arbitrator and can never empty the
