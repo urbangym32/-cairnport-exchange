@@ -23,7 +23,7 @@ OTHER=$(gpg --batch --with-colons --list-keys other@localhost | awk -F: '$1=="fp
 mkbundle() { # dir tbv platform
   local d=$T/src/$2-$3; mkdir -p "$d/tor" "$d/data"
   local exe=tor; [[ $3 == windows-* ]] && exe=tor.exe
-  printf '\x7fELF fake tor %s (on Tor 0.4.9.17 1234abcd) end\n' "$3" > "$d/tor/$exe"; chmod 755 "$d/tor/$exe"
+  printf '\x7fELF fake tor %s (on Tor 0.4.9.18 1234abcd) end\n' "$3" > "$d/tor/$exe"; chmod 755 "$d/tor/$exe"
   printf 'lib %s\n' "$3" > "$d/tor/libevent-2.1.7.so"; chmod 644 "$d/tor/libevent-2.1.7.so"
   mkdir -p "$d/tor/pluggable_transports"; printf 'pt\n' > "$d/tor/pluggable_transports/README"
   printf 'geoip %s\n' "$3" > "$d/data/geoip"; printf 'geoip6 %s\n' "$3" > "$d/data/geoip6"
@@ -36,17 +36,17 @@ sign_dir() { # dir tbv [key [gpg options...]]
   gpg --batch --quiet "$@" --armor --local-user "$key" --detach-sign -o "$dir/$tbv/sha256sums-signed-build.txt.asc" "$dir/$tbv/sha256sums-signed-build.txt" 2>/dev/null
 }
 D=$T/dist
-for p in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-i686; do mkbundle "$D" 16.0.3 $p; done
+for p in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-i686; do mkbundle "$D" 16.0.4 $p; done
 mkbundle "$D" 15.0.26 linux-i686
-sign_dir "$D" 16.0.3; sign_dir "$D" 15.0.26
-cat "$D"/16.0.3/sha256sums-signed-build.txt "$D"/15.0.26/sha256sums-signed-build.txt > "$T/pins"
+sign_dir "$D" 16.0.4; sign_dir "$D" 15.0.26
+cat "$D"/16.0.4/sha256sums-signed-build.txt "$D"/15.0.26/sha256sums-signed-build.txt > "$T/pins"
 
 run() { # dist out work [extra env...]
   local dist=$1 out=$2 work=$3; shift 3
   env -u GNUPGHOME TOR_LOCAL_DIR="$dist" TOR_SIGNING_KEY_FILE="$T/signer.asc" TOR_SIGNING_KEY_FPR="$FPR" \
     TOR_BINARY_PINS="$T/pins" "$@" bash "$SCRIPT" "${PREFIX[@]}" "$out" "$work" > "$work.log" 2>&1
 }
-V=c83cd021c79c9249eb24811174fdabf3ded9daf0
+V=cdf6e6b86dabeb9fd504075f25414e5ff56022dc
 PREFIX=()
 G=com/github/haveno-dex/tor-binary
 
@@ -63,12 +63,12 @@ z = zipfile.ZipFile(lin); names = z.namelist()
 assert names[0] == "META-INF/" and names[1] == "META-INF/MANIFEST.MF", names[:2]
 assert "META-INF/CAIRNPORT-PLACEHOLDER.txt" not in names
 props = z.read("META-INF/maven/com.github.haveno-dex.tor-binary/tor-binary-linux64/pom.properties").decode()
-assert "version=0.4.9.17" in props, props
+assert "version=0.4.9.18" in props, props
 t = tarfile.open(fileobj=io.BytesIO(lzma.decompress(z.read("native/linux/x64/tor.tar.xz"))))
 m = {x.name: x for x in t.getmembers()}
 assert m["./tor"].mode == 0o755 and m["./libevent-2.1.7.so"].mode == 0o644, m
 assert "./pluggable_transports/README" in m and all(not (x.issym() or x.islnk()) for x in m.values())
-assert b"(on Tor 0.4.9.17 " in t.extractfile("./tor").read()
+assert b"(on Tor 0.4.9.18 " in t.extractfile("./tor").read()
 assert "TEST BUILD" in z.read("META-INF/CAIRNPORT-TOR-BINARY.txt").decode()
 zw = zipfile.ZipFile(win)
 tw = tarfile.open(fileobj=io.BytesIO(lzma.decompress(zw.read("native/windows/x86/tor.tar.xz"))))
@@ -89,37 +89,37 @@ bad() { # name dist [env...]
 }
 copy() { rm -rf "${T:?}/${1:?}"; cp -r "$D" "$T/$1"; echo "$T/$1"; }
 
-d=$(copy tampered); printf 'x' >> "$d/16.0.3/tor-expert-bundle-macos-x86_64-16.0.3.tar.gz"
+d=$(copy tampered); printf 'x' >> "$d/16.0.4/tor-expert-bundle-macos-x86_64-16.0.4.tar.gz"
 bad "bundle changed after signing" "$d"
 
-d=$(copy resigned); printf 'x' >> "$d/16.0.3/tor-expert-bundle-macos-x86_64-16.0.3.tar.gz"; GNUPGHOME=$T/signer sign_dir "$d" 16.0.3
+d=$(copy resigned); printf 'x' >> "$d/16.0.4/tor-expert-bundle-macos-x86_64-16.0.4.tar.gz"; GNUPGHOME=$T/signer sign_dir "$d" 16.0.4
 bad "bundle that differs from the pin (even if signed)" "$d"
 
-d=$(copy otherkey); GNUPGHOME=$T/signer sign_dir "$d" 16.0.3 "$OTHER"
+d=$(copy otherkey); GNUPGHOME=$T/signer sign_dir "$d" 16.0.4 "$OTHER"
 gpg --batch --armor --export "$FPR" "$OTHER" > "$T/both.asc"
 bad "list signed by another key" "$d" TOR_SIGNING_KEY_FILE="$T/both.asc"
 
-d=$(copy clearsigned); rm "$d/16.0.3/sha256sums-signed-build.txt.asc"
-gpg --batch --quiet --armor --local-user "$FPR" --clearsign -o "$d/16.0.3/sha256sums-signed-build.txt.asc" "$d/16.0.3/sha256sums-signed-build.txt"
+d=$(copy clearsigned); rm "$d/16.0.4/sha256sums-signed-build.txt.asc"
+gpg --batch --quiet --armor --local-user "$FPR" --clearsign -o "$d/16.0.4/sha256sums-signed-build.txt.asc" "$d/16.0.4/sha256sums-signed-build.txt"
 bad "clearsigned (not detached) signature" "$d"
 
-d=$(copy unsigned); printf '%s  %s\n' "$(sha256sum "$D/16.0.3/tor-expert-bundle-linux-x86_64-16.0.3.tar.gz" | cut -c1-64)" evil.tar.gz >> "$d/16.0.3/sha256sums-signed-build.txt"
+d=$(copy unsigned); printf '%s  %s\n' "$(sha256sum "$D/16.0.4/tor-expert-bundle-linux-x86_64-16.0.4.tar.gz" | cut -c1-64)" evil.tar.gz >> "$d/16.0.4/sha256sums-signed-build.txt"
 bad "checksum list changed after signing" "$d"
 
-d=$(copy notlisted); sed -i '/linux-aarch64/d' "$d/16.0.3/sha256sums-signed-build.txt"; rm "$d/16.0.3/sha256sums-signed-build.txt.asc"
-gpg --batch --quiet --armor --local-user "$FPR" --detach-sign -o "$d/16.0.3/sha256sums-signed-build.txt.asc" "$d/16.0.3/sha256sums-signed-build.txt"
+d=$(copy notlisted); sed -i '/linux-aarch64/d' "$d/16.0.4/sha256sums-signed-build.txt"; rm "$d/16.0.4/sha256sums-signed-build.txt.asc"
+gpg --batch --quiet --armor --local-user "$FPR" --detach-sign -o "$d/16.0.4/sha256sums-signed-build.txt.asc" "$d/16.0.4/sha256sums-signed-build.txt"
 bad "bundle missing from the signed list" "$d"
 
 bad "signing key not available" "$D" TOR_SIGNING_KEY_FPR=0000000000000000000000000000000000000000
 
-d=$(copy symlink); s=$T/src/sym; rm -rf "$s"; cp -r "$T/src/16.0.3-linux-x86_64" "$s"; ln -s tor "$s/tor/tor-link"
-tar -czf "$d/16.0.3/tor-expert-bundle-linux-x86_64-16.0.3.tar.gz" -C "$s" tor data; GNUPGHOME=$T/signer sign_dir "$d" 16.0.3
-cat "$d"/16.0.3/sha256sums-signed-build.txt "$d"/15.0.26/sha256sums-signed-build.txt > "$T/pins-sym"
+d=$(copy symlink); s=$T/src/sym; rm -rf "$s"; cp -r "$T/src/16.0.4-linux-x86_64" "$s"; ln -s tor "$s/tor/tor-link"
+tar -czf "$d/16.0.4/tor-expert-bundle-linux-x86_64-16.0.4.tar.gz" -C "$s" tor data; GNUPGHOME=$T/signer sign_dir "$d" 16.0.4
+cat "$d"/16.0.4/sha256sums-signed-build.txt "$d"/15.0.26/sha256sums-signed-build.txt > "$T/pins-sym"
 bad "link inside a bundle" "$d" TOR_BINARY_PINS="$T/pins-sym"
 
-d=$(copy noexe); s=$T/src/noexe; rm -rf "$s"; cp -r "$T/src/16.0.3-macos-aarch64" "$s"; rm "$s/tor/tor"
-tar -czf "$d/16.0.3/tor-expert-bundle-macos-aarch64-16.0.3.tar.gz" -C "$s" tor data; GNUPGHOME=$T/signer sign_dir "$d" 16.0.3
-cat "$d"/16.0.3/sha256sums-signed-build.txt "$d"/15.0.26/sha256sums-signed-build.txt > "$T/pins-noexe"
+d=$(copy noexe); s=$T/src/noexe; rm -rf "$s"; cp -r "$T/src/16.0.4-macos-aarch64" "$s"; rm "$s/tor/tor"
+tar -czf "$d/16.0.4/tor-expert-bundle-macos-aarch64-16.0.4.tar.gz" -C "$s" tor data; GNUPGHOME=$T/signer sign_dir "$d" 16.0.4
+cat "$d"/16.0.4/sha256sums-signed-build.txt "$d"/15.0.26/sha256sums-signed-build.txt > "$T/pins-noexe"
 bad "bundle without the tor program" "$d" TOR_BINARY_PINS="$T/pins-noexe"
 
 # Signing (sub)key state (shared check scripts/lib/verify-tor-sig.sh, same as fetch-tor.sh): a key with an expired
@@ -133,37 +133,37 @@ gpg --batch --quiet --pinentry-mode loopback --passphrase '' --quick-add-key "$R
 ROTSUBS=$(gpg --batch --with-colons --list-keys rot@localhost | awk -F: '$1=="sub"{getline; print $10}')
 OLDSUB=$(sed -n 1p <<<"$ROTSUBS"); CURSUB=$(sed -n 2p <<<"$ROTSUBS")
 gpg --batch --armor --export "$ROT" > "$T/rot.asc"
-d=$(copy rotated); sign_dir "$d" 16.0.3 "$CURSUB!"; sign_dir "$d" 15.0.26 "$CURSUB!"
+d=$(copy rotated); sign_dir "$d" 16.0.4 "$CURSUB!"; sign_dir "$d" 15.0.26 "$CURSUB!"
 rm -rf "$T/wrot" "$T/m2rot"
 if run "$d" "$T/m2rot" "$T/wrot" TOR_SIGNING_KEY_FILE="$T/rot.asc" TOR_SIGNING_KEY_FPR="$ROT"; then
   ok "expired old subkey, list signed by the current subkey: accepted"; else ko "expired old subkey + current subkey"; cat "$T/wrot.log"; fi
-d=$(copy oldsub); sign_dir "$d" 16.0.3 "$OLDSUB!" --faked-system-time 20200101T000000; sign_dir "$d" 15.0.26 "$OLDSUB!" --faked-system-time 20200101T000000
+d=$(copy oldsub); sign_dir "$d" 16.0.4 "$OLDSUB!" --faked-system-time 20200101T000000; sign_dir "$d" 15.0.26 "$OLDSUB!" --faked-system-time 20200101T000000
 bad "list signed by a signing subkey that has expired" "$d" TOR_SIGNING_KEY_FILE="$T/rot.asc" TOR_SIGNING_KEY_FPR="$ROT"
 gpg --batch --quiet --pinentry-mode loopback --passphrase '' --quick-gen-key 'Revoking <rev@localhost>' ed25519 cert never 2>/dev/null
 REV=$(gpg --batch --with-colons --list-keys rev@localhost | awk -F: '$1=="fpr"{print $10; exit}')
 gpg --batch --quiet --pinentry-mode loopback --passphrase '' --quick-add-key "$REV" ed25519 sign never 2>/dev/null
 REVSUB=$(gpg --batch --with-colons --list-keys rev@localhost | awk -F: '$1=="sub"{getline; print $10; exit}')
-d=$(copy revoked); sign_dir "$d" 16.0.3 "$REVSUB!"; sign_dir "$d" 15.0.26 "$REVSUB!"
+d=$(copy revoked); sign_dir "$d" 16.0.4 "$REVSUB!"; sign_dir "$d" 15.0.26 "$REVSUB!"
 printf 'key 1\nrevkey\ny\n0\n\ny\nsave\n' | gpg --batch --yes --quiet --pinentry-mode loopback --passphrase '' --command-fd 0 --edit-key "$REV" 2>/dev/null
 gpg --batch --armor --export "$REV" > "$T/rev.asc"
 bad "list signed by a revoked signing subkey" "$d" TOR_SIGNING_KEY_FILE="$T/rev.asc" TOR_SIGNING_KEY_FPR="$REV"
 gpg --batch --quiet --pinentry-mode loopback --passphrase '' --faked-system-time 20200101T000000 --quick-gen-key 'Expired <exp@localhost>' ed25519 sign 2021-01-01 2>/dev/null
 EXPK=$(gpg --batch --with-colons --list-keys exp@localhost | awk -F: '$1=="fpr"{print $10; exit}')
-d=$(copy expired); sign_dir "$d" 16.0.3 "$EXPK" --faked-system-time 20200601T000000; sign_dir "$d" 15.0.26 "$EXPK" --faked-system-time 20200601T000000
+d=$(copy expired); sign_dir "$d" 16.0.4 "$EXPK" --faked-system-time 20200601T000000; sign_dir "$d" 15.0.26 "$EXPK" --faked-system-time 20200601T000000
 gpg --batch --armor --export "$EXPK" > "$T/exp.asc"
 bad "list signed by an expired key" "$d" TOR_SIGNING_KEY_FILE="$T/exp.asc" TOR_SIGNING_KEY_FPR="$EXPK"
 unset GNUPGHOME
 
 d=$(copy dotpath)
-python3 -I - "$T/src/16.0.3-linux-x86_64" "$d/16.0.3/tor-expert-bundle-linux-x86_64-16.0.3.tar.gz" <<'PY'
+python3 -I - "$T/src/16.0.4-linux-x86_64" "$d/16.0.4/tor-expert-bundle-linux-x86_64-16.0.4.tar.gz" <<'PY'
 import sys, tarfile
 src, out = sys.argv[1:]
 with tarfile.open(out, "w:gz") as t:
     t.add(src + "/tor", "tor"); t.add(src + "/data", "data")
     t.add(src + "/tor/libevent-2.1.7.so", "tor/./libevent-2.1.7.so")  # a second name for the same file
 PY
-GNUPGHOME=$T/signer sign_dir "$d" 16.0.3
-cat "$d"/16.0.3/sha256sums-signed-build.txt "$d"/15.0.26/sha256sums-signed-build.txt > "$T/pins-dot"
+GNUPGHOME=$T/signer sign_dir "$d" 16.0.4
+cat "$d"/16.0.4/sha256sums-signed-build.txt "$d"/15.0.26/sha256sums-signed-build.txt > "$T/pins-dot"
 bad "'./' path component inside a bundle" "$d" TOR_BINARY_PINS="$T/pins-dot"
 
 bad "plain http mirror" "$D" TOR_DIST=http://dist.torproject.org/torbrowser
