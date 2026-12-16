@@ -110,7 +110,13 @@ cmd_prepare() {
     systemctl restart cairnport-web.service
 
     say "Starting Cairnport's own Tor for the website (tor@$INSTANCE)"
-    [ -d "/etc/tor/instances/$INSTANCE" ] || tor-instance-create "$INSTANCE"
+    # tor@.service needs the instance user (_tor-cpweb) as well as the folder; create both whenever either is
+    # missing (tor-instance-create keeps an existing torrc, so this is safe to repeat)
+    if [ ! -d "/etc/tor/instances/$INSTANCE" ] || ! id "_tor-$INSTANCE" >/dev/null 2>&1; then
+        tor-instance-create "$INSTANCE"
+    fi
+    id "_tor-$INSTANCE" >/dev/null 2>&1 || die "tor-instance-create did not create the user _tor-$INSTANCE"
+    systemctl reset-failed "tor@$INSTANCE.service" 2>/dev/null || true
     printf 'CONTROL_PORT=%s\n' "$TOR_CONTROL" > "$ETC/vanguards-$INSTANCE.env"
     if install_if_changed "$FILES/torrc.$INSTANCE" "/etc/tor/instances/$INSTANCE/torrc"; then
         systemctl enable "tor@$INSTANCE.service"
