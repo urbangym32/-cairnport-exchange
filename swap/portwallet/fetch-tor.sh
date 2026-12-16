@@ -74,7 +74,7 @@ chmod +x "$OUT/$prog"
 PT="$WORK/x/tor/pluggable_transports"
 mkdir -p "$OUT/pluggable_transports"
 for f in "lyrebird$ext" "snowflake-client$ext" pt_config.json; do
-  [ -f "$PT/$f" ] || { echo "no pluggable_transports/$f in bundle" >&2; exit 1; }
+  [ -f "$PT/$f" ] || { echo "no pluggable_transports/$f in bundle; it has:" >&2; ls -la "$PT" >&2 || true; cat "$PT/pt_config.json" >&2 || true; exit 1; }
   cp -p "$PT/$f" "$OUT/pluggable_transports/"
 done
 chmod +x "$OUT/pluggable_transports/lyrebird$ext" "$OUT/pluggable_transports/snowflake-client$ext"
