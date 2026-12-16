@@ -21,6 +21,7 @@ FOOTER_FINE = (
 )
 
 # Release details. Leave a value empty until it exists: the pages then say "published at launch".
+WEB_ONION = "u34en5uenxl4jfsyx635mmoywituuc2a62uakbgffyofszbfw7qrpsid.onion"  # this site (tor@cpweb on 85.190.124.73)
 SOURCE_URL = ""          # public source code (AGPL-3.0 and GPL-3.0 need this before a release)
 SUPPORT = ""             # the one official support contact
 MINISIGN_KEY = ""        # release signing key (docs/RELEASE-SIGNING.md)
@@ -39,6 +40,7 @@ SUBST = {
     "WALLET": WALLET,
     "TAGLINE": TAGLINE,
     "SOURCE": (_or_soon("") if not SOURCE_URL else f'<a href="{SOURCE_URL}">{SOURCE_URL}</a>'),
+    "WEB_ONION": f"<code>http://{WEB_ONION}/</code>",
     "SUPPORT": _or_soon(SUPPORT),
     "MINISIGN_KEY": _or_soon(MINISIGN_KEY),
     "GPG_FINGERPRINT": _or_soon(GPG_FINGERPRINT),
