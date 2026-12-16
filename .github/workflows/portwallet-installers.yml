@@ -35,7 +35,7 @@ on:
       tor_version:
         description: "Tor Browser release whose Tor Expert Bundle to ship"
         required: false
-        default: "16.0.3"
+        default: "16.0.4"
   push:
     tags: ["portwallet-v*"]
   pull_request:
@@ -64,10 +64,10 @@ env:
   ARTIFACT_SUFFIX: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/portwallet-v')) && '-dev-unsigned' || '' }}
   VEYLORAH_REPO: https://github.com/Veylorahlab/veylorah
   VEYLORAH_COMMIT: 56207ef217bfeb130a64c80162cc3ad2fbf3268a
-  TOR_VERSION: ${{ github.event.inputs.tor_version || '16.0.3' }}
+  TOR_VERSION: ${{ github.event.inputs.tor_version || '16.0.4' }}
   # Oldest Tor Browser release whose Tor may ship (security releases, review D-2/E4). Raise it
   # whenever the Tor Project publishes a Tor security release; the build fails below it.
-  TOR_MIN_VERSION: "16.0.3"
+  TOR_MIN_VERSION: "16.0.4"
   # Exact tool versions (review D-8/E10).
   # Node 22 LTS security release (nodejs.org/dist/index.json); check it whenever TOR_MIN_VERSION
   # is reviewed.
@@ -280,7 +280,16 @@ jobs:
     steps:
       - name: Keep a copy of every step's output (shown as an annotation if the job fails)
         run: |
-          printf '%s\n' 'exec > >(tee -a "$RUNNER_TEMP/steps.log") 2>&1' 'echo "### step: $GITHUB_ACTION"' > "$RUNNER_TEMP/log-env.sh"
+          # Only the step's own shell may do this. BASH_ENV is read by every bash the build
+          # starts (on macOS, some tools run rustc through bash), and an extra line on their
+          # stdout broke cargo's rustc probe.
+          cat > "$RUNNER_TEMP/log-env.sh" <<'LOGENV'
+          if [ -z "${PW_STEP_LOGGED:-}" ]; then
+            export PW_STEP_LOGGED=1
+            exec > >(tee -a "$RUNNER_TEMP/steps.log") 2>&1
+            echo "### step: $GITHUB_ACTION"
+          fi
+          LOGENV
           echo "BASH_ENV=$RUNNER_TEMP/log-env.sh" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -364,14 +373,21 @@ jobs:
               case "$f" in *.txt|*.json|*/geoip|*/geoip6) ;; *) codesign --force --timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$f" ;; esac
             done
           fi
-          cp "$src" "$rb/veylorah-wallet-rpc-${{ matrix.target }}$ext"
-          chmod +x "$rb/veylorah-wallet-rpc-${{ matrix.target }}$ext"
+          dst="$rb/veylorah-wallet-rpc-${{ matrix.target }}$ext"
+          cp "$src" "$dst"; chmod +x "$dst"
+          if [[ "${{ matrix.bundles }}" == *appimage* ]]; then
+            # linuxdeploy sets this rpath on every program in the AppImage. Setting it first
+            # makes its change a no-op, so the hash pinned below matches the installed file.
+            patchelf --set-rpath '$ORIGIN/../lib' "$dst"
+          fi
           cp -pR "$RUNNER_TEMP/tor/tor-${{ matrix.tor }}/"* "$rb/tor/"
           chmod +x "$rb/tor/tor$ext"
           # Pluggable transports for bridges (second sweep TOR-1); artifacts lose the exec bit.
-          chmod +x "$rb/tor/pluggable_transports/lyrebird$ext" "$rb/tor/pluggable_transports/snowflake-client$ext"
+          # Tor Browser 16 runs Snowflake through lyrebird; older bundles also have snowflake-client.
+          chmod +x "$rb/tor/pluggable_transports/lyrebird$ext"
+          [ ! -f "$rb/tor/pluggable_transports/snowflake-client$ext" ] || chmod +x "$rb/tor/pluggable_transports/snowflake-client$ext"
           test -f "$rb/tor/pluggable_transports/pt_config.json"
-          h=$( (sha256sum "$src" 2>/dev/null || shasum -a 256 "$src") | awk '{print $1}')
+          h=$( (sha256sum "$dst" 2>/dev/null || shasum -a 256 "$dst") | awk '{print $1}')
           echo "PORTWALLET_VEY_WALLET_RPC_SHA256=$h" >> "$GITHUB_ENV"
           echo "wallet-rpc sha256 $h"; cat "$rb/tor/VERSION.txt"
       - name: Release trust inputs from the reviewed files (second sweep EP-5)
@@ -446,10 +462,22 @@ jobs:
           (cd src-gui && yarn run gen-bindings)
           # The bundle list goes in through config: when cross-building for Windows,
           # the CLI's --bundles flag only accepts the build host's own formats.
-          bundles_json="{\"bundle\":{\"targets\":[\"${MATRIX_BUNDLES//,/\",\"}\"]}}"
+          # The AppImage is made in its own step below.
+          bundles="${MATRIX_BUNDLES/appimage/}"; bundles="${bundles//,,/,}"; bundles="${bundles#,}"; bundles="${bundles%,}"
+          bundles_json="{\"bundle\":{\"targets\":[\"${bundles//,/\",\"}\"]}}"
           echo "bundle config: $bundles_json"
           src-gui/node_modules/.bin/tauri build --target ${{ matrix.target }} \
             --config src-tauri/tauri.release.conf.json --config "$bundles_json" -- --locked
+      - name: "Linux: AppImage"
+        if: contains(matrix.bundles, 'appimage')
+        working-directory: ${{ runner.temp }}/pw/core
+        run: |
+          # linuxdeploy checks every library in the AppDir, including Tor's own libssl and
+          # libcrypto. They need each other, not the system's older OpenSSL, so it must be
+          # able to find Tor's folder. The app starts Tor with the same LD_LIBRARY_PATH.
+          # NO_STRIP: stripping would change wallet-rpc and break its pinned hash.
+          NO_STRIP=true LD_LIBRARY_PATH="$PWD/release-bin/tor" src-gui/node_modules/.bin/tauri bundle \
+            --target ${{ matrix.target }} --bundles appimage --config src-tauri/tauri.release.conf.json
       - name: The shipped built-in bridges all pass the app's bridge grammar (review L-8)
         if: contains(matrix.target, 'linux')
         working-directory: ${{ runner.temp }}/pw/core
@@ -489,7 +517,7 @@ jobs:
               dpkg-deb -x deb/*.deb "$x/deb"; check "$(find "$x/deb" -name veylorah-wallet-rpc -type f)"
               test -x "$(find "$x/deb" -path '*/tor/tor' -type f)"
               test -x "$(find "$x/deb" -path '*/tor/pluggable_transports/lyrebird' -type f)"
-              test -x "$(find "$x/deb" -path '*/tor/pluggable_transports/snowflake-client' -type f)"
+              test -f "$(find "$x/deb" -path '*/tor/pluggable_transports/pt_config.json' -type f)"
               ai=$(ls appimage/*.AppImage); chmod +x "$ai"; (cd "$x" && "$OLDPWD/$ai" --appimage-extract >/dev/null)
               check "$(find "$x/squashfs-root" -name veylorah-wallet-rpc -type f | head -1)"
               test -x "$(find "$x/squashfs-root" -path '*/tor/tor' -type f | head -1)"
@@ -498,7 +526,7 @@ jobs:
               check macos/*.app/Contents/MacOS/veylorah-wallet-rpc
               test -x macos/*.app/Contents/Resources/tor/tor
               test -x macos/*.app/Contents/Resources/tor/pluggable_transports/lyrebird
-              test -x macos/*.app/Contents/Resources/tor/pluggable_transports/snowflake-client ;;
+              test -f macos/*.app/Contents/Resources/tor/pluggable_transports/pt_config.json ;;
             *windows*)
               sudo apt-get install -y p7zip-full >/dev/null
               7z x -y -o"$x/nsis" nsis/*-setup.exe >/dev/null
@@ -586,7 +614,11 @@ jobs:
               cp -n "$f" out/
             done
           [ -n "$(find out -mindepth 1 -maxdepth 1 -type f)" ] || { echo "::error::no installer produced"; exit 1; }
-          (cd out && (sha256sum -- * 2>/dev/null || shasum -a 256 -- *) > SHA256SUMS-${{ matrix.target }}.txt; cat SHA256SUMS-*)
+          # The list is written outside out/ first: a redirection into out/ creates the file
+          # before the glob expands, so the list would name itself.
+          sums="$RUNNER_TEMP/SHA256SUMS-${{ matrix.target }}.txt"
+          (cd out && { sha256sum -- * 2>/dev/null || shasum -a 256 -- *; }) > "$sums"
+          mv "$sums" out/; cat out/SHA256SUMS-*
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: portwallet-${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}

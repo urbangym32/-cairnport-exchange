@@ -36,9 +36,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=SCRIPTDIR/lib/verify-tor-sig.sh
 . "$HERE/lib/verify-tor-sig.sh"
 
-# haveno-dex/tor-binary c83cd02 = Tor Browser 16.0.3, tor 0.4.9.17 (netlayer bedaba080a, upstream Haveno 4f9d783c3)
-TOR_BINARY_COMMIT=c83cd021c79c9249eb24811174fdabf3ded9daf0
-TOR_DECLARED_VERSION=0.4.9.17
+# haveno-dex/tor-binary cdf6e6b = Tor Browser 16.0.4, tor 0.4.9.18 (netlayer 763c3ea)
+TOR_BINARY_COMMIT=cdf6e6b86dabeb9fd504075f25414e5ff56022dc
+TOR_DECLARED_VERSION=0.4.9.18
 GROUP_PATH=com/github/haveno-dex/tor-binary
 TOR_DIST=${TOR_DIST:-https://dist.torproject.org/torbrowser}
 TOR_ARCHIVE=${TOR_ARCHIVE:-https://archive.torproject.org/tor-package-archive/torbrowser}
@@ -49,22 +49,22 @@ TOR_SIGNING_KEY_FPR=${TOR_SIGNING_KEY_FPR:-$PINNED_FPR}
 # artifact | Tor Browser version | expert bundle platform | resource in the jar
 # linux32: Tor Browser 16.0 dropped linux i686, so it stays at the last 15.0 bundle, as upstream does
 ARTIFACTS="
-tor-binary-linux64|16.0.3|linux-x86_64|native/linux/x64/tor.tar.xz
-tor-binary-linux-aarch64|16.0.3|linux-aarch64|native/linux/aarch64/tor.tar.xz
+tor-binary-linux64|16.0.4|linux-x86_64|native/linux/x64/tor.tar.xz
+tor-binary-linux-aarch64|16.0.4|linux-aarch64|native/linux/aarch64/tor.tar.xz
 tor-binary-linux32|15.0.26|linux-i686|native/linux/x86/tor.tar.xz
-tor-binary-macos|16.0.3|macos-x86_64|native/osx/x64/tor.tar.xz
-tor-binary-macos-aarch64|16.0.3|macos-aarch64|native/osx/aarch64/tor.tar.xz
-tor-binary-windows|16.0.3|windows-i686|native/windows/x86/tor.tar.xz
-tor-binary-geoip|16.0.3|linux-x86_64|-
+tor-binary-macos|16.0.4|macos-x86_64|native/osx/x64/tor.tar.xz
+tor-binary-macos-aarch64|16.0.4|macos-aarch64|native/osx/aarch64/tor.tar.xz
+tor-binary-windows|16.0.4|windows-i686|native/windows/x86/tor.tar.xz
+tor-binary-geoip|16.0.4|linux-x86_64|-
 "
 # SHA-256 of each bundle as haveno-dex/tor-binary pins it at TOR_BINARY_COMMIT (tor-binary-resources/checksums)
 PINS="
-a3fae0d3c263b81ba09e3446bd2af92bc9f8f6edf5bd8f16ab666c6140dc29f7 tor-expert-bundle-linux-x86_64-16.0.3.tar.gz
-4252a9635fa7c9ab65bb26568364f76adaf0b7f23a1e60448c2d855afdd3f57b tor-expert-bundle-linux-aarch64-16.0.3.tar.gz
+a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7 tor-expert-bundle-linux-x86_64-16.0.4.tar.gz
+e0d3c391e5e94a9052e2a88c3d37548923b6f4a1b6011645d399a0ee7932ce98 tor-expert-bundle-linux-aarch64-16.0.4.tar.gz
 e3195aa30946de60b1a31ef584f2e8bc2623a99815f4a102a89257a01bef9a77 tor-expert-bundle-linux-i686-15.0.26.tar.gz
-57b86966733bc1abf7f2aedaad95a94f4dd79517bdadf9028260f2ac97204a8a tor-expert-bundle-macos-x86_64-16.0.3.tar.gz
-0afc78ae11288edd5e5cbb6f3ca45ede0505f275aabd95ccccd620630ee59e28 tor-expert-bundle-macos-aarch64-16.0.3.tar.gz
-16fe131475eec3aad362287d6a236bb73d88549cfb86a721c3c20550b2162418 tor-expert-bundle-windows-i686-16.0.3.tar.gz
+ef8d2b4e251b4649816caccac4b1006c0b44aa1d61ee7f08f3e10bb7724a6fd0 tor-expert-bundle-macos-x86_64-16.0.4.tar.gz
+cad68d130daeaa24a10a6dd3c42174f5c20cbc0a91e84a9e0a88422fafebf0c8 tor-expert-bundle-macos-aarch64-16.0.4.tar.gz
+321a3a27026edbf40d0576515ea0c133b9848e36dd0e4c0e3c318d1704ce9db9 tor-expert-bundle-windows-i686-16.0.4.tar.gz
 "
 WARN=""
 if [[ $TOR_SIGNING_KEY_FPR != "$PINNED_FPR" ]]; then WARN="TEST BUILD: signing key $TOR_SIGNING_KEY_FPR is not the Tor Project's"; fi

@@ -50,7 +50,7 @@ uploads `portwallet-release` with:
    "depends" system for each platform. Its SHA-256 is compiled into the app; the app refuses
    any other wallet-rpc on mainnet. After bundling, the workflow unpacks each installer and
    checks that the wallet-rpc inside still has that hash.
-2. **Tor**: the Tor Project's Tor Expert Bundle (default Tor Browser 16.0.3, tor 0.4.9.x; an
+2. **Tor**: the Tor Project's Tor Expert Bundle (default Tor Browser 16.0.4, tor 0.4.9.x; an
    input of the workflow). The build fails for a version older than `TOR_MIN_VERSION` in the
    workflow: raise both whenever the Tor Project publishes a Tor security release, and make a new
    Portwallet release (the app has no updater, so an installed Portwallet keeps the Tor it
