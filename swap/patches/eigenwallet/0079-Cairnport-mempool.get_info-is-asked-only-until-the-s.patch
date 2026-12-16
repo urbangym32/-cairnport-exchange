@@ -1,0 +1,67 @@
+From 80012f35cf4ed0abb84b154019a9ecca043fb4c1 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:22:33 +0000
+Subject: [PATCH 79/79] Cairnport: mempool.get_info is asked only until the
+ servers fail to answer it (review R5-2)
+
+The payout fee check asks the Electrum servers for their mempool
+minimum fee (mempool.get_info, protocol 1.6). Servers that do not know
+the method fail the call; through the server pool a failing call counts
+against every server it tries and backs off between passes, every
+minute of a pushed payout. After the first failure the client now stops
+asking and the check uses the relay fee and mempool.space's minimum.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/wallet.rs | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index 40a76bb..96cb71a 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -299,6 +299,9 @@ pub struct Client {
+     /// Cairnport (review R5-3): the tip of [`Self::header_chain`] and when (by `local_clock`)
+     /// it became the tip; `None` for the tip we started with, whose arrival we did not see.
+     tip_advanced: Arc<SyncMutex<Option<(bitcoin::BlockHash, Option<u32>)>>>,
++    /// Cairnport (review R5-2): set once the servers failed to answer `mempool.get_info`, which
++    /// is then not asked again (a failing call counts against the servers and backs off).
++    mempool_info_unavailable: Arc<std::sync::atomic::AtomicBool>,
+     /// This computer's clock (tests set another one).
+     local_clock: fn() -> u32,
+     /// Set once the user was warned that this computer's clock is behind (review N-5).
+@@ -2667,6 +2670,7 @@ impl Client {
+             local_clock: unix_time_now,
+             clock_warned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+             tip_advanced: Arc::new(SyncMutex::new(None)),
++            mempool_info_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+         })
+     }
+ 
+@@ -2810,10 +2814,21 @@ impl Client {
+     /// Cairnport (review R5-2): the mempool minimum fee rate the server reports
+     /// (`mempool.get_info`, Electrum protocol 1.6). Servers without it fail.
+     pub async fn mempool_min_fee(&self) -> Result<FeeRate> {
+-        let info = self
++        use std::sync::atomic::Ordering;
++        if self.mempool_info_unavailable.load(Ordering::Relaxed) {
++            bail!("The servers do not report a mempool minimum fee");
++        }
++        let info = match self
+             .inner
+             .call("mempool_get_info", |client| client.inner.raw_call("mempool.get_info", vec![]))
+-            .await?;
++            .await
++        {
++            Ok(info) => info,
++            Err(error) => {
++                self.mempool_info_unavailable.store(true, Ordering::Relaxed);
++                return Err(error.into());
++            }
++        };
+         let btc_per_kvb = info
+             .get("mempoolminfee")
+             .and_then(|value| value.as_f64())
+-- 
+2.43.0
+

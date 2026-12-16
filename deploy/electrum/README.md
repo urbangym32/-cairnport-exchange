@@ -18,6 +18,24 @@ This folder runs one such server: **Bitcoin Core 30.2 + electrs 0.11.1**, reacha
 **Tor onion service** (`tcp://<onion>.onion:50001`). An optional public TLS port
 (`ssl://<domain>:50002`) serves users who turned Tor off.
 
+**Where the Bitcoin Core binary comes from** (red-team E9, gap G-E9). `Dockerfile.bitcoind` downloads
+the official release tarball from bitcoincore.org and refuses it unless its SHA-256 equals the hash
+pinned in the Dockerfile. That hash was not taken from bitcoincore.org: it is the one that 15
+independent builders signed in their reproducible (Guix) build attestations in
+[guix.sigs](https://github.com/bitcoin-core/guix.sigs). No third-party Docker image is used any
+more. To move to a new release, run `./verify-bitcoin-release.sh <version>` on your own machine. It
+prints the hash to pin only if at least 5 builders whose key fingerprints are listed in the script
+signed the same hash (`MIN_SIGNERS` sets the number). Then change `BITCOIN_VERSION` and
+`BITCOIN_SHA256` in `Dockerfile.bitcoind` in a reviewed commit. The fingerprint list was copied
+from guix.sigs `builder-keys/`, so compare it against keys you obtained another way (the builders'
+own sites or keyservers) before the first mainnet deploy.
+
+**Container hardening** (E9). Every container runs as a non-root user, with no Linux
+capabilities (`cap_drop: ALL`), `no-new-privileges` and a read-only root file system. Only its
+volumes and a small `/tmp` (plus nginx's cache folder) can be written. The Bitcoin RPC accepts
+only electrs' address (`-rpcallowip=172.31.250.10/32`), so the Tor and TLS containers cannot use it
+even though they share the network.
+
 ## What the server needs
 
 | | Minimum | Comfortable |
@@ -69,8 +87,25 @@ The key *is* the server's address: losing it means a new address and a new app r
 
 1. Point a DNS name at the server, get a certificate (for example `certbot certonly
    --standalone -d electrum1.example.org`), copy `fullchain.pem` and `privkey.pem` into `./tls/`.
+   nginx runs as its unprivileged user (uid 101), so make the key readable by it and nobody else:
+   `sudo chown 101:101 tls/privkey.pem && sudo chmod 0400 tls/privkey.pem`.
 2. `docker compose --profile tls up -d`
-3. Renew the certificate before it expires and `docker compose restart tls`.
+3. Renew the certificate before it expires and `docker compose restart tls`. A renewal writes a new
+   `privkey.pem` owned by root, which nginx (uid 101) cannot read, so copy and re-own the files in a
+   certbot deploy hook that runs after every renewal, for example
+   `/etc/letsencrypt/renewal-hooks/deploy/electrum-tls.sh` (mode 0700, owned by root):
+
+   ```sh
+   #!/bin/sh
+   set -eu
+   D=/path/to/deploy/electrum   # this folder
+   install -m 0644 "$RENEWED_LINEAGE/fullchain.pem" "$D/tls/fullchain.pem"
+   install -m 0400 -o 101 -g 101 "$RENEWED_LINEAGE/privkey.pem" "$D/tls/privkey.pem"
+   cd "$D" && docker compose restart tls
+   ```
+
+   Test it once with `certbot renew --dry-run --run-deploy-hooks`; the hook, not the person who
+   renews by hand, is what keeps the key readable for nginx.
 
 ## Put the servers into Portwallet
 
@@ -113,7 +148,9 @@ runs the same stack on a private regtest chain (mine blocks with
 
 ## Operating notes
 
-- Updates: change the pinned image digest / `ELECTRS_COMMIT`, then `docker compose build && docker compose up -d`.
+- Updates: change `BITCOIN_VERSION`/`BITCOIN_SHA256` (checked with `verify-bitcoin-release.sh`, above) or
+  `ELECTRS_COMMIT`, then `docker compose build && docker compose up -d`. Existing volumes keep working:
+  the new bitcoind image uses the same user (uid/gid 101) and data folder as the image used before.
 - **Tor updates** (second sweep TOR-3): the Tor image takes the newest Tor from deb.torproject.org when it
   is built and is not pinned; it never updates itself. Rebuild it at least weekly and within a day of every
   Tor security release (subscribe to tor-announce), for example from a weekly systemd timer or cron job:

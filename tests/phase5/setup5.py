@@ -4,7 +4,7 @@ payment accounts (same as Phase 4 setup.py, local)."""
 import hashlib, json, os, subprocess
 import p5
 hv, pb, vey = p5.hv, p5.pb, p5.vey
-FCMP_WALLET_RPC = "88701f6852806812ee485a80f42ecd33ca953d1f352b151171509e843a2261c1"  # tar cairnport-vey-bins abacab42... (veylorah-fcmp 0001-0010)
+FCMP_WALLET_RPC = "6e1b7e10da168b77a4d6a90b104f491cd6176c3fb03d34a5d05307ec9152466a"  # tar cairnport-vey-bins 39dc4e43... (Veylorah 56207ef + veylorah-fcmp 0001-0018)
 
 
 def wallet_rpcs():

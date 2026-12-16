@@ -56,8 +56,29 @@ wallet files is a scam.
   old trade or your clipboard history. Before sending, compare the first 6 and last 6 characters
   of the address in your wallet with the app. Some malware swaps a copied address for its own.
 - Arbitrators talk to you only inside the trade's dispute chat in the app.
+- Your app co-signs an arbitrator's ruling no earlier than 12 hours after it first saw the dispute, also when the
+  dispute reaches it only together with the ruling (it then shows you the dispute and starts the 12 hours). Use that
+  time to answer in the dispute chat. It refuses a ruling that contradicts its own payment check (the buyer's full
+  payment confirmed, or, for a seller, no payment seen by the end of the trade period) and tells you so.
 - "Sellers" who ask you to trade outside the app, or to send first outside the app, are not
   protected by escrow.
+- Text from your trade peer stays the peer's text. An error reply from the peer is shown as
+  "Reply from the trade peer (their own words ...)", and the app's popups never turn links in
+  such text into buttons. If a peer's message tells you to contact "support", visit a page or
+  install something, it is a scam.
+- Files the peer attaches in the chat are saved with ".bin" added unless they are a plain
+  document or picture (PDF, PNG, JPEG, GIF, WebP, BMP, text, CSV). A real payment receipt is one of
+  those. Do not rename a ".bin" file to open it.
+
+## In Portwallet
+
+- Portwallet asks for your wallet password again before it shows your seed words or your Bitcoin
+  private key, and before it changes the password. If someone at your computer cannot give it,
+  they cannot copy your keys.
+- Before Bitcoin leaves the wallet, Portwallet shows the exact amount, the network fee and the
+  whole address. Before a swap locks your Bitcoin, it shows the whole VEY address the coins go to,
+  and says whether that is this wallet or an external address from Settings. If it says
+  "External address" and you did not set one, press Deny.
 
 ## How finality works on VEY (why deposits wait)
 

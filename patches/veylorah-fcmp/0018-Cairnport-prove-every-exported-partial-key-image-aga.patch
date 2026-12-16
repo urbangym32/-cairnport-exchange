@@ -1,0 +1,677 @@
+From 7a38b45b81235dfe1c2ad47986801080d0247c6a Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:01:21 +0000
+Subject: [PATCH] Cairnport: prove every exported partial key image against the
+ signer's share keys (deeper pass D-1)
+
+An escrow output's key image is the sum of the partial key images every
+signer exports in its multisig info, plus the output's offset. Nothing
+checked those partial key images: a trader or the arbitrator could export
+a wrong one (or an extra or missing one) with a valid participant
+signature. Every signer that imported it then held a wrong key image for
+the escrow output. The FROST spend-authorization proof always yields the
+true key image, so the proposer's completion failed ("aggregated key
+image differs") for every pair of signers that had imported the bad
+export: normal payout and dispute payout alike. One misbehaving party
+could freeze the escrow, and the wallet would also miss the escrow's
+spend.
+
+Each exported partial key image now carries a DLEQ proof
+(crypto::generate_tx_proof with R = S_E, A = Hp(O), D = L_E) that it is
+s_E Hp(O) for the share key S_E the signer announced, bound to the group
+key, the signer and the output. The proofs travel in a v3 extension of the
+signed multisig info (marker VeyFCMPmsig3). On import, each source must
+give exactly one proven partial key image per announced share key for
+every output this wallet knows, in announcement order (rows for outputs
+this wallet does not know are trimmed as before and never used);
+otherwise the import is refused before anything changes. The refusal starts with
+"Multisig info is for a different account", so Haveno's existing
+one-source-at-a-time import keeps the honest signer's info, and in 2-of-3
+that is enough for the true key image.
+
+An export in the older v2 format is still accepted only when it carries no
+outputs (an early share announcement made before the deposits); one with
+outputs is refused and must be exported again with this version. Every
+signer of an escrow therefore needs this wallet version.
+
+Tests: cairnport_fcmp_pki_proof (real 2-of-3 wallets with one output paid
+to the escrow; honest import yields the true key image; a re-signed export
+with a wrong, extra or missing partial key image is refused and the honest
+source still imports; v2 exports with outputs refused, without outputs
+accepted; the proof binds share key, output, hash-to-point mode and signer).
+veylorah_tests' crafted sync records now look for the v3 marker.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/multisig/multisig_fcmp.cpp                |  60 ++++
+ src/multisig/multisig_fcmp.h                  |  41 +++
+ src/wallet/fcmp_multisig_types.h              |   3 +
+ src/wallet/wallet2.cpp                        |  75 ++++-
+ tests/unit_tests/CMakeLists.txt               |   2 +-
+ tests/unit_tests/cairnport_fcmp_pki_proof.cpp | 295 ++++++++++++++++++
+ tests/veylorah/fcmp_multisig.cpp              |   4 +-
+ 7 files changed, 469 insertions(+), 11 deletions(-)
+ create mode 100644 tests/unit_tests/cairnport_fcmp_pki_proof.cpp
+
+diff --git a/src/multisig/multisig_fcmp.cpp b/src/multisig/multisig_fcmp.cpp
+index 5710bc1..8d33534 100644
+--- a/src/multisig/multisig_fcmp.cpp
++++ b/src/multisig/multisig_fcmp.cpp
+@@ -12,6 +12,7 @@
+ #include "scope_guard.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <map>
+ #include <set>
+ 
+@@ -24,6 +25,7 @@ namespace fcmp
+ {
+ static constexpr const char SHARE_PROOF_DOMAIN[] = "Veylorah multisig share key proof v1";
+ static constexpr const char SYNC_INFO_DOMAIN[] = "Veylorah multisig sync info v2";
++static constexpr const char PKI_PROOF_DOMAIN[] = "Cairnport multisig partial key image proof v1";
+ static_assert(sizeof(FcmpRerandomizedOutputCompressed) == 256, "unexpected rerandomized output size");
+ //----------------------------------------------------------------------------------------------------------------------
+ std::string error_string(const int code)
+@@ -59,6 +61,64 @@ crypto::hash share_proof_message(const crypto::public_key &group_spend_pubkey,
+   return crypto::cn_fast_hash(data.data(), data.size());
+ }
+ //----------------------------------------------------------------------------------------------------------------------
++crypto::hash partial_key_image_proof_message(const crypto::public_key &group_spend_pubkey,
++  const crypto::public_key &signer,
++  const crypto::public_key &onetime_address,
++  const crypto::public_key &share_pubkey)
++{
++  std::string data(PKI_PROOF_DOMAIN);
++  data.append(reinterpret_cast<const char*>(&group_spend_pubkey), sizeof(crypto::public_key));
++  data.append(reinterpret_cast<const char*>(&signer), sizeof(crypto::public_key));
++  data.append(reinterpret_cast<const char*>(&onetime_address), sizeof(crypto::public_key));
++  data.append(reinterpret_cast<const char*>(&share_pubkey), sizeof(crypto::public_key));
++  return crypto::cn_fast_hash(data.data(), data.size());
++}
++//----------------------------------------------------------------------------------------------------------------------
++static crypto::public_key key_image_generator(const crypto::public_key &onetime_address, const bool use_biased_hash_to_point)
++{
++  crypto::ec_point hp;
++  crypto::derive_key_image_generator(onetime_address, use_biased_hash_to_point, hp);
++  crypto::public_key a;
++  static_assert(sizeof(a) == sizeof(hp), "unexpected point size");
++  memcpy(&a, &hp, sizeof(a));
++  return a;
++}
++//----------------------------------------------------------------------------------------------------------------------
++crypto::signature make_partial_key_image_proof(const crypto::secret_key &k,
++  const crypto::public_key &group_spend_pubkey,
++  const crypto::public_key &signer,
++  const crypto::public_key &onetime_address,
++  const bool use_biased_hash_to_point,
++  const crypto::key_image &partial_key_image)
++{
++  crypto::public_key share_pubkey;
++  CHECK_AND_ASSERT_THROW_MES(crypto::secret_key_to_public_key(k, share_pubkey), "failed to derive multisig share pubkey");
++  const crypto::public_key a = key_image_generator(onetime_address, use_biased_hash_to_point);
++  crypto::public_key d;
++  memcpy(&d, &partial_key_image, sizeof(d));
++  crypto::signature proof;
++  crypto::generate_tx_proof(partial_key_image_proof_message(group_spend_pubkey, signer, onetime_address, share_pubkey),
++    share_pubkey, a, boost::none, d, k, proof);
++  return proof;
++}
++//----------------------------------------------------------------------------------------------------------------------
++bool verify_partial_key_image_proof(const crypto::public_key &share_pubkey,
++  const crypto::public_key &group_spend_pubkey,
++  const crypto::public_key &signer,
++  const crypto::public_key &onetime_address,
++  const bool use_biased_hash_to_point,
++  const crypto::key_image &partial_key_image,
++  const crypto::signature &proof)
++{
++  if (!rct::isInMainSubgroup(rct::ki2rct(partial_key_image)) || rct::ki2rct(partial_key_image) == rct::identity())
++    return false;
++  const crypto::public_key a = key_image_generator(onetime_address, use_biased_hash_to_point);
++  crypto::public_key d;
++  memcpy(&d, &partial_key_image, sizeof(d));
++  return crypto::check_tx_proof(partial_key_image_proof_message(group_spend_pubkey, signer, onetime_address, share_pubkey),
++    share_pubkey, a, boost::none, d, proof, 2);
++}
++//----------------------------------------------------------------------------------------------------------------------
+ crypto::hash sync_info_message(const std::string &transcript)
+ {
+   std::string data(SYNC_INFO_DOMAIN);
+diff --git a/src/multisig/multisig_fcmp.h b/src/multisig/multisig_fcmp.h
+index 44587f8..d695860 100644
+--- a/src/multisig/multisig_fcmp.h
++++ b/src/multisig/multisig_fcmp.h
+@@ -22,6 +22,7 @@
+ #include "serialization/containers.h"
+ #include "serialization/crypto.h"
+ #include "serialization/serialization.h"
++#include "serialization/string.h"
+ #include "wipeable_string.h"
+ 
+ #include <string>
+@@ -57,6 +58,46 @@ struct share_announcement
+   END_SERIALIZE()
+ };
+ 
++/**
++ * Cairnport (deeper pass D-1): a partial key image L_E = s_E Hp(O) in multisig info is proven against the
++ * announced share key S_E = s_E G with a DLEQ proof (crypto::generate_tx_proof, R = S_E, A = Hp(O), D = L_E).
++ * Without it a signer could export any L_E: every other signer would then compute a wrong composite key
++ * image for the escrow output, and no pair of signers could sign it (the FROST key image would differ).
++ */
++crypto::hash partial_key_image_proof_message(const crypto::public_key &group_spend_pubkey,
++  const crypto::public_key &signer,
++  const crypto::public_key &onetime_address,
++  const crypto::public_key &share_pubkey);
++
++crypto::signature make_partial_key_image_proof(const crypto::secret_key &k,
++  const crypto::public_key &group_spend_pubkey,
++  const crypto::public_key &signer,
++  const crypto::public_key &onetime_address,
++  bool use_biased_hash_to_point,
++  const crypto::key_image &partial_key_image);
++
++bool verify_partial_key_image_proof(const crypto::public_key &share_pubkey,
++  const crypto::public_key &group_spend_pubkey,
++  const crypto::public_key &signer,
++  const crypto::public_key &onetime_address,
++  bool use_biased_hash_to_point,
++  const crypto::key_image &partial_key_image,
++  const crypto::signature &proof);
++
++/// Signed extension of export_multisig_info data (v3): the share announcement and one 64-byte partial key
++/// image proof per exported partial key image, in export order (output by output, share key by share key).
++struct sync_extension_v3
++{
++  share_announcement announcement;
++  std::string partial_key_image_proofs;
++
++  BEGIN_SERIALIZE_OBJECT()
++    VERSION_FIELD(0)
++    FIELD(announcement)
++    FIELD(partial_key_image_proofs)
++  END_SERIALIZE()
++};
++
+ /// Message signed by each share key: H(domain || group spend pubkey || signer || S_E).
+ crypto::hash share_proof_message(const crypto::public_key &group_spend_pubkey,
+   const crypto::public_key &signer,
+diff --git a/src/wallet/fcmp_multisig_types.h b/src/wallet/fcmp_multisig_types.h
+index 4e54249..e1962ed 100644
+--- a/src/wallet/fcmp_multisig_types.h
++++ b/src/wallet/fcmp_multisig_types.h
+@@ -24,6 +24,9 @@
+ // Marker that introduces the share announcement, signed by the participant, appended to
+ // export_multisig_info data.
+ #define VEYLORAH_FCMP_MULTISIG_INFO_EXT "VeyFCMPmsig2"
++// Cairnport (deeper pass D-1): v3 extension, the share announcement plus a DLEQ proof for every exported
++// partial key image (multisig::fcmp::sync_extension_v3). Same length as the v2 marker.
++#define CAIRNPORT_FCMP_MULTISIG_INFO_EXT_V3 "VeyFCMPmsig3"
+ 
+ namespace tools
+ {
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 434ff0b..69af6e9 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -15501,6 +15501,7 @@ cryptonote::blobdata wallet2::export_multisig()
+   //      invalidate any in-progress signing attempts that rely on the previous output of this function.
+   fcmp_multisig_expire_nonces();
+   info.resize(m_transfers.size());
++  std::string pki_proofs;
+   for (size_t n = 0; n < m_transfers.size(); ++n)
+   {
+     transfer_details &td = m_transfers[n];
+@@ -15520,6 +15521,10 @@ cryptonote::blobdata wallet2::export_multisig()
+       // we want to export the partial key image, not the full one, so we can't use td.m_key_image
+       ki = multisig::fcmp::partial_key_image(get_account().get_multisig_keys()[m], td.get_public_key(), biased);
+       info[n].m_partial_key_images.push_back(ki);
++      // Cairnport (deeper pass D-1): prove it against this signer's announced share key
++      const crypto::signature proof = multisig::fcmp::make_partial_key_image_proof(get_account().get_multisig_keys()[m],
++        get_account().get_keys().m_account_address.m_spend_public_key, signer, td.get_public_key(), biased, ki);
++      pki_proofs.append(reinterpret_cast<const char*>(&proof), sizeof(proof));
+     }
+ 
+     // Wallet tries to create as many transactions as many signers combinations. We calculate the maximum number here as follows:
+@@ -15557,12 +15562,14 @@ cryptonote::blobdata wallet2::export_multisig()
+   header += std::string((const char *)&signer, sizeof(crypto::public_key));
+   // Veylorah: append the FCMP++ share announcement, then sign the exact header, legacy body and
+   // announcement bytes with this participant's multisig identity key.
+-  std::string ext(VEYLORAH_FCMP_MULTISIG_INFO_EXT);
++  std::string ext(CAIRNPORT_FCMP_MULTISIG_INFO_EXT_V3);
+   {
+-    multisig::fcmp::share_announcement ann = fcmp_multisig_local_announcement();
+-    std::string ann_blob;
+-    CHECK_AND_ASSERT_THROW_MES(::serialization::dump_binary(ann, ann_blob), "Failed to serialize share announcement");
+-    ext += ann_blob;
++    multisig::fcmp::sync_extension_v3 ext_v3;
++    ext_v3.announcement = fcmp_multisig_local_announcement();
++    ext_v3.partial_key_image_proofs = std::move(pki_proofs);
++    std::string ext_blob;
++    CHECK_AND_ASSERT_THROW_MES(::serialization::dump_binary(ext_v3, ext_blob), "Failed to serialize share announcement");
++    ext += ext_blob;
+   }
+   crypto::signature signature;
+   crypto::generate_signature(multisig::fcmp::sync_info_message(header + body + ext), signer,
+@@ -15652,9 +15659,12 @@ size_t wallet2::import_multisig(std::vector<cryptonote::blobdata> blobs, bool re
+     // Veylorah: the extension and the participant's signature are required. The signature is the
+     // last, fixed-size field and covers every decrypted byte before it.
+     const std::string marker(VEYLORAH_FCMP_MULTISIG_INFO_EXT);
++    const std::string marker_v3(CAIRNPORT_FCMP_MULTISIG_INFO_EXT_V3);
++    static_assert(sizeof(VEYLORAH_FCMP_MULTISIG_INFO_EXT) == sizeof(CAIRNPORT_FCMP_MULTISIG_INFO_EXT_V3), "marker sizes differ");
+     CHECK_AND_ASSERT_THROW_MES(ext.size() >= marker.size() + sizeof(crypto::signature),
+       "Missing authenticated FCMP++ multisig info extension");
+-    CHECK_AND_ASSERT_THROW_MES(ext.compare(0, marker.size(), marker) == 0, "Unknown trailing data in multisig info");
++    const bool ext_v3 = ext.compare(0, marker_v3.size(), marker_v3) == 0;
++    CHECK_AND_ASSERT_THROW_MES(ext_v3 || ext.compare(0, marker.size(), marker) == 0, "Unknown trailing data in multisig info");
+     crypto::signature signature;
+     memcpy(&signature, ext.data() + ext.size() - sizeof(signature), sizeof(signature));
+     const crypto::hash transcript_hash = multisig::fcmp::sync_info_message(
+@@ -15663,9 +15673,21 @@ size_t wallet2::import_multisig(std::vector<cryptonote::blobdata> blobs, bool re
+       "Invalid multisig info participant signature");
+ 
+     multisig::fcmp::share_announcement ann;
++    std::string pki_proofs;
+     const std::string ann_blob = ext.substr(marker.size(), ext.size() - marker.size() - sizeof(signature));
+-    CHECK_AND_ASSERT_THROW_MES(::serialization::parse_binary(ann_blob, ann),
+-      "Failed to parse FCMP++ share announcement");
++    if (ext_v3)
++    {
++      multisig::fcmp::sync_extension_v3 parsed;
++      CHECK_AND_ASSERT_THROW_MES(::serialization::parse_binary(ann_blob, parsed),
++        "Failed to parse FCMP++ share announcement");
++      ann = std::move(parsed.announcement);
++      pki_proofs = std::move(parsed.partial_key_image_proofs);
++    }
++    else
++    {
++      CHECK_AND_ASSERT_THROW_MES(::serialization::parse_binary(ann_blob, ann),
++        "Failed to parse FCMP++ share announcement");
++    }
+     CHECK_AND_ASSERT_THROW_MES(ann.signer == signer, "FCMP++ share announcement signer mismatch");
+     std::string err;
+     CHECK_AND_ASSERT_THROW_MES(multisig::fcmp::verify_share_announcement(ann,
+@@ -15696,6 +15718,43 @@ size_t wallet2::import_multisig(std::vector<cryptonote::blobdata> blobs, bool re
+       }
+     }
+ 
++    // Cairnport (deeper pass D-1): every partial key image must be proven against the signer's announced share
++    // keys. Unproven ones could make every other signer compute a wrong key image for the escrow output, after
++    // which no pair of signers can sign it. An older export without proofs is only accepted with no outputs
++    // (an early share announcement). The message starts like the other refusals of a misbehaving source, so a
++    // caller that imports sources one by one keeps the honest ones.
++    {
++      const std::string refused = "Multisig info is for a different account: partial key images from signer " +
++        epee::string_tools::pod_to_hex(signer) + " ";
++      std::size_t n_pkis = 0;
++      for (const auto &e: i)
++        n_pkis += e.m_partial_key_images.size();
++      CHECK_AND_ASSERT_THROW_MES(ext_v3 || n_pkis == 0,
++        refused + "carry no proofs (multisig info from an older wallet version: export it again)");
++      CHECK_AND_ASSERT_THROW_MES(pki_proofs.size() == n_pkis * sizeof(crypto::signature),
++        refused + "have the wrong number of proofs (misbehaving signer)");
++      const crypto::public_key &group_key = get_account().get_keys().m_account_address.m_spend_public_key;
++      std::size_t pos = 0;
++      for (std::size_t n = 0; n < i.size(); ++n)
++      {
++        if (n >= m_transfers.size())
++          break; // trimmed below: only outputs this wallet knows are imported
++        CHECK_AND_ASSERT_THROW_MES(i[n].m_partial_key_images.size() == ann.share_pubkeys.size(),
++          refused + "do not match its share keys (misbehaving signer)");
++        const transfer_details &td = m_transfers[n];
++        const bool biased = carrot::use_biased_hash_to_point(wallet::make_sal_opening_hint_from_transfer_details(td));
++        for (std::size_t m = 0; m < i[n].m_partial_key_images.size(); ++m)
++        {
++          crypto::signature proof;
++          memcpy(&proof, pki_proofs.data() + (pos + m) * sizeof(crypto::signature), sizeof(proof));
++          CHECK_AND_ASSERT_THROW_MES(multisig::fcmp::verify_partial_key_image_proof(ann.share_pubkeys[m], group_key,
++              signer, td.get_public_key(), biased, i[n].m_partial_key_images[m], proof),
++            refused + "do not verify for output " + std::to_string(n) + " (misbehaving signer, or outputs in a different order)");
++        }
++        pos += i[n].m_partial_key_images.size();
++      }
++    }
++
+     fcmp_announcements.push_back(std::move(ann));
+ 
+     MINFO(boost::format("%u outputs found") % boost::lexical_cast<std::string>(i.size()));
+diff --git a/tests/unit_tests/CMakeLists.txt b/tests/unit_tests/CMakeLists.txt
+index e45bbfe..12c41bc 100644
+--- a/tests/unit_tests/CMakeLists.txt
++++ b/tests/unit_tests/CMakeLists.txt
+@@ -221,7 +221,7 @@ target_link_libraries(unit_tests_fcmp
+ set_property(TARGET unit_tests_fcmp APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-sign-compare")
+ 
+ # Cairnport: small target for the Carrot sender tx key tests (builds without the full unit_tests binary)
+-add_executable(cairnport_txkey_tests cairnport_carrot_txkey.cpp cairnport_fcmp_complete_set.cpp cairnport_fcmp_share_check.cpp)
++add_executable(cairnport_txkey_tests cairnport_carrot_txkey.cpp cairnport_fcmp_complete_set.cpp cairnport_fcmp_share_check.cpp cairnport_fcmp_pki_proof.cpp)
+ target_link_libraries(cairnport_txkey_tests
+   PRIVATE
+     wallet
+diff --git a/tests/unit_tests/cairnport_fcmp_pki_proof.cpp b/tests/unit_tests/cairnport_fcmp_pki_proof.cpp
+new file mode 100644
+index 0000000..c664327
+--- /dev/null
++++ b/tests/unit_tests/cairnport_fcmp_pki_proof.cpp
+@@ -0,0 +1,295 @@
++// Cairnport (deeper pass D-1): partial key images in multisig info must be proven against the signer's announced
++// share keys. A signer that exports a wrong partial key image would otherwise make every other signer compute a
++// wrong key image for the escrow output, so that no pair of signers could ever sign it (escrow frozen).
++#include "gtest/gtest.h"
++
++#include <algorithm>
++#include <functional>
++#include <memory>
++#include <sstream>
++
++#include "crypto/crypto.h"
++#include "cryptonote_basic/cryptonote_format_utils.h"
++#include "multisig/multisig_fcmp.h"
++#include "ringct/rctOps.h"
++#include "serialization/binary_utils.h"
++#include "string_tools.h"
++#include "wallet/wallet2.h"
++#include "wallet/wallet2_basic/wallet2_serialization.h"
++
++class wallet_accessor_test
++{
++public:
++  static void add_transfer(tools::wallet2 &w, const tools::wallet2::transfer_details &td)
++  {
++    w.m_transfers.push_back(td);
++    w.m_pub_keys[td.get_public_key()] = w.m_transfers.size() - 1;
++  }
++  static const tools::wallet2::transfer_details &transfer(const tools::wallet2 &w, std::size_t i)
++  {
++    return w.m_transfers.at(i);
++  }
++};
++
++namespace
++{
++const char *const SPENDKEYS[] = {
++  "2dd6e34a234c3e8b5d29a371789e4601e96dee4ea6f7ef79224d1a2d91164c01",
++  "fac47aecc948ce9d3531aa042abb18235b1df632087c55a361b632ffdd6ede0c",
++  "bbd3175ef9fd9f5eefdc43035f882f74ad14c4cf1799d8b6f9001bc197175d02",
++};
++const char MAGIC[] = "Monero multisig export\001";
++const char EXT_V2[] = "VeyFCMPmsig2";
++
++void make_wallet(unsigned idx, tools::wallet2 &wallet)
++{
++  crypto::secret_key spendkey;
++  ASSERT_TRUE(epee::string_tools::hex_to_pod(SPENDKEYS[idx], spendkey));
++  wallet.init("", boost::none, "", 0, true, epee::net_utils::ssl_support_t::e_ssl_support_disabled);
++  wallet.set_subaddress_lookahead(1, 1);
++  wallet.generate("", "", spendkey, true, false);
++}
++
++// 2-of-3 multisig wallets (same kex flow as tests/unit_tests/multisig.cpp)
++// unattended wallets keep their keys decrypted in memory, as wallet-rpc does
++using wallets_t = std::vector<std::unique_ptr<tools::wallet2>>;
++void make_2of3(wallets_t &wallets)
++{
++  wallets.clear();
++  std::vector<std::string> infos(3);
++  for (std::size_t i = 0; i < 3; ++i)
++  {
++    wallets.emplace_back(new tools::wallet2(cryptonote::TESTNET, 1, true));
++    make_wallet(i, *wallets[i]);
++    infos[i] = wallets[i]->get_multisig_first_kex_msg();
++  }
++  std::vector<std::string> next(3);
++  for (std::size_t i = 0; i < 3; ++i)
++    next[i] = wallets[i]->make_multisig("", infos, 2);
++  while (!wallets[0]->get_multisig_status().is_ready)
++  {
++    std::vector<std::string> round(3);
++    for (std::size_t i = 0; i < 3; ++i)
++      round[i] = wallets[i]->exchange_multisig_keys("", next);
++    next = round;
++  }
++}
++
++struct escrow
++{
++  wallets_t w;
++  crypto::public_key onetime_address;
++  crypto::key_image expected_key_image;
++
++  escrow()
++  {
++    make_2of3(w);
++    const cryptonote::account_keys &keys = w[0]->get_account().get_keys();
++
++    // one legacy output paid to the escrow address
++    crypto::public_key tx_pub;
++    crypto::secret_key tx_sec;
++    crypto::generate_keys(tx_pub, tx_sec);
++    crypto::key_derivation derivation;
++    EXPECT_TRUE(crypto::generate_key_derivation(keys.m_account_address.m_view_public_key, tx_sec, derivation));
++    EXPECT_TRUE(crypto::derive_public_key(derivation, 0, keys.m_account_address.m_spend_public_key, onetime_address));
++    cryptonote::transaction tx;
++    tx.version = 2;
++    cryptonote::tx_out out;
++    out.amount = 0;
++    out.target = cryptonote::txout_to_key(onetime_address);
++    tx.vout.push_back(out);
++    cryptonote::add_tx_pub_key_to_extra(tx, tx_pub);
++
++    tools::wallet2::transfer_details td{};
++    td.m_block_height = 1;
++    td.m_tx = tx;
++    td.m_txid = crypto::null_hash;
++    td.m_internal_output_index = 0;
++    td.m_global_output_index = 0;
++    td.m_spent = false;
++    td.m_frozen = false;
++    td.m_spent_height = 0;
++    td.m_key_image = crypto::key_image{};
++    td.m_mask = rct::identity();
++    td.m_amount = 1000000;
++    td.m_rct = true;
++    td.m_key_image_known = false;
++    td.m_key_image_request = false;
++    td.m_pk_index = 0;
++    td.m_subaddr_index = {0, 0};
++    td.m_key_image_partial = false; // keeps import from detaching a chain this test does not have
++    for (auto &wallet : w)
++      wallet_accessor_test::add_transfer(*wallet, td);
++
++    // x = k_s + Hs(8 k_v R || 0): sum of the three distinct share keys plus the output's offset
++    std::vector<crypto::secret_key> shares;
++    for (auto &wallet : w)
++      for (const crypto::secret_key &k : wallet->get_account().get_keys().m_multisig_keys)
++        if (std::find(shares.begin(), shares.end(), k) == shares.end())
++          shares.push_back(k);
++    EXPECT_EQ(shares.size(), 3u);
++    crypto::secret_key x;
++    crypto::derivation_to_scalar(derivation, 0, x);
++    for (const crypto::secret_key &k : shares)
++      sc_add((unsigned char*)&x, (const unsigned char*)&x, (const unsigned char*)&k);
++    crypto::generate_key_image(onetime_address, x, expected_key_image);
++  }
++
++  const tools::wallet2::transfer_details &td(std::size_t i) const { return wallet_accessor_test::transfer(*w[i], 0); }
++
++  // Re-signs w[signer]'s export after `tamper` changed its body or extension (the signer itself misbehaving).
++  std::string forge(std::size_t signer, const std::function<void(std::vector<tools::wallet2::multisig_info>&, std::string&)> &tamper)
++  {
++    const std::string exported = w[signer]->export_multisig();
++    const std::string plain = w[signer]->decrypt_with_view_secret_key(exported.substr(strlen(MAGIC)));
++    const std::size_t headerlen = 3 * sizeof(crypto::public_key);
++    const std::string header = plain.substr(0, headerlen);
++    const std::string rest = plain.substr(headerlen);
++    std::vector<tools::wallet2::multisig_info> info;
++    binary_archive<false> ar{epee::strspan<std::uint8_t>(rest)};
++    EXPECT_TRUE(::serialization::serialize_noeof(ar, info));
++    const std::size_t body_size = rest.size() - ar.remaining_bytes();
++    std::string ext = rest.substr(body_size, rest.size() - body_size - sizeof(crypto::signature)); // without signature
++    tamper(info, ext);
++    std::stringstream oss;
++    binary_archive<true> oar(oss);
++    EXPECT_TRUE(::serialization::serialize(oar, info));
++    const std::string signed_part = header + oss.str() + ext;
++    crypto::signature sig;
++    crypto::generate_signature(multisig::fcmp::sync_info_message(signed_part), w[signer]->get_multisig_signer_public_key(),
++      w[signer]->get_account().get_keys().m_spend_secret_key, sig);
++    return std::string(MAGIC) + w[signer]->encrypt_with_view_secret_key(signed_part + std::string((const char*)&sig, sizeof(sig)));
++  }
++};
++
++crypto::key_image random_point_ki()
++{
++  return rct::rct2ki(rct::pkGen());
++}
++} // anonymous namespace
++
++TEST(cairnport_fcmp_pki_proof, proof_binds_share_key_output_and_signer)
++{
++  const crypto::secret_key k = rct::rct2sk(rct::skGen());
++  crypto::public_key S;
++  ASSERT_TRUE(crypto::secret_key_to_public_key(k, S));
++  const crypto::public_key group = rct::rct2pk(rct::pkGen()), signer = rct::rct2pk(rct::pkGen());
++  const crypto::public_key O = rct::rct2pk(rct::pkGen()), O2 = rct::rct2pk(rct::pkGen());
++  for (const bool biased : {true, false})
++  {
++    const crypto::key_image L = multisig::fcmp::partial_key_image(k, O, biased);
++    const crypto::signature proof = multisig::fcmp::make_partial_key_image_proof(k, group, signer, O, biased, L);
++    EXPECT_TRUE(multisig::fcmp::verify_partial_key_image_proof(S, group, signer, O, biased, L, proof));
++    // a different partial key image, output, hash-to-point mode, share key or signer does not verify
++    EXPECT_FALSE(multisig::fcmp::verify_partial_key_image_proof(S, group, signer, O, biased, random_point_ki(), proof));
++    EXPECT_FALSE(multisig::fcmp::verify_partial_key_image_proof(S, group, signer, O2, biased, L, proof));
++    EXPECT_FALSE(multisig::fcmp::verify_partial_key_image_proof(S, group, signer, O, !biased, L, proof));
++    EXPECT_FALSE(multisig::fcmp::verify_partial_key_image_proof(rct::rct2pk(rct::pkGen()), group, signer, O, biased, L, proof));
++    EXPECT_FALSE(multisig::fcmp::verify_partial_key_image_proof(S, group, rct::rct2pk(rct::pkGen()), O, biased, L, proof));
++    // a proof made for a wrong image (prover lies about L) does not verify either
++    const crypto::key_image wrong = random_point_ki();
++    crypto::signature bad;
++    EXPECT_NO_THROW(bad = multisig::fcmp::make_partial_key_image_proof(k, group, signer, O, biased, wrong));
++    EXPECT_FALSE(multisig::fcmp::verify_partial_key_image_proof(S, group, signer, O, biased, wrong, bad));
++  }
++}
++
++TEST(cairnport_fcmp_pki_proof, honest_exports_give_the_true_key_image)
++{
++  escrow e;
++  const std::string e1 = e.w[1]->export_multisig(), e2 = e.w[2]->export_multisig();
++  ASSERT_NO_THROW(e.w[0]->import_multisig({e1, e2}, false));
++  EXPECT_TRUE(e.td(0).m_key_image_known);
++  EXPECT_EQ(e.td(0).m_key_image, e.expected_key_image);
++  // one other signer's export is enough in 2-of-3
++  ASSERT_NO_THROW(e.w[1]->import_multisig({e2}, false));
++  EXPECT_EQ(e.td(1).m_key_image, e.expected_key_image);
++}
++
++TEST(cairnport_fcmp_pki_proof, wrong_partial_key_image_is_refused_and_honest_source_still_imports)
++{
++  escrow e;
++  const std::string e2 = e.w[2]->export_multisig();
++  // signer 1 exports a wrong partial key image (re-signed, so the signature on the export is valid)
++  const std::string forged = e.forge(1, [](std::vector<tools::wallet2::multisig_info> &info, std::string &){
++    info.at(0).m_partial_key_images.at(1) = random_point_ki();
++  });
++  try
++  {
++    e.w[0]->import_multisig({forged, e2}, false);
++    FAIL() << "forged partial key image accepted";
++  }
++  catch (const std::exception &ex)
++  {
++    // Haveno imports the sources one by one on this message prefix and keeps the honest one
++    EXPECT_NE(std::string(ex.what()).find("Multisig info is for a different account"), std::string::npos) << ex.what();
++  }
++  EXPECT_FALSE(e.td(0).m_key_image_known);
++  ASSERT_NO_THROW(e.w[0]->import_multisig({e2}, false));
++  EXPECT_EQ(e.td(0).m_key_image, e.expected_key_image);
++}
++
++TEST(cairnport_fcmp_pki_proof, extra_or_missing_partial_key_images_are_refused)
++{
++  escrow e;
++  const std::string extra = e.forge(1, [](std::vector<tools::wallet2::multisig_info> &info, std::string &){
++    info.at(0).m_partial_key_images.push_back(random_point_ki());
++  });
++  EXPECT_ANY_THROW(e.w[0]->import_multisig({extra}, false));
++  const std::string missing = e.forge(1, [](std::vector<tools::wallet2::multisig_info> &info, std::string &){
++    info.at(0).m_partial_key_images.pop_back();
++  });
++  EXPECT_ANY_THROW(e.w[0]->import_multisig({missing}, false));
++  EXPECT_FALSE(e.td(0).m_key_image_known);
++}
++
++TEST(cairnport_fcmp_pki_proof, older_export_without_proofs_is_refused_when_it_has_outputs)
++{
++  escrow e;
++  // the pre-fix format: v2 marker, bare share announcement, no proofs
++  const std::string v2 = e.forge(1, [&](std::vector<tools::wallet2::multisig_info> &, std::string &ext){
++    multisig::fcmp::sync_extension_v3 parsed;
++    ASSERT_TRUE(::serialization::parse_binary(ext.substr(strlen(EXT_V2)), parsed));
++    std::string ann_blob;
++    ASSERT_TRUE(::serialization::dump_binary(parsed.announcement, ann_blob));
++    ext = std::string(EXT_V2) + ann_blob;
++  });
++  try
++  {
++    e.w[0]->import_multisig({v2}, false);
++    FAIL() << "export without partial key image proofs accepted";
++  }
++  catch (const std::exception &ex)
++  {
++    EXPECT_NE(std::string(ex.what()).find("Multisig info is for a different account"), std::string::npos) << ex.what();
++  }
++  EXPECT_FALSE(e.td(0).m_key_image_known);
++}
++
++TEST(cairnport_fcmp_pki_proof, older_export_without_outputs_is_still_accepted)
++{
++  // an early share announcement (no outputs yet) from an older build carries nothing to prove
++  wallets_t w;
++  make_2of3(w);
++  const std::string exported = w[1]->export_multisig();
++  const std::string plain = w[1]->decrypt_with_view_secret_key(exported.substr(strlen(MAGIC)));
++  const std::size_t headerlen = 3 * sizeof(crypto::public_key);
++  std::vector<tools::wallet2::multisig_info> info;
++  const std::string rest = plain.substr(headerlen);
++  binary_archive<false> ar{epee::strspan<std::uint8_t>(rest)};
++  ASSERT_TRUE(::serialization::serialize_noeof(ar, info));
++  ASSERT_TRUE(info.empty());
++  const std::size_t body_size = rest.size() - ar.remaining_bytes();
++  const std::string ext = rest.substr(body_size, rest.size() - body_size - sizeof(crypto::signature));
++  multisig::fcmp::sync_extension_v3 parsed;
++  ASSERT_TRUE(::serialization::parse_binary(ext.substr(strlen(EXT_V2)), parsed));
++  std::string ann_blob;
++  ASSERT_TRUE(::serialization::dump_binary(parsed.announcement, ann_blob));
++  const std::string signed_part = plain.substr(0, headerlen) + rest.substr(0, body_size) + std::string(EXT_V2) + ann_blob;
++  crypto::signature sig;
++  crypto::generate_signature(multisig::fcmp::sync_info_message(signed_part), w[1]->get_multisig_signer_public_key(),
++    w[1]->get_account().get_keys().m_spend_secret_key, sig);
++  const std::string v2 = std::string(MAGIC) + w[1]->encrypt_with_view_secret_key(signed_part + std::string((const char*)&sig, sizeof(sig)));
++  EXPECT_NO_THROW(w[0]->import_multisig({v2}, false));
++}
+diff --git a/tests/veylorah/fcmp_multisig.cpp b/tests/veylorah/fcmp_multisig.cpp
+index f754c24..0059aea 100644
+--- a/tests/veylorah/fcmp_multisig.cpp
++++ b/tests/veylorah/fcmp_multisig.cpp
+@@ -176,7 +176,7 @@ cryptonote::blobdata sync_info_with_body(const msig_group &g, const std::size_t
+ {
+   const cryptonote::blobdata original = export_sync_info(*g.wallets.at(source));
+   const std::string plaintext = decrypt_sync_info(*g.wallets.front(), original);
+-  const std::string marker(VEYLORAH_FCMP_MULTISIG_INFO_EXT);
++  const std::string marker(CAIRNPORT_FCMP_MULTISIG_INFO_EXT_V3); // Cairnport D-1: exports carry the v3 extension
+   const std::size_t header_size = 3 * sizeof(crypto::public_key);
+   const std::size_t ext_pos = plaintext.find(marker, header_size);
+   if (ext_pos == std::string::npos || plaintext.size() < ext_pos + marker.size() + sizeof(crypto::signature))
+@@ -307,7 +307,7 @@ TEST(veylorah_fcmp_multisig, sync_info_requires_authenticated_extension)
+   auto g = make_group(2, 3);
+   const cryptonote::blobdata original = export_sync_info(*g->wallets[1]);
+   std::string plaintext = decrypt_sync_info(*g->wallets[0], original);
+-  const std::size_t ext_pos = plaintext.find(VEYLORAH_FCMP_MULTISIG_INFO_EXT,
++  const std::size_t ext_pos = plaintext.find(CAIRNPORT_FCMP_MULTISIG_INFO_EXT_V3,
+     3 * sizeof(crypto::public_key));
+   ASSERT_NE(ext_pos, std::string::npos);
+   plaintext.resize(ext_pos);
+-- 
+2.43.0
+

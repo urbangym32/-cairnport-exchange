@@ -1,0 +1,144 @@
+From 5f9c6c08eda726df40f6b701a249fdefff887c6a Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 18:29:45 +0000
+Subject: [PATCH 214/215] Cairnport: a hardware admin key shows the SHA-256 of
+ a checkpoint's signed file, and the VEY testnet takes old-domain admin
+ signatures only until an end date (review R6-14)
+
+- A VEY_CHECKPOINT record's signed file was left out of the summary a
+  hardware device shows, so the device signed the file blind (the file may
+  name more checkpoints than the record's own). The summary now carries
+  signedFileSha256=<SHA-256 of the file's bytes>, what sha256sum prints for
+  the file, so the admin can compare it on the device.
+- The old (v1, no network) signature domain was accepted on VEY_TESTNET
+  with no end. It now counts only for certificates and records dated before
+  2027-01-01 and only until 2027-03-01 by the node's clock; by then the
+  testnet's records must be signed again.
+
+Tests: CairnportAdminTest.adminSignaturesCountOnOneNetworkOnly, the signed
+checkpoint file test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminCrypto.java     | 18 ++++++++++++++++--
+ .../cairnport/admin/CairnportAdminCert.java   |  2 +-
+ .../cairnport/admin/CairnportAdminRecord.java | 19 +++++++++++++++++--
+ .../cairnport/admin/CairnportAdminTest.java   |  8 +++++++-
+ 4 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+index c53b4e49d..e5d989cf1 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminCrypto.java
+@@ -55,8 +55,22 @@ public final class AdminCrypto {
+      * Review B-11: certificates and records signed before signatures named the network only ever existed on the VEY
+      * testnet; only there do they keep counting until they are signed again.
+      */
+-    static boolean legacyDomainAllowed() {
+-        return haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET.name().equals(networkName());
++    static boolean legacyDomainAllowed(long signedAt) {
++        return legacyDomainAllowed(signedAt, System.currentTimeMillis());
++    }
++
++    /** Review R6-14: only certificates and records dated before this were signed under the old domain. */
++    static final long LEGACY_SIGNED_BEFORE = java.time.Instant.parse("2027-01-01T00:00:00Z").toEpochMilli();
++    /** Review R6-14: after this the VEY testnet takes no old-domain signature either (they must be signed again by then). */
++    static final long LEGACY_ACCEPTED_UNTIL = java.time.Instant.parse("2027-03-01T00:00:00Z").toEpochMilli();
++
++    /**
++     * Review B-11, R6-14: the old domain counts only on the VEY testnet, only for certificates and records dated before
++     * {@link #LEGACY_SIGNED_BEFORE}, and only until {@link #LEGACY_ACCEPTED_UNTIL} by this node's clock.
++     */
++    static boolean legacyDomainAllowed(long signedAt, long now) {
++        return haveno.common.config.BaseCurrencyNetwork.VEY_TESTNET.name().equals(networkName()) && signedAt < LEGACY_SIGNED_BEFORE
++                && now < LEGACY_ACCEPTED_UNTIL;
+     }
+ 
+     /** Builder for canonical bytes. Every field is tagged and length-prefixed. */
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+index d763a626a..4282f96df 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminCert.java
+@@ -148,7 +148,7 @@ public final class CairnportAdminCert {
+         byte[] v1 = signingBytes(adminPubKey, label, roles, issuedAt, expiresAt, rootPubKey);
+         byte[] bytes = networkBound(v1, AdminCrypto.networkName());
+         if (!AdminCrypto.verify(rootPubKey, bytes, rootSignature, AdminCrypto.certMessageV2(summary(), bytes))
+-                && !(AdminCrypto.legacyDomainAllowed() && AdminCrypto.verify(rootPubKey, v1, rootSignature, AdminCrypto.certMessageV2(summary(), v1))))
++                && !(AdminCrypto.legacyDomainAllowed(issuedAt) && AdminCrypto.verify(rootPubKey, v1, rootSignature, AdminCrypto.certMessageV2(summary(), v1))))
+             return "bad root signature";
+         return null;
+     }
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 6272e181f..0be5849b4 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -104,8 +104,22 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+ 
+     /** Free-text body fields left out of the device summary (they change nothing and could be made to look like an action). */
+     private static final java.util.Set<String> FREE_TEXT = java.util.Set.of("note", "reason", "label", "text",
+-            // gap G-CKPUSH: a checkpoint's signed file is too long to show and is checked against the shown height and hash
++            // gap G-CKPUSH: a checkpoint's signed file is too long to show; review R6-14: its SHA-256 is shown instead
+             "signedFile");
++
++    /**
++     * Review R6-14: the SHA-256 (hex) of a checkpoint record's signed file as the file's bytes (what sha256sum prints for
++     * the file), so the device shows which file it signs; the file may name more checkpoints than the record's own.
++     */
++    public static String signedFileHash(String base64) {
++        byte[] bytes;
++        try {
++            bytes = java.util.Base64.getDecoder().decode(base64);
++        } catch (IllegalArgumentException e) {
++            bytes = base64.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
++        }
++        return AdminCrypto.hex(AdminCrypto.sha256(bytes));
++    }
+     /** Review R-8: longest target summary a co-signature carries (the device text stays within {@link AdminCrypto#MAX_DEVICE_TEXT}). */
+     public static final int MAX_TARGET_SUMMARY = 360;
+ 
+@@ -133,6 +147,7 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+                 if (FREE_TEXT.contains(e.getKey())) continue;
+                 sb.append(' ').append(ascii(e.getKey())).append('=').append(ascii(e.getValue()));
+             }
++            if (body.get("signedFile") != null) sb.append(" signedFileSha256=").append(signedFileHash(body.get("signedFile")));
+         }
+         sb.append(cert == null ? " | root key" : " | admin " + ascii(cert.getLabel())).append(" | seq ").append(seq).append(" | ")
+                 .append(java.time.Instant.ofEpochMilli(createdAt).truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+@@ -234,7 +249,7 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+         if (!AdminCrypto.verify(signerPubKey, bytes, signature, v2)) {
+             byte[] legacy = signingBytes(signerPubKey, cert, seq, prevHash, createdAt, type, body);
+             String legacyV2 = AdminCrypto.hardwareMessageV2(summary(cert, seq, createdAt, type, body), legacy);
+-            if (!AdminCrypto.legacyDomainAllowed() || !AdminCrypto.verify(signerPubKey, legacy, signature, legacyV2)) return "bad signature";
++            if (!AdminCrypto.legacyDomainAllowed(createdAt) || !AdminCrypto.verify(signerPubKey, legacy, signature, legacyV2)) return "bad signature";
+             bytes = legacy;
+             v2 = legacyV2;
+         }
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index d1802a560..a2b2fe8ab 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -2020,6 +2020,10 @@ public class CairnportAdminTest {
+             // the old domain still counts on the VEY testnet, the one network that had it
+             assertNull(old.validate());
+             assertNull(oldCert.validate());
++            // review R6-14: but only for what was signed before the switch, and only until the end date
++            assertTrue(AdminCrypto.legacyDomainAllowed(at, AdminCrypto.LEGACY_ACCEPTED_UNTIL - 1));
++            assertFalse(AdminCrypto.legacyDomainAllowed(at, AdminCrypto.LEGACY_ACCEPTED_UNTIL));
++            assertFalse(AdminCrypto.legacyDomainAllowed(AdminCrypto.LEGACY_SIGNED_BEFORE, AdminCrypto.LEGACY_SIGNED_BEFORE + 1));
+             // on any other network neither the old domain nor the testnet's signatures count, even with the same keys
+             AdminCrypto.networkOverride = "XMR_MAINNET";
+             assertEquals("certificate: bad root signature", r.validate());
+@@ -2588,7 +2592,9 @@ public class CairnportAdminTest {
+         Admin s2 = new Admin(AdminRole.SAFETY);
+         CairnportAdminRecord cp = s1.signHw(AdminRecordType.VEY_CHECKPOINT, body);
+         assertNull(cp.validate());
+-        assertFalse(cp.summary().contains("signedFile"), cp.summary()); // the device shows height and hash only
++        assertFalse(cp.summary().contains("signedFile="), cp.summary()); // the device shows height, hash and the file's SHA-256
++        // review R6-14: the SHA-256 of the file's bytes, as sha256sum prints it
++        assertTrue(cp.summary().contains(" signedFileSha256=" + AdminCrypto.hex(AdminCrypto.sha256(file.getBytes(java.nio.charset.StandardCharsets.US_ASCII)))), cp.summary());
+         CairnportAdminState st = CairnportAdminState.compute(List.of(cp), s1.time + 1000);
+         assertNull(st.getSignedCheckpointFile()); // waits for its co-signature
+         CairnportAdminRecord co = cosignHw(s2, cp);
+-- 
+2.43.0
+

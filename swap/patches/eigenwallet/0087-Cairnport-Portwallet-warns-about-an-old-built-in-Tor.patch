@@ -1,0 +1,688 @@
+From 357ee082cede436cfe9ff12d1eb188a9a26f2878 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 17:14:30 +0000
+Subject: [PATCH 87/91] Cairnport: Portwallet warns about an old built-in Tor
+ and refuses new swaps over one (gap G-D2)
+
+The built-in Tor is the one in the installer and nothing updates it, so
+an installed Portwallet could keep running a Tor with known remote-crash
+bugs (TROVE-2026-003/004); with the fail-closed exit a relay could stop
+the app again and again during a swap.
+
+As in the exchange app (TOR-3), two checks:
+- a floor in the app: a Tor older than 0.4.8.23 / 0.4.9.6 (the releases
+  that fixed those bugs), or of a series before 0.4.8, refuses new
+  swaps at once;
+- the Tor network's recommended client versions: the built-in Tor runs
+  without a control port, so the app reads the consensus Tor downloaded
+  and checked (cached-microdesc-consensus, "client-versions") every ten
+  minutes and classifies its own version the way Tor does. An
+  unrecommended or obsolete Tor is warned about at once; new swaps are
+  refused once this computer has seen the same version unrecommended
+  for 14 days or obsolete for 7 (first-seen time kept in the Tor data
+  folder, so a restart does not reset it).
+
+The version comes from Tor's first notice. Settings > Tor shows the
+version and its status, a banner shows the warning, and buy_xmr refuses
+to start while new swaps are refused. Running swaps are not affected.
+With the user's own Tor nothing is recorded and nothing is refused.
+
+Tests: version parsing, the floor, Tor's classification, the consensus
+line, grace periods kept across a restart, and the built-in Tor reading
+a cached consensus.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cairnport-net/src/lib.rs                      |   2 +
+ cairnport-net/src/tor_version.rs              | 370 ++++++++++++++++++
+ .../components/alert/TorVersionAlert.tsx      |  42 ++
+ .../navigation/NavigationFooter.tsx           |   2 +
+ .../components/pages/help/SettingsBox.tsx     |  19 +
+ src-tauri/src/builtin_tor.rs                  |  85 ++++
+ swap/src/cli/api/request.rs                   |   3 +
+ 7 files changed, 523 insertions(+)
+ create mode 100644 cairnport-net/src/tor_version.rs
+ create mode 100644 src-gui/src/renderer/components/alert/TorVersionAlert.tsx
+
+diff --git a/cairnport-net/src/lib.rs b/cairnport-net/src/lib.rs
+index e91347d..c1235e9 100644
+--- a/cairnport-net/src/lib.rs
++++ b/cairnport-net/src/lib.rs
+@@ -7,6 +7,8 @@
+ //!   Without a SOCKS port the program refuses to start; it never falls back to a direct connection.
+ //! * `CAIRNPORT_NETWORK=clearnet`: the operator or user chose normal connections (upstream behaviour).
+ 
++pub mod tor_version;
++
+ use std::net::{IpAddr, SocketAddr};
+ use std::sync::OnceLock;
+ 
+diff --git a/cairnport-net/src/tor_version.rs b/cairnport-net/src/tor_version.rs
+new file mode 100644
+index 0000000..b064041
+--- /dev/null
++++ b/cairnport-net/src/tor_version.rs
+@@ -0,0 +1,370 @@
++//! Cairnport (red-team D-2, gap G-D2): is the Tor that carries this app's traffic recent enough?
++//!
++//! Two checks, as in the exchange app (second sweep TOR-3):
++//!
++//! - a floor built into the app: Tor releases with known remote-crash bugs (TROVE-2026-003 and
++//!   TROVE-2026-004, fixed in 0.4.8.23 and 0.4.9.6) and every series before 0.4.8 are refused
++//!   for new swaps at once;
++//! - the Tor network's own list of recommended client versions (`client-versions` in the
++//!   consensus Tor downloaded and checked; the built-in Tor runs without a control port, so the
++//!   app reads Tor's cached consensus file). A version the network calls unrecommended or
++//!   obsolete is warned about at once; new swaps are refused once this computer has seen the
++//!   same version unrecommended for [`UNRECOMMENDED_GRACE_DAYS`] or obsolete for
++//!   [`OBSOLETE_GRACE_DAYS`] days (the first-seen time is kept on disk, so a restart does not
++//!   start the grace period again). The directory authorities often drop a patch release soon
++//!   after a security release; the grace period leaves time to install an updated Portwallet.
++//!
++//! Swaps already running are never stopped by this check.
++
++use std::cmp::Ordering;
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++/// The oldest acceptable release of each series that is still accepted at all.
++pub const MINIMUM_IN_SERIES: [Version; 2] = [Version([0, 4, 8, 23]), Version([0, 4, 9, 6])];
++pub const UNRECOMMENDED_GRACE_DAYS: u64 = 14;
++pub const OBSOLETE_GRACE_DAYS: u64 = 7;
++const DAY_SECS: u64 = 24 * 60 * 60;
++
++/// A Tor version `a.b.c.d` (a status tag such as `-alpha` or `-rc` is ignored).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++pub struct Version(pub [u32; 4]);
++
++impl Version {
++    pub fn parse(text: &str) -> Option<Self> {
++        let numbers = text.trim().split(['-', ' ']).next()?;
++        let mut parts = [0u32; 4];
++        let mut count = 0;
++        for (i, part) in numbers.split('.').enumerate() {
++            if i >= 4 {
++                return None;
++            }
++            parts[i] = part.parse().ok()?;
++            count += 1;
++        }
++        (count >= 3).then_some(Version(parts))
++    }
++
++    fn series(&self) -> [u32; 3] {
++        [self.0[0], self.0[1], self.0[2]]
++    }
++}
++
++impl std::fmt::Display for Version {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        let [a, b, c, d] = self.0;
++        write!(f, "{a}.{b}.{c}.{d}")
++    }
++}
++
++/// Whether `version` is below the floor built into the app.
++pub fn below_minimum(version: Version) -> bool {
++    let Some(oldest) = MINIMUM_IN_SERIES.iter().min() else {
++        return false;
++    };
++    if version.series() < oldest.series() {
++        return true;
++    }
++    MINIMUM_IN_SERIES
++        .iter()
++        .any(|minimum| minimum.series() == version.series() && version < *minimum)
++}
++
++/// What the network's recommended list says about a version (Tor's own classification,
++/// `tor_version_is_obsolete`, with the names `GETINFO status/version/current` uses).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum NetworkStatus {
++    Recommended,
++    New,
++    NewInSeries,
++    Unrecommended,
++    Obsolete,
++}
++
++impl NetworkStatus {
++    pub fn as_str(&self) -> &'static str {
++        match self {
++            NetworkStatus::Recommended => "recommended",
++            NetworkStatus::New => "new",
++            NetworkStatus::NewInSeries => "new in series",
++            NetworkStatus::Unrecommended => "unrecommended",
++            NetworkStatus::Obsolete => "obsolete",
++        }
++    }
++
++    fn grace_days(&self) -> Option<u64> {
++        match self {
++            NetworkStatus::Unrecommended => Some(UNRECOMMENDED_GRACE_DAYS),
++            NetworkStatus::Obsolete => Some(OBSOLETE_GRACE_DAYS),
++            _ => None,
++        }
++    }
++}
++
++/// Classifies `mine` against the recommended `list`, like Tor does.
++pub fn classify(mine: Version, list: &[Version]) -> NetworkStatus {
++    if list.contains(&mine) {
++        return NetworkStatus::Recommended;
++    }
++    let (mut found_newer, mut found_older) = (false, false);
++    let (mut found_any_in_series, mut found_newer_in_series) = (false, false);
++    for other in list {
++        let same_series = other.series() == mine.series();
++        found_any_in_series |= same_series;
++        match mine.cmp(other) {
++            Ordering::Less => {
++                found_newer = true;
++                found_newer_in_series |= same_series;
++            }
++            Ordering::Greater => found_older = true,
++            Ordering::Equal => {}
++        }
++    }
++    if found_any_in_series && !found_newer_in_series && found_newer {
++        NetworkStatus::NewInSeries
++    } else if found_newer && !found_older {
++        NetworkStatus::Obsolete
++    } else if found_newer && found_older {
++        NetworkStatus::Unrecommended
++    } else {
++        NetworkStatus::New
++    }
++}
++
++/// The `client-versions` list of a consensus document, if it has one.
++pub fn client_versions(consensus: &str) -> Option<Vec<Version>> {
++    let line = consensus
++        .lines()
++        .find_map(|line| line.strip_prefix("client-versions "))?;
++    Some(line.split(',').filter_map(Version::parse).collect())
++}
++
++/// The version from Tor's first notice ("Tor 0.4.9.6 (git-...) running on Linux ...").
++pub fn version_from_notice(line: &str) -> Option<Version> {
++    let rest = &line[line.find("Tor ")? + "Tor ".len()..];
++    if !rest.contains(" running on ") {
++        return None;
++    }
++    Version::parse(rest.split_whitespace().next()?)
++}
++
++#[derive(Debug, Default)]
++struct State {
++    version: Option<Version>,
++    network: Option<NetworkStatus>,
++    /// Unix time when this computer first saw `version` with `network`.
++    first_seen: u64,
++    state_file: Option<PathBuf>,
++}
++
++static STATE: Mutex<State> = Mutex::new(State {
++    version: None,
++    network: None,
++    first_seen: 0,
++    state_file: None,
++});
++
++fn state() -> std::sync::MutexGuard<'static, State> {
++    STATE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Keeps the first-seen time in `path` (in the app's data folder).
++pub fn set_state_file(path: &Path) {
++    state().state_file = Some(path.to_path_buf());
++}
++
++/// Records the version of the Tor in use (from its notices).
++pub fn set_version(version: Version) {
++    let mut state = state();
++    if state.version != Some(version) {
++        state.version = Some(version);
++        state.network = None;
++        state.first_seen = 0;
++    }
++}
++
++pub fn version() -> Option<Version> {
++    state().version
++}
++
++/// Records what the network's list says about the version in use, at `now` (unix seconds).
++pub fn set_network_status(status: NetworkStatus, now: u64) {
++    let mut state = state();
++    let Some(version) = state.version else {
++        return;
++    };
++    if state.network == Some(status) && state.first_seen != 0 {
++        return;
++    }
++    let key = format!("{version}|{}", status.as_str());
++    let stored = state
++        .state_file
++        .as_ref()
++        .and_then(|path| std::fs::read_to_string(path).ok())
++        .and_then(|text| {
++            let (stored_key, time) = text.split_once('\n')?;
++            (stored_key == key).then(|| time.trim().parse::<u64>().ok()).flatten()
++        });
++    let first_seen = stored.filter(|time| *time <= now).unwrap_or(now);
++    if stored.is_none() {
++        if let Some(path) = &state.state_file {
++            if let Err(error) = std::fs::write(path, format!("{key}\n{first_seen}")) {
++                eprintln!("Cairnport: cannot keep the Tor version status: {error}");
++            }
++        }
++    }
++    state.network = Some(status);
++    state.first_seen = first_seen;
++}
++
++pub fn network_status() -> Option<NetworkStatus> {
++    state().network
++}
++
++/// Why new swaps are refused at `now`, if they are.
++pub fn refusal(now: u64) -> Option<String> {
++    let state = state();
++    let version = state.version?;
++    if below_minimum(version) {
++        return Some(format!(
++            "This app's Tor {version} has known security flaws (it is older than {}). Install an updated Portwallet before starting new swaps.",
++            MINIMUM_IN_SERIES.map(|v| v.to_string()).join(" / ")
++        ));
++    }
++    let status = state.network?;
++    let grace = status.grace_days()?;
++    let days = now.saturating_sub(state.first_seen) / DAY_SECS;
++    (days >= grace).then(|| {
++        format!(
++            "The Tor network has called this app's Tor {version} {} for {days} days. Install an updated Portwallet before starting new swaps.",
++            status.as_str()
++        )
++    })
++}
++
++/// A warning for the user at `now` (also when new swaps are still allowed), if there is one.
++pub fn warning(now: u64) -> Option<String> {
++    if let Some(refusal) = refusal(now) {
++        return Some(refusal);
++    }
++    let state = state();
++    let version = state.version?;
++    let status = state.network?;
++    let grace = status.grace_days()?;
++    let days = now.saturating_sub(state.first_seen) / DAY_SECS;
++    Some(format!(
++        "The Tor network no longer recommends this app's Tor {version} ({}). Install an updated Portwallet: new swaps stop in {} days.",
++        status.as_str(),
++        grace.saturating_sub(days)
++    ))
++}
++
++fn unix_now() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++/// For the swap start: fails when new swaps are refused (nothing is recorded when the app
++/// does not run its own Tor, then this always passes).
++pub fn check_new_swaps_allowed() -> Result<(), String> {
++    match refusal(unix_now()) {
++        Some(reason) => Err(reason),
++        None => Ok(()),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn v(text: &str) -> Version {
++        Version::parse(text).unwrap()
++    }
++
++    #[test]
++    fn versions_parse_and_order() {
++        assert_eq!(v("0.4.9.6"), Version([0, 4, 9, 6]));
++        assert_eq!(v("0.4.9.1-alpha"), Version([0, 4, 9, 1]));
++        assert!(v("0.4.8.23") < v("0.4.9.1"));
++        assert!(Version::parse("0.4").is_none());
++        assert!(Version::parse("x.4.9.6").is_none());
++        assert_eq!(
++            version_from_notice("Dec 10 12:00:00.000 [notice] Tor 0.4.8.21 (git-1234) running on Linux with Libevent 2.1.12"),
++            Some(v("0.4.8.21"))
++        );
++        assert_eq!(version_from_notice("[notice] Bootstrapped 5% (conn): Connecting"), None);
++    }
++
++    #[test]
++    fn the_floor_refuses_releases_with_known_crash_bugs() {
++        assert!(below_minimum(v("0.4.8.21")), "Tor Browser 15.0.3's tor");
++        assert!(below_minimum(v("0.4.8.22")));
++        assert!(!below_minimum(v("0.4.8.23")));
++        assert!(below_minimum(v("0.4.9.5")));
++        assert!(!below_minimum(v("0.4.9.6")));
++        assert!(below_minimum(v("0.4.7.16")));
++        assert!(!below_minimum(v("0.5.0.1")));
++    }
++
++    #[test]
++    fn classification_follows_tor() {
++        let list: Vec<Version> = ["0.4.8.24", "0.4.8.25", "0.4.9.7", "0.4.9.8"].map(v).to_vec();
++        assert_eq!(classify(v("0.4.9.8"), &list), NetworkStatus::Recommended);
++        assert_eq!(classify(v("0.4.9.9"), &list), NetworkStatus::New);
++        assert_eq!(classify(v("0.5.0.1"), &list), NetworkStatus::New);
++        assert_eq!(classify(v("0.4.8.26"), &list), NetworkStatus::NewInSeries);
++        assert_eq!(classify(v("0.4.9.6"), &list), NetworkStatus::Unrecommended);
++        assert_eq!(classify(v("0.4.8.21"), &list), NetworkStatus::Obsolete);
++    }
++
++    #[test]
++    fn client_versions_come_from_the_consensus() {
++        let consensus = "network-status-version 3 microdesc\nvote-status consensus\nclient-versions 0.4.8.24,0.4.9.7,0.4.9.8\nserver-versions 0.4.9.8\n";
++        assert_eq!(client_versions(consensus).unwrap(), ["0.4.8.24", "0.4.9.7", "0.4.9.8"].map(v).to_vec());
++        assert!(client_versions("network-status-version 3\n").is_none());
++    }
++
++    /// The global state: warnings at once, refusal after the grace period, kept across a
++    /// restart through the state file, reset when the version changes.
++    #[test]
++    fn refusal_comes_after_the_grace_period_and_survives_a_restart() {
++        let dir = std::env::temp_dir().join(format!("cairnport-tor-version-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let file = dir.join("tor-version-status.txt");
++        let _ = std::fs::remove_file(&file);
++        set_state_file(&file);
++        let day = DAY_SECS;
++        let now = 1_800_000_000;
++
++        set_version(v("0.4.9.6"));
++        assert!(refusal(now).is_none() && warning(now).is_none());
++
++        set_network_status(NetworkStatus::Unrecommended, now);
++        assert!(refusal(now + 13 * day).is_none());
++        assert!(warning(now + 13 * day).unwrap().contains("1 days"));
++        assert!(refusal(now + 14 * day).is_some());
++
++        // A restart: the first-seen time comes back from the file.
++        set_version(v("0.4.9.7"));
++        set_version(v("0.4.9.6"));
++        set_network_status(NetworkStatus::Unrecommended, now + 10 * day);
++        assert!(refusal(now + 14 * day).is_some());
++
++        // Obsolete has its own, shorter grace period, counted from when it was first seen so.
++        set_network_status(NetworkStatus::Obsolete, now + 20 * day);
++        assert!(refusal(now + 26 * day).is_none());
++        assert!(refusal(now + 27 * day).is_some());
++
++        // Recommended again: nothing.
++        set_network_status(NetworkStatus::Recommended, now + 30 * day);
++        assert!(warning(now + 60 * day).is_none());
++
++        // Below the floor: refused at once whatever the network says.
++        set_version(v("0.4.8.21"));
++        assert!(refusal(now).unwrap().contains("known security flaws"));
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/src-gui/src/renderer/components/alert/TorVersionAlert.tsx b/src-gui/src/renderer/components/alert/TorVersionAlert.tsx
+new file mode 100644
+index 0000000..ddc8bfe
+--- /dev/null
++++ b/src-gui/src/renderer/components/alert/TorVersionAlert.tsx
+@@ -0,0 +1,42 @@
++import { invoke } from "@tauri-apps/api/core";
++import Alert from "@mui/material/Alert";
++import { useEffect, useState } from "react";
++import { BuiltinTorStatus } from "../pages/help/SettingsBox";
++
++const POLL_MS = 60_000;
++
++/**
++ * Cairnport (red-team D-2, gap G-D2): the built-in Tor is older than the app accepts, or the
++ * Tor network no longer recommends it. Such a Tor may have known flaws (some let a relay crash
++ * it, which stops the app during a swap). New swaps are refused at once below the app's floor
++ * and after a grace period otherwise; running swaps go on.
++ */
++export default function TorVersionAlert() {
++  const [status, setStatus] = useState<BuiltinTorStatus | null>(null);
++
++  useEffect(() => {
++    let stop = false;
++    const poll = () =>
++      invoke<BuiltinTorStatus>("get_builtin_tor_status")
++        .then((st) => !stop && setStatus(st))
++        .catch(() => !stop && setStatus(null));
++    poll();
++    const id = setInterval(poll, POLL_MS);
++    return () => {
++      stop = true;
++      clearInterval(id);
++    };
++  }, []);
++
++  if (status === null || !status.running_builtin || !status.version_warning) {
++    return null;
++  }
++
++  return (
++    <Alert severity={status.version_refuses_swaps ? "error" : "warning"} variant="filled">
++      {status.version_warning}
++      {status.version_refuses_swaps &&
++        " Swaps already running carry on; their refunds are not affected."}
++    </Alert>
++  );
++}
+diff --git a/src-gui/src/renderer/components/navigation/NavigationFooter.tsx b/src-gui/src/renderer/components/navigation/NavigationFooter.tsx
+index fde3e51..b779353 100644
+--- a/src-gui/src/renderer/components/navigation/NavigationFooter.tsx
++++ b/src-gui/src/renderer/components/navigation/NavigationFooter.tsx
+@@ -2,6 +2,7 @@ import { Box, Tooltip } from "@mui/material";
+ import { BackgroundProgressAlerts } from "../alert/DaemonStatusAlert";
+ import UnfinishedSwapsAlert from "../alert/UnfinishedSwapsAlert";
+ import TorConnectWatchdogAlert from "../alert/TorConnectWatchdogAlert";
++import TorVersionAlert from "../alert/TorVersionAlert";
+ import { PasswordlessWalletAlert, ReleaseNoticeAlert } from "../alert/SecurityNoticesAlert";
+ import ContactInfoBox from "../other/ContactInfoBox";
+ 
+@@ -16,6 +17,7 @@ export default function NavigationFooter() {
+       }}
+     >
+       <TorConnectWatchdogAlert />
++      <TorVersionAlert />
+       <PasswordlessWalletAlert />
+       <ReleaseNoticeAlert />
+       <UnfinishedSwapsAlert />
+diff --git a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+index 0cfeb64..93f78b3 100644
+--- a/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
++++ b/src-gui/src/renderer/components/pages/help/SettingsBox.tsx
+@@ -832,6 +832,14 @@ export type BuiltinTorStatus = {
+   ignored_torrc: boolean;
+   /** Seconds since the built-in Tor was started. */
+   started_secs_ago: number;
++  /** Version of the built-in Tor (gap G-D2). */
++  version: string | null;
++  /** What the Tor network's recommended list says about it. */
++  version_status: string | null;
++  /** Warning about the Tor version, if any. */
++  version_warning: string | null;
++  /** New swaps are refused because of the Tor version. */
++  version_refuses_swaps: boolean;
+ };
+ 
+ export function TorSettings() {
+@@ -1079,6 +1087,17 @@ function TorBridgeSettings({ builtin }: { builtin: BuiltinTorStatus | null }) {
+             Now: bridges in use: {builtin.bridges}.
+           </Typography>
+         )}
++        {builtin?.version && (
++          <Typography variant="caption" display="block">
++            Built-in Tor {builtin.version}
++            {builtin.version_status ? ` (${builtin.version_status} by the Tor network)` : ""}.
++          </Typography>
++        )}
++        {builtin?.version_warning && (
++          <Typography variant="caption" color="warning.main" display="block">
++            {builtin.version_warning}
++          </Typography>
++        )}
+         {builtin?.ignored_torrc && (
+           <Typography variant="caption" color="warning.main" display="block">
+             There is a hand-made torrc file in the app&apos;s Tor folder. It is
+diff --git a/src-tauri/src/builtin_tor.rs b/src-tauri/src/builtin_tor.rs
+index 98d935b..f1c91df 100644
+--- a/src-tauri/src/builtin_tor.rs
++++ b/src-tauri/src/builtin_tor.rs
+@@ -59,6 +59,14 @@ pub struct Status {
+     pub ignored_torrc: bool,
+     /// Seconds since this Tor was started (for the "cannot connect" warning).
+     pub started_secs_ago: u64,
++    /// Cairnport (gap G-D2): the version of the built-in Tor, from its first notice.
++    pub version: Option<String>,
++    /// What the Tor network's recommended list says about it ("recommended", "obsolete", ...).
++    pub version_status: Option<String>,
++    /// A warning about the Tor version for the user, if there is one.
++    pub version_warning: Option<String>,
++    /// True when new swaps are refused because of the Tor version.
++    pub version_refuses_swaps: bool,
+ }
+ 
+ struct Shared {
+@@ -90,10 +98,58 @@ pub fn status() -> Status {
+         let mut st = s.status.clone();
+         st.log_tail = s.log.iter().cloned().collect();
+         st.started_secs_ago = started.map_or(0, |t| t.elapsed().as_secs());
++        let now = unix_now();
++        st.version = cairnport_net::tor_version::version().map(|v| v.to_string());
++        st.version_status = cairnport_net::tor_version::network_status().map(|s| s.as_str().to_string());
++        st.version_warning = cairnport_net::tor_version::warning(now);
++        st.version_refuses_swaps = cairnport_net::tor_version::refusal(now).is_some();
+         st
+     })
+ }
+ 
++fn unix_now() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |d| d.as_secs())
++}
++
++/// How often the Tor network's recommended versions are read again (gap G-D2).
++const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
++
++/// Cairnport (gap G-D2): reads the consensus the built-in Tor downloaded and checked (it runs
++/// without a control port) and records what its `client-versions` list says about our Tor.
++fn check_network_version(data_dir: &Path) {
++    let Some(mine) = cairnport_net::tor_version::version() else {
++        return;
++    };
++    let consensus = ["cached-microdesc-consensus", "cached-consensus"]
++        .iter()
++        .find_map(|name| std::fs::read_to_string(data_dir.join(name)).ok());
++    let Some(list) = consensus.as_deref().and_then(cairnport_net::tor_version::client_versions) else {
++        return;
++    };
++    if list.is_empty() {
++        return;
++    }
++    let status = cairnport_net::tor_version::classify(mine, &list);
++    cairnport_net::tor_version::set_network_status(status, unix_now());
++}
++
++/// Checks the version now and then every [`VERSION_CHECK_INTERVAL`].
++fn spawn_version_checks(data_dir: PathBuf) {
++    let spawned = std::thread::Builder::new()
++        .name("portwallet-tor-version".into())
++        .spawn(move || {
++            loop {
++                check_network_version(&data_dir);
++                std::thread::sleep(VERSION_CHECK_INTERVAL);
++            }
++        });
++    if let Err(error) = spawned {
++        push_log(&format!("Cannot check the Tor version: {error}"));
++    }
++}
++
+ /// When the running Tor was started (bootstrap timer for the UI).
+ static STARTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+ 
+@@ -372,9 +428,11 @@ pub fn start(
+         s.status.bridges = bridges_text;
+         s.status.ignored_torrc = ignored;
+     });
++    cairnport_net::tor_version::set_state_file(&data_dir.join("portwallet-tor-version-status.txt"));
+     let addr = launch(&tor, data_dir, "127.0.0.1:auto")?;
+     *RUN_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) =
+         Some((tor, data_dir.to_path_buf(), addr));
++    spawn_version_checks(data_dir.to_path_buf());
+     Ok(Started::Running(addr))
+ }
+ 
+@@ -405,6 +463,9 @@ fn launch(tor: &Path, data_dir: &Path, socks: &str) -> Result<SocketAddr, String
+                 for line in BufReader::new(stdout).lines() {
+                     let Ok(line) = line else { break };
+                     push_log(&line);
++                    if let Some(version) = cairnport_net::tor_version::version_from_notice(&line) {
++                        cairnport_net::tor_version::set_version(version);
++                    }
+                     if let Some(addr) = parse_socks_listener(&line) {
+                         if let Some(tx) = tx.take() {
+                             let _ = tx.send(addr);
+@@ -771,6 +832,30 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
++    #[test]
++    fn network_version_status_comes_from_the_cached_consensus() {
++        let dir = std::env::temp_dir().join(format!("pw-tor-version-test-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        cairnport_net::tor_version::set_version(cairnport_net::tor_version::Version([0, 4, 8, 21]));
++        std::fs::write(
++            dir.join("cached-microdesc-consensus"),
++            "network-status-version 3 microdesc\nclient-versions 0.4.8.24,0.4.9.7\n",
++        )
++        .unwrap();
++        check_network_version(&dir);
++        assert_eq!(
++            cairnport_net::tor_version::network_status(),
++            Some(cairnport_net::tor_version::NetworkStatus::Obsolete)
++        );
++        let st = status();
++        assert_eq!(st.version.as_deref(), Some("0.4.8.21"));
++        assert_eq!(st.version_status.as_deref(), Some("obsolete"));
++        // Below the built-in floor: refused at once.
++        assert!(st.version_refuses_swaps);
++        assert!(cairnport_net::tor_version::check_new_swaps_allowed().is_err());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     #[test]
+     fn parses_tor_notices() {
+         assert_eq!(
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 9d54bb3..a56ac75 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1344,6 +1344,9 @@ pub async fn buy_xmr(
+     // cancel timelock (second sweep N-2). The swap itself checks again before locking.
+     // Cairnport (review M-2): no new swap while the VEY node holds off a deep reorganization.
+     monero_wallet.ensure_no_refused_reorg().await?;
++    // Cairnport (red-team D-2, gap G-D2): no new swap over a Tor below the app's floor or long
++    // unrecommended by the Tor network (only recorded when the app runs its built-in Tor).
++    cairnport_net::tor_version::check_new_swaps_allowed().map_err(|reason| anyhow::anyhow!(reason))?;
+     let max_xmr_pico = {
+         let height = monero_wallet
+             .direct_rpc_block_height()
+-- 
+2.43.0
+

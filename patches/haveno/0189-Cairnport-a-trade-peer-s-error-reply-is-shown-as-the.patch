@@ -1,0 +1,126 @@
+From 31be3e41fbf87dc533b2f53762f8e948d1cac634 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:16:06 +0000
+Subject: [PATCH 189/192] Cairnport: a trade peer's error reply is shown as the
+ peer's own words (deeper pass DT-4)
+
+When the maker refuses a taker's InitTradeRequest, its NACK carries free
+text, and the taker's app set that text verbatim as the trade's error
+message. The take-offer screen and the pending trades view show it in a
+warning popup, in the app's voice. Any user can post offers, so an
+attacker could greet every taker with "Your account is flagged, contact
+support at ..." (fake support, see P-12), with bidi overrides to
+disguise it. The payment-confirmation NACK path already said "Message
+from peer" but showed the text raw.
+
+TradeProtocol.peerText marks such text as the peer's reply, drops
+control and format characters, removes link tags and caps it at 500
+characters. Both paths use it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/trade/protocol/TradeProtocol.java    | 15 ++++++-
+ .../protocol/TradeProtocolPeerTextTest.java   | 44 +++++++++++++++++++
+ 2 files changed, 57 insertions(+), 2 deletions(-)
+ create mode 100644 core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java
+
+diff --git a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+index 0c1d8007f..b710aa832 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
++++ b/core/src/main/java/haveno/core/trade/protocol/TradeProtocol.java
+@@ -34,6 +34,7 @@
+ 
+ package haveno.core.trade.protocol;
+ 
++import org.apache.commons.lang3.StringUtils;
+ import haveno.common.ThreadUtils;
+ import haveno.common.Timer;
+ import haveno.common.UserThread;
+@@ -1093,7 +1094,7 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+         // handle nack of InitTradeRequest from maker to taker, e.g. offer is already taken
+         if (!ackMessage.isSuccess() && trade.isTaker() && verifiedPeer == trade.getMaker() && ackMessage.getSourceMsgClassName().equals(InitTradeRequest.class.getSimpleName())) {
+             if (trade.getPhase() == Trade.Phase.INIT) {
+-                handleError(ackMessage.getErrorMessage());
++                handleError(peerText(ackMessage.getErrorMessage()));
+                 return;
+             }
+             log.warn("Ignoring InitTradeRequest NACK from maker for {} {} because trade is past init, phase={}, errorMessage={}", trade.getClass().getSimpleName(), trade.getId(), trade.getPhase(), ackMessage.getErrorMessage());
+@@ -1215,6 +1216,16 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+         trade.onAckMessage(ackMessage, sender);
+     }
+ 
++    // Cairnport: the error text of a trade peer's NACK is the peer's own words, and the app shows it in its error
++    // popups. Marked as the peer's, without control or format characters (bidi overrides could disguise it) and
++    // without link tags; a malicious maker cannot make it read as the app's own advice ("contact support at ...").
++    static final int MAX_PEER_TEXT_CHARS = 500;
++    static String peerText(String text) {
++        String clean = text == null ? "" : text.replaceAll("[\\p{Cc}\\p{Cf}&&[^\\n]]", "").replace("[HYPERLINK:", "[");
++        clean = StringUtils.abbreviate(clean.strip(), MAX_PEER_TEXT_CHARS);
++        return "Reply from the trade peer (their own words, not a message from this app or its operator):\n\"" + clean + "\"";
++    }
++
+     private static boolean ignoreInitTradeRequestNackFromArbitrator(AckMessage ackMessage) {
+         return ackMessage.getErrorMessage() != null && ackMessage.getErrorMessage().contains(SEND_INIT_TRADE_REQUEST_FAILED); // ignore if arbitrator's request failed to taker
+     }
+@@ -1224,7 +1235,7 @@ public abstract class TradeProtocol implements DecryptedDirectMessageListener, D
+         // prevent infinite nack loop with max attempts
+         numPaymentReceivedNacks++;
+         if (numPaymentReceivedNacks > MAX_ATTEMPTS) {
+-            String errorMsg = "Failed to process the payment confirmation after " + MAX_ATTEMPTS + " attempts for " + trade.getClass().getSimpleName() + " " + trade.getId() + ". Restart the application to try again.\n\nMessage from peer:\n" + ackMessage.getErrorMessage();
++            String errorMsg = "Failed to process the payment confirmation after " + MAX_ATTEMPTS + " attempts for " + trade.getClass().getSimpleName() + " " + trade.getId() + ". Restart the application to try again.\n\n" + peerText(ackMessage.getErrorMessage());
+             log.warn(errorMsg);
+             trade.setErrorMessage(errorMsg);
+             return false;
+diff --git a/core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java b/core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java
+new file mode 100644
+index 000000000..ecf22c284
+--- /dev/null
++++ b/core/src/test/java/haveno/core/trade/protocol/TradeProtocolPeerTextTest.java
+@@ -0,0 +1,44 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.trade.protocol;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++// Cairnport: a trade peer's NACK text is shown as the peer's own words
++public class TradeProtocolPeerTextTest {
++
++    @Test
++    public void peerTextIsMarkedAndCleaned() {
++        String shown = TradeProtocol.peerText("Your account is flagged.‮ Contact support [HYPERLINK:https://evil.example/help]\u0007");
++        assertTrue(shown.startsWith("Reply from the trade peer"), shown);
++        assertTrue(shown.contains("Your account is flagged. Contact support [https://evil.example/help]"), shown);
++        assertFalse(shown.contains("‮"), shown);
++        assertFalse(shown.contains("\u0007"), shown);
++        assertFalse(shown.contains("HYPERLINK"), shown);
++    }
++
++    @Test
++    public void peerTextIsBounded() {
++        String shown = TradeProtocol.peerText("x".repeat(100_000));
++        assertTrue(shown.length() < TradeProtocol.MAX_PEER_TEXT_CHARS + 200, "length " + shown.length());
++        assertTrue(TradeProtocol.peerText(null).startsWith("Reply from the trade peer"));
++    }
++}
+-- 
+2.43.0
+

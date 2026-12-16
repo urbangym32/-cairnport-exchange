@@ -2,7 +2,7 @@
 """Second sweep N-1: signed checkpoints and the deep-reorg limit on real veylorahd nodes.
 
 Private, isolated testnet nodes on 127.0.0.1 only (fixed difficulty 1; Veylorah's daemon has no
-regtest mode); nothing else is contacted. Needs a veylorahd built from Veylorah 806e8a8 +
+regtest mode); nothing else is contacted. Needs a veylorahd built from Veylorah 56207ef +
 patches/veylorah-fcmp (0012 and later):
 
   python3 -I tests/vey-checkpoints/regtest_signed_checkpoints.py /path/to/veylorahd

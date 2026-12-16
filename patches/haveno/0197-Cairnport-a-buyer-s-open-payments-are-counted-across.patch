@@ -1,0 +1,340 @@
+From 3e46bf84a45c94e46f939f5dc3964e0d2038e2ac Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:57:06 +0000
+Subject: [PATCH 197/207] Cairnport: a buyer's open payments are counted across
+ sellers by the arbitrator, and capped (gap G-B8)
+
+A seller's confirmation tier counted only its own trades (and, for Bitcoin, the
+paying transaction's total value). A buyer paying many sellers in separate
+transactions, or in Monero, looked small to each seller, while one
+reorganisation could take back every payment at once.
+
+The arbitrator sees every trade it signs, so it now:
+- counts what each buyer (by signature key) has open in the payment coin across
+  its trades: neither released nor paid out, Bitcoin and Monero separately;
+- refuses a new trade that would take one buyer's open payments above a cap
+  (cairnport.arbitratorBuyerOpenCapSat / ...Pico, default the automatic release
+  limit of 15 BTC / 30 XMR, beyond which no seller releases automatically
+  anyway; it can only be lowered outside the test harness);
+- sends the buyer's open total with its DepositResponse (new optional field
+  cairnport_buyer_open_payment = 10; older nodes ignore it).
+
+The seller keeps the largest figure it received for the trade and its tier now
+looks at the largest of its own open trades, the paying transaction and that
+figure. The figure can only raise confirmations, so an arbitrator that
+misreports it can at most delay a release.
+
+Residual: a buyer using several identities is counted as several buyers, and a
+figure is a snapshot taken when the arbitrator answers the deposits (later
+trades of the same buyer raise only the later trades' figures); the cap bounds
+both per identity.
+
+Tests: CairnportRound6Test.arbitratorCountsBuyersOpenPayments,
+sellerKeepsArbitratorsFigure.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../java/haveno/core/trade/TradeManager.java  | 15 +++++
+ .../cairnport/CairnportPaymentWatcher.java    | 66 +++++++++++++++++++
+ .../core/trade/messages/DepositResponse.java  | 22 ++++++-
+ .../ArbitratorProcessDepositRequest.java      | 15 ++++-
+ .../tasks/ProcessDepositResponse.java         |  6 ++
+ .../trade/cairnport/CairnportRound6Test.java  | 49 ++++++++++++++
+ proto/src/main/proto/pb.proto                 |  1 +
+ 7 files changed, 172 insertions(+), 2 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/TradeManager.java b/core/src/main/java/haveno/core/trade/TradeManager.java
+index 9bb68fbf9..36a9f5c5e 100644
+--- a/core/src/main/java/haveno/core/trade/TradeManager.java
++++ b/core/src/main/java/haveno/core/trade/TradeManager.java
+@@ -1017,6 +1017,11 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+                     throw new IllegalStateException("the arbitrator has no account password and takes no new trades");
+                 haveno.core.trade.cairnport.CairnportTradeSafety.checkOfferWithinCap(BigInteger.valueOf(request.getTradeAmount()), offer.getMaxBuyerSecurityDeposit(), offer.getMaxSellerSecurityDeposit(), java.util.List.of(offer.getPubKeyRing(), request.getTakerPubKeyRing()));
+                 haveno.core.trade.cairnport.CairnportMarkets.checkOffer(offer); // cairnport: Bitcoin and Monero payments only
++                // gap G-B8: one buyer's unreleased payments across this arbitrator's trades stay within a cap
++                String buyerCap = haveno.core.trade.cairnport.CairnportPaymentWatcher.buyerOpenPaymentRefusal(offer.getCounterCurrencyCode(),
++                        (offer.isBuyOffer() ? offer.getPubKeyRing() : request.getTakerPubKeyRing()).getSignaturePubKeyBytes(),
++                        cairnportPaymentAtomic(offer, request.getTradePrice(), BigInteger.valueOf(request.getTradeAmount())), getObservableList());
++                if (buyerCap != null) throw new IllegalStateException(buyerCap);
+                 haveno.core.cairnport.admin.CairnportAdminPause.checkNotPaused(offer, "start a new trade"); // admin stage 3: emergency pause
+             } catch (Exception e) {
+                 log.warn("Rejecting InitTradeRequest to arbitrator, tradeId={}, error={}", request.getOfferId(), e.getMessage());
+@@ -1613,6 +1618,16 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
+     }
+ 
+ 
++    /** Gap G-B8: a new trade's payment in atomic units of its payment coin (sat or piconero), 0 if not a watched coin. */
++    private static long cairnportPaymentAtomic(Offer offer, long tradePrice, BigInteger tradeAmount) {
++        String market = offer.getCounterCurrencyCode();
++        boolean btc = haveno.core.trade.cairnport.CairnportPaymentWatcher.BTC.equals(market);
++        if (!btc && !haveno.core.trade.cairnport.CairnportPaymentWatcher.XMR.equals(market)) return 0;
++        haveno.core.monetary.Volume volume = haveno.core.monetary.Price.valueOf(market, tradePrice).getVolumeByAmount(tradeAmount);
++        volume = haveno.core.util.VolumeUtil.getAdjustedVolume(volume, offer.getPaymentMethod().getId());
++        return btc ? volume.getValue() : Math.multiplyExact(volume.getValue(), 10_000L);
++    }
++
+     ///////////////////////////////////////////////////////////////////////////////////////////
+     // Getters, Utils
+     ///////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+index f7b6f1421..d81f4ac69 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPaymentWatcher.java
+@@ -217,6 +217,69 @@ public final class CairnportPaymentWatcher {
+         return (int) Math.max(minimum, confirmationsFor(tiers, amount));
+     }
+ 
++    /**
++     * Gap G-B8: the most a buyer may have open (paid or due, not yet released) in one payment coin across the trades one
++     * arbitrator signs; above it the arbitrator takes no new trade from that buyer. Default: the automatic release limit
++     * (beyond it no seller releases automatically anyway); it can only be lowered outside the test harness.
++     */
++    static final long ARBITRATOR_BUYER_OPEN_CAP_BTC = CairnportSettings.atMost("cairnport.arbitratorBuyerOpenCapSat", BTC_MAX_AUTO_RELEASE);
++    static final long ARBITRATOR_BUYER_OPEN_CAP_XMR = CairnportSettings.atMost("cairnport.arbitratorBuyerOpenCapPico", XMR_MAX_AUTO_RELEASE);
++
++    /** A trade's payment in atomic units of its payment coin (sat or piconero), 0 if unknown or not a watched coin. */
++    static long paymentAtomic(Trade trade) {
++        haveno.core.monetary.Volume v = trade.getVolume();
++        if (v == null) return 0;
++        if (isBtcTrade(trade)) return v.getValue();
++        if (isXmrTrade(trade)) return Math.multiplyExact(v.getValue(), PICO_PER_VOLUME_UNIT);
++        return 0;
++    }
++
++    /**
++     * Gap G-B8, arbitrator: what the buyer with this signature key has open in this payment coin across the arbitrator's
++     * trades (not released and not paid out), in atomic units. Sellers raise their confirmations with it, because one
++     * reorganisation could take back every payment the buyer made, to every seller.
++     */
++    public static long buyerOpenPayment(String market, byte[] buyerSignatureKey, java.util.Collection<Trade> trades) {
++        long total = 0;
++        for (Trade t : trades) {
++            if (!t.isArbitrator() || t.isPayoutPublished() || t.isPaymentReceived()) continue;
++            if (!(XMR.equals(market) ? isXmrTrade(t) : BTC.equals(market) && isBtcTrade(t))) continue;
++            if (t.getBuyer() == null || t.getBuyer().getPubKeyRing() == null
++                    || !java.util.Arrays.equals(t.getBuyer().getPubKeyRing().getSignaturePubKeyBytes(), buyerSignatureKey)) continue;
++            total = Math.addExact(total, paymentAtomic(t));
++        }
++        return total;
++    }
++
++    /** Gap G-B8, arbitrator: null if a new trade paying {@code newPayment} keeps the buyer within the cap, else why not. */
++    @Nullable
++    public static String buyerOpenPaymentRefusal(String market, byte[] buyerSignatureKey, long newPayment, java.util.Collection<Trade> trades) {
++        if (!BTC.equals(market) && !XMR.equals(market)) return null;
++        long cap = XMR.equals(market) ? ARBITRATOR_BUYER_OPEN_CAP_XMR : ARBITRATOR_BUYER_OPEN_CAP_BTC;
++        long open = buyerOpenPayment(market, buyerSignatureKey, trades);
++        if (Math.addExact(open, Math.max(0, newPayment)) <= cap) return null;
++        return "the buyer already has " + open + " (atomic units of " + market + ") open in trades with this arbitrator; with this trade it would exceed the "
++                + cap + " cap on one buyer's unreleased payments";
++    }
++
++    /** Gap G-B8, seller: keeps the arbitrator's figure of the buyer's open payments for this trade (the largest seen). */
++    public synchronized void recordBuyerNetworkPayment(String tradeId, long amount) {
++        if (amount <= 0) return;
++        JsonObject state = readState();
++        if (!state.has("buyerNetworkOpen")) state.add("buyerNetworkOpen", new JsonObject());
++        JsonObject open = state.getAsJsonObject("buyerNetworkOpen");
++        if (open.has(tradeId) && open.get(tradeId).getAsLong() >= amount) return;
++        open.addProperty(tradeId, amount);
++        writeState(state);
++    }
++
++    private synchronized long buyerNetworkPayment(String tradeId) {
++        JsonObject state = readState();
++        if (!state.has("buyerNetworkOpen")) return 0;
++        JsonObject open = state.getAsJsonObject("buyerNetworkOpen");
++        return open.has(tradeId) ? open.get(tradeId).getAsLong() : 0;
++    }
++
+     /** The last admin tiers per market that passed {@link #validTiers} (review B-2). */
+     private static final Map<String, long[][]> lastValidAdminTiers = new ConcurrentHashMap<>();
+ 
+@@ -258,6 +321,9 @@ public final class CairnportPaymentWatcher {
+         // review B-8: what a reorg could take back is the buyer's whole payment, across sellers: for Bitcoin the paying
+         // transaction's total value (a buyer paying many sellers in one transaction shows up here); the larger counts
+         total = Math.max(total, chainExposure);
++        // gap G-B8: and what the arbitrator saw the buyer have open across all its trades in this coin (separate payments
++        // to several sellers, Bitcoin or Monero); the arbitrator's figure can only raise the requirement
++        total = Math.max(total, buyerNetworkPayment(trade.getId()));
+         int now = tierConfirmations(market, total, minimum);
+         JsonObject state = readState();
+         JsonObject entry = state.getAsJsonObject("trades").getAsJsonObject(trade.getId());
+diff --git a/core/src/main/java/haveno/core/trade/messages/DepositResponse.java b/core/src/main/java/haveno/core/trade/messages/DepositResponse.java
+index a4fba866a..d54664403 100644
+--- a/core/src/main/java/haveno/core/trade/messages/DepositResponse.java
++++ b/core/src/main/java/haveno/core/trade/messages/DepositResponse.java
+@@ -40,6 +40,8 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+     private final String cairnportFcmpTakerShareHex;
+     @Nullable
+     private final String cairnportFcmpArbitratorShareHex;
++    /** Gap G-B8: what the buyer has open (unreleased) in this payment coin across the arbitrator's trades, 0 if not given. */
++    private final long cairnportBuyerOpenPayment;
+ 
+     public DepositResponse(String tradeId,
+                                      String uid,
+@@ -61,7 +63,23 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+                                      @Nullable String cairnportFcmpMakerShareHex,
+                                      @Nullable String cairnportFcmpTakerShareHex,
+                                      @Nullable String cairnportFcmpArbitratorShareHex) {
++        this(tradeId, uid, messageVersion, currentDate, errorMessage, buyerSecurityDeposit, sellerSecurityDeposit,
++                cairnportFcmpMakerShareHex, cairnportFcmpTakerShareHex, cairnportFcmpArbitratorShareHex, 0);
++    }
++
++    public DepositResponse(String tradeId,
++                                     String uid,
++                                     String messageVersion,
++                                     long currentDate,
++                                     String errorMessage,
++                                     long buyerSecurityDeposit,
++                                     long sellerSecurityDeposit,
++                                     @Nullable String cairnportFcmpMakerShareHex,
++                                     @Nullable String cairnportFcmpTakerShareHex,
++                                     @Nullable String cairnportFcmpArbitratorShareHex,
++                                     long cairnportBuyerOpenPayment) {
+         super(messageVersion, tradeId, uid);
++        this.cairnportBuyerOpenPayment = Math.max(0, cairnportBuyerOpenPayment);
+         this.cairnportFcmpMakerShareHex = cairnportFcmpMakerShareHex;
+         this.cairnportFcmpTakerShareHex = cairnportFcmpTakerShareHex;
+         this.cairnportFcmpArbitratorShareHex = cairnportFcmpArbitratorShareHex;
+@@ -88,6 +106,7 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+         Optional.ofNullable(cairnportFcmpMakerShareHex).ifPresent(builder::setCairnportFcmpMakerShareHex);
+         Optional.ofNullable(cairnportFcmpTakerShareHex).ifPresent(builder::setCairnportFcmpTakerShareHex);
+         Optional.ofNullable(cairnportFcmpArbitratorShareHex).ifPresent(builder::setCairnportFcmpArbitratorShareHex);
++        if (cairnportBuyerOpenPayment > 0) builder.setCairnportBuyerOpenPayment(cairnportBuyerOpenPayment);
+ 
+         return getNetworkEnvelopeBuilder().setDepositResponse(builder).build();
+     }
+@@ -104,7 +123,8 @@ public final class DepositResponse extends TradeMessage implements DirectMessage
+                 proto.getSellerSecurityDeposit(),
+                 ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpMakerShareHex()),
+                 ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpTakerShareHex()),
+-                ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpArbitratorShareHex()));
++                ProtoUtil.stringOrNullFromProto(proto.getCairnportFcmpArbitratorShareHex()),
++                proto.getCairnportBuyerOpenPayment());
+     }
+ 
+     @Override
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+index 3336a6a27..2f3707c68 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ArbitratorProcessDepositRequest.java
+@@ -301,6 +301,19 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+             arbitratorShare = trade.getArbitrator().getCairnportFcmpShareHex();
+         }
+ 
++        // gap G-B8: what the buyer has open in this payment coin across this arbitrator's trades, so each seller's
++        // confirmations cover every payment one reorganisation could take back
++        long buyerOpenPayment = 0;
++        if (errorMessage == null) {
++            try {
++                String market = trade.getOffer().getCounterCurrencyCode();
++                buyerOpenPayment = haveno.core.trade.cairnport.CairnportPaymentWatcher.buyerOpenPayment(market,
++                        trade.getBuyer().getPubKeyRing().getSignaturePubKeyBytes(), processModel.getTradeManager().getObservableList());
++            } catch (RuntimeException e) {
++                log.warn("Cairnport: could not count the buyer's open payments for {}: {}", trade.getShortId(), e.getMessage());
++            }
++        }
++
+         // create deposit response
+         DepositResponse response = new DepositResponse(
+                 trade.getOffer().getId(),
+@@ -310,7 +323,7 @@ public class ArbitratorProcessDepositRequest extends TradeTask {
+                 errorMessage,
+                 trade.getBuyer().getSecurityDeposit().longValue(),
+                 trade.getSeller().getSecurityDeposit().longValue(),
+-                makerShare, takerShare, arbitratorShare);
++                makerShare, takerShare, arbitratorShare, buyerOpenPayment);
+ 
+         // send deposit response to maker and taker
+         sendDepositResponse(trade.getMaker().getNodeAddress(), trade.getMaker().getPubKeyRing(), response);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+index aaaf92ed3..bfcb57f4b 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessDepositResponse.java
+@@ -99,6 +99,12 @@ public class ProcessDepositResponse extends TradeTask {
+                   trade.hasBuyerAsTakerWithoutDeposit() ? BigInteger.ZERO : trade.getBuyerSecurityDepositBeforeMiningFee());
+           recordSecurityDeposit(trade.getSeller(), "seller", message.getSellerSecurityDeposit(), trade.getSellerSecurityDepositBeforeMiningFee());
+ 
++          // gap G-B8: the seller keeps the arbitrator's figure of the buyer's open payments (it can only raise confirmations)
++          if (trade instanceof haveno.core.trade.SellerTrade && message.getCairnportBuyerOpenPayment() > 0) {
++              haveno.core.trade.cairnport.CairnportPaymentWatcher watcher = haveno.core.trade.cairnport.CairnportPaymentWatcher.get();
++              if (watcher != null) watcher.recordBuyerNetworkPayment(trade.getId(), message.getCairnportBuyerOpenPayment());
++          }
++
+           // set success state
+           trade.setStateIfValidTransitionTo(Trade.State.ARBITRATOR_PUBLISHED_DEPOSIT_TXS);
+           if (trade instanceof haveno.core.trade.MakerTrade) haveno.core.xmr.wallet.CairnportFeePolicy.makerDepositCommitted(trade.getId()); // Cairnport
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+index 7ed662a62..5240668a9 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+@@ -56,4 +56,53 @@ public class CairnportRound6Test {
+         org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.btcNodeCountProblem(java.util.List.of("http://127.0.0.1:8332", "http://127.0.0.1:18332"), false));
+         org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.btcNodeCountProblem(java.util.List.of("http://127.0.0.1:8332"), true));
+     }
++
++    private static Trade arbitratorTrade(String coin, PubKeyRing buyer, long volume, boolean released) {
++        Trade t = org.mockito.Mockito.mock(Trade.class);
++        haveno.core.offer.Offer offer = org.mockito.Mockito.mock(haveno.core.offer.Offer.class);
++        haveno.core.offer.OfferPayload payload = org.mockito.Mockito.mock(haveno.core.offer.OfferPayload.class);
++        org.mockito.Mockito.when(payload.getCurrencyCode()).thenReturn(coin);
++        org.mockito.Mockito.when(offer.getOfferPayload()).thenReturn(payload);
++        org.mockito.Mockito.when(t.getOffer()).thenReturn(offer);
++        org.mockito.Mockito.when(t.isArbitrator()).thenReturn(true);
++        org.mockito.Mockito.when(t.isPaymentReceived()).thenReturn(released);
++        haveno.core.trade.protocol.TradePeer peer = new haveno.core.trade.protocol.TradePeer();
++        peer.setPubKeyRing(buyer);
++        org.mockito.Mockito.when(t.getBuyer()).thenReturn(peer);
++        org.mockito.Mockito.when(t.getVolume()).thenReturn(new haveno.core.monetary.Volume(haveno.core.monetary.CryptoMoney.valueOf(coin, volume)));
++        return t;
++    }
++
++    // gap G-B8: the arbitrator counts one buyer's open payments across sellers and caps them
++    @Test
++    public void arbitratorCountsBuyersOpenPayments() {
++        PubKeyRing buyer = ring(Sig.generateKeyPair(), Encryption.generateKeyPair());
++        PubKeyRing other = ring(Sig.generateKeyPair(), Encryption.generateKeyPair());
++        java.util.List<Trade> trades = java.util.List.of(
++                arbitratorTrade("BTC", buyer, 4_000_000L, false),
++                arbitratorTrade("BTC", buyer, 4_000_000L, false),
++                arbitratorTrade("BTC", buyer, 9_000_000L, true),   // released: no longer at risk
++                arbitratorTrade("BTC", other, 7_000_000L, false),  // another buyer
++                arbitratorTrade("XMRM", buyer, 100_000_000L, false));
++        byte[] key = buyer.getSignaturePubKeyBytes();
++        org.junit.jupiter.api.Assertions.assertEquals(8_000_000L, CairnportPaymentWatcher.buyerOpenPayment("BTC", key, trades));
++        org.junit.jupiter.api.Assertions.assertEquals(100_000_000L * 10_000L, CairnportPaymentWatcher.buyerOpenPayment("XMRM", key, trades));
++        org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.buyerOpenPaymentRefusal("BTC", key, 1_000_000L, trades));
++        org.junit.jupiter.api.Assertions.assertNotNull(CairnportPaymentWatcher.buyerOpenPaymentRefusal("BTC", key, CairnportPaymentWatcher.ARBITRATOR_BUYER_OPEN_CAP_BTC, trades));
++        org.junit.jupiter.api.Assertions.assertNull(CairnportPaymentWatcher.buyerOpenPaymentRefusal("BTC", other.getSignaturePubKeyBytes(), CairnportPaymentWatcher.ARBITRATOR_BUYER_OPEN_CAP_BTC - 7_000_000L, trades));
++    }
++
++    // gap G-B8: the seller keeps the largest figure the arbitrator gave
++    @Test
++    public void sellerKeepsArbitratorsFigure() throws Exception {
++        java.io.File dir = java.nio.file.Files.createTempDirectory("cp-r6").toFile();
++        CairnportPaymentWatcher w = new CairnportPaymentWatcher(java.util.List.of(), null, null, 1, 3,
++                new java.io.File(dir, "keys.json"), new java.io.File(dir, "state.json"));
++        w.recordBuyerNetworkPayment("t1", 5_000L);
++        w.recordBuyerNetworkPayment("t1", 3_000L);
++        w.recordBuyerNetworkPayment("t1", 0L);
++        String state = java.nio.file.Files.readString(new java.io.File(dir, "state.json").toPath());
++        org.junit.jupiter.api.Assertions.assertEquals(5000L, com.google.gson.JsonParser.parseString(state).getAsJsonObject()
++                .getAsJsonObject("buyerNetworkOpen").get("t1").getAsLong(), state);
++    }
+ }
+diff --git a/proto/src/main/proto/pb.proto b/proto/src/main/proto/pb.proto
+index 165059007..0886a40b9 100644
+--- a/proto/src/main/proto/pb.proto
++++ b/proto/src/main/proto/pb.proto
+@@ -311,6 +311,7 @@ message DepositResponse {
+     string cairnport_fcmp_maker_share_hex = 7; // Cairnport FCMP++: relayed share announcements
+     string cairnport_fcmp_taker_share_hex = 8;
+     string cairnport_fcmp_arbitrator_share_hex = 9;
++    int64 cairnport_buyer_open_payment = 10; // gap G-B8: the buyer's open payments across the arbitrator's trades in this payment coin (sat or piconero)
+ }
+ 
+ message DepositsConfirmedMessage {
+-- 
+2.43.0
+

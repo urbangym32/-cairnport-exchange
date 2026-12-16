@@ -1,0 +1,304 @@
+From a14f54238ddf3e1eb1eaa8ff61cd57b96fd826fb Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:13:11 +0000
+Subject: [PATCH 77/79] Cairnport: swap recovery keys stay out of the log and
+ need the wallet password; keys are shown only for a wallet with a password,
+ and wrong passwords are slowed down one at a time (review R5-6, R5-10)
+
+R5-6. monero_recovery logged a swap's Monero spend and view keys at
+INFO into every log, and the Portwallet command returned them without
+the wallet password. In BtcRedeemed / XmrRedeemConstructed those keys
+control swap coins not yet swept. The log line keeps only the address
+and restore height; the command-line program prints the keys to the
+terminal instead of logging them; the Portwallet command takes the
+wallet password (checked like the seed) and the history page asks for
+it.
+
+R5-10. The password check let any input through for a wallet without a
+password, so the DT-7 dialog implied a protection that was not there,
+and the one-second delay was per call, so parallel guesses were not
+slowed. Revealing the seed, the Bitcoin keys or recovery keys now
+needs a wallet that has a password (the error says to set one first);
+setting the first password still works without one. Checks run one at
+a time behind a lock held through the delay, which doubles with each
+wrong password in a row (2 s up to 64 s).
+
+Tests: wallet password check outcome and delays.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../table/SwapMoneroRecoveryButton.tsx        |  27 +++--
+ src-gui/src/renderer/rpc.ts                   |   7 +-
+ src-tauri/src/commands.rs                     |   5 +-
+ swap/src/cli/api/request.rs                   | 111 ++++++++++++++++--
+ swap/src/cli/command.rs                       |   4 +-
+ 5 files changed, 129 insertions(+), 25 deletions(-)
+
+diff --git a/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx b/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx
+index 3ba3e46..2d7d4ba 100644
+--- a/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx
++++ b/src-gui/src/renderer/components/pages/history/table/SwapMoneroRecoveryButton.tsx
+@@ -10,7 +10,8 @@ import {
+ import { ButtonProps } from "@mui/material/Button";
+ import { BobStateName, GetSwapInfoResponseExt } from "models/tauriModelExt";
+ import TruncatedText from "renderer/components/other/TruncatedText";
+-import PromiseInvokeButton from "renderer/components/PromiseInvokeButton";
++import WalletPasswordDialog from "renderer/components/modal/password-entry/WalletPasswordDialog";
++import { useState } from "react";
+ import { getMoneroRecoveryKeys } from "renderer/rpc";
+ import { store } from "renderer/store/storeRenderer";
+ import {
+@@ -102,6 +103,7 @@ export function SwapMoneroRecoveryButton({
+   children,
+   ...props
+ }: { swap: GetSwapInfoResponseExt } & ButtonProps) {
++  const [askPassword, setAskPassword] = useState(false);
+   const isRecoverable =
+     swap.state_name === BobStateName.BtcRedeemed ||
+     swap.state_name === BobStateName.XmrRedeemConstructed ||
+@@ -111,19 +113,24 @@ export function SwapMoneroRecoveryButton({
+     return <></>;
+   }
+ 
++  // Cairnport: the keys are shown only after the wallet password was entered again.
+   return (
+     <>
+-      <PromiseInvokeButton
+-        onInvoke={(): Promise<MoneroRecoveryResponse> =>
+-          getMoneroRecoveryKeys(swap.swap_id)
+-        }
+-        onSuccess={(keys: MoneroRecoveryResponse) => {
++      <Button onClick={() => setAskPassword(true)} {...props}>
++        {children}
++      </Button>
++      <WalletPasswordDialog
++        open={askPassword}
++        title="Show recovery keys"
++        onClose={() => setAskPassword(false)}
++        onConfirm={async (password: string) => {
++          const keys: MoneroRecoveryResponse = await getMoneroRecoveryKeys(
++            swap.swap_id,
++            password,
++          );
+           store.dispatch(rpcSetMoneroRecoveryKeys([swap.swap_id, keys]));
+         }}
+-        {...props}
+-      >
+-        {children}
+-      </PromiseInvokeButton>
++      />
+       <MoneroRecoveryKeysDialog {...swap} />
+     </>
+   );
+diff --git a/src-gui/src/renderer/rpc.ts b/src-gui/src/renderer/rpc.ts
+index 1694cb4..e10aefa 100644
+--- a/src-gui/src/renderer/rpc.ts
++++ b/src-gui/src/renderer/rpc.ts
+@@ -6,7 +6,7 @@ import {
+   GetLogsArgs,
+   GetLogsResponse,
+   GetSwapInfoResponse,
+-  MoneroRecoveryArgs,
++  MoneroRecoveryWithPasswordArgs,
+   ResumeSwapArgs,
+   ResumeSwapResponse,
+   SuspendCurrentSwapResponse,
+@@ -371,13 +371,16 @@ export async function getCurrentSwapId() {
+   return await invokeNoArgs<GetCurrentSwapResponse>("get_current_swap");
+ }
+ 
++// Cairnport: the backend shows a swap's recovery keys only with the wallet password.
+ export async function getMoneroRecoveryKeys(
+   swapId: string,
++  password: string,
+ ): Promise<MoneroRecoveryResponse> {
+-  return await invoke<MoneroRecoveryArgs, MoneroRecoveryResponse>(
++  return await invoke<MoneroRecoveryWithPasswordArgs, MoneroRecoveryResponse>(
+     "monero_recovery",
+     {
+       swap_id: swapId,
++      password,
+     },
+   );
+ }
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index cf1aea0..d224ecb 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -13,7 +13,7 @@ use swap::cli::{
+             GetMoneroBalanceArgs, GetMoneroHistoryArgs, GetMoneroMainAddressArgs,
+             GetMoneroSeedArgs, GetMoneroSubaddressesArgs, GetMoneroSyncProgressArgs,
+             GetPendingApprovalsResponse, GetRestoreHeightArgs, GetSwapInfoArgs,
+-            GetSwapInfosAllArgs, GetSwapTimelockArgs, MoneroRecoveryArgs, RedactArgs,
++            GetSwapInfosAllArgs, GetSwapTimelockArgs, MoneroRecoveryWithPasswordArgs, RedactArgs,
+             RefreshP2PArgs, RejectApprovalArgs, RejectApprovalResponse, ResolveApprovalArgs,
+             ResumeSwapArgs, SendMoneroArgs, SetMoneroSubaddressLabelArgs,
+             SetMoneroWalletPasswordArgs, SetRestoreHeightArgs, SuspendCurrentSwapArgs,
+@@ -502,7 +502,8 @@ tauri_command!(get_balance, BalanceArgs);
+ tauri_command!(buy_xmr, BuyXmrArgs);
+ tauri_command!(resume_swap, ResumeSwapArgs);
+ tauri_command!(withdraw_btc, WithdrawBtcArgs);
+-tauri_command!(monero_recovery, MoneroRecoveryArgs);
++// Cairnport (review R5-6): the recovery keys need the wallet password, as the seed does.
++tauri_command!(monero_recovery, MoneroRecoveryWithPasswordArgs);
+ tauri_command!(get_logs, GetLogsArgs);
+ tauri_command!(cancel_and_refund, CancelAndRefundArgs);
+ tauri_command!(redact, RedactArgs);
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index bcef6a0..365b6da 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -840,18 +840,107 @@ impl Request for CheckWalletPasswordArgs {
+ 
+     async fn request(self, ctx: Arc<Context>) -> Result<Self::Response> {
+         let wallet = ctx.try_get_monero_manager().await?.main_wallet().await;
+-        check_wallet_password(&wallet, &self.password).await
++        // Review R5-10: keys are shown only for a wallet that has a password.
++        check_wallet_password(&wallet, &self.password, true).await
+     }
+ }
+ 
+-/// Cairnport: Ok if the wallet has no password or `password` is its password. A wrong
+-/// password costs a second, which slows down guessing through the app.
+-async fn check_wallet_password(wallet: &monero_sys::WalletHandle, password: &str) -> Result<()> {
+-    if wallet.has_password().await && !wallet.password_matches(password).await {
+-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+-        bail!("Wrong wallet password");
++/// Cairnport (review R5-6): a swap's Monero recovery keys, shown in Portwallet only with the
++/// wallet password (as the seed is).
++#[typeshare]
++#[derive(Serialize, Deserialize, Debug)]
++pub struct MoneroRecoveryWithPasswordArgs {
++    #[typeshare(serialized_as = "string")]
++    pub swap_id: Uuid,
++    pub password: String,
++}
++
++impl Request for MoneroRecoveryWithPasswordArgs {
++    type Response = serde_json::Value;
++
++    async fn request(self, ctx: Arc<Context>) -> Result<Self::Response> {
++        CheckWalletPasswordArgs { password: self.password }
++            .request(ctx.clone())
++            .await?;
++        MoneroRecoveryArgs { swap_id: self.swap_id }.request(ctx).await
++    }
++}
++
++/// Cairnport (review R5-10): wrong passwords entered so far. Checks run one at a time (the
++/// lock is held through the delay), so guesses sent in parallel are slowed down too.
++static PASSWORD_CHECKS: tokio::sync::Mutex<u32> = tokio::sync::Mutex::const_new(0);
++
++/// The delay after the `failures`-th wrong password in a row: 2 s, 4 s, ... up to 64 s.
++fn wrong_password_delay(failures: u32) -> std::time::Duration {
++    std::time::Duration::from_secs(1u64 << failures.clamp(1, 6))
++}
++
++/// What a password check concludes.
++#[derive(Debug, PartialEq, Eq)]
++enum PasswordCheck {
++    Ok,
++    NoPasswordSet,
++    Wrong,
++}
++
++fn password_check(has_password: bool, matches: bool, require_password: bool) -> PasswordCheck {
++    match (has_password, matches) {
++        (false, _) if require_password => PasswordCheck::NoPasswordSet,
++        (false, _) => PasswordCheck::Ok,
++        (true, true) => PasswordCheck::Ok,
++        (true, false) => PasswordCheck::Wrong,
++    }
++}
++
++/// Cairnport: Ok if `password` is the wallet's password. A wallet without a password passes
++/// only where `require_password` is false (setting the first password); revealing keys needs
++/// one (review R5-10). Wrong passwords cost a growing delay.
++async fn check_wallet_password(
++    wallet: &monero_sys::WalletHandle,
++    password: &str,
++    require_password: bool,
++) -> Result<()> {
++    let mut failures = PASSWORD_CHECKS.lock().await;
++    let has_password = wallet.has_password().await;
++    let matches = has_password && wallet.password_matches(password).await;
++    match password_check(has_password, matches, require_password) {
++        PasswordCheck::Ok => {
++            if has_password {
++                *failures = 0;
++            }
++            Ok(())
++        }
++        PasswordCheck::NoPasswordSet => bail!(
++            "This wallet has no password. Set one first (Change Password); keys are shown only after the wallet password is entered"
++        ),
++        PasswordCheck::Wrong => {
++            *failures = failures.saturating_add(1);
++            tokio::time::sleep(wrong_password_delay(*failures)).await;
++            bail!("Wrong wallet password")
++        }
++    }
++}
++
++#[cfg(test)]
++mod wallet_password_tests {
++    use super::*;
++
++    #[test]
++    fn keys_need_a_wallet_with_a_password() {
++        assert_eq!(password_check(false, false, true), PasswordCheck::NoPasswordSet);
++        assert_eq!(password_check(false, false, false), PasswordCheck::Ok);
++        assert_eq!(password_check(true, true, true), PasswordCheck::Ok);
++        assert_eq!(password_check(true, false, true), PasswordCheck::Wrong);
++        assert_eq!(password_check(true, false, false), PasswordCheck::Wrong);
++    }
++
++    #[test]
++    fn wrong_passwords_cost_more_each_time() {
++        assert_eq!(wrong_password_delay(1).as_secs(), 2);
++        assert_eq!(wrong_password_delay(2).as_secs(), 4);
++        assert_eq!(wrong_password_delay(6).as_secs(), 64);
++        assert_eq!(wrong_password_delay(1000).as_secs(), 64);
+     }
+-    Ok(())
+ }
+ 
+ #[typeshare]
+@@ -868,7 +957,7 @@ impl Request for SetMoneroWalletPasswordArgs {
+         super::wallet_setup::check_new_wallet_password(&self.password)?;
+         let wallet_manager = ctx.try_get_monero_manager().await?;
+         let wallet = wallet_manager.main_wallet().await;
+-        check_wallet_password(&wallet, &self.current_password).await?;
++        check_wallet_password(&wallet, &self.current_password, false).await?;
+ 
+         wallet.set_password(self.password).await?;
+         wallet.store_in_current_file().await?;
+@@ -1760,7 +1849,9 @@ pub async fn monero_recovery(
+         view_key.public().0.decompress(),
+     );
+ 
+-    tracing::info!(restore_height=%restore_height, address=%address, spend_key=%spend_key, view_key=%view_key, "Monero recovery information");
++    // Cairnport (review R5-6): never the keys in the log; they control the swap's coins until
++    // they are swept. The command line prints them (see `cli::command`).
++    tracing::info!(restore_height=%restore_height, address=%address, "Monero recovery information requested");
+ 
+     Ok(json!({
+         "address": address.to_string(),
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 9113777..233cf56 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -267,7 +267,9 @@ async fn apply_defaults(
+                 .build(context.clone())
+                 .await?;
+ 
+-            MoneroRecoveryArgs { swap_id }.request(context).await?;
++            // Cairnport (review R5-6): the keys go to the terminal only, not to the log.
++            let keys = MoneroRecoveryArgs { swap_id }.request(context).await?;
++            println!("{}", serde_json::to_string_pretty(&keys)?);
+         }
+     }
+     Ok(())
+-- 
+2.43.0
+

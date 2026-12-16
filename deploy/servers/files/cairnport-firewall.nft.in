@@ -1,0 +1,63 @@
+#!/usr/sbin/nft -f
+# Cairnport: only Tor leaves this server for Cairnport's programs. Written by cairnport-server.sh from
+# files/cairnport-firewall.nft.in (edit that, not this) and loaded by cairnport-firewall.service.
+# Its own tables only: other firewall rules on this server (VEY, website, pool) are not touched.
+#
+#   cairnport-seed   (seed node)      : only its own Tor (9160 SOCKS, 9161 control) and this server's VEY
+#                                       restricted RPC (@VEY_RPC_PORT@), all on 127.0.0.1. No DNS, nothing else.
+#   cairnport-price  (price node)     : every TCP connection goes to Tor's TransPort (9170) and every DNS lookup
+#   cairnport-build  (its build user)   to Tor's DNSPort (9171), instance cpprice. Nothing else: no other local
+#                                       port (no pool wallet, no VEY control RPC), no IPv6, no other UDP. The build
+#                                       user may also reach local ports 32768-60999 (its own Gradle daemon) that
+#                                       no other program listens on.
+# Replies on connections that were allowed (and on the seed's 2002 and the price node's 8078) pass.
+# Anything else these users try is dropped and counted ("cairnport-server.sh status").
+
+table inet cairnport
+delete table inet cairnport
+table ip cairnport_nat
+delete table ip cairnport_nat
+
+table ip cairnport_nat {
+    chain output {
+        type nat hook output priority -100; policy accept;
+@PRICE@        # DNS first, whatever the resolver address (also the 127.0.0.53 stub, which would look up in the clear)
+@PRICE@        meta skuid { "cairnport-price", "cairnport-build" } udp dport 53 redirect to :9171
+@PRICE@        # every TCP connection that leaves this machine goes into Tor (local ones are filtered below)
+@PRICE@        meta skuid { "cairnport-price", "cairnport-build" } ip daddr != 127.0.0.0/8 meta l4proto tcp redirect to :9170
+    }
+}
+
+table inet cairnport {
+    counter seed_leak {}
+    counter price_leak {}
+    set build_deny { type inet_service; }
+
+    chain output {
+        type filter hook output priority 0; policy accept;
+        # match on the address, not on "oif lo": after the redirect above the route is only fixed later
+        meta skuid "cairnport-seed" ct state established,related accept
+        meta skuid "cairnport-seed" ip daddr 127.0.0.1 tcp dport { 9160, 9161, @VEY_RPC_PORT@ } ct state new accept
+        meta skuid "cairnport-seed" counter name seed_leak log prefix "cairnport-seed-leak " level warn drop
+
+@PRICE@        meta skuid { "cairnport-price", "cairnport-build" } ct state established,related accept
+@PRICE@        meta skuid { "cairnport-price", "cairnport-build" } ip daddr 127.0.0.1 tcp dport 9170 ct state new accept
+@PRICE@        meta skuid { "cairnport-price", "cairnport-build" } ip daddr 127.0.0.1 udp dport 9171 accept
+@PRICE@        # the price node calling itself (its own port; seen on the first server)
+@PRICE@        meta skuid "cairnport-price" ip daddr 127.0.0.1 tcp dport 8078 ct state new accept
+@PRICE@        # Gradle talks to its own build daemon on a random high local port. Every port another program
+@PRICE@        # listens on is put in build_deny right before each build (cairnport-server.sh price); the VEY
+@PRICE@        # and Monero RPC ports are always refused.
+@PRICE@        meta skuid "cairnport-build" ip daddr 127.0.0.1 tcp dport @build_deny counter name price_leak drop
+@PRICE@        meta skuid "cairnport-build" ip daddr 127.0.0.1 tcp dport { 18080-18099, 28080-28099, 38080-38099, 48080-48099, 58080-58099 } counter name price_leak drop
+@PRICE@        meta skuid "cairnport-build" ip daddr 127.0.0.1 tcp dport 32768-60999 ct state new accept
+@PRICE@        meta skuid { "cairnport-price", "cairnport-build" } counter name price_leak log prefix "cairnport-price-leak " level warn drop
+    }
+
+    chain input {
+        type filter hook input priority 0; policy accept;
+        # the seed listens on all interfaces; only its onion service (through loopback) may reach it
+        iif "lo" accept
+        tcp dport { 2002, 8078 } counter drop
+    }
+}
