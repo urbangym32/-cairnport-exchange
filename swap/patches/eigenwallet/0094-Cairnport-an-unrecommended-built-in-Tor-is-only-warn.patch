@@ -1,0 +1,156 @@
+From d27d1672b52536800c35e60eb6a7c9d251ce83ba Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 18:33:01 +0000
+Subject: [PATCH 94/94] Cairnport: an unrecommended built-in Tor is only warned
+ about; new swaps stop only for an obsolete one, after 30 days (review R6-13)
+
+Gap G-D2 refused new swaps 14 days after the Tor network first called the
+built-in Tor "unrecommended". That happens with routine Tor point releases,
+so every Portwallet release would have had to follow Tor within 14 days or
+its buyers would lose new swaps.
+
+Now an unrecommended Tor is warned about (swaps go on); new swaps are
+refused only for a Tor the network calls obsolete (older than every
+recommended version), 30 days after this computer first saw it so (kept on
+disk as before). The built-in floor for releases with known security flaws
+still refuses at once.
+
+Test: refusal_comes_after_the_grace_period_and_survives_a_restart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cairnport-net/src/tor_version.rs              | 59 ++++++++++++-------
+ .../components/alert/TorVersionAlert.tsx      |  5 +-
+ 2 files changed, 40 insertions(+), 24 deletions(-)
+
+diff --git a/cairnport-net/src/tor_version.rs b/cairnport-net/src/tor_version.rs
+index b064041..ad3761b 100644
+--- a/cairnport-net/src/tor_version.rs
++++ b/cairnport-net/src/tor_version.rs
+@@ -8,11 +8,12 @@
+ //! - the Tor network's own list of recommended client versions (`client-versions` in the
+ //!   consensus Tor downloaded and checked; the built-in Tor runs without a control port, so the
+ //!   app reads Tor's cached consensus file). A version the network calls unrecommended or
+-//!   obsolete is warned about at once; new swaps are refused once this computer has seen the
+-//!   same version unrecommended for [`UNRECOMMENDED_GRACE_DAYS`] or obsolete for
++//!   obsolete is warned about at once. Review R6-13: an unrecommended version is only warned
++//!   about (routine Tor point releases make the previous one unrecommended within days, and a
++//!   Portwallet release cannot always follow that fast); new swaps are refused only once this
++//!   computer has seen the version obsolete (older than every recommended version) for
+ //!   [`OBSOLETE_GRACE_DAYS`] days (the first-seen time is kept on disk, so a restart does not
+-//!   start the grace period again). The directory authorities often drop a patch release soon
+-//!   after a security release; the grace period leaves time to install an updated Portwallet.
++//!   start the grace period again). Known security flaws are covered by the floor above.
+ //!
+ //! Swaps already running are never stopped by this check.
+ 
+@@ -22,8 +23,8 @@ use std::sync::Mutex;
+ 
+ /// The oldest acceptable release of each series that is still accepted at all.
+ pub const MINIMUM_IN_SERIES: [Version; 2] = [Version([0, 4, 8, 23]), Version([0, 4, 9, 6])];
+-pub const UNRECOMMENDED_GRACE_DAYS: u64 = 14;
+-pub const OBSOLETE_GRACE_DAYS: u64 = 7;
++/// Review R6-13: how long an obsolete Tor still starts new swaps (warned about meanwhile).
++pub const OBSOLETE_GRACE_DAYS: u64 = 30;
+ const DAY_SECS: u64 = 24 * 60 * 60;
+ 
+ /// A Tor version `a.b.c.d` (a status tag such as `-alpha` or `-rc` is ignored).
+@@ -92,13 +93,17 @@ impl NetworkStatus {
+         }
+     }
+ 
++    /// Days after which new swaps are refused (review R6-13: obsolete only).
+     fn grace_days(&self) -> Option<u64> {
+         match self {
+-            NetworkStatus::Unrecommended => Some(UNRECOMMENDED_GRACE_DAYS),
+             NetworkStatus::Obsolete => Some(OBSOLETE_GRACE_DAYS),
+             _ => None,
+         }
+     }
++
++    fn is_warned(&self) -> bool {
++        matches!(self, NetworkStatus::Unrecommended | NetworkStatus::Obsolete)
++    }
+ }
+ 
+ /// Classifies `mine` against the recommended `list`, like Tor does.
+@@ -250,13 +255,21 @@ pub fn warning(now: u64) -> Option<String> {
+     let state = state();
+     let version = state.version?;
+     let status = state.network?;
+-    let grace = status.grace_days()?;
++    if !status.is_warned() {
++        return None;
++    }
+     let days = now.saturating_sub(state.first_seen) / DAY_SECS;
+-    Some(format!(
+-        "The Tor network no longer recommends this app's Tor {version} ({}). Install an updated Portwallet: new swaps stop in {} days.",
+-        status.as_str(),
+-        grace.saturating_sub(days)
+-    ))
++    Some(match status.grace_days() {
++        Some(grace) => format!(
++            "The Tor network no longer recommends this app's Tor {version} ({}). Install an updated Portwallet: new swaps stop in {} days.",
++            status.as_str(),
++            grace.saturating_sub(days)
++        ),
++        None => format!(
++            "The Tor network no longer recommends this app's Tor {version} ({}). Install an updated Portwallet when one is out; swaps go on meanwhile.",
++            status.as_str()
++        ),
++    })
+ }
+ 
+ fn unix_now() -> u64 {
+@@ -341,21 +354,23 @@ mod tests {
+         set_version(v("0.4.9.6"));
+         assert!(refusal(now).is_none() && warning(now).is_none());
+ 
++        // review R6-13: unrecommended is warned about, never refused
+         set_network_status(NetworkStatus::Unrecommended, now);
+         assert!(refusal(now + 13 * day).is_none());
+-        assert!(warning(now + 13 * day).unwrap().contains("1 days"));
+-        assert!(refusal(now + 14 * day).is_some());
++        assert!(warning(now + 13 * day).unwrap().contains("swaps go on"));
++        assert!(refusal(now + 365 * day).is_none());
++
++        // Obsolete is refused after its grace period, counted from when it was first seen so.
++        set_network_status(NetworkStatus::Obsolete, now + 20 * day);
++        assert!(warning(now + 21 * day).unwrap().contains("new swaps stop in 29 days"));
++        assert!(refusal(now + 49 * day).is_none());
++        assert!(refusal(now + 50 * day).is_some());
+ 
+         // A restart: the first-seen time comes back from the file.
+         set_version(v("0.4.9.7"));
+         set_version(v("0.4.9.6"));
+-        set_network_status(NetworkStatus::Unrecommended, now + 10 * day);
+-        assert!(refusal(now + 14 * day).is_some());
+-
+-        // Obsolete has its own, shorter grace period, counted from when it was first seen so.
+-        set_network_status(NetworkStatus::Obsolete, now + 20 * day);
+-        assert!(refusal(now + 26 * day).is_none());
+-        assert!(refusal(now + 27 * day).is_some());
++        set_network_status(NetworkStatus::Obsolete, now + 40 * day);
++        assert!(refusal(now + 50 * day).is_some());
+ 
+         // Recommended again: nothing.
+         set_network_status(NetworkStatus::Recommended, now + 30 * day);
+diff --git a/src-gui/src/renderer/components/alert/TorVersionAlert.tsx b/src-gui/src/renderer/components/alert/TorVersionAlert.tsx
+index ddc8bfe..b684a4f 100644
+--- a/src-gui/src/renderer/components/alert/TorVersionAlert.tsx
++++ b/src-gui/src/renderer/components/alert/TorVersionAlert.tsx
+@@ -8,8 +8,9 @@ const POLL_MS = 60_000;
+ /**
+  * Cairnport (red-team D-2, gap G-D2): the built-in Tor is older than the app accepts, or the
+  * Tor network no longer recommends it. Such a Tor may have known flaws (some let a relay crash
+- * it, which stops the app during a swap). New swaps are refused at once below the app's floor
+- * and after a grace period otherwise; running swaps go on.
++ * it, which stops the app during a swap). New swaps are refused at once below the app's floor,
++ * and for a Tor the network calls obsolete after a grace period; an unrecommended Tor is only
++ * warned about (review R6-13). Running swaps go on.
+  */
+ export default function TorVersionAlert() {
+   const [status, setStatus] = useState<BuiltinTorStatus | null>(null);
+-- 
+2.43.0
+

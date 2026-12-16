@@ -1,0 +1,1014 @@
+From 39858dac3396844641704731c194251a83fd436e Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:22:23 +0000
+Subject: [PATCH 29/41] Cairnport: the seller keeps its redeem published and
+ pushes it with a child, discounts a stale header chain, and never loses a
+ refund to a punish it only published (deeper pass D-1, D-2, D-3)
+
+D-1. The seller's redeem pays the fee agreed at setup and cannot be
+re-signed. It was published once, never again, never pushed, and the
+seller then waited for it forever. The buyer chooses when to send the
+encrypted signature (any time up to 12 blocks before cancel), so a
+dishonest buyer can wait for a fee spike: the redeem sits unconfirmed,
+the buyer reads the seller's key share from it and sweeps the VEY/XMR,
+and once the cancel timelock expires gets the cancel mined instead (a
+pool's acceleration service, or simply after the redeem fell out of the
+mempools, which the buyer's client keeps re-publishing the cancel into).
+The buyer then refunds: the seller has lost both coins. In the two-step
+route the user is that seller.
+
+- BtcRedeemTransactionPublished keeps the redeem published and, while it
+  is unconfirmed and pays less than confirming before the cancel timelock
+  needs, pushes it with a child that spends the redeem output (child
+  pays for parent; target shrinks as the deadline nears, replacement
+  children must pay more, a child never pays more than 10 % of the
+  output or 0.01 BTC). The state keeps the encrypted signature and the
+  Monero restore height for that (optional fields; earlier states fall
+  back to the copy the wallet registered).
+- If the cancel transaction is mined instead, the swap moves on to
+  BtcCancelled (refund or punish) instead of waiting for ever.
+- When the redeem output is not this wallet's (external redeem address),
+  no child is possible: the redeem is then published only while its own
+  fee meets the estimate for confirming within the window; otherwise the
+  seller waits for the refund and keeps its coins.
+
+bitcoin-wallet: spend_output_to / build_cpfp_child (TRUC parents get a
+TRUC child), trait methods build_cpfp_child and tip_time. New module
+swap::protocol::payout (shared with the buyer side).
+
+D-2. The seller redeems only if 12 blocks remain before cancel, counted
+on its Electrum view. Servers that stop sending new headers (all of the
+seller's servers, or an eclipse of its connection) make cancel look
+further away: the buyer publishes cancel on the real chain, sends the
+encrypted signature, takes the key share from the redeem the servers
+accept but do not relay, and refunds. Every full block interval since
+our newest header now counts as a hidden block, for the redeem decision
+and the push deadline.
+
+D-3. Once the punish timelock expires, the seller published the punish
+and then waited for it to be final, with no other way out. If the
+buyer's refund reached the miners first (a late buyer, or one that sends
+the refund straight to a pool at the punish height), the seller never
+noticed, never took the key the refund reveals, and its Monero stayed
+locked for ever. BtcPunishable now publishes the punish and keeps it
+published, but leaves for BtcRefunded as soon as a refund (full or
+partial) appears, and ends as BtcPunished only when the punish is three
+blocks deep.
+
+Tests: payout (target, child fee and caps, replacement, stale tip,
+fee arithmetic), wallet child construction for our and foreign outputs
+and TRUC parents.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/lib.rs       |  19 ++
+ bitcoin-wallet/src/wallet.rs    | 135 +++++++++++++
+ swap-db/src/alice.rs            |  13 ++
+ swap-machine/src/alice/mod.rs   |   5 +
+ swap/src/asb/recovery/redeem.rs |   6 +-
+ swap/src/protocol.rs            |   1 +
+ swap/src/protocol/alice/swap.rs | 225 +++++++++++++++++----
+ swap/src/protocol/payout.rs     | 333 ++++++++++++++++++++++++++++++++
+ 8 files changed, 697 insertions(+), 40 deletions(-)
+ create mode 100644 swap/src/protocol/payout.rs
+
+diff --git a/bitcoin-wallet/src/lib.rs b/bitcoin-wallet/src/lib.rs
+index 45492bb..1fad9c9 100644
+--- a/bitcoin-wallet/src/lib.rs
++++ b/bitcoin-wallet/src/lib.rs
+@@ -125,6 +125,25 @@ pub trait BitcoinWallet: Send + Sync {
+ 
+     async fn sign_and_finalize(&self, psbt: bitcoin::psbt::Psbt) -> Result<bitcoin::Transaction>;
+ 
++    /// Cairnport (deeper pass D-1, D-4): a signed child that spends output `vout` of `parent`,
++    /// an output of this wallet, to `destination` and pays `fee` (child pays for parent).
++    /// Fails if the output is not this wallet's.
++    async fn build_cpfp_child(
++        &self,
++        _parent: &bitcoin::Transaction,
++        _vout: u32,
++        _destination: &Address,
++        _fee: Amount,
++    ) -> Result<bitcoin::Transaction> {
++        anyhow::bail!("This wallet cannot build child-pays-for-parent transactions")
++    }
++
++    /// Cairnport (deeper pass D-2): the time of the newest header of the checked chain this
++    /// wallet follows, if it has one.
++    async fn tip_time(&self) -> Option<u32> {
++        None
++    }
++
+     /// Prove control of the keys behind every input of an unsigned PSBT owned
+     /// by this wallet.
+     fn prove_utxo_ownership(
+diff --git a/bitcoin-wallet/src/wallet.rs b/bitcoin-wallet/src/wallet.rs
+index 87bbfec..39e600f 100644
+--- a/bitcoin-wallet/src/wallet.rs
++++ b/bitcoin-wallet/src/wallet.rs
+@@ -136,6 +136,59 @@ pub fn burn_output_to_op_return(
+     Ok(psbt)
+ }
+ 
++/// Cairnport (deeper pass D-1, D-4): builds a child that spends output `vout` of `parent` to
++/// `script_pubkey`, paying `fee`: child pays for parent. A TRUC (version 3) parent needs a
++/// version 3 child; every other parent gets a version 2 child. The child signals replacement, so
++/// a later child with a higher fee can replace it.
++///
++/// The signing wallet does not need to contain `parent`.
++pub fn spend_output_to(
++    parent: &Transaction,
++    vout: u32,
++    script_pubkey: ScriptBuf,
++    fee: Amount,
++) -> Result<PartiallySignedTransaction> {
++    let prevout = parent
++        .output
++        .get(vout as usize)
++        .with_context(|| format!("Transaction has no output {vout}"))?
++        .clone();
++    let value = prevout
++        .value
++        .checked_sub(fee)
++        .context("The fee is larger than the output")?;
++    if value < script_pubkey.minimal_non_dust() {
++        bail!("The child output would be dust");
++    }
++    let version = if parent.version == bitcoin::transaction::Version(3) {
++        bitcoin::transaction::Version(3)
++    } else {
++        bitcoin::transaction::Version::TWO
++    };
++
++    let transaction = Transaction {
++        version,
++        lock_time: bitcoin::absolute::LockTime::ZERO,
++        input: vec![bitcoin::TxIn {
++            previous_output: bitcoin::OutPoint::new(parent.compute_txid(), vout),
++            script_sig: ScriptBuf::new(),
++            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
++            witness: bitcoin::Witness::new(),
++        }],
++        output: vec![bitcoin::TxOut {
++            value,
++            script_pubkey,
++        }],
++    };
++
++    let mut psbt = PartiallySignedTransaction::from_unsigned_tx(transaction)
++        .context("Failed to create PSBT for the child transaction")?;
++    psbt.inputs[0].witness_utxo = Some(prevout);
++    psbt.inputs[0].non_witness_utxo = Some(parent.clone());
++
++    Ok(psbt)
++}
++
+ /// The wallet balance, split by whether new transactions can spend it.
+ /// `total` is `spendable + reserved`.
+ #[derive(Debug, Clone, Copy)]
+@@ -1280,6 +1333,11 @@ impl Wallet {
+         self.electrum_client.status_of_script(tx, true).await
+     }
+ 
++    /// Cairnport (deeper pass D-2): the time of the newest header of the checked chain, if any.
++    pub async fn tip_time(&self) -> Option<u32> {
++        self.electrum_client.tip_time().await
++    }
++
+     pub async fn subscribe_to(&self, tx: Box<dyn Watchable>) -> Subscription {
+         let txid = tx.id();
+         let script = tx.script();
+@@ -1881,6 +1939,22 @@ where
+         }
+     }
+ 
++    /// Cairnport (deeper pass D-1, D-4): a signed child spending output `vout` of `parent`
++    /// (an output of this wallet) to `destination`, paying `fee`. Fails if the output is not
++    /// this wallet's.
++    pub async fn build_cpfp_child(
++        &self,
++        parent: &Transaction,
++        vout: u32,
++        destination: &Address,
++        fee: Amount,
++    ) -> Result<Transaction> {
++        let psbt = spend_output_to(parent, vout, destination.script_pubkey(), fee)?;
++        self.sign_and_finalize(psbt)
++            .await
++            .context("The output does not belong to this wallet")
++    }
++
+     pub async fn sign_and_finalize(&self, mut psbt: Psbt) -> Result<Transaction> {
+         // Acquire the wallet lock once here for efficiency within the non-finalized block
+         let wallet_guard = self.wallet.lock().await;
+@@ -2619,6 +2693,11 @@ impl Client {
+     /// Update the client state, if the refresh duration has passed.
+     ///
+     /// Optionally force an update even if the sync interval has not passed.
++    /// Cairnport (deeper pass D-2): the time of the newest header of the chain we follow.
++    pub async fn tip_time(&self) -> Option<u32> {
++        self.header_chain.lock().await.as_ref().map(|chain| chain.tip().time)
++    }
++
+     pub async fn update_state(&self, force: bool) -> Result<()> {
+         let now = Instant::now();
+ 
+@@ -4069,6 +4148,20 @@ impl BitcoinWallet for Wallet {
+         Wallet::sign_and_finalize(self, psbt).await
+     }
+ 
++    async fn build_cpfp_child(
++        &self,
++        parent: &bitcoin::Transaction,
++        vout: u32,
++        destination: &Address,
++        fee: Amount,
++    ) -> Result<bitcoin::Transaction> {
++        Wallet::build_cpfp_child(self, parent, vout, destination, fee).await
++    }
++
++    async fn tip_time(&self) -> Option<u32> {
++        Wallet::tip_time(self).await
++    }
++
+     fn prove_utxo_ownership(
+         &self,
+         psbt: &Psbt,
+@@ -5396,6 +5489,48 @@ mod apollo_builder_tests {
+         Ok(())
+     }
+ 
++    /// Deeper pass D-1, D-4: a swap payout (redeem, refund) to one of our addresses can be
++    /// pushed with a child; a TRUC parent gets a TRUC child; an output of someone else cannot.
++    #[tokio::test]
++    async fn cpfp_child_spends_our_output_of_a_foreign_transaction() -> Result<()> {
++        use bitcoin::hashes::Hash as _;
++        let wallet = TestWalletBuilder::new(100_000).build().await;
++        let ours = wallet.new_address().await?;
++        let stranger = Address::from_script(
++            &ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
++            Network::Regtest,
++        )?;
++        for version in [bitcoin::transaction::Version::TWO, bitcoin::transaction::Version(3)] {
++            // A payout of a 2-of-2 output: the wallet never signed it and does not know it.
++            let parent = Transaction {
++                version,
++                lock_time: bitcoin::absolute::LockTime::ZERO,
++                input: vec![bitcoin::TxIn {
++                    previous_output: bitcoin::OutPoint::new(Txid::from_byte_array([1; 32]), 0),
++                    ..Default::default()
++                }],
++                output: vec![
++                    bitcoin::TxOut { value: Amount::from_sat(50_000), script_pubkey: ours.script_pubkey() },
++                    bitcoin::TxOut { value: Amount::from_sat(9_000), script_pubkey: stranger.script_pubkey() },
++                ],
++            };
++            let child = wallet.build_cpfp_child(&parent, 0, &ours, Amount::from_sat(3_000)).await?;
++            assert_eq!(child.version, version);
++            assert_eq!(child.input.len(), 1);
++            assert_eq!(child.input[0].previous_output, bitcoin::OutPoint::new(parent.compute_txid(), 0));
++            assert!(child.input[0].sequence.is_rbf());
++            assert!(!child.input[0].witness.is_empty());
++            assert_eq!(child.output.len(), 1);
++            assert_eq!(child.output[0].value, Amount::from_sat(47_000));
++
++            assert!(wallet.build_cpfp_child(&parent, 1, &ours, Amount::from_sat(1_000)).await.is_err());
++            assert!(wallet.build_cpfp_child(&parent, 0, &ours, Amount::from_sat(49_900)).await.is_err(), "dust");
++            assert!(wallet.build_cpfp_child(&parent, 0, &ours, Amount::from_sat(60_000)).await.is_err());
++            assert!(wallet.build_cpfp_child(&parent, 2, &ours, Amount::from_sat(1_000)).await.is_err());
++        }
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn reserved_outputs_are_never_selected() -> Result<()> {
+         let wallet = TestWalletBuilder::new(100_000).build().await;
+diff --git a/swap-db/src/alice.rs b/swap-db/src/alice.rs
+index 51c82f6..8717076 100644
+--- a/swap-db/src/alice.rs
++++ b/swap-db/src/alice.rs
+@@ -55,6 +55,11 @@ pub enum Alice {
+     BtcRedeemTransactionPublished {
+         state3: alice::State3,
+         transfer_proof: TransferProof,
++        /// Cairnport (deeper pass D-1); absent in states stored by earlier builds.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        monero_wallet_restore_blockheight: Option<BlockHeight>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        encrypted_signature: Option<EncryptedSignature>,
+     },
+     WaitingForCancelTimelockExpiration {
+         monero_wallet_restore_blockheight: BlockHeight,
+@@ -239,9 +244,13 @@ impl From<AliceState> for Alice {
+             AliceState::BtcRedeemTransactionPublished {
+                 state3,
+                 transfer_proof,
++                monero_wallet_restore_blockheight,
++                encrypted_signature,
+             } => Alice::BtcRedeemTransactionPublished {
+                 state3: *state3,
+                 transfer_proof,
++                monero_wallet_restore_blockheight,
++                encrypted_signature: encrypted_signature.map(|sig| *sig),
+             },
+             AliceState::BtcRedeemed => Alice::Done(AliceEndState::BtcRedeemed),
+             AliceState::BtcCancelled {
+@@ -432,9 +441,13 @@ impl From<Alice> for AliceState {
+             Alice::BtcRedeemTransactionPublished {
+                 state3,
+                 transfer_proof,
++                monero_wallet_restore_blockheight,
++                encrypted_signature,
+             } => AliceState::BtcRedeemTransactionPublished {
+                 state3: Box::new(state3),
+                 transfer_proof,
++                monero_wallet_restore_blockheight,
++                encrypted_signature: encrypted_signature.map(Box::new),
+             },
+             Alice::WaitingForCancelTimelockExpiration {
+                 monero_wallet_restore_blockheight,
+diff --git a/swap-machine/src/alice/mod.rs b/swap-machine/src/alice/mod.rs
+index 984b8b0..334e3f8 100644
+--- a/swap-machine/src/alice/mod.rs
++++ b/swap-machine/src/alice/mod.rs
+@@ -68,6 +68,11 @@ pub enum AliceState {
+     BtcRedeemTransactionPublished {
+         transfer_proof: TransferProof,
+         state3: Box<State3>,
++        /// Cairnport (deeper pass D-1): kept so the redeem can be published again and, if the
++        /// cancel transaction wins, the swap goes on to the refund or punish. `None` in states
++        /// stored by earlier builds.
++        monero_wallet_restore_blockheight: Option<BlockHeight>,
++        encrypted_signature: Option<Box<swap_core::bitcoin::EncryptedSignature>>,
+     },
+     BtcRedeemed,
+     BtcCancelled {
+diff --git a/swap/src/asb/recovery/redeem.rs b/swap/src/asb/recovery/redeem.rs
+index 594823b..aeac65b 100644
+--- a/swap/src/asb/recovery/redeem.rs
++++ b/swap/src/asb/recovery/redeem.rs
+@@ -35,11 +35,11 @@ pub async fn redeem(
+             state3,
+             encrypted_signature,
+             transfer_proof,
+-            ..
++            monero_wallet_restore_blockheight,
+         } => {
+             tracing::info!(%swap_id, "Trying to redeem swap");
+ 
+-            let redeem_tx = state3.signed_redeem_transaction(*encrypted_signature)?;
++            let redeem_tx = state3.signed_redeem_transaction(*encrypted_signature.clone())?;
+             let (txid, subscription) = bitcoin_wallet
+                 .ensure_broadcasted(redeem_tx, "redeem")
+                 .await?;
+@@ -49,6 +49,8 @@ pub async fn redeem(
+             let state = AliceState::BtcRedeemTransactionPublished {
+                 state3,
+                 transfer_proof,
++                monero_wallet_restore_blockheight: Some(monero_wallet_restore_blockheight),
++                encrypted_signature: Some(encrypted_signature),
+             };
+             db.insert_latest_state(swap_id, state.into()).await?;
+ 
+diff --git a/swap/src/protocol.rs b/swap/src/protocol.rs
+index 5546883..30989ad 100644
+--- a/swap/src/protocol.rs
++++ b/swap/src/protocol.rs
+@@ -1,5 +1,6 @@
+ pub mod alice;
+ pub mod bob;
+ pub mod hermes;
++pub mod payout;
+ 
+ pub use swap_machine::common::*;
+diff --git a/swap/src/protocol/alice/swap.rs b/swap/src/protocol/alice/swap.rs
+index 8a4b915..1a21290 100644
+--- a/swap/src/protocol/alice/swap.rs
++++ b/swap/src/protocol/alice/swap.rs
+@@ -8,8 +8,9 @@ use crate::common::retry;
+ use crate::monero;
+ use crate::monero::TransferProof;
+ use crate::protocol::alice::{AliceState, HermesFundingPolicy, Swap, TipConfig};
++use crate::protocol::payout;
+ use ::bitcoin::consensus::encode::serialize_hex;
+-use anyhow::{Context, Result, bail};
++use anyhow::{Context, Result, anyhow, bail};
+ use bitcoin_wallet::BitcoinWallet;
+ use monero_interface::PublishTransaction;
+ 
+@@ -748,7 +749,7 @@ where
+             state3,
+         } => {
+             // Try to sign the Bitcoin redeem transactions
+-            let tx_redeem = match state3.signed_redeem_transaction(*encrypted_signature) {
++            let tx_redeem = match state3.signed_redeem_transaction((*encrypted_signature).clone()) {
+                 Ok(tx_redeem) => tx_redeem,
+                 // If we cannot sign the transaction there must be something wrong
+                 // We just wait for the cancel timelock to expire and then refund
+@@ -766,6 +767,8 @@ where
+                 }
+             };
+ 
++            let redeem_pushable = payout::can_push(&*bitcoin_wallet, &tx_redeem, 0).await;
++
+             // Retry indefinitely to publish the redeem transaction, until the cancel timelock expires
+             // Publishing the redeem transaction might fail on the first try due to any number of reasons
+             let backoff = backoff::ExponentialBackoffBuilder::new()
+@@ -792,10 +795,40 @@ where
+                 // until our transaction is included in a block. If this assumption is not satisfied, we will not publish the transaction.
+                 //
+                 // We will instead wait for the cancel timelock to expire and then refund.
+-                if tx_lock_status.blocks_left_until(state3.cancel_timelock) < env_config.bitcoin_blocks_till_confirmed_upper_bound_assumption {
++                //
++                // Cairnport (deeper pass D-2): Electrum servers that stop sending new headers make
++                // the cancel timelock look further away than it is. Every block interval since our
++                // newest header counts as a block we may not have been shown.
++                let blocks_left = payout::discounted_blocks_left(
++                    tx_lock_status.blocks_left_until(state3.cancel_timelock),
++                    payout::tip_age(&*bitcoin_wallet).await,
++                    env_config.bitcoin_avg_block_time,
++                );
++                if blocks_left < env_config.bitcoin_blocks_till_confirmed_upper_bound_assumption {
+                     return Ok(None);
+                 }
+ 
++                // Cairnport (deeper pass D-1): the redeem pays the fee agreed at setup, and the buyer
++                // chooses when to send the encrypted signature (for example during a fee spike). Once
++                // the redeem is public the buyer knows our key share, so it must confirm before the
++                // cancel transaction can be mined. If its output is ours, a child can push it later.
++                // If not (an external redeem address), publish it only while its own fee is enough
++                // to confirm well within the window; otherwise wait for the refund (we keep our
++                // Monero) rather than reveal the key share with a redeem that may not make it.
++                if !redeem_pushable {
++                    let needed = bitcoin_wallet
++                        .estimate_fee_for_target(tx_redeem.weight(), payout::target_blocks(blocks_left))
++                        .await
++                        .map_err(backoff::Error::transient)?;
++                    if state3.tx_redeem_fee < needed {
++                        return Err(backoff::Error::transient(anyhow!(
++                            "The redeem pays {} but confirming in time needs {}; waiting for the fee level to fall",
++                            state3.tx_redeem_fee,
++                            needed
++                        )));
++                    }
++                }
++
+                 bitcoin_wallet
+                     .ensure_broadcasted(tx_redeem.clone(), "redeem")
+                     .await
+@@ -815,7 +848,12 @@ where
+                 // We successfully published the redeem transaction
+                 // We wait until we see the transaction in the mempool before transitioning to the next state
+                 Some((txid, subscription)) => match subscription.wait_until_seen().await {
+-                    Ok(_) => AliceState::BtcRedeemTransactionPublished { state3, transfer_proof },
++                    Ok(_) => AliceState::BtcRedeemTransactionPublished {
++                        state3,
++                        transfer_proof,
++                        monero_wallet_restore_blockheight: Some(monero_wallet_restore_blockheight),
++                        encrypted_signature: Some(encrypted_signature),
++                    },
+                     // TODO: No need to bail here, we should just retry?
+                     Err(e) => {
+                         // We extract the txid and the hex representation of the transaction
+@@ -839,18 +877,80 @@ where
+                 }
+             }
+         }
+-        AliceState::BtcRedeemTransactionPublished { state3, .. } => {
+-            let subscription = bitcoin_wallet
+-                .subscribe_to(Box::new(state3.tx_redeem()))
+-                .await;
++        AliceState::BtcRedeemTransactionPublished {
++            state3,
++            transfer_proof,
++            monero_wallet_restore_blockheight,
++            encrypted_signature,
++        } => {
++            // Cairnport (deeper pass D-1): the buyer knows our key share once the redeem is
++            // public. Keep the redeem published and push it with a child while the cancel
++            // timelock comes closer, and if the cancel transaction is mined instead, go on to
++            // the refund or punish rather than wait for the redeem forever.
++            let (redeem_status, cancel_status) = tokio::join!(
++                bitcoin_wallet.subscribe_to(Box::new(state3.tx_redeem())),
++                bitcoin_wallet.subscribe_to(Box::new(state3.tx_cancel())),
++            );
++            let tx_redeem = match &encrypted_signature {
++                Some(sig) => Some(state3.signed_redeem_transaction((**sig).clone())?),
++                // States stored by earlier builds: the wallet registered the redeem it published.
++                None => bitcoin_wallet
++                    .get_raw_transaction(state3.tx_redeem().txid())
++                    .await
++                    .ok()
++                    .flatten()
++                    .map(|tx| (*tx).clone()),
++            };
++            let keep_redeem_published = async {
++                let Some(tx) = tx_redeem else {
++                    tracing::warn!(%swap_id, "The redeem transaction is not at hand; it cannot be published again");
++                    return std::future::pending::<anyhow::Error>().await;
++                };
++                let fee = match payout::fee_of(&tx, state3.tx_lock.lock_amount()) {
++                    Ok(fee) => fee,
++                    Err(error) => return error,
++                };
++                let blocks_left = || async {
++                    let status = bitcoin_wallet.status_of_script(&state3.tx_lock).await.ok()?;
++                    Some(payout::discounted_blocks_left(
++                        status.blocks_left_until(state3.cancel_timelock),
++                        payout::tip_age(&*bitcoin_wallet).await,
++                        env_config.bitcoin_avg_block_time,
++                    ))
++                };
++                match payout::keep_published_and_pushed(
++                    &*bitcoin_wallet,
++                    swap_id,
++                    payout::Payout { kind: "redeem", tx, vout: 0, fee },
++                    blocks_left,
++                )
++                .await
++                {}
++            };
+ 
+-            match subscription.wait_until_final().await {
+-                Ok(_) => AliceState::BtcRedeemed,
+-                Err(e) => {
+-                    bail!(
+-                        "The Bitcoin redeem transaction was seen in mempool, but waiting for finality timed out with {}. Manual investigation might be needed to ensure that the transaction was included.",
+-                        e
+-                    )
++            select! {
++                result = redeem_status.wait_until_final() => {
++                    result.context("Failed to wait for the Bitcoin redeem transaction")?;
++                    AliceState::BtcRedeemed
++                }
++                result = cancel_status.wait_until_confirmed_with(1u32) => {
++                    result.context("Failed to watch the Bitcoin cancel transaction")?;
++                    tracing::error!(%swap_id, "The cancel transaction was mined instead of our redeem; going on to the refund or punish");
++                    let monero_wallet_restore_blockheight = match monero_wallet_restore_blockheight {
++                        Some(height) => height,
++                        None => {
++                            tracing::warn!(%swap_id, "The state from an earlier build has no Monero restore height; scanning from the start of the chain");
++                            BlockHeight { height: 0 }
++                        }
++                    };
++                    AliceState::BtcCancelled {
++                        monero_wallet_restore_blockheight,
++                        transfer_proof: Some(transfer_proof),
++                        state3,
++                    }
++                }
++                error = keep_redeem_published => {
++                    return Err(error.context("Failed to keep the redeem transaction published"));
+                 }
+             }
+         }
+@@ -1120,35 +1220,84 @@ where
+             transfer_proof,
+             state3,
+         } => {
+-            retry(
+-                "Punish Bitcoin",
++            // Before punishing, we explicitly check for the refund transaction as we prefer refunds over punishments
++            let spend_key_from_btc_refund = retry(
++                "Check for the Bitcoin refund before punishing",
+                 || async {
+-                    // Before punishing, we explicitly check for the refund transaction as we prefer refunds over punishments
+-                    let spend_key_from_btc_refund = state3.refund_btc(&*bitcoin_wallet).await.context("Failed to check for existence of Bitcoin refund transaction before punishing").map_err(backoff::Error::transient)?;
+-
+-                    // If we find the Bitcoin refund transaction, we go ahead and refund the Monero
+-                    if let Some(spend_key_from_btc_refund) = spend_key_from_btc_refund {
+-                        return Ok::<AliceState, backoff::Error<anyhow::Error>>(AliceState::BtcRefunded {
+-                            monero_wallet_restore_blockheight,
+-                            transfer_proof: transfer_proof.clone(),
+-                            spend_key: spend_key_from_btc_refund,
+-                            state3: state3.clone(),
+-                        });
+-                    }
+-
+-                    state3.punish_btc(&*bitcoin_wallet).await.context("Failed to construct and publish Bitcoin punish transaction").map_err(backoff::Error::transient)?;
+-
+-                    Ok::<AliceState, backoff::Error<anyhow::Error>>(AliceState::BtcPunished {
+-                        state3: state3.clone(),
+-                        transfer_proof: transfer_proof.clone(),
+-                    })
++                    state3
++                        .refund_btc(&*bitcoin_wallet)
++                        .await
++                        .context("Failed to check for existence of Bitcoin refund transaction before punishing")
++                        .map_err(backoff::Error::transient)
+                 },
+                 None,
+-                // We can take our time when punishing
+                 Duration::from_secs(60 * 5),
+             )
+             .await
+-            .expect("We should never run out of retries while publishing the punish transaction")
++            .expect("We should never run out of retries while checking for the refund");
++
++            // If we find the Bitcoin refund transaction, we go ahead and refund the Monero
++            if let Some(spend_key) = spend_key_from_btc_refund {
++                return Ok(AliceState::BtcRefunded {
++                    monero_wallet_restore_blockheight,
++                    transfer_proof,
++                    spend_key,
++                    state3,
++                });
++            }
++
++            // Cairnport (deeper pass D-3): the buyer's refund and our punish race once the punish
++            // timelock has expired. A punish accepted by our servers can still lose to a refund
++            // that reached the miners first. So we do not wait for the punish alone: if the
++            // refund turns up, we take the key it reveals and refund the Monero; only a punish
++            // proven a few blocks deep ends the swap as punished.
++            let tx_punish = state3
++                .signed_punish_transaction()
++                .context("Failed to sign the Bitcoin punish transaction")?;
++            if let Err(error) = bitcoin_wallet.ensure_broadcasted(tx_punish.clone(), "punish").await {
++                tracing::warn!(%swap_id, error = %format!("{error:#}"), "Failed to publish the Bitcoin punish transaction; publishing it again shortly");
++            }
++            let punish_status = bitcoin_wallet
++                .subscribe_to(Box::new(state3.tx_punish()))
++                .await;
++            let punish_depth = bitcoin_wallet
++                .finality_confirmations()
++                .max(swap_machine::bob::MIN_PUNISH_PROOF_CONFIRMATIONS);
++            let keep_punish_published = async {
++                loop {
++                    tokio::time::sleep(TX_CANCEL_REPUBLISH_INTERVAL).await;
++                    if let Err(error) = bitcoin_wallet.ensure_broadcasted(tx_punish.clone(), "punish").await {
++                        tracing::warn!(%swap_id, error = %format!("{error:#}"), "Failed to re-publish the Bitcoin punish transaction");
++                    }
++                }
++            };
++
++            select! {
++                spend_key = state3.watch_for_btc_tx_full_refund(&*bitcoin_wallet) => {
++                    AliceState::BtcRefunded {
++                        monero_wallet_restore_blockheight,
++                        transfer_proof,
++                        spend_key: spend_key?,
++                        state3,
++                    }
++                }
++                spend_key = state3.watch_for_btc_tx_partial_refund(&*bitcoin_wallet), if state3.btc_amnesty_amount.is_some() => {
++                    AliceState::BtcRefunded {
++                        monero_wallet_restore_blockheight,
++                        transfer_proof,
++                        spend_key: spend_key?,
++                        state3,
++                    }
++                }
++                result = punish_status.wait_until_confirmed_with(punish_depth) => {
++                    result.context("Failed to watch the Bitcoin punish transaction")?;
++                    AliceState::BtcPunished {
++                        state3,
++                        transfer_proof,
++                    }
++                }
++                infallible = keep_punish_published => match infallible {},
++            }
+         }
+         AliceState::XmrRefunded { state3 } => {
+             // Only publish TxWithhold for swaps which have an anti-spam deposit.
+diff --git a/swap/src/protocol/payout.rs b/swap/src/protocol/payout.rs
+new file mode 100644
+index 0000000..f1ce594
+--- /dev/null
++++ b/swap/src/protocol/payout.rs
+@@ -0,0 +1,333 @@
++//! Cairnport (deeper pass D-1, D-2, D-4): a swap payout that must confirm before a deadline.
++//!
++//! The seller's redeem must confirm before the cancel timelock expires, and the buyer's refund
++//! before the punish timelock expires. Both are presigned by the two parties with the fee rate
++//! agreed at setup, so neither side can raise their fee. If the fee level rises after setup (or
++//! the other side waited for it to rise), the payout can sit unconfirmed until the other side's
++//! transaction becomes valid and is mined instead. The payout output belongs to whoever is paid,
++//! so that party can still push it: a child spending the output pays for both (child pays for
++//! parent). This module keeps the payout published, and pushes it with a child while it is
++//! unconfirmed and pays less than its deadline needs.
++//!
++//! It also discounts the blocks a stale header chain may hide: a set of Electrum servers that
++//! stop sending new headers makes the deadline look further away than it is.
++use std::convert::Infallible;
++use std::time::Duration;
++
++use anyhow::{Context, Result};
++use bitcoin::{Address, Amount, Transaction, Weight};
++use bitcoin_wallet::{BitcoinWallet, ScriptStatus};
++use uuid::Uuid;
++
++/// How often the payout is published again and its fee checked.
++pub const PUSH_INTERVAL: Duration = Duration::from_secs(60);
++
++/// A child never pays more than this share of the payout output, in per cent.
++pub const MAX_CHILD_FEE_PERCENT: u64 = 10;
++
++/// A child never pays more than this.
++pub const MAX_CHILD_FEE: Amount = Amount::from_sat(1_000_000);
++
++/// Fee per virtual byte a replacement child must add over the child it replaces (the default
++/// incremental relay fee).
++const INCREMENTAL_RELAY_SAT_PER_VB: u64 = 1;
++
++/// The confirmation target for a payout that has `blocks_left` blocks until its deadline:
++/// a quarter of what is left, between 1 and 6 blocks.
++pub fn target_blocks(blocks_left: u32) -> u32 {
++    (blocks_left / 4).clamp(1, 6)
++}
++
++/// The fee a child must pay so that payout and child together pay `package_fee` (what a
++/// transaction of their combined size pays at the target rate).
++///
++/// `None` if no child is needed or worth sending: the payout pays enough on its own, or a child
++/// paying at least as much (plus the relay increment for replacing it) was sent already. The
++/// fee never exceeds [`MAX_CHILD_FEE_PERCENT`] of the output, nor [`MAX_CHILD_FEE`].
++pub fn child_fee(
++    package_fee: Amount,
++    parent_fee: Amount,
++    previous_child_fee: Option<Amount>,
++    child_vsize: u64,
++    output_value: Amount,
++) -> Option<Amount> {
++    let needed = package_fee.checked_sub(parent_fee)?;
++    if needed == Amount::ZERO {
++        return None;
++    }
++    let cap = Amount::from_sat(output_value.to_sat() / 100 * MAX_CHILD_FEE_PERCENT).min(MAX_CHILD_FEE);
++    let fee = needed.min(cap);
++    if let Some(previous) = previous_child_fee {
++        let replacement_minimum =
++            previous + Amount::from_sat(child_vsize.saturating_mul(INCREMENTAL_RELAY_SAT_PER_VB));
++        if fee < replacement_minimum {
++            return None;
++        }
++    }
++    Some(fee)
++}
++
++/// Blocks left until a deadline that is `blocks_left` blocks ahead of the newest header we have,
++/// when that header is `tip_age` old: every full `block_interval` since it counts as a block we
++/// may not have been shown.
++pub fn discounted_blocks_left(blocks_left: u32, tip_age: Duration, block_interval: Duration) -> u32 {
++    if block_interval.is_zero() {
++        return blocks_left;
++    }
++    let hidden = tip_age.as_secs() / block_interval.as_secs().max(1);
++    blocks_left.saturating_sub(u32::try_from(hidden).unwrap_or(u32::MAX))
++}
++
++/// How old the newest header of the wallet's checked chain is, by this computer's clock.
++/// Zero when the wallet has no header chain (tests) or the header is from the future.
++pub async fn tip_age(bitcoin_wallet: &dyn BitcoinWallet) -> Duration {
++    let Some(tip_time) = bitcoin_wallet.tip_time().await else {
++        return Duration::ZERO;
++    };
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0);
++    Duration::from_secs(now.saturating_sub(u64::from(tip_time)))
++}
++
++/// The fee `tx` pays, given the value of the outputs it spends.
++pub fn fee_of(tx: &Transaction, input_value: Amount) -> Result<Amount> {
++    let outputs = tx
++        .output
++        .iter()
++        .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.value))
++        .context("Output values overflow")?;
++    input_value
++        .checked_sub(outputs)
++        .context("The transaction pays out more than it spends")
++}
++
++/// A payout and what is needed to push it.
++pub struct Payout {
++    pub kind: &'static str,
++    pub tx: Transaction,
++    /// The output of `tx` that pays us.
++    pub vout: u32,
++    /// The fee `tx` pays.
++    pub fee: Amount,
++}
++
++/// Sends a child for `payout` if it pays less than confirming within the target for
++/// `blocks_left` needs. Returns the child and its fee if one was sent.
++async fn push_once(
++    bitcoin_wallet: &dyn BitcoinWallet,
++    payout: &Payout,
++    destination: &Address,
++    blocks_left: u32,
++    previous_child_fee: Option<Amount>,
++) -> Result<Option<(Transaction, Amount)>> {
++    let output_value = payout
++        .tx
++        .output
++        .get(payout.vout as usize)
++        .context("The payout has no such output")?
++        .value;
++    // Size the child with a placeholder fee; the real one only changes the output value.
++    let probe = bitcoin_wallet
++        .build_cpfp_child(&payout.tx, payout.vout, destination, Amount::from_sat(1_000))
++        .await?;
++    let child_vsize = probe.vsize() as u64 + 1;
++    let package_weight = Weight::from_vb(payout.tx.vsize() as u64 + child_vsize)
++        .context("Package weight overflow")?;
++    let package_fee = bitcoin_wallet
++        .estimate_fee_for_target(package_weight, target_blocks(blocks_left))
++        .await?;
++    let Some(fee) = child_fee(
++        package_fee,
++        payout.fee,
++        previous_child_fee,
++        child_vsize,
++        output_value,
++    ) else {
++        return Ok(None);
++    };
++    let child = bitcoin_wallet
++        .build_cpfp_child(&payout.tx, payout.vout, destination, fee)
++        .await?;
++    bitcoin_wallet
++        .ensure_broadcasted(child.clone(), "child pays for parent")
++        .await?;
++    Ok(Some((child, fee)))
++}
++
++/// Keeps `payout` published and, while it is unconfirmed, pushes it with a child whenever it pays
++/// less than confirming before its deadline needs. `blocks_left` gives the blocks left until the
++/// deadline (`None`: not known now). If the payout output is not ours, the payout is only kept
++/// published. Never returns.
++pub async fn keep_published_and_pushed<F, Fut>(
++    bitcoin_wallet: &dyn BitcoinWallet,
++    swap_id: Uuid,
++    payout: Payout,
++    blocks_left: F,
++) -> Infallible
++where
++    F: Fn() -> Fut,
++    Fut: std::future::Future<Output = Option<u32>>,
++{
++    let mut destination: Option<Address> = None;
++    let mut ours = true;
++    let mut child: Option<(Transaction, Amount)> = None;
++    loop {
++        tokio::time::sleep(PUSH_INTERVAL).await;
++
++        if let Err(error) = bitcoin_wallet
++            .ensure_broadcasted(payout.tx.clone(), payout.kind)
++            .await
++        {
++            tracing::warn!(%swap_id, kind = payout.kind, error = %format!("{error:#}"), "Failed to re-publish Bitcoin transaction");
++        }
++        match bitcoin_wallet.status_of_script(&payout.tx).await {
++            Ok(ScriptStatus::Confirmed(_)) => continue,
++            Ok(_) => {}
++            Err(error) => {
++                tracing::debug!(%swap_id, error = %format!("{error:#}"), "Failed to check the payout status");
++                continue;
++            }
++        }
++        if let Some((tx, _)) = &child
++            && let Err(error) = bitcoin_wallet
++                .ensure_broadcasted(tx.clone(), "child pays for parent")
++                .await
++        {
++            tracing::debug!(%swap_id, error = %format!("{error:#}"), "Failed to re-publish the child of the payout");
++        }
++        if !ours {
++            continue;
++        }
++        let Some(left) = blocks_left().await else {
++            continue;
++        };
++        let destination = match &destination {
++            Some(address) => address.clone(),
++            None => match bitcoin_wallet.new_address().await {
++                Ok(address) => destination.insert(address).clone(),
++                Err(error) => {
++                    tracing::warn!(%swap_id, error = %format!("{error:#}"), "Failed to get an address for a child transaction");
++                    continue;
++                }
++            },
++        };
++        // The output may belong to another wallet (an external redeem address).
++        if bitcoin_wallet
++            .build_cpfp_child(&payout.tx, payout.vout, &destination, Amount::from_sat(1_000))
++            .await
++            .is_err()
++        {
++            tracing::info!(%swap_id, kind = payout.kind, "The payout goes to an address of another wallet; it is kept published but cannot be pushed from here");
++            ours = false;
++            continue;
++        }
++        match push_once(
++            bitcoin_wallet,
++            &payout,
++            &destination,
++            left,
++            child.as_ref().map(|(_, fee)| *fee),
++        )
++        .await
++        {
++            Ok(Some((tx, fee))) => {
++                tracing::info!(%swap_id, kind = payout.kind, child_txid = %tx.compute_txid(), child_fee = %fee, blocks_left = left, "Pushed the unconfirmed payout with a child transaction");
++                child = Some((tx, fee));
++            }
++            Ok(None) => {}
++            Err(error) => {
++                tracing::warn!(%swap_id, kind = payout.kind, error = %format!("{error:#}"), "Failed to push the payout with a child transaction");
++            }
++        }
++    }
++}
++
++/// Whether a child can push `tx` (output `vout` belongs to this wallet).
++pub async fn can_push(bitcoin_wallet: &dyn BitcoinWallet, tx: &Transaction, vout: u32) -> bool {
++    let Ok(destination) = bitcoin_wallet.new_address().await else {
++        return false;
++    };
++    bitcoin_wallet
++        .build_cpfp_child(tx, vout, &destination, Amount::from_sat(1_000))
++        .await
++        .is_ok()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SAT: fn(u64) -> Amount = Amount::from_sat;
++
++    #[test]
++    fn target_shrinks_with_the_deadline() {
++        assert_eq!(target_blocks(0), 1);
++        assert_eq!(target_blocks(7), 1);
++        assert_eq!(target_blocks(12), 3);
++        assert_eq!(target_blocks(24), 6);
++        assert_eq!(target_blocks(144), 6);
++    }
++
++    #[test]
++    fn child_pays_what_the_package_lacks() {
++        // The payout pays enough alone: no child.
++        assert_eq!(child_fee(SAT(5_000), SAT(5_000), None, 110, SAT(1_000_000)), None);
++        assert_eq!(child_fee(SAT(4_000), SAT(5_000), None, 110, SAT(1_000_000)), None);
++        // It lacks 20,000 sat: the child pays them.
++        assert_eq!(child_fee(SAT(25_000), SAT(5_000), None, 110, SAT(1_000_000)), Some(SAT(20_000)));
++    }
++
++    #[test]
++    fn child_fee_is_capped() {
++        // 10 % of the output.
++        assert_eq!(child_fee(SAT(500_000), SAT(1_000), None, 110, SAT(1_000_000)), Some(SAT(100_000)));
++        // Never above the absolute cap.
++        assert_eq!(
++            child_fee(SAT(50_000_000), SAT(1_000), None, 110, SAT(100_000_000)),
++            Some(MAX_CHILD_FEE)
++        );
++    }
++
++    #[test]
++    fn a_replacement_child_must_pay_more() {
++        // The child sent before already pays 20,000: the same need sends nothing.
++        assert_eq!(child_fee(SAT(25_000), SAT(5_000), Some(SAT(20_000)), 110, SAT(1_000_000)), None);
++        // Not even 100 sat more: below the 110 sat relay increment.
++        assert_eq!(child_fee(SAT(25_100), SAT(5_000), Some(SAT(20_000)), 110, SAT(1_000_000)), None);
++        // The fee level rose: a replacement that pays enough more.
++        assert_eq!(
++            child_fee(SAT(45_000), SAT(5_000), Some(SAT(20_000)), 110, SAT(1_000_000)),
++            Some(SAT(40_000))
++        );
++        // At the cap already: nothing more to send.
++        assert_eq!(child_fee(SAT(500_000), SAT(1_000), Some(SAT(100_000)), 110, SAT(1_000_000)), None);
++    }
++
++    #[test]
++    fn a_stale_tip_shortens_the_window() {
++        let ten_minutes = Duration::from_secs(600);
++        assert_eq!(discounted_blocks_left(20, Duration::ZERO, ten_minutes), 20);
++        assert_eq!(discounted_blocks_left(20, Duration::from_secs(599), ten_minutes), 20);
++        assert_eq!(discounted_blocks_left(20, Duration::from_secs(600), ten_minutes), 19);
++        // Two hours without a header: twelve blocks may be hidden.
++        assert_eq!(discounted_blocks_left(20, Duration::from_secs(7_200), ten_minutes), 8);
++        assert_eq!(discounted_blocks_left(5, Duration::from_secs(36_000), ten_minutes), 0);
++    }
++
++    #[test]
++    fn fee_is_inputs_minus_outputs() {
++        let tx = Transaction {
++            version: bitcoin::transaction::Version::TWO,
++            lock_time: bitcoin::absolute::LockTime::ZERO,
++            input: vec![],
++            output: vec![
++                bitcoin::TxOut { value: SAT(70_000), script_pubkey: bitcoin::ScriptBuf::new() },
++                bitcoin::TxOut { value: SAT(20_000), script_pubkey: bitcoin::ScriptBuf::new() },
++            ],
++        };
++        assert_eq!(fee_of(&tx, SAT(100_000)).unwrap(), SAT(10_000));
++        assert!(fee_of(&tx, SAT(80_000)).is_err());
++    }
++}
+-- 
+2.43.0
+

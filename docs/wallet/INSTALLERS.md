@@ -44,12 +44,13 @@ uploads `portwallet-release` with:
 
 ## What goes in, and how it is checked
 
-1. **VEY wallet-rpc** (`veylorah-wallet-rpc`): Veylorah source at `806e8a8` plus
-   every patch in `patches/veylorah-fcmp/` (0001-0017 today; applied without fuzz), built with Veylorah's own static
+1. **VEY wallet-rpc** (`veylorah-wallet-rpc`): Veylorah source at `56207ef` (testnet code of
+   Veylorahlab/veylorah main, with upstream's security fixes since `806e8a8`) plus
+   every patch in `patches/veylorah-fcmp/` (0001-0018 today; applied without fuzz), built with Veylorah's own static
    "depends" system for each platform. Its SHA-256 is compiled into the app; the app refuses
    any other wallet-rpc on mainnet. After bundling, the workflow unpacks each installer and
    checks that the wallet-rpc inside still has that hash.
-2. **Tor**: the Tor Project's Tor Expert Bundle (default Tor Browser 16.0.3, tor 0.4.9.x; an
+2. **Tor**: the Tor Project's Tor Expert Bundle (default Tor Browser 16.0.4, tor 0.4.9.x; an
    input of the workflow). The build fails for a version older than `TOR_MIN_VERSION` in the
    workflow: raise both whenever the Tor Project publishes a Tor security release, and make a new
    Portwallet release (the app has no updater, so an installed Portwallet keeps the Tor it

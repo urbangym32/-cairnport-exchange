@@ -1,0 +1,207 @@
+From 4cd8c802e7d4ac74a5dd0c8605fdc044a81999b9 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:51:52 +0000
+Subject: [PATCH 84/91] Cairnport: Tor mode dials a loopback address only when
+ the user configured it (gap G-SInfo)
+
+In Tor mode the transport dialled every /ip4/127.x or /ip6/::1 address
+directly, including addresses learnt from peers and rendezvous points.
+A remote party could thereby make the buyer's or seller's program open
+connections to services on the user's own machine.
+
+Loopback dials now go only to addresses the user configured: the seller
+named with buy-vey --seller and the configured rendezvous points (asb
+configuration, the buyer's rendezvous list). CAIRNPORT_ALLOW_LOCAL_PEERS=1
+allows every loopback dial for a buyer and seller run on one machine
+(also to resume such a swap); local regtest builds allow them as before.
+A refused dial is logged and nothing is connected.
+
+Test: a loopback address learnt from a peer is refused and nothing
+reaches the port; another port stays refused after one was configured;
+the configured address is dialled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ swap/src/cli/api.rs                 |   2 +
+ swap/src/cli/command.rs             |   2 +
+ swap/src/network/cairnport_socks.rs | 105 +++++++++++++++++++++++++++-
+ swap/src/network/swarm.rs           |   2 +
+ 4 files changed, 110 insertions(+), 1 deletion(-)
+
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index bd30a63..129c09d 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -1098,6 +1098,8 @@ mod builder {
+                 // Add addresses of rendezvous points to the swarm
+                 for (peer_id, addrs) in rendezvous_points {
+                     for addr in addrs {
++                        // Gap G-SInfo: configured rendezvous points may be on this machine.
++                        crate::network::cairnport_socks::allow_local_dial(&addr);
+                         swarm.add_peer_address(peer_id, addr);
+                     }
+                 }
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 94bdbf5..7cb6743 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -127,6 +127,8 @@ async fn apply_defaults(
+             // discovery) and the scripted path only accepts that seller.
+             {
+                 let mut handle = context.try_get_event_loop_handle().await?;
++                // Gap G-SInfo: a seller on this machine named here is dialled directly in Tor mode.
++                crate::network::cairnport_socks::allow_local_dial(&seller);
+                 handle.queue_peer_address(seller_peer_id, seller.clone()).await?;
+                 handle.refresh().await?;
+             }
+diff --git a/swap/src/network/cairnport_socks.rs b/swap/src/network/cairnport_socks.rs
+index 3639afc..2576dfb 100644
+--- a/swap/src/network/cairnport_socks.rs
++++ b/swap/src/network/cairnport_socks.rs
+@@ -62,6 +62,57 @@ fn is_loopback_tcp(addr: &Multiaddr) -> bool {
+         && it.all(|p| matches!(p, Protocol::P2p(_)))
+ }
+ 
++/// Cairnport (red-team C Info, gap G-SInfo): loopback addresses (ip:port) the user configured
++/// explicitly: the seller named with `buy-vey --seller`, the rendezvous points of the
++/// configuration. In Tor mode only these are dialled directly; a loopback address learnt from a
++/// peer or a rendezvous point (which would make this machine connect to its own local
++/// services on a remote party's word) is refused.
++static EXPLICIT_LOCAL_DIALS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<SocketAddr>>> =
++    std::sync::LazyLock::new(Default::default);
++
++/// Environment variable that allows every loopback dial in Tor mode, for a buyer and a seller
++/// that the user runs on the same machine (also needed to resume a swap with such a seller).
++pub const ALLOW_LOCAL_PEERS_ENV: &str = "CAIRNPORT_ALLOW_LOCAL_PEERS";
++
++fn loopback_socket(addr: &Multiaddr) -> Option<SocketAddr> {
++    if !is_loopback_tcp(addr) {
++        return None;
++    }
++    let mut it = addr.iter();
++    let ip: std::net::IpAddr = match it.next()? {
++        Protocol::Ip4(ip) => ip.into(),
++        Protocol::Ip6(ip) => ip.into(),
++        _ => return None,
++    };
++    match it.next()? {
++        Protocol::Tcp(port) => Some(SocketAddr::new(ip, port)),
++        _ => None,
++    }
++}
++
++/// Marks `addr`, if it is a loopback TCP address, as configured by the user, so that Tor mode
++/// dials it directly. Other addresses are ignored (they go through Tor anyway).
++pub fn allow_local_dial(addr: &Multiaddr) {
++    if let Some(socket) = loopback_socket(addr) {
++        EXPLICIT_LOCAL_DIALS
++            .lock()
++            .expect("local dial list poisoned")
++            .insert(socket);
++    }
++}
++
++fn local_dial_allowed(addr: &Multiaddr) -> bool {
++    let Some(socket) = loopback_socket(addr) else {
++        return false;
++    };
++    swap_env::env::cairnport_regtest()
++        || std::env::var(ALLOW_LOCAL_PEERS_ENV).is_ok_and(|v| v == "1")
++        || EXPLICIT_LOCAL_DIALS
++            .lock()
++            .expect("local dial list poisoned")
++            .contains(&socket)
++}
++
+ /// Dials through Tor's SOCKS5 port. Never listens.
+ #[derive(Debug, Clone, Copy)]
+ pub struct SocksTransport {
+@@ -104,7 +155,8 @@ impl Transport for SocksTransport {
+     }
+ }
+ 
+-/// Plain TCP limited to this machine (listen and dial on 127.0.0.0/8 and ::1 only).
++/// Plain TCP limited to this machine (listen and dial on 127.0.0.0/8 and ::1 only). Dials only
++/// go to loopback addresses the user configured (see [`allow_local_dial`]).
+ pub struct LoopbackTcp {
+     inner: tcp::tokio::Transport,
+ }
+@@ -142,6 +194,17 @@ impl Transport for LoopbackTcp {
+         if !is_loopback_tcp(&addr) {
+             return Err(TransportError::MultiaddrNotSupported(addr));
+         }
++        if !local_dial_allowed(&addr) {
++            tracing::warn!(
++                %addr,
++                "Cairnport Tor mode: not dialling a loopback address that was not configured \
++                 (set {ALLOW_LOCAL_PEERS_ENV}=1 for a seller on this machine)"
++            );
++            return Err(TransportError::Other(std::io::Error::new(
++                std::io::ErrorKind::PermissionDenied,
++                format!("loopback address {addr} was not configured for a direct dial in Tor mode"),
++            )));
++        }
+         self.inner.dial(addr, opts)
+     }
+ 
+@@ -198,4 +261,44 @@ mod tests {
+         assert!(check_external_address(&onion).is_ok());
+         assert!(check_external_address(&Multiaddr::from_str("/ip4/198.51.100.1/tcp/2").unwrap()).is_err());
+     }
++
++    /// Gap G-SInfo: a loopback address learnt from a peer is not dialled in Tor mode; one the
++    /// user configured is, and nothing else is dialled through the loopback transport.
++    #[tokio::test]
++    async fn loopback_dials_only_to_configured_addresses() {
++        if swap_env::env::cairnport_regtest() || std::env::var(ALLOW_LOCAL_PEERS_ENV).is_ok() {
++            return; // every loopback dial is allowed in these modes by design
++        }
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let peer_id = identity::Keypair::generate_ed25519().public().to_peer_id();
++        let learnt = Multiaddr::from_str(&format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer_id}")).unwrap();
++        let mut transport = LoopbackTcp::new();
++        let opts = DialOpts {
++            role: libp2p::core::Endpoint::Dialer,
++            port_use: libp2p::core::transport::PortUse::Reuse,
++        };
++
++        // Learnt from a peer: refused, and nothing reaches the local port.
++        assert!(matches!(transport.dial(learnt.clone(), opts), Err(TransportError::Other(_))));
++        let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
++        assert!(accepted.is_err(), "the refused dial must not connect");
++
++        // Another port of this machine stays refused after one port was configured.
++        allow_local_dial(&Multiaddr::from_str(&format!("/ip4/127.0.0.1/tcp/{port}")).unwrap());
++        let other = Multiaddr::from_str(&format!("/ip4/127.0.0.1/tcp/{}", port.wrapping_add(1).max(1))).unwrap();
++        assert!(matches!(transport.dial(other, opts), Err(TransportError::Other(_))));
++
++        // The configured one is dialled.
++        let dial = transport.dial(learnt, opts).expect("configured loopback address is dialled");
++        let (connected, accepted) = tokio::join!(dial, listener.accept());
++        assert!(connected.is_ok() && accepted.is_ok());
++
++        // Non-loopback addresses are never for this transport.
++        allow_local_dial(&Multiaddr::from_str("/ip4/198.51.100.1/tcp/2").unwrap());
++        assert!(matches!(
++            transport.dial(Multiaddr::from_str("/ip4/198.51.100.1/tcp/2").unwrap(), opts),
++            Err(TransportError::MultiaddrNotSupported(_))
++        ));
++    }
+ }
+diff --git a/swap/src/network/swarm.rs b/swap/src/network/swarm.rs
+index c1cf537..9d1d535 100644
+--- a/swap/src/network/swarm.rs
++++ b/swap/src/network/swarm.rs
+@@ -140,6 +140,8 @@ where
+         .build();
+ 
+     for addr in rendezvous_addrs {
++        // Gap G-SInfo: configured rendezvous points may be on this machine.
++        crate::network::cairnport_socks::allow_local_dial(addr);
+         let peer_id = addr
+             .extract_peer_id()
+             .expect("Rendezvous node address must contain peer ID");
+-- 
+2.43.0
+

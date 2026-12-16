@@ -1,0 +1,545 @@
+From fb7140a8900738858ffd011163127dba0ab89844 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 04:48:32 +0000
+Subject: [PATCH 54/56] Cairnport: rendezvous registrations are rate limited;
+ buyers cap and shuffle the sellers they take; deposit offers hidden by
+ default (second sweep N-10; gap G-XMRPARITY)
+
+libp2p rendezvous registration is open to anyone and peer ids are free, so
+one attacker could register thousands of fake sellers at Cairnport's
+rendezvous point. Buyers then dialled every one of them over Tor for
+quotes, honest sellers were pushed out of the list, and a fake seller with
+a top price and an anti-spam deposit could keep the deposit when the swap
+fails (second sweep N-10).
+
+Rendezvous node (libp2p-rendezvous-node gate.rs):
+- A connection gate in front of the rendezvous server admits at most 20
+  new peers per minute and one connection per peer. Every registration
+  needs its own peer id and so its own connection, so this bounds how many
+  fake registrations can exist at once. Peers admitted recently are not
+  counted again.
+- The longest registration lifetime is 2 hours, so registrations admitted
+  at the limited rate do not pile up.
+
+Buyer (swap-p2p discovery):
+- At most 24 sellers per session are taken from rendezvous points, in
+  random order (a flood cannot win by its position in the answer), and at
+  most 4 addresses per seller.
+- Sellers named at build time in CAIRNPORT_VERIFIED_SELLERS (from the
+  operator's signed seller list) and sellers the buyer swapped with before
+  are always taken, beyond the cap.
+
+GUI: offers whose seller keeps a deposit when the swap fails are hidden
+unless the user turns on "Show offers that keep a deposit".
+
+Tests: gate::tests::new_peers_are_limited_per_window_and_known_peers_pass,
+cairnport_admit_tests::a_flood_of_sellers_is_capped_and_preferred_sellers_always_pass.
+
+Ported to the XMR variant (eigenwallet-xmr) from the VEY tree, where it is
+eigenwallet patch 0051. The XMR seller and Portwallet run on users' machines too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                                    |   1 +
+ libp2p-rendezvous-node/Cargo.toml             |   1 +
+ libp2p-rendezvous-node/src/behaviour.rs       |  12 +-
+ libp2p-rendezvous-node/src/gate.rs            | 184 ++++++++++++++++++
+ libp2p-rendezvous-node/src/main.rs            |   1 +
+ .../DepositAndChooseOfferPage.tsx             |  38 +++-
+ .../src/protocols/rendezvous/discovery.rs     | 105 +++++++++-
+ swap/src/cli/api.rs                           |   7 +
+ 8 files changed, 344 insertions(+), 5 deletions(-)
+ create mode 100644 libp2p-rendezvous-node/src/gate.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 396b271..e92e587 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7731,6 +7731,7 @@ dependencies = [
+  "structopt",
+  "swap-env",
+  "swap-p2p",
++ "thiserror 1.0.69",
+  "tokio",
+  "tor-hsservice",
+  "tor-rtcompat",
+diff --git a/libp2p-rendezvous-node/Cargo.toml b/libp2p-rendezvous-node/Cargo.toml
+index ab6221e..072a97d 100644
+--- a/libp2p-rendezvous-node/Cargo.toml
++++ b/libp2p-rendezvous-node/Cargo.toml
+@@ -25,6 +25,7 @@ tracing-subscriber = { workspace = true, default-features = false, features = ["
+ 
+ # Error
+ anyhow = "1"
++thiserror = { workspace = true }
+ 
+ # Other
+ structopt = { version = "0.3", default-features = false }
+diff --git a/libp2p-rendezvous-node/src/behaviour.rs b/libp2p-rendezvous-node/src/behaviour.rs
+index c4b0403..f2ec9f5 100644
+--- a/libp2p-rendezvous-node/src/behaviour.rs
++++ b/libp2p-rendezvous-node/src/behaviour.rs
+@@ -6,6 +6,8 @@ use swap_p2p::protocols::rendezvous::{XmrBtcNamespace, register};
+ /// Acts as both a rendezvous server and registers at other rendezvous points
+ #[derive(NetworkBehaviour)]
+ pub struct Behaviour {
++    /// Cairnport (second sweep N-10): new-peer rate limit, before the server sees anything.
++    pub gate: crate::gate::Behaviour,
+     pub server: libp2p::rendezvous::server::Behaviour,
+     pub register: register::Behaviour,
+ }
+@@ -17,11 +19,17 @@ impl Behaviour {
+         namespace: XmrBtcNamespace,
+     ) -> Result<Self> {
+         let server = libp2p::rendezvous::server::Behaviour::new(
+-            libp2p::rendezvous::server::Config::default(),
++            // Cairnport (second sweep N-10): short registration lifetime, so fake
++            // registrations admitted at the limited rate do not pile up.
++            libp2p::rendezvous::server::Config::default().with_max_ttl(crate::gate::MAX_TTL_SECS),
+         );
+ 
+         let register = register::Behaviour::new(identity, rendezvous_nodes, namespace.into());
+ 
+-        Ok(Self { server, register })
++        Ok(Self {
++            gate: crate::gate::Behaviour::new(),
++            server,
++            register,
++        })
+     }
+ }
+diff --git a/libp2p-rendezvous-node/src/gate.rs b/libp2p-rendezvous-node/src/gate.rs
+new file mode 100644
+index 0000000..3036ac0
+--- /dev/null
++++ b/libp2p-rendezvous-node/src/gate.rs
+@@ -0,0 +1,184 @@
++//! Cairnport (second sweep N-10): limits how fast new peers can reach the rendezvous point.
++//!
++//! libp2p rendezvous registration is open to anyone and peer ids are free, so one attacker can
++//! register thousands of fake sellers and push honest ones out of buyers' lists. Every
++//! registration needs its own peer id and so its own connection: admitting at most
++//! `NEW_PEERS_PER_MINUTE` new peers per minute (and one connection per peer) bounds how many
++//! fake registrations can exist at once, together with the short registration lifetime
++//! (`MAX_TTL_SECS`). Peers already admitted recently are not counted again. Buyers also cap and
++//! order what they take from a rendezvous point (swap-p2p discovery).
++use libp2p::core::Endpoint;
++use libp2p::core::transport::PortUse;
++use libp2p::swarm::{
++    ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
++    THandlerOutEvent, ToSwarm, dummy,
++};
++use libp2p::{Multiaddr, PeerId};
++use std::collections::{HashMap, HashSet};
++use std::task::{Context, Poll};
++use std::time::{Duration, Instant};
++
++/// New peers admitted per minute.
++pub const NEW_PEERS_PER_MINUTE: u32 = 20;
++/// Longest registration lifetime accepted (2 hours, the libp2p default sellers ask for).
++pub const MAX_TTL_SECS: u64 = 2 * 60 * 60;
++/// Peers remembered as admitted (forgotten oldest-window-first beyond this).
++const REMEMBERED: usize = 20_000;
++
++/// Fixed-window budget for new peers; pure logic, kept apart for tests.
++#[derive(Debug)]
++pub struct NewPeerBudget {
++    per_window: u32,
++    window: Duration,
++    window_start: Instant,
++    admitted_in_window: u32,
++    recent: HashSet<PeerId>,
++    previous: HashSet<PeerId>,
++}
++
++impl NewPeerBudget {
++    pub fn new(per_window: u32, window: Duration, now: Instant) -> Self {
++        Self {
++            per_window,
++            window,
++            window_start: now,
++            admitted_in_window: 0,
++            recent: HashSet::new(),
++            previous: HashSet::new(),
++        }
++    }
++
++    /// Whether `peer` may connect now. A peer admitted in this or the last window passes.
++    pub fn admit(&mut self, peer: PeerId, now: Instant) -> bool {
++        if now.duration_since(self.window_start) >= self.window {
++            self.window_start = now;
++            self.admitted_in_window = 0;
++            if self.recent.len() >= REMEMBERED / 2 {
++                self.previous = std::mem::take(&mut self.recent);
++            }
++        }
++        if self.recent.contains(&peer) || self.previous.contains(&peer) {
++            return true;
++        }
++        if self.admitted_in_window >= self.per_window {
++            return false;
++        }
++        self.admitted_in_window += 1;
++        self.recent.insert(peer);
++        true
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++enum Refused {
++    #[error("too many new peers; try again in a minute")]
++    Rate,
++    #[error("one connection per peer")]
++    Duplicate,
++}
++
++pub struct Behaviour {
++    budget: NewPeerBudget,
++    connections: HashMap<PeerId, usize>,
++}
++
++impl Behaviour {
++    pub fn new() -> Self {
++        Self {
++            budget: NewPeerBudget::new(NEW_PEERS_PER_MINUTE, Duration::from_secs(60), Instant::now()),
++            connections: HashMap::new(),
++        }
++    }
++}
++
++impl Default for Behaviour {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl NetworkBehaviour for Behaviour {
++    type ConnectionHandler = dummy::ConnectionHandler;
++    type ToSwarm = std::convert::Infallible;
++
++    fn handle_established_inbound_connection(
++        &mut self,
++        _connection_id: ConnectionId,
++        peer: PeerId,
++        _local_addr: &Multiaddr,
++        _remote_addr: &Multiaddr,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        if self.connections.get(&peer).copied().unwrap_or(0) >= 1 {
++            return Err(ConnectionDenied::new(Refused::Duplicate));
++        }
++        if !self.budget.admit(peer, Instant::now()) {
++            tracing::debug!(%peer, "Refused a new peer: rate limit");
++            return Err(ConnectionDenied::new(Refused::Rate));
++        }
++        Ok(dummy::ConnectionHandler)
++    }
++
++    fn handle_established_outbound_connection(
++        &mut self,
++        _connection_id: ConnectionId,
++        _peer: PeerId,
++        _addr: &Multiaddr,
++        _role_override: Endpoint,
++        _port_use: PortUse,
++    ) -> Result<THandler<Self>, ConnectionDenied> {
++        Ok(dummy::ConnectionHandler)
++    }
++
++    fn on_swarm_event(&mut self, event: FromSwarm) {
++        match event {
++            FromSwarm::ConnectionEstablished(e) if e.endpoint.is_listener() => {
++                *self.connections.entry(e.peer_id).or_default() += 1;
++            }
++            FromSwarm::ConnectionClosed(e) if e.endpoint.is_listener() => {
++                if let Some(n) = self.connections.get_mut(&e.peer_id) {
++                    *n = n.saturating_sub(1);
++                    if *n == 0 {
++                        self.connections.remove(&e.peer_id);
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn on_connection_handler_event(
++        &mut self,
++        _peer_id: PeerId,
++        _connection_id: ConnectionId,
++        event: THandlerOutEvent<Self>,
++    ) {
++        match event {}
++    }
++
++    fn poll(&mut self, _cx: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
++        Poll::Pending
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn new_peers_are_limited_per_window_and_known_peers_pass() {
++        let t0 = Instant::now();
++        let mut b = NewPeerBudget::new(3, Duration::from_secs(60), t0);
++        let peers: Vec<PeerId> = (0..5).map(|_| PeerId::random()).collect();
++        assert!(b.admit(peers[0], t0));
++        assert!(b.admit(peers[1], t0));
++        assert!(b.admit(peers[2], t0));
++        // Budget used up: a fourth new peer is refused, a known one passes.
++        assert!(!b.admit(peers[3], t0));
++        assert!(b.admit(peers[1], t0));
++        // Next window: new budget, earlier peers still known.
++        let t1 = t0 + Duration::from_secs(61);
++        assert!(b.admit(peers[3], t1));
++        assert!(b.admit(peers[0], t1));
++        assert!(b.admit(peers[4], t1));
++    }
++}
+diff --git a/libp2p-rendezvous-node/src/main.rs b/libp2p-rendezvous-node/src/main.rs
+index 078f4c6..b912662 100644
+--- a/libp2p-rendezvous-node/src/main.rs
++++ b/libp2p-rendezvous-node/src/main.rs
+@@ -14,6 +14,7 @@ use tracing::level_filters::LevelFilter;
+ use crate::swarm::{Addresses, create_swarm, create_swarm_with_onion};
+ 
+ pub mod behaviour;
++pub mod gate;
+ pub mod swarm;
+ pub mod tor;
+ pub mod tracing_util;
+diff --git a/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/DepositAndChooseOfferPage.tsx b/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/DepositAndChooseOfferPage.tsx
+index 0da05fe..8eb040e 100644
+--- a/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/DepositAndChooseOfferPage.tsx
++++ b/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/DepositAndChooseOfferPage.tsx
+@@ -9,6 +9,8 @@ import {
+   ListItemIcon,
+   ListItemText,
+   Tooltip,
++  FormControlLabel,
++  Switch,
+ } from "@mui/material";
+ import SortIcon from "@mui/icons-material/Sort";
+ import CheckIcon from "@mui/icons-material/Check";
+@@ -41,11 +43,24 @@ export default function DepositAndChooseOfferPage({
+   const [sortAnchorEl, setSortAnchorEl] = useState<null | HTMLElement>(null);
+   const offersPerPage = 3;
+ 
+-  const makerOffers = useCachedMakerOffers(
++  // Cairnport (second sweep N-10): offers whose seller keeps a deposit when the swap fails
++  // are hidden unless the user asks for them (a fake seller can use the deposit to grief).
++  const [showDepositOffers, setShowDepositOffers] = useState(false);
++  const allMakerOffers = useCachedMakerOffers(
+     known_quotes,
+     sortMode,
+     offersPerPage,
+   );
++  const makerOffers = showDepositOffers
++    ? allMakerOffers
++    : allMakerOffers.filter((o) => {
++        const policy = o.quote_with_address.quote.refund_policy;
++        return (
++          policy.type === "FullRefund" ||
++          policy.content.anti_spam_deposit_ratio === 0
++        );
++      });
++  const hiddenDepositOffers = allMakerOffers.length - makerOffers.length;
+ 
+   const currentSortLabel =
+     SORT_OPTIONS.find((o) => o.value === sortMode)?.label ?? "";
+@@ -211,6 +226,27 @@ export default function DepositAndChooseOfferPage({
+                   ))}
+                 </Menu>
+               </Box>
++              {(hiddenDepositOffers > 0 || showDepositOffers) && (
++                <FormControlLabel
++                  control={
++                    <Switch
++                      size="small"
++                      checked={showDepositOffers}
++                      onChange={(e) => {
++                        setShowDepositOffers(e.target.checked);
++                        setCurrentPage(1);
++                      }}
++                    />
++                  }
++                  label={
++                    <Typography variant="caption" color="text.secondary">
++                      {showDepositOffers
++                        ? "Showing offers that keep a deposit if the swap fails"
++                        : `Show ${hiddenDepositOffers} offer(s) that keep a deposit if the swap fails`}
++                    </Typography>
++                  }
++                />
++              )}
+               <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
+                 {paginatedOffers.map((quote) => {
+                   const peerId = quote.quote_with_address.peer_id;
+diff --git a/swap-p2p/src/protocols/rendezvous/discovery.rs b/swap-p2p/src/protocols/rendezvous/discovery.rs
+index b5ccf1c..ae334cf 100644
+--- a/swap-p2p/src/protocols/rendezvous/discovery.rs
++++ b/swap-p2p/src/protocols/rendezvous/discovery.rs
+@@ -15,10 +15,59 @@ use crate::{
+     protocols::redial,
+ };
+ 
++/// Cairnport (second sweep N-10): most sellers taken from rendezvous points per session (each
++/// one is dialled over Tor for quotes). Preferred sellers (verified ones and those we swapped with
++/// before) do not count against it.
++pub const MAX_DISCOVERED_SELLERS: usize = 24;
++/// Most addresses taken per seller.
++pub const MAX_ADDRESSES_PER_SELLER: usize = 4;
++
++/// Cairnport (second sweep N-10): sellers named at build time (`CAIRNPORT_VERIFIED_SELLERS`,
++/// comma-separated peer ids, from the operator's signed seller list). Always taken, and shown
++/// as verified.
++pub fn verified_sellers() -> HashSet<PeerId> {
++    option_env!("CAIRNPORT_VERIFIED_SELLERS")
++        .unwrap_or("")
++        .split(',')
++        .filter_map(|p| p.trim().parse().ok())
++        .collect()
++}
++
++/// Cairnport (second sweep N-10): which registrations of one discovery answer to take, in
++/// random order (so a flood of fake sellers cannot win by position): preferred sellers always,
++/// others while fewer than `MAX_DISCOVERED_SELLERS` other sellers are known.
++fn admit_registrations(
++    mut peers: Vec<PeerId>,
++    preferred: &HashSet<PeerId>,
++    already: &mut HashSet<PeerId>,
++    rng: &mut impl rand::Rng,
++) -> Vec<PeerId> {
++    use rand::seq::SliceRandom;
++    peers.shuffle(rng);
++    let mut out = Vec::new();
++    for peer in peers {
++        if already.contains(&peer) {
++            out.push(peer);
++            continue;
++        }
++        let others = already.iter().filter(|p| !preferred.contains(p)).count();
++        if preferred.contains(&peer) || others < MAX_DISCOVERED_SELLERS {
++            already.insert(peer);
++            out.push(peer);
++        }
++    }
++    out
++}
++
+ pub struct Behaviour {
+     inner: InnerBehaviour,
+     namespace: rendezvous::Namespace,
+ 
++    /// Cairnport (second sweep N-10): sellers taken from rendezvous points so far.
++    admitted: HashSet<PeerId>,
++    /// Cairnport (second sweep N-10): verified sellers and sellers we swapped with before.
++    preferred: HashSet<PeerId>,
++
+     // Set of all (peer_id, address) pairs that we have discovered over the lifetime of the behaviour
+     // This is also used to avoid notifying the swarm about the same pair multiple times
+     discovered: HashSet<(PeerId, Multiaddr)>,
+@@ -90,6 +139,8 @@ impl Behaviour {
+ 
+         Self {
+             inner: InnerBehaviour { rendezvous, redial },
++            admitted: HashSet::new(),
++            preferred: verified_sellers(),
+             discovered: HashSet::new(),
+             backoff,
+             pending_to_discover: to_discover,
+@@ -102,6 +153,12 @@ impl Behaviour {
+         }
+     }
+ 
++    /// Cairnport (second sweep N-10): sellers to take from rendezvous points beyond the cap
++    /// (sellers we completed swaps with before).
++    pub fn prefer(&mut self, peers: impl IntoIterator<Item = PeerId>) {
++        self.preferred.extend(peers);
++    }
++
+     /// Clears all backoffs
+     /// Redials all disconnected rendezvous nodes
+     /// Discovers new peers at all rendezvous nodes as soon as we are connected to them
+@@ -179,8 +236,29 @@ impl NetworkBehaviour for Behaviour {
+                         "Discovered peers at rendezvous node"
+                     );
+ 
+-                    for registration in registrations {
+-                        for address in registration.record.addresses() {
++                    let admitted = admit_registrations(
++                        registrations.iter().map(|r| r.record.peer_id()).collect(),
++                        &self.preferred,
++                        &mut self.admitted,
++                        &mut rand::thread_rng(),
++                    );
++                    if admitted.len() < registrations.len() {
++                        tracing::debug!(
++                            ?rendezvous_node,
++                            ignored = registrations.len() - admitted.len(),
++                            "Ignored sellers beyond the discovery limit"
++                        );
++                    }
++                    for registration in registrations
++                        .into_iter()
++                        .filter(|r| admitted.contains(&r.record.peer_id()))
++                    {
++                        for address in registration
++                            .record
++                            .addresses()
++                            .iter()
++                            .take(MAX_ADDRESSES_PER_SELLER)
++                        {
+                             let peer_id = registration.record.peer_id();
+ 
+                             if self.discovered.insert((peer_id, address.clone())) {
+@@ -324,3 +402,26 @@ impl NetworkBehaviour for Behaviour {
+         )
+     }
+ }
++
++#[cfg(test)]
++mod cairnport_admit_tests {
++    use super::*;
++
++    #[test]
++    fn a_flood_of_sellers_is_capped_and_preferred_sellers_always_pass() {
++        let mut rng = rand::thread_rng();
++        let honest = PeerId::random();
++        let preferred: HashSet<PeerId> = [honest].into_iter().collect();
++        let mut already = HashSet::new();
++        let mut flood: Vec<PeerId> = (0..1000).map(|_| PeerId::random()).collect();
++        flood.push(honest);
++        let taken = admit_registrations(flood.clone(), &preferred, &mut already, &mut rng);
++        assert!(taken.contains(&honest));
++        assert_eq!(taken.len(), MAX_DISCOVERED_SELLERS + 1);
++        // A later answer adds no more unknown sellers, but keeps the known ones.
++        let more: Vec<PeerId> = (0..100).map(|_| PeerId::random()).collect();
++        assert!(admit_registrations(more, &preferred, &mut already, &mut rng).is_empty());
++        let again = admit_registrations(taken.clone(), &preferred, &mut already, &mut rng);
++        assert_eq!(again.len(), taken.len());
++    }
++}
+diff --git a/swap/src/cli/api.rs b/swap/src/cli/api.rs
+index b77bb1a..405af50 100644
+--- a/swap/src/cli/api.rs
++++ b/swap/src/cli/api.rs
+@@ -1083,6 +1083,13 @@ mod builder {
+                 )
+                 .await?;
+ 
++                // Cairnport (second sweep N-10): sellers we swapped with before are always taken
++                // from rendezvous points, beyond the limit for unknown sellers.
++                swarm
++                    .behaviour_mut()
++                    .discovery
++                    .prefer(db.get_swap_peer_ids().await?);
++
+                 if let Some(tor_priority_tracker) = &tor_priority_tracker {
+                     for peer_id in &rendezvous_peer_ids {
+                         tor_priority_tracker.mark_high_priority(*peer_id);
+-- 
+2.43.0
+

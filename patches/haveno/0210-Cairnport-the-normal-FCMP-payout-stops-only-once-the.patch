@@ -1,0 +1,184 @@
+From 5b42fcb54fafb7c31b7a75fdea7ac7a305bcdcf7 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 18:23:06 +0000
+Subject: [PATCH 210/215] Cairnport: the normal FCMP++ payout stops only once
+ the arbitrator has acknowledged a dispute, and a kept co-signature survives a
+ dispute that failed to open (review R6-7)
+
+Gap G-A3 refused the buyer's normal FCMP++ co-signature from
+DISPUTE_PREPARING onwards and dropped the kept co-signature as soon as the
+dispute state was set. A buyer often opens a dispute because the seller is
+slow, and the seller then confirms: that common path needed a ruling. If
+sending the dispute failed and the trade went back to NO_DISPUTE, the kept
+co-signature was gone and the normal payout needed a new proposal.
+
+Now:
+- the buyer and the arbitrator stop co-signing and sending a normal FCMP++
+  co-signature from DISPUTE_OPENED onwards (the arbitrator acknowledged
+  it), not while a dispute is only prepared or requested;
+- the kept co-signature is no longer dropped: every send re-checks the
+  state right before the message leaves (gap G-A3), so it is never sent
+  while a dispute is opened, and it is usable again if the trade returns to
+  NO_DISPUTE because opening failed;
+- the desktop asks before opening a dispute and says that once the
+  arbitrator has acknowledged it, only the ruling completes the trade.
+
+Test: CairnportFcmpTest.normalPayoutStopsOnlyOnceDisputeIsOpened.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/core/trade/Trade.java    | 25 +++++++------------
+ .../core/trade/cairnport/CairnportFcmp.java   |  8 ++++++
+ .../tasks/ProcessPaymentReceivedMessage.java  |  4 +--
+ .../trade/cairnport/CairnportFcmpTest.java    | 10 ++++++++
+ .../pendingtrades/steps/TradeStepView.java    | 13 ++++++++--
+ 5 files changed, 40 insertions(+), 20 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/Trade.java b/core/src/main/java/haveno/core/trade/Trade.java
+index d997dfdd5..55f83b86d 100644
+--- a/core/src/main/java/haveno/core/trade/Trade.java
++++ b/core/src/main/java/haveno/core/trade/Trade.java
+@@ -1698,7 +1698,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+ 
+         // cairnport phase 5: an FCMP++ proposal this node already co-signed is answered with the kept co-signature
+         if (fcmp && sign && getPayoutTxHex() == null && CairnportFcmp.proposalHash(payoutTxHex).equals(processModel.getFcmpPartialProposalHash()) && processModel.getFcmpPartialPayoutTxHex() != null) {
+-            if (!isSeller() && getDisputeState().isDisputed()) throw new IllegalStateException("No normal FCMP++ co-signature is resent while a dispute is open for " + getClass().getSimpleName() + " " + getId() + " (gap G-A3)");
++            if (!isSeller() && isNormalFcmpPayoutSettledByDispute()) throw new IllegalStateException("No normal FCMP++ co-signature is resent while a dispute is open for " + getClass().getSimpleName() + " " + getId() + " (gap G-A3)");
+             getCairnportSafety().requireNotStoppedNow("resend an FCMP++ co-signature"); // review L1: same stops as signing
+             log.info("Cairnport: already co-signed this FCMP++ payout proposal for {} {}; the kept co-signature is resent", getClass().getSimpleName(), getShortId());
+             return;
+@@ -1742,7 +1742,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+             // cairnport: fee cap, one allocation per escrow, fresh nonces (CLSAG only; FCMP++ nonces are the wallet's)
+             CairnportTradeSafety.checkPayoutFee(payoutTx.getFee(), fcmp);
+             // gap G-A3: neither the arbitrator nor the buyer co-signs a normal FCMP++ payout while a dispute is open
+-            if (fcmp && !isSeller() && getDisputeState().isDisputed()) throw new IllegalStateException("No normal FCMP++ payout is co-signed while a dispute is open for " + getClass().getSimpleName() + " " + getId());
++            if (fcmp && !isSeller() && isNormalFcmpPayoutSettledByDispute()) throw new IllegalStateException("No normal FCMP++ payout is co-signed while a dispute is open for " + getClass().getSimpleName() + " " + getId());
+             if (fcmp) {
+                 // phase 5: a proposal must not already be complete (describe_transfer does not verify complete sets),
+                 // and its fee is checked before signing, without building an estimate payout (it changes trade state)
+@@ -2129,9 +2129,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         } catch (RuntimeException e) {
+             stopped = e.getMessage() == null ? e.toString() : e.getMessage();
+         }
+-        String refusal = CairnportFcmp.coSignatureRefusal(isPayoutPublished(), dispute, getDisputeState().isDisputed(), stopped, proposalHash, getOutstandingFcmpProposalHex(dispute));
++        String refusal = CairnportFcmp.coSignatureRefusal(isPayoutPublished(), dispute, isNormalFcmpPayoutSettledByDispute(), stopped, proposalHash, getOutstandingFcmpProposalHex(dispute));
+         if (refusal != null) {
+-            if (!dispute && getDisputeState().isDisputed()) supersedeNormalFcmpCoSignature();
+             log.warn("Cairnport: not sending the FCMP++ co-signature of proposal {} for {} {}: {}", proposalHash.substring(0, 16), getClass().getSimpleName(), getId(), refusal);
+             return;
+         }
+@@ -2171,18 +2170,13 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+     }
+ 
+     /**
+-     * Gap G-A3: once a dispute is open, a normal FCMP++ co-signature this node kept is superseded: it is dropped, so it is
+-     * never sent again (the arbitrator's ruling settles the trade). A dispute co-signature is kept.
++     * Gap G-A3, review R6-7: once the arbitrator has acknowledged a dispute (DISPUTE_OPENED or later), the ruling settles
++     * the trade: neither the buyer nor the arbitrator co-signs a normal FCMP++ payout, and a normal co-signature this node
++     * kept is not sent (it is refused at every send). Before that (a dispute only being prepared or requested) the normal
++     * payout goes on, and a kept co-signature stays usable if opening the dispute fails and the trade returns to no dispute.
+      */
+-    public void supersedeNormalFcmpCoSignature() {
+-        if (processModel == null || processModel.getFcmpPartialPayoutTxHex() == null || processModel.getFcmpPartialProposalHash() == null) return;
+-        String disputeProposal = getOutstandingFcmpProposalHex(true);
+-        if (disputeProposal != null && CairnportFcmp.isFcmpSet(disputeProposal) && processModel.getFcmpPartialProposalHash().equals(CairnportFcmp.proposalHash(disputeProposal))) return;
+-        log.warn("Cairnport: a dispute is open for {} {}; the kept normal FCMP++ co-signature of proposal {} is superseded and never sent again",
+-                getClass().getSimpleName(), getShortId(), processModel.getFcmpPartialProposalHash().substring(0, Math.min(16, processModel.getFcmpPartialProposalHash().length())));
+-        processModel.setFcmpPartialPayoutTxHex(null);
+-        processModel.setFcmpPartialProposalHash(null);
+-        requestPersistence();
++    public boolean isNormalFcmpPayoutSettledByDispute() {
++        return CairnportFcmp.normalPayoutSettledByDispute(getDisputeState());
+     }
+ 
+     /**
+@@ -3201,7 +3195,6 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
+         }
+ 
+         this.disputeState = disputeState;
+-        if (isInitialized && disputeState.isDisputed() && !isSeller()) supersedeNormalFcmpCoSignature(); // gap G-A3 (trades loaded in a dispute: sends are refused)
+         persistNow(null);
+         UserThread.execute(() -> {
+             disputeStateProperty.set(disputeState);
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+index bce781d42..e23fcd0f3 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportFcmp.java
+@@ -57,6 +57,14 @@ public final class CairnportFcmp {
+         return null;
+     }
+ 
++    /**
++     * Review R6-7: true once a dispute was acknowledged by the arbitrator (DISPUTE_OPENED or later), from when a normal
++     * FCMP++ payout is no longer co-signed or sent; a dispute being prepared or requested does not stop it.
++     */
++    public static boolean normalPayoutSettledByDispute(haveno.core.trade.Trade.DisputeState s) {
++        return s != null && s.ordinal() >= haveno.core.trade.Trade.DisputeState.DISPUTE_OPENED.ordinal();
++    }
++
+     /** True for an FCMP++ multisig tx set (proposal, partial or complete). */
+     public static boolean isFcmpSet(String multisigTxHex) {
+         return multisigTxHex != null && multisigTxHex.toLowerCase(Locale.ROOT).startsWith(SET_MAGIC_HEX);
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
+index 463343599..d00e2c61c 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessPaymentReceivedMessage.java
+@@ -97,10 +97,10 @@ public class ProcessPaymentReceivedMessage extends TradeTask {
+             }
+             trade.requestPersistence();
+ 
+-            // cairnport phase 5, gap G-A3: while a dispute is open neither the arbitrator nor the buyer co-signs a normal
++            // cairnport phase 5, gap G-A3, review R6-7: once a dispute is opened (acknowledged) neither the arbitrator nor the buyer co-signs a normal
+             // FCMP++ proposal (the ruling settles the trade); neither nacks it either, which would only make the seller
+             // replace the proposal
+-            boolean skipFcmpCoSign = !trade.isSeller() && trade.getDisputeState().isDisputed() && CairnportFcmp.isFcmpSet(message.getUnsignedPayoutTxHex()) && message.getSignedPayoutTxHex() == null;
++            boolean skipFcmpCoSign = !trade.isSeller() && trade.isNormalFcmpPayoutSettledByDispute() && CairnportFcmp.isFcmpSet(message.getUnsignedPayoutTxHex()) && message.getSignedPayoutTxHex() == null;
+             if (skipFcmpCoSign) log.info("Cairnport: no co-signature of the seller's FCMP++ proposal while a dispute is open for {} {}", trade.getClass().getSimpleName(), trade.getId());
+ 
+             // process payout tx if not confirmed
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+index 009c633b3..680e3a2f6 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportFcmpTest.java
+@@ -347,4 +347,14 @@ public class CairnportFcmpTest {
+         assertTrue(CairnportFcmp.coSignatureRefusal(false, true, true, null, hash, null).contains("no longer"));
+         assertTrue(CairnportFcmp.coSignatureRefusal(false, false, false, null, hash, "00").contains("no longer"));
+     }
++
++    // review R6-7: a dispute only being prepared or requested does not stop the normal payout; an acknowledged one does
++    @Test
++    public void normalPayoutStopsOnlyOnceDisputeIsOpened() {
++        assertFalse(CairnportFcmp.normalPayoutSettledByDispute(haveno.core.trade.Trade.DisputeState.NO_DISPUTE));
++        assertFalse(CairnportFcmp.normalPayoutSettledByDispute(haveno.core.trade.Trade.DisputeState.DISPUTE_PREPARING));
++        assertFalse(CairnportFcmp.normalPayoutSettledByDispute(haveno.core.trade.Trade.DisputeState.DISPUTE_REQUESTED));
++        assertTrue(CairnportFcmp.normalPayoutSettledByDispute(haveno.core.trade.Trade.DisputeState.DISPUTE_OPENED));
++        assertTrue(CairnportFcmp.normalPayoutSettledByDispute(haveno.core.trade.Trade.DisputeState.DISPUTE_CLOSED));
++    }
+ }
+diff --git a/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/steps/TradeStepView.java b/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/steps/TradeStepView.java
+index d8e452876..497ac7b09 100644
+--- a/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/steps/TradeStepView.java
++++ b/desktop/src/main/java/haveno/desktop/main/portfolio/pendingtrades/steps/TradeStepView.java
+@@ -392,8 +392,17 @@ public abstract class TradeStepView extends VBox {
+     }
+ 
+     private void openSupportTicket() {
+-        applyOnDisputeOpened();
+-        model.dataModel.onOpenDispute();
++        // review R6-7: once the arbitrator has the dispute, only the ruling completes the trade
++        new Popup().headLine(Res.get("portfolio.pending.tradeView.openDispute"))
++                .confirmation("Once the arbitrator has acknowledged the dispute, this trade can only be completed by the arbitrator's ruling: "
++                        + "the seller can no longer confirm the payment and complete it the normal way.\n\nOpen the dispute?")
++                .actionButtonText(Res.get("portfolio.pending.tradeView.openDispute"))
++                .onAction(() -> {
++                    applyOnDisputeOpened();
++                    model.dataModel.onOpenDispute();
++                })
++                .closeButtonText(Res.get("shared.cancel"))
++                .show();
+     }
+ 
+     private void openChat() {
+-- 
+2.43.0
+

@@ -1,0 +1,453 @@
+From 8c2e1aa61762433f3d3f449c304c6bd6ae02ab15 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 17:18:20 +0000
+Subject: [PATCH 206/207] Cairnport: signed VEY checkpoints reach the user's
+ own local VEY node (gap G-CKPUSH)
+
+Signed checkpoint files (veylorah-fcmp patches 0012/0013) reached only the VEY nodes Cairnport runs. A user's own VEY node stayed open to a deep rewrite that the network's nodes refuse.
+
+A VEY_CHECKPOINT admin record may now carry the checkpoint signers' signed file (body field signedFile, base64, up to 3000 characters). Nodes accept the field only in canonical form: the Veylorah header, LF line ends, printable ASCII, at least one signature line, and a 'checkpoint HEIGHT HASH' line for the record's own block. The device summary leaves the field out (it is too long to show). The signers check height and hash, and the VEY node checks the file's Ed25519 signatures against the signer keys built into it. A file can therefore never make a node trust anything else. The record still needs two safety admins on hardware keys, as before.
+
+Once such a checkpoint applies, Cairnport gives the newest file to the VEY node it uses through the set_signed_checkpoints RPC, but only when that node runs on this computer (the RPC is unrestricted-only). Each file goes to each node once per run; a file the node refuses is not sent again. A remote node is never sent anything. The push runs at the chain guard's refresh.
+
+The admin view has a field for the file; CairnportAdminService.publishCheckpoint takes it.
+
+Compatibility: nodes before this change refuse a VEY_CHECKPOINT record that carries signedFile. Publish files only once every node runs this version (ADMIN-GUIDE).
+
+Tests: ckpushCheckpointRecordCarriesTheSignedFile, signedCheckpointsArePushedToALocalNodeOnly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../core/cairnport/admin/AdminRecordType.java |  2 +-
+ .../cairnport/admin/CairnportAdminRecord.java |  4 +-
+ .../cairnport/admin/CairnportAdminRules.java  | 43 ++++++++-
+ .../admin/CairnportAdminService.java          | 13 +++
+ .../cairnport/admin/CairnportAdminState.java  | 13 +++
+ .../trade/cairnport/CairnportChainGuard.java  |  1 +
+ .../cairnport/CairnportCheckpointPush.java    | 91 +++++++++++++++++++
+ .../cairnport/admin/CairnportAdminTest.java   | 37 ++++++++
+ .../trade/cairnport/CairnportRound6Test.java  | 40 ++++++++
+ .../main/cairnportadmin/AdminView.java        | 13 ++-
+ 10 files changed, 250 insertions(+), 7 deletions(-)
+ create mode 100644 core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java
+
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+index b69c7cd31..0a401a669 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/AdminRecordType.java
+@@ -102,7 +102,7 @@ public enum AdminRecordType {
+      * unlocked, and hold trading for a bounded time while a checkpoint does not match their chain
+      * ({@link haveno.core.trade.cairnport.CairnportChainGuard}).
+      */
+-    VEY_CHECKPOINT(AdminRole.SAFETY, Set.of("height", "hash", "note"), Set.of("height", "hash")),
++    VEY_CHECKPOINT(AdminRole.SAFETY, Set.of("height", "hash", "note", "signedFile"), Set.of("height", "hash")),
+     /** Review R4 (P-1): withdraw a filter approval. Body: filterHash, reason. Always co-signed, like the approval. */
+     FILTER_REVOKE(AdminRole.FILTERS, Set.of("filterHash", "reason"), Set.of("filterHash", "reason")),
+     /**
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+index 9bfd3ad8b..6272e181f 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRecord.java
+@@ -103,7 +103,9 @@ public final class CairnportAdminRecord implements PersistableNetworkPayload, Ca
+     }
+ 
+     /** Free-text body fields left out of the device summary (they change nothing and could be made to look like an action). */
+-    private static final java.util.Set<String> FREE_TEXT = java.util.Set.of("note", "reason", "label", "text");
++    private static final java.util.Set<String> FREE_TEXT = java.util.Set.of("note", "reason", "label", "text",
++            // gap G-CKPUSH: a checkpoint's signed file is too long to show and is checked against the shown height and hash
++            "signedFile");
+     /** Review R-8: longest target summary a co-signature carries (the device text stays within {@link AdminCrypto#MAX_DEVICE_TEXT}). */
+     public static final int MAX_TARGET_SUMMARY = 360;
+ 
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+index 8166d8069..e10c5917d 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminRules.java
+@@ -54,6 +54,13 @@ public final class CairnportAdminRules {
+ 
+     public static final int MAX_VALUE_LENGTH = 512;
+     public static final int MAX_BODY_BYTES = 4096;
++    /**
++     * Gap G-CKPUSH: longest signed checkpoint file (base64) a VEY_CHECKPOINT record may carry for the users' own VEY nodes
++     * (a few checkpoints and signer lines; the record's other fields stay within {@link #MAX_VALUE_LENGTH}).
++     */
++    public static final int MAX_SIGNED_CHECKPOINT_FILE = 3000;
++    /** The first line of a Veylorah signed checkpoint file (veylorah-fcmp patch 0012). */
++    public static final String SIGNED_CHECKPOINT_HEADER = "veylorah-signed-checkpoints v1";
+     public static final long MAX_FUTURE_SKEW_MS = 10 * 60 * 1000;
+     /**
+      * Second sweep P-4: price, mode and fee records may be dated ahead only by clock skew; later ones wait unseen. Review
+@@ -300,6 +307,35 @@ public final class CairnportAdminRules {
+         return true;
+     }
+ 
++    /**
++     * Gap G-CKPUSH: why a signed checkpoint file (base64) cannot go with a checkpoint record, or null. It must be a
++     * Veylorah signed checkpoint file in its canonical form (LF line ends, printable ASCII) that names this record's
++     * block: "checkpoint HEIGHT HASH". Its own Ed25519 signatures are checked by the VEY node it is given to.
++     */
++    @javax.annotation.Nullable
++    public static String signedCheckpointFileProblem(String base64, long height, String hash) {
++        String text = decodeSignedCheckpointFile(base64);
++        if (text == null) return "signedFile is not base64 text";
++        if (!text.startsWith(SIGNED_CHECKPOINT_HEADER + "\n") || !text.endsWith("\n")) return "signedFile is not a signed checkpoint file";
++        for (char c : text.toCharArray()) if (c != '\n' && (c < 0x20 || c > 0x7e)) return "signedFile has characters a checkpoint file never has";
++        if (text.contains("\n\n") || text.contains(" \n")) return "signedFile is not in canonical form";
++        if (!("\n" + text).contains("\ncheckpoint " + height + " " + hash + "\n")) return "signedFile does not name this checkpoint's block";
++        if (!text.contains("\nsignature ")) return "signedFile carries no signature";
++        return null;
++    }
++
++    /** The text of a base64 signed checkpoint file, or null if it is not valid base64 of ASCII text. */
++    @javax.annotation.Nullable
++    public static String decodeSignedCheckpointFile(String base64) {
++        try {
++            byte[] bytes = java.util.Base64.getDecoder().decode(base64);
++            for (byte b : bytes) if (b < 0) return null;
++            return new String(bytes, java.nio.charset.StandardCharsets.US_ASCII);
++        } catch (IllegalArgumentException e) {
++            return null;
++        }
++    }
++
+     /** Payment addresses compare case-insensitively for bech32 (case carries no meaning there) (review A1 L4). */
+     public static String normalizeAddress(String a) {
+         if (a == null) return null;
+@@ -314,7 +350,8 @@ public final class CairnportAdminRules {
+         for (Map.Entry<String, String> e : body.entrySet()) {
+             if (!type.allowedKeys.contains(e.getKey())) return "field " + e.getKey() + " not allowed for " + type;
+             String v = e.getValue();
+-            if (v == null || v.length() > MAX_VALUE_LENGTH || !isPrintable(v)) return "bad value for " + e.getKey();
++            int max = type == AdminRecordType.VEY_CHECKPOINT && "signedFile".equals(e.getKey()) ? MAX_SIGNED_CHECKPOINT_FILE : MAX_VALUE_LENGTH;
++            if (v == null || v.length() > max || !isPrintable(v)) return "bad value for " + e.getKey();
+             size += e.getKey().length() + v.length();
+         }
+         if (size > MAX_BODY_BYTES) return "body too large";
+@@ -378,7 +415,9 @@ public final class CairnportAdminRules {
+             }
+             case VEY_CHECKPOINT: {
+                 if (!body.get("height").matches("[1-9][0-9]{0,11}")) return "height must be a positive whole number";
+-                return body.get("hash").matches("[0-9a-f]{64}") ? null : "hash must be 64 lowercase hex digits";
++                if (!body.get("hash").matches("[0-9a-f]{64}")) return "hash must be 64 lowercase hex digits";
++                String file = body.get("signedFile");
++                return file == null ? null : signedCheckpointFileProblem(file, Long.parseLong(body.get("height")), body.get("hash"));
+             }
+             case ROOT_REVOKE: {
+                 try {
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+index d4da5bb89..0c0caabf4 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminService.java
+@@ -525,7 +525,20 @@ public class CairnportAdminService {
+ 
+     /** Second sweep N-1: publishes a VEY checkpoint (the block hash at a height of the operator's chain). */
+     public CairnportAdminRecord publishCheckpoint(long height, String blockHash, @Nullable String note) throws IOException {
++        return publishCheckpoint(height, blockHash, note, null);
++    }
++
++    /**
++     * Gap G-CKPUSH: the same, with the checkpoint signers' signed checkpoint file (its text) for the VEY nodes of users,
++     * which their Cairnport pushes to their own local VEY node. Only once every node runs a version that knows the field.
++     */
++    public CairnportAdminRecord publishCheckpoint(long height, String blockHash, @Nullable String note, @Nullable String signedFileText) throws IOException {
+         Map<String, String> body = new HashMap<>();
++        if (signedFileText != null && !signedFileText.isBlank()) {
++            String text = signedFileText.replace("\r\n", "\n");
++            if (!text.endsWith("\n")) text += "\n";
++            body.put("signedFile", java.util.Base64.getEncoder().encodeToString(text.getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
++        }
+         body.put("height", Long.toString(height));
+         body.put("hash", blockHash.toLowerCase(java.util.Locale.ROOT));
+         if (note != null && !note.isBlank()) body.put("note", note);
+diff --git a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+index d463f3e1d..1e853a6a9 100644
+--- a/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
++++ b/core/src/main/java/haveno/core/cairnport/admin/CairnportAdminState.java
+@@ -189,6 +189,8 @@ public final class CairnportAdminState {
+     private final TreeMap<Long, String> checkpoints = new TreeMap<>();
+     /** Review R4-3: applied VEY checkpoints with the time they took effect (their co-signature). */
+     private final TreeMap<Long, CheckpointRecord> checkpointRecords = new TreeMap<>();
++    /** Gap G-CKPUSH: applied checkpoints' signed checkpoint files (text), by height; the latest applied one per height. */
++    private final TreeMap<Long, String> signedCheckpointFiles = new TreeMap<>();
+     /** Pauses applied and not ended by a resume (expired ones too; see {@link #getPause}). */
+     private final List<Pause> pauses = new ArrayList<>();
+     /** Second sweep P-4: holds of new offers and takes while a price or mode change waits for its co-signature. */
+@@ -873,6 +875,8 @@ public final class CairnportAdminState {
+                 if (known != null && !known.equals(b.get("hash"))) return "another checkpoint names a different block at height " + height;
+                 checkpoints.put(height, b.get("hash"));
+                 checkpointRecords.putIfAbsent(height, new CheckpointRecord(b.get("hash"), at, r.getHashHex()));
++                String file = b.get("signedFile") == null ? null : CairnportAdminRules.decodeSignedCheckpointFile(b.get("signedFile"));
++                if (file != null) signedCheckpointFiles.put(height, file);
+                 return null;
+             }
+             case PAUSE: {
+@@ -961,6 +965,15 @@ public final class CairnportAdminState {
+         return java.util.Collections.unmodifiableNavigableMap(new TreeMap<>(checkpointRecords));
+     }
+ 
++    /**
++     * Gap G-CKPUSH: the signed checkpoint file that went with the highest applied checkpoint that has one (for the user's
++     * own VEY node), or null.
++     */
++    @Nullable
++    public String getSignedCheckpointFile() {
++        return signedCheckpointFiles.isEmpty() ? null : signedCheckpointFiles.lastEntry().getValue();
++    }
++
+     /** Second sweep N-1: the applied VEY checkpoints, block height to block hash (empty when none was published). */
+     public java.util.NavigableMap<Long, String> getCheckpoints() {
+         return java.util.Collections.unmodifiableNavigableMap(new TreeMap<>(checkpoints));
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
+index 895b934a4..42b47200b 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportChainGuard.java
+@@ -278,6 +278,7 @@ public final class CairnportChainGuard {
+             if (now - lastRefresh < REFRESH_MS) return;
+             lastRefresh = now;
+         }
++        CairnportCheckpointPush.maybePush(monerod); // gap G-CKPUSH: the user's own local VEY node gets the signed checkpoints
+         if (!ENABLED) return;
+         try {
+             long tip = monerod.getLastBlockHeader().getHeight();
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java
+new file mode 100644
+index 000000000..c0bf0e2b0
+--- /dev/null
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportCheckpointPush.java
+@@ -0,0 +1,91 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * Modified version: added in 2026 for Cairnport, a fork of Haveno (AGPL-3.0 section 5(a) notice).
++ */
++
++package haveno.core.trade.cairnport;
++
++import java.nio.charset.StandardCharsets;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.function.Supplier;
++import javax.annotation.Nullable;
++import lombok.extern.slf4j.Slf4j;
++import monero.common.MoneroRpcConnection;
++import monero.common.MoneroRpcError;
++import monero.common.NetworkUtils;
++import monero.daemon.MoneroDaemon;
++import monero.daemon.MoneroDaemonRpc;
++
++/**
++ * Gap G-CKPUSH: signed VEY checkpoints reach the user's own VEY node, not only the nodes Cairnport runs. When the latest
++ * applied VEY_CHECKPOINT record carries the checkpoint signers' signed file, it is given to the VEY node this app uses if
++ * that node runs on this computer (set_signed_checkpoints, an RPC a node offers only to unrestricted, local callers).
++ * The node checks the file's own signatures against the signer keys built into it, so a file can never make it trust
++ * anything else; a remote node is never sent anything.
++ */
++@Slf4j
++public final class CairnportCheckpointPush {
++
++    /** Node and file pairs already given (or refused by the node), so each file goes to each node once per run. */
++    private static final Set<String> done = ConcurrentHashMap.newKeySet();
++
++    static volatile Supplier<String> fileSource = () -> {
++        haveno.core.cairnport.admin.CairnportAdminService admin = haveno.core.cairnport.admin.CairnportAdminService.getInstance();
++        return admin == null ? null : admin.getState().getSignedCheckpointFile();
++    };
++
++    private CairnportCheckpointPush() {}
++
++    /** @return true if the node took a new signed checkpoint file now */
++    public static boolean maybePush(@Nullable MoneroDaemon monerod) {
++        if (!(monerod instanceof MoneroDaemonRpc)) return false;
++        MoneroRpcConnection connection = ((MoneroDaemonRpc) monerod).getRpcConnection();
++        if (connection == null || connection.getUri() == null || !NetworkUtils.isLocalHost(connection.getUri())) return false;
++        String file;
++        try {
++            file = fileSource.get();
++        } catch (RuntimeException e) {
++            return false;
++        }
++        if (file == null || file.isEmpty()) return false;
++        String key = connection.getUri() + "|" + haveno.common.util.Utilities.bytesAsHexString(
++                haveno.common.crypto.Hash.getSha256Hash(file.getBytes(StandardCharsets.US_ASCII)));
++        if (done.contains(key)) return false;
++        try {
++            Map<String, Object> resp = connection.sendJsonRequest("set_signed_checkpoints", Map.of("checkpoints", file));
++            done.add(key);
++            Object result = resp == null ? null : resp.get("result");
++            log.info("Cairnport: gave the latest signed VEY checkpoints to the local VEY node: {}", result);
++            return true;
++        } catch (MoneroRpcError e) {
++            // the node refused it (an older or equal sequence, or a node without the method): not again for this file
++            done.add(key);
++            log.warn("Cairnport: the local VEY node did not take the signed checkpoints: {}", e.getMessage());
++            return false;
++        } catch (Exception e) {
++            log.warn("Cairnport: could not give the signed checkpoints to the local VEY node (tried again later): {}", e.getMessage());
++            return false;
++        }
++    }
++
++    /** For tests. */
++    static void reset() {
++        done.clear();
++    }
++}
+diff --git a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+index b8b05a274..80c53845b 100644
+--- a/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
++++ b/core/src/test/java/haveno/core/cairnport/admin/CairnportAdminTest.java
+@@ -2474,6 +2474,43 @@ public class CairnportAdminTest {
+         return by.signHw(AdminRecordType.COSIGN, Map.of("target", target.getHashHex(), "targetSummary", target.summary(), "reason", "checked"));
+     }
+ 
++    static String signedCheckpointFile(long height, String hash) {
++        return "veylorah-signed-checkpoints v1\nnetwork testnet\ngenesis " + "a".repeat(64) + "\nsequence 7\nissued 1800000000\n"
++                + "checkpoint " + height + " " + hash + "\nsignature " + "b".repeat(64) + " " + "c".repeat(128) + "\n";
++    }
++
++    @Test
++    public void ckpushCheckpointRecordCarriesTheSignedFile() {
++        String hash = "d".repeat(64);
++        String file = signedCheckpointFile(1234, hash);
++        String b64 = java.util.Base64.getEncoder().encodeToString(file.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
++        assertNull(CairnportAdminRules.signedCheckpointFileProblem(b64, 1234, hash));
++        assertNotNull(CairnportAdminRules.signedCheckpointFileProblem(b64, 1235, hash)); // names another block
++        assertNotNull(CairnportAdminRules.signedCheckpointFileProblem(b64, 1234, "e".repeat(64)));
++        assertNotNull(CairnportAdminRules.signedCheckpointFileProblem("not base64!", 1234, hash));
++        String crlf = java.util.Base64.getEncoder().encodeToString(file.replace("\n", "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
++        assertNotNull(CairnportAdminRules.signedCheckpointFileProblem(crlf, 1234, hash));
++        String unsigned = java.util.Base64.getEncoder().encodeToString(file.substring(0, file.indexOf("signature")).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
++        assertNotNull(CairnportAdminRules.signedCheckpointFileProblem(unsigned, 1234, hash));
++        Map<String, String> body = Map.of("height", "1234", "hash", hash, "signedFile", b64);
++        assertNull(CairnportAdminRules.validateBody(AdminRecordType.VEY_CHECKPOINT, body));
++        assertNotNull(CairnportAdminRules.validateBody(AdminRecordType.VEY_CHECKPOINT, Map.of("height", "1234", "hash", hash,
++                "signedFile", java.util.Base64.getEncoder().encodeToString("x".repeat(3000).getBytes(java.nio.charset.StandardCharsets.US_ASCII)))));
++
++        Admin s1 = new Admin(AdminRole.SAFETY);
++        Admin s2 = new Admin(AdminRole.SAFETY);
++        CairnportAdminRecord cp = s1.signHw(AdminRecordType.VEY_CHECKPOINT, body);
++        assertNull(cp.validate());
++        assertFalse(cp.summary().contains("signedFile"), cp.summary()); // the device shows height and hash only
++        CairnportAdminState st = CairnportAdminState.compute(List.of(cp), s1.time + 1000);
++        assertNull(st.getSignedCheckpointFile()); // waits for its co-signature
++        CairnportAdminRecord co = cosignHw(s2, cp);
++        st = CairnportAdminState.compute(List.of(cp, co), s2.time + 1000);
++        assertEquals(CairnportAdminState.Status.APPLIED, statusOf(st, cp));
++        assertEquals(file, st.getSignedCheckpointFile());
++        assertEquals(hash, st.getCheckpoints().get(1234L));
++    }
++
+     @Test
+     public void p1ArbitratorNeedsCosignedHardwareRecordAndBuildPin() {
+         Admin a1 = new Admin(AdminRole.ARBITRATORS);
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+index 1f6e0c1f3..8afee3bf2 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportRound6Test.java
+@@ -230,4 +230,44 @@ public class CairnportRound6Test {
+         org.junit.jupiter.api.Assertions.assertNotNull(r);
+         assertTrue(r.contains("31 blocks from height 500"), r);
+     }
++    // gap G-CKPUSH: the signed checkpoint file goes to a local VEY node once, never to a remote one
++    @Test
++    public void signedCheckpointsArePushedToALocalNodeOnly() throws Exception {
++        java.util.function.Supplier<String> before = CairnportCheckpointPush.fileSource;
++        try {
++            CairnportCheckpointPush.reset();
++            String[] file = {"veylorah-signed-checkpoints v1\n...\n"};
++            CairnportCheckpointPush.fileSource = () -> file[0];
++            monero.daemon.MoneroDaemonRpc local = org.mockito.Mockito.mock(monero.daemon.MoneroDaemonRpc.class);
++            monero.common.MoneroRpcConnection localRpc = org.mockito.Mockito.mock(monero.common.MoneroRpcConnection.class);
++            org.mockito.Mockito.when(local.getRpcConnection()).thenReturn(localRpc);
++            org.mockito.Mockito.when(localRpc.getUri()).thenReturn("http://127.0.0.1:38081");
++            org.mockito.Mockito.when(localRpc.sendJsonRequest(org.mockito.ArgumentMatchers.eq("set_signed_checkpoints"), org.mockito.ArgumentMatchers.any()))
++                    .thenReturn(java.util.Map.of("result", java.util.Map.of("status", "OK")));
++            monero.daemon.MoneroDaemonRpc remote = org.mockito.Mockito.mock(monero.daemon.MoneroDaemonRpc.class);
++            monero.common.MoneroRpcConnection remoteRpc = org.mockito.Mockito.mock(monero.common.MoneroRpcConnection.class);
++            org.mockito.Mockito.when(remote.getRpcConnection()).thenReturn(remoteRpc);
++            org.mockito.Mockito.when(remoteRpc.getUri()).thenReturn("http://node.example.org:38081");
++
++            org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(remote));
++            org.mockito.Mockito.verify(remoteRpc, org.mockito.Mockito.never()).sendJsonRequest(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
++            org.junit.jupiter.api.Assertions.assertTrue(CairnportCheckpointPush.maybePush(local));
++            org.mockito.Mockito.verify(localRpc).sendJsonRequest("set_signed_checkpoints", java.util.Map.of("checkpoints", file[0]));
++            org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(local)); // the same file once
++            file[0] = "veylorah-signed-checkpoints v1\nnewer\n";
++            org.junit.jupiter.api.Assertions.assertTrue(CairnportCheckpointPush.maybePush(local));
++            // a node that refuses a file is not asked again for it
++            file[0] = "veylorah-signed-checkpoints v1\nrefused\n";
++            org.mockito.Mockito.when(localRpc.sendJsonRequest("set_signed_checkpoints", java.util.Map.of("checkpoints", file[0])))
++                    .thenThrow(new monero.common.MoneroRpcError("sequence too low", -1, "set_signed_checkpoints", null));
++            org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(local));
++            org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(local));
++            org.mockito.Mockito.verify(localRpc, org.mockito.Mockito.times(3)).sendJsonRequest(org.mockito.ArgumentMatchers.eq("set_signed_checkpoints"), org.mockito.ArgumentMatchers.any());
++            file[0] = null;
++            org.junit.jupiter.api.Assertions.assertFalse(CairnportCheckpointPush.maybePush(local));
++        } finally {
++            CairnportCheckpointPush.fileSource = before;
++            CairnportCheckpointPush.reset();
++        }
++    }
+ }
+diff --git a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+index abc4a5400..40b2dc453 100644
+--- a/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
++++ b/desktop/src/main/java/haveno/desktop/main/cairnportadmin/AdminView.java
+@@ -617,14 +617,21 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+         cpHeight.setPromptText("Block height");
+         cpHash.setPromptText("Block hash at that height (64 hex digits), read from your own VEY nodes");
+         cpNote.setPromptText("Note (kept with the signed admin records on every node)");
++        // gap G-CKPUSH: the checkpoint signers' signed file goes to every user's own local VEY node
++        TextArea cpFile = new TextArea();
++        cpFile.setPromptText("Optional: the signed checkpoint file for this block (veylorah-signed-checkpoints v1 ...). "
++                + "Every user's Cairnport gives it to their own local VEY node.");
++        cpFile.setPrefRowCount(4);
+         Button setCheckpoint = new Button("Publish checkpoint");
+         setCheckpoint.setOnAction(e -> confirm("VEY checkpoint: block " + cpHash.getText().trim() + " at height " + cpHeight.getText().trim()
+                 + ".\n\nCompare the hash on at least two of your own VEY nodes first. Nodes whose chain has another block at this height "
+                 + "stop new trades until the chains agree.", () -> {
+-                    info(done(admin.publishCheckpoint(Long.parseLong(cpHeight.getText().trim()), cpHash.getText().trim(), cpNote.getText().trim())));
++                    info(done(admin.publishCheckpoint(Long.parseLong(cpHeight.getText().trim()), cpHash.getText().trim(), cpNote.getText().trim(),
++                            cpFile.getText().isBlank() ? null : cpFile.getText().strip())));
+                     cpHeight.clear();
+                     cpHash.clear();
+                     cpNote.clear();
++                    cpFile.clear();
+                 }));
+ 
+         TableView<CairnportAdminState.PendingRecord> pending = new TableView<>();
+@@ -650,7 +657,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                         cReason.clear();
+                     });
+         });
+-        role(AdminRole.SAFETY, scope, minutes, reason, pause, rScope, rReason, resume, tMarket, tText, tNote, setTiers, cpHeight, cpHash, cpNote, setCheckpoint);
++        role(AdminRole.SAFETY, scope, minutes, reason, pause, rScope, rReason, resume, tMarket, tText, tNote, setTiers, cpHeight, cpHash, cpNote, cpFile, setCheckpoint);
+         refreshers.add(() -> {
+             CairnportAdminState st = admin.getState();
+             java.util.Map.Entry<Long, String> lastCheckpoint = st.getCheckpoints().lastEntry();
+@@ -677,7 +684,7 @@ public class AdminView extends ActivatableView<AnchorPane, Void> {
+                         text("Once a checkpoint exists, a trade's deposits count as unlocked only when a checkpoint at or above their block "
+                                 + "matches the node's own chain, so the buyer is never asked to pay for deposits that a reorganisation could remove. "
+                                 + "Publish a checkpoint regularly, a few blocks below the tip of your own nodes."),
+-                        row(new Label("Height"), cpHeight), cpHash, cpNote, setCheckpoint),
++                        row(new Label("Height"), cpHeight), cpHash, cpNote, cpFile, setCheckpoint),
+                 section("Waiting for a second admin",
+                         text("Fee changes, switching a market between fixed and market price, the first or fewer confirmations (or more than "
+                                 + CairnportAdminRules.maxSingleAdminConfirmations("BTC") + " BTC / " + CairnportAdminRules.maxSingleAdminConfirmations("XMRM")
+-- 
+2.43.0
+

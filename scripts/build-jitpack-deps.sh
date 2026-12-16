@@ -7,7 +7,7 @@
 #
 # tor-binary-* (the Tor that netlayer starts), set with TOR_BINARY:
 #   real         built from the Tor Project's signed Tor Expert Bundles by scripts/build-tor-binary.sh
-#                (Tor Browser 16.0.3, tor 0.4.9.17). Needed for any build that runs on a real network.
+#                (Tor Browser 16.0.4, tor 0.4.9.18). Needed for any build that runs on a real network.
 #   placeholder  (default) jars with no Tor inside, marked META-INF/CAIRNPORT-PLACEHOLDER.txt, for the
 #                localhost test network (--useLocalhostForP2P=true never starts Tor) and for builds
 #                where torproject.org cannot be reached. Haveno's build refuses to package them unless
@@ -38,6 +38,7 @@ fetch() { # repo commit dir
   echo "$1 $got" >> "$WORK/SOURCES.txt"
 }
 
+NORMALIZE="$(cd "$(dirname "$0")" && pwd)/normalize-jar.py"
 install() { # group artifact version jar [pom]
   local args=(-Dfile="$4" -DgroupId="$1" -DartifactId="$2" -Dversion="$3" -Dpackaging=jar -DlocalRepositoryPath="$OUT")
   if [[ -n "${5:-}" ]]; then args+=(-DpomFile="$5"); else args+=(-DgeneratePom=true); fi
@@ -46,6 +47,10 @@ install() { # group artifact version jar [pom]
   args=("${args[@]/-DlocalRepositoryPath=$OUT/-DlocalRepositoryPath=$M2}")
   mvn -B -q install:install-file "${args[@]}" -Dmaven.repo.local="$M2"
 }
+
+# Maven-built jars carry build-time zip timestamps (and pom.properties dates), so normalize them
+# like bitcoinj: any rebuild then gives the hash pinned in verification-metadata.xml.
+norm() { python3 -I "$NORMALIZE" --maven "$1" "$WORK/$2-normalized.jar"; echo "$WORK/$2-normalized.jar"; }
 
 repom() { # pom group artifact version -> rewritten pom on stdout (project coordinates only)
   python3 - "$@" <<'PY'
@@ -69,17 +74,17 @@ fetch bisq-network/jsocks 8bfc68c58d443b0ea03a8e8ec352e120fd020127 jsocks
 (cd "$WORK/jsocks" && "${MVN[@]}" package)
 V=8bfc68c58d443b0ea03a8e8ec352e120fd020127
 repom "$WORK/jsocks/pom.xml" com.github.bisq-network jsocks $V > "$WORK/jsocks.pom"
-install com.github.bisq-network jsocks $V "$(ls "$WORK"/jsocks/target/*.jar | grep -v sources | head -1)" "$WORK/jsocks.pom"
+install com.github.bisq-network jsocks $V "$(norm "$(ls "$WORK"/jsocks/target/*.jar | grep -v sources | head -1)" jsocks)" "$WORK/jsocks.pom"
 
 # jtorctl (haveno-dex) d38f9e8
 V=d38f9e8b9598dec3eeda8c6139bdfd66e27b8bd1
 fetch haveno-dex/jtorctl $V jtorctl
 (cd "$WORK/jtorctl" && "${MVN[@]}" package)
 repom "$WORK/jtorctl/pom.xml" com.github.haveno-dex jtorctl $V > "$WORK/jtorctl.pom"
-install com.github.haveno-dex jtorctl $V "$(ls "$WORK"/jtorctl/target/*.jar | grep -v sources | head -1)" "$WORK/jtorctl.pom"
+install com.github.haveno-dex jtorctl $V "$(norm "$(ls "$WORK"/jtorctl/target/*.jar | grep -v sources | head -1)" jtorctl)" "$WORK/jtorctl.pom"
 
-# tor-binary at the commit netlayer bedaba080a names (haveno-dex/tor-binary c83cd02: Tor Browser 16.0.3, tor 0.4.9.17)
-V=c83cd021c79c9249eb24811174fdabf3ded9daf0
+# tor-binary at the commit netlayer 763c3ea names (haveno-dex/tor-binary cdf6e6b: Tor Browser 16.0.4, tor 0.4.9.18)
+V=cdf6e6b86dabeb9fd504075f25414e5ff56022dc
 TORBIN=(tor-binary-geoip tor-binary-linux-aarch64 tor-binary-linux32 tor-binary-linux64 tor-binary-macos tor-binary-macos-aarch64 tor-binary-windows)
 if [[ $TOR_BINARY == real ]]; then
   bash "$(cd "$(dirname "$0")" && pwd)/build-tor-binary.sh" "$OUT" "$WORK/tor-binary"
@@ -96,9 +101,9 @@ else
   done
 fi
 
-# netlayer (haveno-dex) bedaba080a: tor, tor.native, tor.external (Tor Browser 16.0.3, tor 0.4.9.17)
-V=bedaba080a
-fetch haveno-dex/netlayer bedaba080a19b7ed5487a987e07cf92552904a23 netlayer
+# netlayer (haveno-dex) 763c3ea3bf: tor, tor.native, tor.external (Tor Browser 16.0.4, tor 0.4.9.18)
+V=763c3ea3bf
+fetch haveno-dex/netlayer 763c3ea3bfadb3180b2650138d7bc87bf441783d netlayer
 python3 - "$WORK/netlayer" <<'PY'
 import sys, re, pathlib
 root = pathlib.Path(sys.argv[1])
@@ -123,7 +128,7 @@ s = re.sub(r'(<modelVersion>4.0.0</modelVersion>\s*)<groupId>[^<]*</groupId>', r
 s = re.sub(r'<groupId>com.github.haveno-dex</groupId>(\s*<artifactId>tor)', r'<groupId>com.github.haveno-dex.netlayer</groupId>\1', s)
 print(s)
 PY
-  install com.github.haveno-dex.netlayer $m $V "$jar" "$WORK/$m.pom"
+  install com.github.haveno-dex.netlayer $m $V "$(norm "$jar" "netlayer-$m")" "$WORK/$m.pom"
 done
 
 # jsonrpc4j (bisq-network) tag 1.6.0.bisq.1. Its Gradle 6 wrapper cannot run on Java 21, so it is
@@ -148,10 +153,13 @@ cat > "$WORK/jsonrpc4j/cairnport-pom.xml" <<'POM'
     <dependency><groupId>org.springframework</groupId><artifactId>spring-web</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
     <dependency><groupId>org.springframework</groupId><artifactId>spring-webmvc</artifactId><version>${spring.version}</version><optional>true</optional></dependency>
   </dependencies>
+  <!-- Maven's default compiler plugin (3.1) ignores maven.compiler.release and compiles with -source/-target 5,
+       which Java 21 refuses. Pin a plugin version that honours release=8. -->
+  <build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin></plugins></build>
 </project>
 POM
 (cd "$WORK/jsonrpc4j" && "${MVN[@]}" -f cairnport-pom.xml package)
-install com.github.bisq-network jsonrpc4j 1.6.0.bisq.1 "$WORK/jsonrpc4j/target/jsonrpc4j-1.6.0.bisq.1.jar" "$WORK/jsonrpc4j/cairnport-pom.xml"
+install com.github.bisq-network jsonrpc4j 1.6.0.bisq.1 "$(norm "$WORK/jsonrpc4j/target/jsonrpc4j-1.6.0.bisq.1.jar" jsonrpc4j)" "$WORK/jsonrpc4j/cairnport-pom.xml"
 
 # bitcoinj (bisq-network) 23ce3ee, core module published as com.github.bisq-network:bitcoinj
 V=23ce3ee46df2fa3297dcceea98d93ed5ca028ade

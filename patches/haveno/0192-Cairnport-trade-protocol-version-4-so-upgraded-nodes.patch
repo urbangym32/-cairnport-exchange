@@ -1,0 +1,124 @@
+From b4ca696a9d441b3c6ee99b5c75b41316f456611d Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 16:07:49 +0000
+Subject: [PATCH 192/192] Cairnport: trade protocol version 4, so upgraded
+ nodes do not start trades with nodes whose VEY wallet lacks key image proofs
+ (review R5-11)
+
+The VEY wallet now exports multisig info with proofs of its partial key
+images (v3) and refuses an older export that carries outputs. A trade
+where two of the three parties still run the older wallet could
+therefore not sync key images (the importer drops each refused source).
+
+TRADE_PROTOCOL_VERSION goes from 3 to 4, which uses the existing
+mechanism for protocol changes:
+- offers of version 3 are hidden from upgraded takers,
+- an upgraded arbitrator refuses to sign them,
+- an upgraded maker's open offers are rewritten and re-signed at start.
+In addition, an InitTradeRequest for an offer of an older protocol is
+refused by maker and arbitrator, so an offer signed before the upgrade
+cannot start a trade with an upgraded arbitrator. Older nodes in turn
+hide version 4 offers and refuse to sign them. Trades already running
+are not affected.
+
+Tests: ProcessInitTradeRequestVersionTest.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../main/java/haveno/common/app/Version.java  |  6 +++-
+ .../tasks/ProcessInitTradeRequest.java        | 12 +++++++
+ .../ProcessInitTradeRequestVersionTest.java   | 36 +++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)
+ create mode 100644 core/src/test/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequestVersionTest.java
+
+diff --git a/common/src/main/java/haveno/common/app/Version.java b/common/src/main/java/haveno/common/app/Version.java
+index 922c0d31e..f33e55ad0 100644
+--- a/common/src/main/java/haveno/common/app/Version.java
++++ b/common/src/main/java/haveno/common/app/Version.java
+@@ -133,8 +133,12 @@ public class Version {
+     // Version = 0.0.1 -> TRADE_PROTOCOL_VERSION = 1
+     // Version = 1.0.19 -> TRADE_PROTOCOL_VERSION = 2
+     // Version = 1.2.0 -> TRADE_PROTOCOL_VERSION = 3
++    // Cairnport (review R5-11) -> TRADE_PROTOCOL_VERSION = 4: the VEY wallet exports multisig info with proofs of its
++    // partial key images (v3) and refuses an older export that carries outputs, so a trade with two un-upgraded parties
++    // could not sync key images. Offers of the older protocol are hidden, refused by the arbitrator and rewritten (re-signed)
++    // on restart, so upgraded nodes do not start trades with older makers, takers or arbitrators.
+     // Do not change trade fees and bump the version in the same release; separate them (bump first so offers re-sign, change fees later so they grandfather) to avoid cancelling all offers.
+-    public static final int TRADE_PROTOCOL_VERSION = 3;
++    public static final int TRADE_PROTOCOL_VERSION = 4;
+     private static String p2pMessageVersion;
+ 
+     public static String getP2PMessageVersion() {
+diff --git a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequest.java b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequest.java
+index 3ef26ed81..4ecbf9532 100644
+--- a/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequest.java
++++ b/core/src/main/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequest.java
+@@ -61,6 +61,7 @@ public class ProcessInitTradeRequest extends TradeTask {
+             if (!request.getTakerNodeAddress().equals(trade.getTaker().getNodeAddress())) throw new RuntimeException("Trade's taker node address does not match request");
+             if (!request.getMakerNodeAddress().equals(trade.getMaker().getNodeAddress())) throw new RuntimeException("Trade's maker node address does not match request");
+             if (!request.getOfferId().equals(offer.getId())) throw new RuntimeException("Offer id does not match request's offer id");
++            checkOfferProtocolVersion(offer.getOfferPayload().getProtocolVersion()); // review R5-11
+ 
+             // handle request as maker
+             TradePeer sender;
+@@ -186,4 +187,15 @@ public class ProcessInitTradeRequest extends TradeTask {
+             failed(t);
+         }
+     }
++
++    /**
++     * Cairnport (review R5-11): no new trade on an offer of an older trade protocol. Such an offer comes from a maker whose
++     * VEY wallet still exports multisig info without key image proofs, which the current wallet refuses; with two such
++     * parties in a trade the key images could not be synced. Offers are rewritten to the current version on restart.
++     */
++    static void checkOfferProtocolVersion(int offerProtocolVersion) {
++        if (offerProtocolVersion < haveno.common.app.Version.TRADE_PROTOCOL_VERSION) {
++            throw new RuntimeException("The offer was made with an older app version (trade protocol " + offerProtocolVersion + ", current " + haveno.common.app.Version.TRADE_PROTOCOL_VERSION + "); the maker needs to update and restart");
++        }
++    }
+ }
+diff --git a/core/src/test/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequestVersionTest.java b/core/src/test/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequestVersionTest.java
+new file mode 100644
+index 000000000..22c34c78f
+--- /dev/null
++++ b/core/src/test/java/haveno/core/trade/protocol/tasks/ProcessInitTradeRequestVersionTest.java
+@@ -0,0 +1,36 @@
++/*
++ * This file is part of Haveno.
++ *
++ * Haveno is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Haveno is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Haveno. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package haveno.core.trade.protocol.tasks;
++
++import haveno.common.app.Version;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++// Cairnport (review R5-11): no new trades on offers of the trade protocol before the VEY key image proofs
++public class ProcessInitTradeRequestVersionTest {
++
++    @Test
++    public void offersOfAnOlderProtocolAreRefused() {
++        assertTrue(Version.TRADE_PROTOCOL_VERSION >= 4);
++        assertThrows(RuntimeException.class, () -> ProcessInitTradeRequest.checkOfferProtocolVersion(3));
++        assertDoesNotThrow(() -> ProcessInitTradeRequest.checkOfferProtocolVersion(Version.TRADE_PROTOCOL_VERSION));
++    }
++}
+-- 
+2.43.0
+

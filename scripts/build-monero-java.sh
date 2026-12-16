@@ -23,7 +23,9 @@ git -C "$d" apply "$HERE/patches/monero-java/0007-cairnport-tor-mode-direct-requ
 grep -q "<version>0.8.65-vey7</version>" "$d/pom.xml" || { echo "patch did not set version 0.8.65-vey7" >&2; exit 1; }
 (cd "$d" && mvn -B -q -Dmaven.test.skip=true -Dmaven.javadoc.skip=true -Dgpg.skip -Dmaven.repo.local="$WORK/m2" \
    -Dproject.build.outputTimestamp=2026-11-17T00:00:00Z package)
-mvn -B -q install:install-file -Dfile="$d/target/monero-java-0.8.65-vey7.jar" -DpomFile="$d/pom.xml" \
+# zip timestamps and the pom.properties date differ per build; normalize so the pinned hash holds
+python3 -I "$HERE/scripts/normalize-jar.py" --maven "$d/target/monero-java-0.8.65-vey7.jar" "$WORK/monero-java-normalized.jar"
+mvn -B -q install:install-file -Dfile="$WORK/monero-java-normalized.jar" -DpomFile="$d/pom.xml" \
    -DlocalRepositoryPath="$OUT" -Dmaven.repo.local="$WORK/m2"
 sha256sum "$OUT/io/github/woodser/monero-java/0.8.65-vey7/monero-java-0.8.65-vey7.jar"
-echo "expected (verification-metadata.xml, Haveno Tor patch): ea1a0ab2d40bcd031f251c1fdd02dd630f7fe03e5f2dd1f96bff5c38d8e17e10 (vey7)"
+echo "expected (verification-metadata.xml, Haveno Tor patch): e6a5a70e93e990265e0e6f17dbf572beeb9c788d4cf31215ea58d9976199c47a (vey7, normalized; patches/haveno 0220)"

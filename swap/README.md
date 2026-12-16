@@ -27,19 +27,23 @@ Not for real funds yet (see "Open" in the results file). Never point it at mainn
 4. `cargo build -p swap-asb --bin cairnport-swap-seller` (seller service) and `cargo build -p swap --bin cairnport-swap` (buyer CLI). App contract: `docs/swaps/SWAP-API.md`.
 5. The VEY wallet backend runs `veylorah-wallet-rpc` from the Cairnport-patched Veylorah build
    (`patches/veylorah-fcmp`). Set `CAIRNPORT_VEY_WALLET_RPC=/abs/path/veylorah-wallet-rpc`; on
-   mainnet `CAIRNPORT_VEY_WALLET_RPC_SHA256` must pin it.
+   mainnet `CAIRNPORT_VEY_WALLET_RPC_SHA256` must pin it. The engine runs a private copy of the
+   bytes it checked (in a mode-0700 folder of its runtime directory), not the file at that path.
 
 ## BTC <-> XMR build (`patches/eigenwallet-xmr/`)
 The XMR build is the same engine with the same Cairnport hardening, pointed at Monero. It is a
 separate program with its own names, so it can never mix VEY and XMR swaps:
 binaries `cairnport-xmr-swap` (buyer, `buy-xmr`) and `cairnport-xmr-swap-seller`, p2p protocols
 `/cairnport/xmr/btc/*`, data folders `cairnport-xmr-swap*` with a `CAIRNPORT_CHAIN` marker.
-1. Steps 1-2 above, then `git am ../swap/patches/eigenwallet-xmr/*.patch` on top.
+1. Step 1 above, then only the first 13 VEY patches, `git am $(ls ../swap/patches/eigenwallet/*.patch | head -n 13)`
+   (eigenwallet 0001-0013 is the XMR build's base; the later VEY patches are not part of it), then
+   `git am ../swap/patches/eigenwallet-xmr/*.patch` on top.
 2. Use upstream monero-oxide at c8be5d3 (no VEY prefix patch; pinned in Cargo.toml/Cargo.lock).
 3. `cargo build -p swap-asb --bin cairnport-xmr-swap-seller` and `cargo build -p swap --bin cairnport-xmr-swap`.
 4. It runs the official `monero-wallet-rpc` (Monero v0.18.4.x release build). Set
    `CAIRNPORT_XMR_WALLET_RPC=/abs/path/monero-wallet-rpc`; on mainnet `CAIRNPORT_XMR_WALLET_RPC_SHA256`
-   must pin it. `--testnet` means Monero stagenet.
+   must pin it. As in the VEY build, the engine runs a private copy of the checked bytes.
+   `--testnet` means Monero stagenet.
 5. The two builds share a Cargo target dir only if you `cargo clean` the workspace packages when
    switching between them (cargo otherwise reuses crates built from the other tree).
 

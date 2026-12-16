@@ -1,0 +1,483 @@
+From d23e6b173b14fb6491251c89b2b6bb08fe068134 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 15:19:11 +0000
+Subject: [PATCH 32/41] Cairnport: a Bitcoin withdrawal shows its exact amount,
+ fee and address before it is signed (deeper pass DT-6)
+
+Withdraw in Portwallet's Bitcoin wallet swept the whole balance as soon
+as the button was pressed: the user never saw the amount the address
+receives or the network fee. The fee comes from the Electrum servers'
+estimate and is capped only at 100 000 sat or 20 % of the amount, so a
+lying server or a bad estimate could cost up to a fifth of a small
+balance without the user ever seeing the number. VEY sends already ask
+for approval with amount, fee and address.
+
+bitcoin-wallet: prepare_withdraw builds the unsigned transaction and
+reads the exact amount paid to the address and the fee (inputs minus
+outputs) from it; withdraw_with_approval signs and publishes only after
+the approval callback saw both and agreed. withdraw keeps its old
+behaviour for the command-line programs.
+
+Portwallet: withdraw_btc asks for a WithdrawBitcoin approval (5 minute
+expiry). The withdraw dialog shows the amount and fee with all eight
+decimals and in satoshis, the total, and the full address, with Reject
+and Send. withdraw_btc also refuses an address of another Bitcoin
+network (the address was parsed without a network check).
+
+Ported from the BTC Portwallet to the XMR variant (review R5-1).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bitcoin-wallet/src/lib.rs                     | 94 +++++++++++++++++--
+ src-gui/src/models/tauriModelExt.ts           | 14 +++
+ .../modal/wallet/WithdrawDialog.tsx           | 31 ++++++
+ .../wallet/pages/WithdrawApprovalPage.tsx     | 60 ++++++++++++
+ src-gui/src/store/hooks.ts                    |  7 ++
+ swap/src/cli/api/request.rs                   | 37 +++++++-
+ swap/src/cli/api/tauri_bindings.rs            | 37 ++++++--
+ 7 files changed, 260 insertions(+), 20 deletions(-)
+ create mode 100644 src-gui/src/renderer/components/modal/wallet/pages/WithdrawApprovalPage.tsx
+
+diff --git a/bitcoin-wallet/src/lib.rs b/bitcoin-wallet/src/lib.rs
+index 1fad9c9..1ef8fb4 100644
+--- a/bitcoin-wallet/src/lib.rs
++++ b/bitcoin-wallet/src/lib.rs
+@@ -9,7 +9,7 @@ pub use wallet::*;
+ pub mod primitives;
+ 
+ pub use crate::primitives::{ScriptStatus, Subscription, Watchable};
+-use anyhow::Result;
++use anyhow::{Context, Result};
+ /// Types in the [`BitcoinWallet`] trait, also for implementations in other crates (tests).
+ pub use bdk_wallet::{Balance, export::FullyNodedExport};
+ pub use bitcoin::{Address, Amount, Network, Psbt, Txid, Weight};
+@@ -240,23 +240,97 @@ pub async fn withdraw(
+     address: Address,
+     amount: Option<Amount>,
+ ) -> Result<(Txid, Amount)> {
+-    let (unsigned_tx, amount) = if let Some(amount) = amount {
+-        let tx = wallet
+-            .send_to_address_dynamic_fee(address, amount, None, None)
+-            .await?;
+-        (tx, amount)
++    withdraw_with_approval(wallet, address, amount, |_, _| async { true }).await
++}
++
++/// Cairnport: builds the withdrawal and returns it unsigned, with the exact amount the
++/// address receives and the exact network fee (inputs minus outputs).
++pub async fn prepare_withdraw(
++    wallet: &dyn BitcoinWallet,
++    address: &Address,
++    amount: Option<Amount>,
++) -> Result<(Psbt, Amount, Amount)> {
++    let unsigned_tx = if let Some(amount) = amount {
++        wallet
++            .send_to_address_dynamic_fee(address.clone(), amount, None, None)
++            .await?
+     } else {
+         let (max_giveable, spending_fee) = wallet
+             .max_giveable(address.script_pubkey().len(), None)
+             .await?;
+-        let tx = wallet
+-            .send_to_address(address, max_giveable, spending_fee, None, None)
+-            .await?;
+-        (tx, max_giveable)
++        wallet
++            .send_to_address(address.clone(), max_giveable, spending_fee, None, None)
++            .await?
+     };
++    let fee = unsigned_tx
++        .fee()
++        .context("Withdrawal transaction lacks the data to compute its fee")?;
++    let script = address.script_pubkey();
++    let sent = unsigned_tx
++        .unsigned_tx
++        .output
++        .iter()
++        .filter(|o| o.script_pubkey == script)
++        .map(|o| o.value)
++        .sum::<Amount>();
++    if sent == Amount::ZERO {
++        anyhow::bail!("Withdrawal transaction pays nothing to {address}");
++    }
++    Ok((unsigned_tx, sent, fee))
++}
++
++/// Cairnport: like [`withdraw`], but nothing is signed or published before `approve` saw the
++/// exact amount the address receives and the exact network fee and returned true. Portwallet
++/// shows these to the user, as it does for VEY sends.
++pub async fn withdraw_with_approval<F, Fut>(
++    wallet: &dyn BitcoinWallet,
++    address: Address,
++    amount: Option<Amount>,
++    approve: F,
++) -> Result<(Txid, Amount)>
++where
++    F: FnOnce(Amount, Amount) -> Fut,
++    Fut: std::future::Future<Output = bool>,
++{
++    let (unsigned_tx, amount, fee) = prepare_withdraw(wallet, &address, amount).await?;
++    if !approve(amount, fee).await {
++        anyhow::bail!("Withdrawal was not approved");
++    }
+ 
+     let signed_tx = wallet.sign_and_finalize(unsigned_tx).await?;
+     let (txid, _subscription) = wallet.ensure_broadcasted(signed_tx, "withdraw").await?;
+ 
+     Ok((txid, amount))
+ }
++
++#[cfg(test)]
++mod withdraw_approval_tests {
++    use super::*;
++    use crate::wallet::TestWalletBuilder;
++    use std::sync::{Arc, Mutex};
++
++    // Cairnport: the user sees the exact amount and fee of the transaction, and nothing is
++    // signed or published when the user says no (the stub wallet panics on any broadcast).
++    #[tokio::test]
++    async fn sweep_shows_exact_amount_and_fee_and_publishes_nothing_when_refused() -> Result<()> {
++        let wallet = TestWalletBuilder::new(100_000).with_num_utxos(3).build().await;
++        let recipient = wallet.new_address().await?;
++
++        let (psbt, amount, fee) = prepare_withdraw(&wallet, &recipient, None).await?;
++        assert_eq!(amount + fee, Amount::from_sat(300_000));
++        assert_eq!(psbt.fee()?, fee);
++        assert!(fee > Amount::ZERO);
++
++        let seen = Arc::new(Mutex::new(None));
++        let seen_in = seen.clone();
++        let error = withdraw_with_approval(&wallet, recipient, None, move |a, f| {
++            *seen_in.lock().unwrap() = Some((a, f));
++            async { false }
++        })
++        .await
++        .unwrap_err();
++        assert!(error.to_string().contains("not approved"));
++        assert_eq!(*seen.lock().unwrap(), Some((amount, fee)));
++        Ok(())
++    }
++}
+diff --git a/src-gui/src/models/tauriModelExt.ts b/src-gui/src/models/tauriModelExt.ts
+index 91adf28..dce81b2 100644
+--- a/src-gui/src/models/tauriModelExt.ts
++++ b/src-gui/src/models/tauriModelExt.ts
+@@ -7,6 +7,7 @@ import {
+   TauriBackgroundProgress,
+   TauriSwapProgressEvent,
+   SendMoneroDetails,
++  WithdrawBitcoinDetails,
+   ContextStatus,
+   QuoteWithAddress,
+   ExportBitcoinWalletResponse,
+@@ -401,6 +402,19 @@ export type PendingSendMoneroApprovalRequest = PendingApprovalRequest & {
+   request: { type: "SendMonero"; content: SendMoneroDetails };
+ };
+ 
++export type PendingWithdrawBitcoinApprovalRequest = PendingApprovalRequest & {
++  request: { type: "WithdrawBitcoin"; content: WithdrawBitcoinDetails };
++};
++
++export function isPendingWithdrawBitcoinApprovalEvent(
++  event: ApprovalRequest,
++): event is PendingWithdrawBitcoinApprovalRequest {
++  return (
++    event.request_status.state === "Pending" &&
++    event.request.type === "WithdrawBitcoin"
++  );
++}
++
+ export type PendingPasswordApprovalRequest = PendingApprovalRequest & {
+   request: { type: "PasswordRequest"; content: { wallet_path: string } };
+ };
+diff --git a/src-gui/src/renderer/components/modal/wallet/WithdrawDialog.tsx b/src-gui/src/renderer/components/modal/wallet/WithdrawDialog.tsx
+index 62e5317..5764eb0 100644
+--- a/src-gui/src/renderer/components/modal/wallet/WithdrawDialog.tsx
++++ b/src-gui/src/renderer/components/modal/wallet/WithdrawDialog.tsx
+@@ -7,6 +7,9 @@ import AddressInputPage from "./pages/AddressInputPage";
+ import BtcTxInMempoolPageContent from "./pages/BitcoinWithdrawTxInMempoolPage";
+ import WithdrawDialogContent from "./WithdrawDialogContent";
+ import { isContextWithBitcoinWallet } from "models/tauriModelExt";
++import { resolveApproval } from "renderer/rpc";
++import { usePendingWithdrawBitcoinApproval } from "store/hooks";
++import WithdrawApprovalPage from "./pages/WithdrawApprovalPage";
+ 
+ export default function WithdrawDialog({
+   open,
+@@ -21,6 +24,8 @@ export default function WithdrawDialog({
+   const [withdrawAddress, setWithdrawAddress] = useState<string>("");
+ 
+   const haveFundsBeenWithdrawn = withdrawTxId !== null;
++  // Cairnport: the backend waits for the user to approve the exact amount, fee and address.
++  const approval = usePendingWithdrawBitcoinApproval()[0] ?? null;
+ 
+   function onCancel() {
+     if (!pending) {
+@@ -36,6 +41,8 @@ export default function WithdrawDialog({
+       <WithdrawDialogContent isPending={pending} withdrawTxId={withdrawTxId}>
+         {haveFundsBeenWithdrawn ? (
+           <BtcTxInMempoolPageContent withdrawTxId={withdrawTxId} />
++        ) : approval != null ? (
++          <WithdrawApprovalPage approval={approval} />
+         ) : (
+           <AddressInputPage
+             setWithdrawAddress={setWithdrawAddress}
+@@ -53,8 +60,32 @@ export default function WithdrawDialog({
+         >
+           {haveFundsBeenWithdrawn ? "Done" : "Close"}
+         </Button>
++        {approval != null && (
++          <>
++            <PromiseInvokeButton
++              displayErrorSnackbar
++              variant="outlined"
++              color="error"
++              onInvoke={() => resolveApproval(approval.request_id, false)}
++              contextRequirement={false}
++            >
++              Reject
++            </PromiseInvokeButton>
++            <PromiseInvokeButton
++              displayErrorSnackbar
++              variant="contained"
++              color="primary"
++              onInvoke={() => resolveApproval(approval.request_id, true)}
++              contextRequirement={false}
++            >
++              Send
++            </PromiseInvokeButton>
++          </>
++        )}
+         {!haveFundsBeenWithdrawn && (
++          // Kept mounted (hidden) while the approval shows: it holds the pending withdrawal.
+           <PromiseInvokeButton
++            sx={approval != null ? { display: "none" } : undefined}
+             displayErrorSnackbar
+             variant="contained"
+             color="primary"
+diff --git a/src-gui/src/renderer/components/modal/wallet/pages/WithdrawApprovalPage.tsx b/src-gui/src/renderer/components/modal/wallet/pages/WithdrawApprovalPage.tsx
+new file mode 100644
+index 0000000..ec45b52
+--- /dev/null
++++ b/src-gui/src/renderer/components/modal/wallet/pages/WithdrawApprovalPage.tsx
+@@ -0,0 +1,60 @@
++import { Box, DialogContentText, Typography } from "@mui/material";
++import { PendingWithdrawBitcoinApprovalRequest } from "models/tauriModelExt";
++import ActionableMonospaceTextBox from "renderer/components/other/ActionableMonospaceTextBox";
++import { satsToBtc } from "utils/conversionUtils";
++
++/** Cairnport: an amount in BTC with all 8 decimals and in satoshis, so no part of it is rounded away. */
++export function ExactBtc({ sats }: { sats: number }) {
++  return (
++    <>
++      {satsToBtc(sats).toFixed(8)} BTC ({sats.toLocaleString("en-US")} sat)
++    </>
++  );
++}
++
++/**
++ * Cairnport: the withdrawal as built, before it is signed: exact amount, network fee and the
++ * full destination address. Nothing leaves the wallet before the user approves this.
++ */
++export default function WithdrawApprovalPage({
++  approval,
++}: {
++  approval: PendingWithdrawBitcoinApprovalRequest;
++}) {
++  const { address, amount, fee } = approval.request.content;
++  return (
++    <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
++      <DialogContentText>
++        Check every character of the address against the one you meant to
++        use. Nothing is sent until you press Send.
++      </DialogContentText>
++      <Box>
++        <Typography variant="subtitle2">Amount the address receives</Typography>
++        <Typography variant="h6" data-testid="withdraw-amount">
++          <ExactBtc sats={amount} />
++        </Typography>
++      </Box>
++      <Box>
++        <Typography variant="subtitle2">Network fee</Typography>
++        <Typography variant="h6" data-testid="withdraw-fee">
++          <ExactBtc sats={fee} />
++        </Typography>
++      </Box>
++      <Box>
++        <Typography variant="subtitle2">Total leaving the wallet</Typography>
++        <Typography variant="body1" data-testid="withdraw-total">
++          <ExactBtc sats={amount + fee} />
++        </Typography>
++      </Box>
++      <Box>
++        <Typography variant="subtitle2">Destination address</Typography>
++        <ActionableMonospaceTextBox
++          content={address}
++          displayCopyIcon={false}
++          enableQrCode={false}
++          light={true}
++        />
++      </Box>
++    </Box>
++  );
++}
+diff --git a/src-gui/src/store/hooks.ts b/src-gui/src/store/hooks.ts
+index b880787..a7c7a63 100644
+--- a/src-gui/src/store/hooks.ts
++++ b/src-gui/src/store/hooks.ts
+@@ -16,6 +16,8 @@ import {
+   PendingSeedSelectionApprovalRequest,
+   PendingSendMoneroApprovalRequest,
+   isPendingSendMoneroApprovalEvent,
++  PendingWithdrawBitcoinApprovalRequest,
++  isPendingWithdrawBitcoinApprovalEvent,
+   PendingPasswordApprovalRequest,
+   isPendingPasswordApprovalEvent,
+   isContextFullyInitialized,
+@@ -224,6 +226,11 @@ export function usePendingSendMoneroApproval(): PendingSendMoneroApprovalRequest
+   return approvals.filter((c) => isPendingSendMoneroApprovalEvent(c));
+ }
+ 
++export function usePendingWithdrawBitcoinApproval(): PendingWithdrawBitcoinApprovalRequest[] {
++  const approvals = usePendingApprovals();
++  return approvals.filter((c) => isPendingWithdrawBitcoinApprovalEvent(c));
++}
++
+ export function usePendingSelectMakerApproval(): PendingSelectMakerApprovalRequest[] {
+   const approvals = usePendingApprovals();
+   return approvals.filter((c) => isPendingSelectMakerApprovalEvent(c));
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index ccae7bf..3732908 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -2,6 +2,7 @@ use super::tauri_bindings::TauriHandle;
+ use crate::cli::api::Context;
+ use crate::cli::api::tauri_bindings::{
+     ApprovalRequestType, MoneroNodeConfig, SelectMakerDetails, SendMoneroDetails, TauriEmitter,
++    WithdrawBitcoinDetails,
+     TauriSwapProgressEvent,
+ };
+ use crate::cli::list_sellers::QuoteWithAddress;
+@@ -1536,8 +1537,42 @@ pub async fn withdraw_btc(
+ ) -> Result<WithdrawBtcResponse> {
+     let WithdrawBtcArgs { address, amount } = withdraw_btc;
+     let bitcoin_wallet = context.try_get_bitcoin_wallet().await?;
++    // Cairnport: the address is parsed without a network; a testnet address must not take
++    // mainnet coins (or the other way round).
++    if !address.as_unchecked().is_valid_for_network(bitcoin_wallet.network()) {
++        bail!(
++            "{address} is not an address of this wallet's Bitcoin network ({})",
++            bitcoin_wallet.network()
++        );
++    }
+ 
+-    let (txid, amount) = bitcoin_wallet::withdraw(bitcoin_wallet.as_ref(), address, amount).await?;
++    // Cairnport: in Portwallet the user approves the exact amount, fee and address before the
++    // withdrawal is signed, as for VEY sends.
++    let (txid, amount) = match context.tauri_handle.clone() {
++        Some(tauri_handle) => {
++            let shown = address.to_string();
++            bitcoin_wallet::withdraw_with_approval(
++                bitcoin_wallet.as_ref(),
++                address,
++                amount,
++                move |amount, fee| async move {
++                    tauri_handle
++                        .request_approval::<bool>(
++                            ApprovalRequestType::WithdrawBitcoin(WithdrawBitcoinDetails {
++                                address: shown,
++                                amount,
++                                fee,
++                            }),
++                            Some(60 * 5),
++                        )
++                        .await
++                        .unwrap_or(false)
++                },
++            )
++            .await?
++        }
++        None => bitcoin_wallet::withdraw(bitcoin_wallet.as_ref(), address, amount).await?,
++    };
+ 
+     Ok(WithdrawBtcResponse {
+         txid: txid.to_string(),
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index 49eadb4..35e3d0a 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -158,6 +158,22 @@ pub struct SendMoneroDetails {
+     pub fee: monero::Amount,
+ }
+ 
++/// Cairnport: a Bitcoin withdrawal from the internal wallet, built but not signed. Nothing is
++/// signed or published before the user approved exactly this.
++#[typeshare]
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub struct WithdrawBitcoinDetails {
++    /// Destination address, as the wallet parsed it
++    #[typeshare(serialized_as = "string")]
++    pub address: String,
++    /// Amount the address receives (satoshis)
++    #[typeshare(serialized_as = "number")]
++    pub amount: bitcoin::Amount,
++    /// Network fee (satoshis)
++    #[typeshare(serialized_as = "number")]
++    pub fee: bitcoin::Amount,
++}
++
+ #[typeshare]
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct PasswordRequestDetails {
+@@ -212,15 +228,6 @@ pub struct SeedBackupDetails {
+     pub restore_height: u64,
+ }
+ 
+-#[typeshare]
+-#[derive(Clone, Debug, Serialize, Deserialize)]
+-pub struct ApprovalRequest {
+-    request: ApprovalRequestType,
+-    request_status: RequestStatus,
+-    #[typeshare(serialized_as = "string")]
+-    request_id: Uuid,
+-}
+-
+ // Cairnport: no seed or wallet password in any debug output (the log files take DEBUG).
+ impl std::fmt::Debug for SeedBackupDetails {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+@@ -277,6 +284,15 @@ impl RequestStatus {
+     }
+ }
+ 
++#[typeshare]
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub struct ApprovalRequest {
++    request: ApprovalRequestType,
++    request_status: RequestStatus,
++    #[typeshare(serialized_as = "string")]
++    request_id: Uuid,
++}
++
+ #[typeshare]
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ #[serde(tag = "type", content = "content")]
+@@ -292,6 +308,8 @@ pub enum ApprovalRequestType {
+     SeedSelection(SeedSelectionDetails),
+     /// Request approval for publishing a Monero transaction.
+     SendMonero(SendMoneroDetails),
++    /// Request approval for publishing a Bitcoin withdrawal.
++    WithdrawBitcoin(WithdrawBitcoinDetails),
+     /// Request password for wallet file.
+     /// User must provide password to unlock the selected wallet.
+     PasswordRequest(PasswordRequestDetails),
+@@ -687,6 +705,7 @@ impl Display for ApprovalRequest {
+             ApprovalRequestType::SelectMaker(..) => write!(f, "SelectMaker()"),
+             ApprovalRequestType::SeedSelection(_) => write!(f, "SeedSelection()"),
+             ApprovalRequestType::SendMonero(_) => write!(f, "SendMonero()"),
++            ApprovalRequestType::WithdrawBitcoin(_) => write!(f, "WithdrawBitcoin()"),
+             ApprovalRequestType::PasswordRequest(_) => write!(f, "PasswordRequest()"),
+             ApprovalRequestType::SeedBackup(_) => write!(f, "SeedBackup()"),
+         }
+-- 
+2.43.0
+

@@ -35,6 +35,7 @@ class FakeWallet:
     desc = None
     balance = BAL
     deposit_in = BAL
+    sweep_txset = "00"  # an older-format (ring) set
 
     def __init__(self, a):
         FakeWallet.calls = []
@@ -55,6 +56,8 @@ class FakeWallet:
             return {"tx_data_hex": "signed"}
         if method == "submit_multisig":
             return {"tx_hash_list": ["cd" * 32]}
+        if method == "sweep_all":
+            return {"multisig_txset": FakeWallet.sweep_txset, "amount_list": [BAL - FEE], "fee_list": [FEE]}
         return {}
 
     def close(self):
@@ -73,6 +76,7 @@ class SignPolicy(unittest.TestCase):
         rt.daemon_height = lambda daemon: 35781 + 20
         rt.deposit_output_keys = lambda daemon, h: {KEY, "ef" * 32}
         rt.log = lambda msg: None
+        rt.daemon_hf_version = lambda daemon: 16  # before the FCMP++ fork, unless a test says otherwise
         FakeWallet.desc, FakeWallet.balance, FakeWallet.deposit_in = good_desc(), BAL, BAL
         FakeWallet.calls = []
         self.binding = os.path.join(self.tmp, "status.json")
@@ -249,6 +253,50 @@ class SignPolicy(unittest.TestCase):
         self.assertIn("readable by group or others", str(cm.exception))
         os.chmod(f, 0o600)
         self.assertEqual(rt.password(self.args(password_file=f)), "secret-for-test")
+
+    # gap G-TRAP: VEY is an FCMP++ coin; once rule set 17 is active an older (CLSAG, ring) set is never signed or written
+    def test_ring_set_refused_once_fcmp_active(self):
+        for version in (17, 18):
+            rt.daemon_hf_version = lambda daemon, v=version: v
+            self.refused(self.args(), "FCMP++ is active on this chain")
+
+    def test_ring_set_refused_when_rule_set_unknown(self):
+        def fail(daemon):
+            raise OSError("connection refused")
+        rt.daemon_hf_version = fail
+        self.refused(self.args(), "did not say which rule set is active")
+
+    def create_args(self, **kw):
+        d = dict(wallet="w", workdir=self.tmp, password_file=None, daemon="http://x", rpc_bin="x", testnet=True,
+                 import_=[self.info], to=TO, out=os.path.join(self.tmp, "recovery.txset.out"), cosigned=None, max_fee=None,
+                 wait_minutes=1)
+        d.update(kw)
+        return types.SimpleNamespace(**d)
+
+    def test_create_ring_set_refused_once_fcmp_active(self):
+        rt.daemon_hf_version = lambda daemon: 17
+        a = self.create_args()
+        with self.assertRaises(SystemExit) as cm:
+            rt.cmd_create(a)
+        self.assertIn("FCMP++ is active on this chain", str(cm.exception))
+        self.assertFalse(os.path.exists(a.out), "wrote a ring set after the FCMP++ fork")
+
+    def test_create_ring_set_before_fcmp_is_written(self):
+        a = self.create_args()
+        rt.cmd_create(a)
+        self.assertEqual(open(a.out).read(), "00")
+
+    def test_create_fcmp_set_does_not_ask_for_the_rule_set(self):
+        def unexpected(daemon):
+            raise AssertionError("an FCMP++ set needs no rule-set check")
+        rt.daemon_hf_version = unexpected
+        FakeWallet.sweep_txset = rt.FCMP_SET_MAGIC.hex() + "00"
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                rt.cmd_create(self.create_args())
+            self.assertIn("--cosigned FILE --max-fee", str(cm.exception))
+        finally:
+            FakeWallet.sweep_txset = "00"
 
     def test_limits_are_required_arguments(self):
         sys.argv = ["recover_trapped.py", "sign-submit", "--wallet", "w", "--workdir", self.tmp, "--import", self.info,

@@ -1,0 +1,389 @@
+From 2e96e38921e36bdd81e3fb6f5e9a22224c908dd7 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Thu, 10 Dec 2026 18:33:01 +0000
+Subject: [PATCH 92/94] Cairnport: the swap setup is bounded by the highest
+ price the user accepted, not by the cached quote (review R6-4)
+
+Gap G-SL1 set the tolerance between the selected quote and the setup
+offer to 0. The quote is cached by the seller for up to 30 seconds and
+the selection may wait minutes, while the seller computes the setup
+amount from its live rate. Any uptick in between (about half the time with
+a live feed) made the setup fail as "too little VEY", and every retry ran
+the same race.
+
+The setup is now bounded by the highest price the user accepted, never
+below the quote:
+- command line: --max-price (the quote was already checked against it);
+- Portwallet: the displayed price plus the screen's 1 % tolerance, sent
+  with the selection answer ({ accept, max_price }); the backend never
+  takes more than 2 % above the quote from it, and a plain "true" (older
+  screens) means the quote itself.
+AcceptedQuoteTerms gets an optional max_price (serde default, so stored
+swaps read as before) and the offered amount is checked against it with
+no tolerance. A seller rate that moved up within what the user accepted
+no longer fails the setup; a setup price above it is still refused.
+
+Tests: setup_is_bounded_by_the_users_max_price_not_the_cached_quote,
+maker_selection_answers_give_the_highest_accepted_price.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../useResolveSelectMakerApproval.ts          | 14 +++-
+ src-gui/src/renderer/rpc.ts                   |  5 +-
+ swap-machine/src/bob/mod.rs                   | 18 +++++
+ swap-p2p/src/protocols/swap_setup/bob.rs      | 42 +++++++++-
+ swap/src/cli/api/request.rs                   | 20 ++++-
+ swap/src/cli/api/tauri_bindings.rs            | 81 ++++++++++++++++---
+ 6 files changed, 165 insertions(+), 15 deletions(-)
+
+diff --git a/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/useResolveSelectMakerApproval.ts b/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/useResolveSelectMakerApproval.ts
+index 52887e1..bc71afe 100644
+--- a/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/useResolveSelectMakerApproval.ts
++++ b/src-gui/src/renderer/components/pages/swap/swap/init/deposit_and_choose_offer/useResolveSelectMakerApproval.ts
+@@ -68,7 +68,19 @@ export function useResolveSelectMakerApproval() {
+         if (priceIsWorse || refundPolicyChanged) {
+           throw new Error("The offer changed. Review the current offer.");
+         }
+-        return resolveApproval(approval.request_id, true as unknown as object);
++        // Cairnport (review R6-4): the swap setup is bounded by the highest price
++        // the user accepted (the displayed price plus the tolerance above), not
++        // by the cached quote, so a rate that ticked up since the quote does not
++        // fail the setup, and the setup never pays more than this.
++        const maxPrice = Math.floor(
++          (displayedQuote.price *
++            (1000 + MAX_PRICE_INCREASE_SINCE_DISPLAY_PER_MILLE)) /
++            1000,
++        );
++        return resolveApproval(approval.request_id, {
++          accept: true,
++          max_price: maxPrice,
++        });
+       };
+ 
+       const snapshot =
+diff --git a/src-gui/src/renderer/rpc.ts b/src-gui/src/renderer/rpc.ts
+index b6416b1..185fa4a 100644
+--- a/src-gui/src/renderer/rpc.ts
++++ b/src-gui/src/renderer/rpc.ts
+@@ -140,8 +140,9 @@ export async function checkBitcoinBalance() {
+ 
+ // The swap setup is aborted if the maker offers more than this many percent
+ // less Monero than the quote the user accepted implies.
+-// Cairnport (gap G-SL1): 0, so the setup never gives a worse price than the
+-// quote the user selected (itself at most 1 % above the displayed price).
++// Cairnport (gap G-SL1, review R6-4): 0, so the setup never gives a worse price
++// than the highest price the user accepted (the displayed price plus 1 %),
++// which the selection sends along with the answer.
+ const MAX_OFFER_DIFFERENCE_TO_QUOTE_PERCENT = 0;
+ 
+ export async function buyXmr() {
+diff --git a/swap-machine/src/bob/mod.rs b/swap-machine/src/bob/mod.rs
+index 70c0277..f323ea7 100644
+--- a/swap-machine/src/bob/mod.rs
++++ b/swap-machine/src/bob/mod.rs
+@@ -124,6 +124,24 @@ pub struct AcceptedQuoteTerms {
+     /// The anti-spam deposit ratio of the refund policy in the accepted quote.
+     /// Zero means a full refund.
+     pub anti_spam_deposit_ratio: rust_decimal::Decimal,
++    /// Cairnport (review R6-4): the highest price the user accepted (`--max-price` on the command
++    /// line, the displayed price plus its tolerance in Portwallet), at least `quoted_price`. The
++    /// swap setup is bounded by it rather than by the quote, so a seller rate that ticked up between
++    /// the cached quote and the setup does not fail the swap, while the setup price can never be
++    /// above what the user accepted. `None` (swaps started before): the quote bounds it.
++    #[serde(default)]
++    pub max_price: Option<bitcoin::Amount>,
++}
++
++impl AcceptedQuoteTerms {
++    /// Review R6-4: the price that bounds the swap setup: the user's highest accepted price, never
++    /// below the quote's.
++    pub fn bounding_price(&self) -> bitcoin::Amount {
++        match self.max_price {
++            Some(max) if max > self.quoted_price => max,
++            _ => self.quoted_price,
++        }
++    }
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+diff --git a/swap-p2p/src/protocols/swap_setup/bob.rs b/swap-p2p/src/protocols/swap_setup/bob.rs
+index 0f5dec3..9e3d5f6 100644
+--- a/swap-p2p/src/protocols/swap_setup/bob.rs
++++ b/swap-p2p/src/protocols/swap_setup/bob.rs
+@@ -911,12 +911,17 @@ async fn abort_swap_setup(substream: &mut SetupStream) -> Result<()> {
+ }
+ 
+ /// Fails if the maker offers less Monero than the accepted quote implies, beyond the tolerance.
++///
++/// Cairnport (review R6-4): "the accepted quote" is the highest price the user accepted
++/// (`AcceptedQuoteTerms::bounding_price`), not the cached quote itself: a seller whose live rate
++/// ticked up since the quote is still taken as long as the price stays within what the user
++/// accepted.
+ fn check_offered_xmr_against_quote(
+     btc: bitcoin::Amount,
+     offered_xmr: swap_core::monero::Amount,
+     terms: AcceptedQuoteTerms,
+ ) -> Result<(), OfferedXmrError> {
+-    let quoted_price = terms.quoted_price;
++    let quoted_price = terms.bounding_price();
+     let max_percent = terms.max_offer_difference_to_quote_percent;
+ 
+     let expected_piconeros = (u128::from(btc.to_sat()) * u128::from(PICONERO_OFFSET))
+@@ -1179,6 +1184,7 @@ mod tests {
+                 quoted_price: bitcoin::Amount::from_sat(quoted_price_sats),
+                 max_offer_difference_to_quote_percent: max_percent,
+                 anti_spam_deposit_ratio: rust_decimal::Decimal::ZERO,
++                max_price: None,
+             },
+         )
+     }
+@@ -1194,6 +1200,7 @@ mod tests {
+                 quoted_price: bitcoin::Amount::from_sat(1_000_000),
+                 max_offer_difference_to_quote_percent: 5,
+                 anti_spam_deposit_ratio,
++                max_price: None,
+             },
+         )
+     }
+@@ -1264,6 +1271,39 @@ mod tests {
+         assert_eq!(result, Err(OfferedXmrError::ZeroQuotedPrice));
+     }
+ 
++    /// Review R6-4: the setup is bounded by the user's highest accepted price: a seller rate that
++    /// ticked up after the quote passes while it stays within it, and not a piconero beyond.
++    #[test]
++    fn setup_is_bounded_by_the_users_max_price_not_the_cached_quote() {
++        let quote = 1_000_000u64;
++        let max = 1_010_000u64; // displayed price plus 1 %, or --max-price
++        let btc = 50_000_000u64;
++        let terms = |max_price: Option<u64>| AcceptedQuoteTerms {
++            quoted_price: bitcoin::Amount::from_sat(quote),
++            max_offer_difference_to_quote_percent: 0,
++            anti_spam_deposit_ratio: rust_decimal::Decimal::ZERO,
++            max_price: max_price.map(bitcoin::Amount::from_sat),
++        };
++        for live in [quote, quote + 1, 1_004_321, max] {
++            let rate = swap_feed::Rate::new(bitcoin::Amount::from_sat(live), rust_decimal::Decimal::ZERO);
++            let offered = rate.sell_quote(bitcoin::Amount::from_sat(btc)).unwrap();
++            let r = check_offered_xmr_against_quote(bitcoin::Amount::from_sat(btc), offered, terms(Some(max)));
++            assert_eq!(r, Ok(()), "live price {live}");
++            if live > quote {
++                // the cached quote alone would have refused it
++                assert!(check_offered_xmr_against_quote(bitcoin::Amount::from_sat(btc), offered, terms(None)).is_err());
++            }
++        }
++        let rate = swap_feed::Rate::new(bitcoin::Amount::from_sat(max + 1), rust_decimal::Decimal::ZERO);
++        let offered = rate.sell_quote(bitcoin::Amount::from_sat(btc)).unwrap();
++        assert!(matches!(
++            check_offered_xmr_against_quote(bitcoin::Amount::from_sat(btc), offered, terms(Some(max))),
++            Err(OfferedXmrError::TooLittleXmr { .. })
++        ));
++        // a max below the quote never loosens anything
++        assert_eq!(terms(Some(quote - 1)).bounding_price(), bitcoin::Amount::from_sat(quote));
++    }
++
+     /// Gap G-SL1: with no tolerance, an honest seller whose offer comes from the same price
+     /// as the quote (`Rate::sell_quote`) is always accepted, and one piconero less is not:
+     /// the setup price can never be above the quoted price (and so above `--max-price`).
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 9d28efd..4502dff 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1377,6 +1377,8 @@ pub async fn buy_xmr(
+     // Clone tauri_handle for different closures
+     let tauri_handle_for_determine = tauri_handle.clone();
+     let tauri_handle_for_selection = tauri_handle.clone();
++    // review R6-4: the highest price the user accepted, per maker picked
++    let selection_max_price_store: Arc<std::sync::Mutex<std::collections::HashMap<PeerId, ::bitcoin::Amount>>> = Default::default();
+     let tauri_handle_for_suspension = tauri_handle.clone();
+ 
+     // Acquire the lock before the user has selected a maker and we already have funds in the wallet
+@@ -1444,6 +1446,7 @@ pub async fn buy_xmr(
+             enable_apollo.then(|| apollo_fee_rx.clone()),
+             |quote_with_address| {
+                 let tauri_handle_clone = tauri_handle_for_selection.clone();
++                let selection_max_price = Arc::clone(&selection_max_price_store);
+                 Box::new(async move {
+                     let details = SelectMakerDetails {
+                         swap_id,
+@@ -1451,7 +1454,16 @@ pub async fn buy_xmr(
+                         maker: quote_with_address,
+                     };
+ 
+-                    tauri_handle_clone.request_maker_selection(details, 300).await
++                    let peer_id = details.maker.peer_id;
++                    let accepted = tauri_handle_clone.request_maker_selection(details, 300).await?;
++                    // review R6-4: the highest price the user accepted for this maker bounds the setup
++                    if let Some(max_price) = accepted {
++                        selection_max_price
++                            .lock()
++                            .map_err(|_| anyhow::anyhow!("selection lock poisoned"))?
++                            .insert(peer_id, max_price);
++                    }
++                    Ok(accepted.is_some())
+                 }) as Box<dyn Future<Output = Result<bool>> + Send>
+             },
+         ) => {
+@@ -1474,10 +1486,16 @@ pub async fn buy_xmr(
+         return Ok(());
+     };
+ 
++    let max_price = selection_max_price_store
++        .lock()
++        .map_err(|_| anyhow::anyhow!("selection lock poisoned"))?
++        .get(&seller_peer_id)
++        .copied();
+     let accepted_quote_terms = AcceptedQuoteTerms {
+         quoted_price: quote.price,
+         max_offer_difference_to_quote_percent,
+         anti_spam_deposit_ratio: quote.refund_policy.anti_spam_deposit_ratio(),
++        max_price,
+     };
+ 
+     let tx_apollo_fee = match enable_apollo {
+diff --git a/swap/src/cli/api/tauri_bindings.rs b/swap/src/cli/api/tauri_bindings.rs
+index f2c5a19..9dfbe82 100644
+--- a/swap/src/cli/api/tauri_bindings.rs
++++ b/swap/src/cli/api/tauri_bindings.rs
+@@ -20,6 +20,40 @@ pub struct ScriptedAcceptance {
+ }
+ 
+ pub static CAIRNPORT_ACCEPT_SELLER: std::sync::OnceLock<ScriptedAcceptance> = std::sync::OnceLock::new();
++
++/// Review R6-4: Portwallet's answer to a maker selection: `true`/`false` (older screens: the quote
++/// is the highest price), or `{ accept, max_price }` with the highest price the user accepted (the
++/// displayed price plus the screen's tolerance), in satoshis per coin.
++#[derive(Clone, Debug, Serialize, Deserialize)]
++#[serde(untagged)]
++pub enum MakerSelectionAnswer {
++    Plain(bool),
++    UpTo {
++        accept: bool,
++        #[serde(with = "::bitcoin::amount::serde::as_sat")]
++        max_price: bitcoin::Amount,
++    },
++}
++
++/// Review R6-4: Portwallet's highest price may be at most this many parts per thousand above the
++/// quote (its screen allows 10 above the displayed price); anything above is cut to it.
++pub const MAX_SELECTION_PRICE_ABOVE_QUOTE_PER_MILLE: u64 = 20;
++
++impl MakerSelectionAnswer {
++    /// `Some(highest price)` if accepted: never below the quote, never more than
++    /// [`MAX_SELECTION_PRICE_ABOVE_QUOTE_PER_MILLE`] above it.
++    pub fn accepted_max_price(&self, quoted_price: bitcoin::Amount) -> Option<bitcoin::Amount> {
++        match self {
++            MakerSelectionAnswer::Plain(true) => Some(quoted_price),
++            MakerSelectionAnswer::UpTo { accept: true, max_price } => {
++                let q = quoted_price.to_sat();
++                let cap = q.saturating_add(q.saturating_mul(MAX_SELECTION_PRICE_ABOVE_QUOTE_PER_MILLE) / 1000);
++                Some(bitcoin::Amount::from_sat(max_price.to_sat().clamp(q, cap)))
++            }
++            _ => None,
++        }
++    }
++}
+ use async_trait::async_trait;
+ use bitcoin::Txid;
+ use libp2p::PeerId;
+@@ -729,11 +763,12 @@ pub trait TauriEmitter {
+         timeout_secs: u64,
+     ) -> Result<bool>;
+ 
++    /// Review R6-4: `Some(highest accepted price)` if the user picked this maker, else `None`.
+     async fn request_maker_selection(
+         &self,
+         details: SelectMakerDetails,
+         timeout_secs: u64,
+-    ) -> Result<bool>;
++    ) -> Result<Option<bitcoin::Amount>>;
+ 
+     async fn request_seed_selection(&self, details: SeedSelectionDetails) -> Result<SeedChoice>;
+ 
+@@ -844,14 +879,16 @@ impl TauriEmitter for TauriHandle {
+         &self,
+         details: SelectMakerDetails,
+         timeout_secs: u64,
+-    ) -> Result<bool> {
+-        Ok(self
+-            .request_approval(
++    ) -> Result<Option<bitcoin::Amount>> {
++        let quoted_price = details.maker.quote.price;
++        let answer = self
++            .request_approval::<MakerSelectionAnswer>(
+                 ApprovalRequestType::SelectMaker(details),
+                 Some(timeout_secs),
+             )
+             .await
+-            .unwrap_or(false))
++            .unwrap_or(MakerSelectionAnswer::Plain(false));
++        Ok(answer.accepted_max_price(quoted_price))
+     }
+ 
+     async fn request_seed_selection(&self, details: SeedSelectionDetails) -> Result<SeedChoice> {
+@@ -930,7 +967,7 @@ impl TauriEmitter for Option<TauriHandle> {
+         &self,
+         details: SelectMakerDetails,
+         timeout_secs: u64,
+-    ) -> Result<bool> {
++    ) -> Result<Option<bitcoin::Amount>> {
+         match self {
+             Some(tauri) => tauri.request_maker_selection(details, timeout_secs).await,
+             // Cairnport scripted buyer: accept only the seller the user named
+@@ -940,21 +977,22 @@ impl TauriEmitter for Option<TauriHandle> {
+                     let quote = &details.maker.quote;
+                     let deposit = quote.refund_policy.anti_spam_deposit_ratio();
+                     if accept.seller != details.maker.peer_id {
+-                        return Ok(false);
++                        return Ok(None);
+                     }
+                     if quote.price > accept.max_price {
+                         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                         tracing::warn!(price = %quote.price, max = %accept.max_price, "Seller's price is above --max-price; not accepting");
+                         }
+-                        return Ok(false);
++                        return Ok(None);
+                     }
+                     if deposit > accept.max_refund_deposit {
+                         tracing::warn!(%deposit, max = %accept.max_refund_deposit, "Seller's refund deposit is above --max-refund-deposit; not accepting");
+-                        return Ok(false);
++                        return Ok(None);
+                     }
+                     tracing::info!(price = %quote.price, refund_deposit = %deposit, btc = %details.btc_amount_to_swap, "Accepting the seller's offer");
+-                    Ok(true)
++                    // review R6-4: the swap setup is bounded by --max-price, the price the user accepted
++                    Ok(Some(accept.max_price))
+                 }
+                 None => bail!("No Tauri handle available"),
+             },
+@@ -1687,3 +1725,26 @@ mod secret_logging_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod maker_selection_tests {
++    use super::*;
++
++    /// Review R6-4: what Portwallet answers to a maker selection, and the highest price it gives.
++    #[test]
++    fn maker_selection_answers_give_the_highest_accepted_price() {
++        let quote = bitcoin::Amount::from_sat(1_000_000);
++        let parse = |v: serde_json::Value| serde_json::from_value::<MakerSelectionAnswer>(v).unwrap();
++        assert_eq!(parse(serde_json::json!(true)).accepted_max_price(quote), Some(quote));
++        assert_eq!(parse(serde_json::json!(false)).accepted_max_price(quote), None);
++        let up_to = |sat: u64| parse(serde_json::json!({ "accept": true, "max_price": sat })).accepted_max_price(quote);
++        assert_eq!(up_to(1_010_000), Some(bitcoin::Amount::from_sat(1_010_000)));
++        // never below the quote, never more than 2 % above it
++        assert_eq!(up_to(999_000), Some(quote));
++        assert_eq!(up_to(5_000_000), Some(bitcoin::Amount::from_sat(1_020_000)));
++        assert_eq!(
++            parse(serde_json::json!({ "accept": false, "max_price": 1_010_000 })).accepted_max_price(quote),
++            None
++        );
++    }
++}
+-- 
+2.43.0
+
