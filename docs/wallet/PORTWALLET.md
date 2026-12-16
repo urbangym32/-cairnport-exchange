@@ -175,7 +175,7 @@ mainnet the engine refuses an unpinned wallet-rpc.
   kept on disk, so a restart does not reset it. Running swaps always carry on. Install an
   updated Portwallet to clear it. Your own Tor ("Which Tor") is not checked: keep it updated.
 - **Bridges where Tor is blocked** (patch 0053). Settings > Tor > Bridges: the Tor Project's
-  built-in Snowflake, obfs4 or WebTunnel bridges (lyrebird, snowflake-client and
+  built-in Snowflake, obfs4 or WebTunnel bridges (lyrebird, which also runs Snowflake from Tor Browser 16, and
   `pt_config.json` come from the same signed Tor Expert Bundle, `fetch-tor.sh`), or bridge
   lines pasted from bridges.torproject.org. Pasted lines must match a strict grammar (known
   transport, IP:port, fingerprint, only that transport's arguments). The app writes Tor's whole

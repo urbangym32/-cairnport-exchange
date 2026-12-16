@@ -14,8 +14,14 @@ FPR=$(fpr t@example.invalid); OFPR=$(fpr o@example.invalid)
 gpg --armor --export t@example.invalid > "$T/key.asc"; gpg --armor --export o@example.invalid > "$T/other.asc"
 mkdir -p "$T/d/tor/pluggable_transports" "$T/d/data" "$T/dist"
 printf '#!/bin/sh\n' > "$T/d/tor/tor"; echo lib > "$T/d/tor/libevent.so"; echo g > "$T/d/data/geoip"
-for f in lyrebird snowflake-client conjure-client; do printf '#!/bin/sh\n' > "$T/d/tor/pluggable_transports/$f"; done
-echo '{"pluggableTransports":{}}' > "$T/d/tor/pluggable_transports/pt_config.json"
+for f in lyrebird conjure-client; do printf '#!/bin/sh\n' > "$T/d/tor/pluggable_transports/$f"; done
+# Tor Browser 16 layout: snowflake runs through lyrebird, Linux lines carry no ${pt_ext}.
+cat > "$T/d/tor/pluggable_transports/pt_config.json" <<'JSON'
+{ "pluggableTransports" : {
+    "lyrebird" : "ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel exec ${pt_path}lyrebird",
+    "snowflake": "ClientTransportPlugin snowflake exec ${pt_path}lyrebird",
+    "conjure" : "ClientTransportPlugin conjure exec ${pt_path}conjure-client -registerURL https://registration.refraction.network/api" } }
+JSON
 F=tor-expert-bundle-linux-x86_64-9.9.tar.gz
 tar -czf "$T/dist/$F" -C "$T/d" tor data
 (cd "$T/dist" && sha256sum "$F" > sha256sums-signed-build.txt \
@@ -29,16 +35,31 @@ run() { # name expect(0|1) dist key fpr [version]
   if [ "$rc" = "$2" ]; then echo "PASS $1$why"; else echo "FAIL $1 (rc $rc): $(cat "$T/err")"; fails=$((fails+1)); fi
 }
 run good 0 "$T/dist" "$T/key.asc" "$FPR"
-# Second sweep TOR-1: lyrebird, snowflake-client and pt_config.json are shipped, conjure is not.
-for f in lyrebird snowflake-client pt_config.json; do
+# Second sweep TOR-1: lyrebird and pt_config.json are shipped, conjure is not.
+for f in lyrebird pt_config.json; do
   if [ -f "$T/out-good/pluggable_transports/$f" ]; then echo "PASS ships $f"; else echo "FAIL $f not shipped"; fails=$((fails+1)); fi
 done
+if [ -x "$T/out-good/pluggable_transports/lyrebird" ]; then echo "PASS lyrebird executable"; else echo "FAIL lyrebird not executable"; fails=$((fails+1)); fi
 if [ -e "$T/out-good/pluggable_transports/conjure-client" ]; then echo "FAIL conjure-client shipped"; fails=$((fails+1)); else echo "PASS conjure-client left out"; fi
-# A bundle without the transports stops the build.
-mkdir -p "$T/d9/x"; cp -r "$T/d/tor" "$T/d/data" "$T/d9/x/"; rm "$T/d9/x/tor/pluggable_transports/snowflake-client"
-mkdir -p "$T/dist9"; tar -czf "$T/dist9/$F" -C "$T/d9/x" tor data
-(cd "$T/dist9" && sha256sum "$F" > sha256sums-signed-build.txt \
-  && GNUPGHOME=$T/g gpg --batch --quiet -u t@example.invalid --armor --detach-sign -o sha256sums-signed-build.txt.asc sha256sums-signed-build.txt)
+signed_dist() { # src-dir dist-dir
+  mkdir -p "$2"; tar -czf "$2/$F" -C "$1" tor data
+  (cd "$2" && sha256sum "$F" > sha256sums-signed-build.txt \
+    && GNUPGHOME=$T/g gpg --batch --quiet -u t@example.invalid --armor --detach-sign -o sha256sums-signed-build.txt.asc sha256sums-signed-build.txt)
+}
+# Older bundles (Tor Browser 15) with a separate snowflake-client still work and ship it.
+mkdir -p "$T/pt8/x"; cp -r "$T/d/tor" "$T/d/data" "$T/pt8/x/"; printf '#!/bin/sh\n' > "$T/pt8/x/tor/pluggable_transports/snowflake-client"
+sed -i 's|snowflake exec ${pt_path}lyrebird|snowflake exec ${pt_path}snowflake-client|' "$T/pt8/x/tor/pluggable_transports/pt_config.json"
+signed_dist "$T/pt8/x" "$T/ptdist8"; run old-layout 0 "$T/ptdist8" "$T/key.asc" "$FPR"
+if [ -x "$T/out-old-layout/pluggable_transports/snowflake-client" ]; then echo "PASS old layout ships snowflake-client"; else echo "FAIL old layout lost snowflake-client"; fails=$((fails+1)); fi
+# Snowflake named for a program the bundle lacks stops the build.
+mkdir -p "$T/pt7/x"; cp -r "$T/pt8/x/tor" "$T/d/data" "$T/pt7/x/"; rm "$T/pt7/x/tor/pluggable_transports/snowflake-client"
+signed_dist "$T/pt7/x" "$T/ptdist7"; run snowflake-program-missing 1 "$T/ptdist7" "$T/key.asc" "$FPR"
+# No snowflake line at all stops the build.
+mkdir -p "$T/pt6/x"; cp -r "$T/d/tor" "$T/d/data" "$T/pt6/x/"; sed -i '/"snowflake"/d' "$T/pt6/x/tor/pluggable_transports/pt_config.json"
+signed_dist "$T/pt6/x" "$T/ptdist6"; run no-snowflake-line 1 "$T/ptdist6" "$T/key.asc" "$FPR"
+# A bundle without lyrebird stops the build.
+mkdir -p "$T/d9/x"; cp -r "$T/d/tor" "$T/d/data" "$T/d9/x/"; rm "$T/d9/x/tor/pluggable_transports/lyrebird"
+signed_dist "$T/d9/x" "$T/dist9"
 run no-transports 1 "$T/dist9" "$T/key.asc" "$FPR"
 run wrong-key 1 "$T/dist" "$T/other.asc" "$OFPR"
 cp -r "$T/dist" "$T/d2"; echo x >> "$T/d2/$F"; run changed-bundle 1 "$T/d2" "$T/key.asc" "$FPR"

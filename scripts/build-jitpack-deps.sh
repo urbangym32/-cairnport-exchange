@@ -7,7 +7,7 @@
 #
 # tor-binary-* (the Tor that netlayer starts), set with TOR_BINARY:
 #   real         built from the Tor Project's signed Tor Expert Bundles by scripts/build-tor-binary.sh
-#                (Tor Browser 16.0.3, tor 0.4.9.17). Needed for any build that runs on a real network.
+#                (Tor Browser 16.0.4, tor 0.4.9.18). Needed for any build that runs on a real network.
 #   placeholder  (default) jars with no Tor inside, marked META-INF/CAIRNPORT-PLACEHOLDER.txt, for the
 #                localhost test network (--useLocalhostForP2P=true never starts Tor) and for builds
 #                where torproject.org cannot be reached. Haveno's build refuses to package them unless
@@ -83,8 +83,8 @@ fetch haveno-dex/jtorctl $V jtorctl
 repom "$WORK/jtorctl/pom.xml" com.github.haveno-dex jtorctl $V > "$WORK/jtorctl.pom"
 install com.github.haveno-dex jtorctl $V "$(norm "$(ls "$WORK"/jtorctl/target/*.jar | grep -v sources | head -1)" jtorctl)" "$WORK/jtorctl.pom"
 
-# tor-binary at the commit netlayer bedaba080a names (haveno-dex/tor-binary c83cd02: Tor Browser 16.0.3, tor 0.4.9.17)
-V=c83cd021c79c9249eb24811174fdabf3ded9daf0
+# tor-binary at the commit netlayer 763c3ea names (haveno-dex/tor-binary cdf6e6b: Tor Browser 16.0.4, tor 0.4.9.18)
+V=cdf6e6b86dabeb9fd504075f25414e5ff56022dc
 TORBIN=(tor-binary-geoip tor-binary-linux-aarch64 tor-binary-linux32 tor-binary-linux64 tor-binary-macos tor-binary-macos-aarch64 tor-binary-windows)
 if [[ $TOR_BINARY == real ]]; then
   bash "$(cd "$(dirname "$0")" && pwd)/build-tor-binary.sh" "$OUT" "$WORK/tor-binary"
@@ -101,9 +101,9 @@ else
   done
 fi
 
-# netlayer (haveno-dex) bedaba080a: tor, tor.native, tor.external (Tor Browser 16.0.3, tor 0.4.9.17)
-V=bedaba080a
-fetch haveno-dex/netlayer bedaba080a19b7ed5487a987e07cf92552904a23 netlayer
+# netlayer (haveno-dex) 763c3ea3bf: tor, tor.native, tor.external (Tor Browser 16.0.4, tor 0.4.9.18)
+V=763c3ea3bf
+fetch haveno-dex/netlayer 763c3ea3bfadb3180b2650138d7bc87bf441783d netlayer
 python3 - "$WORK/netlayer" <<'PY'
 import sys, re, pathlib
 root = pathlib.Path(sys.argv[1])
