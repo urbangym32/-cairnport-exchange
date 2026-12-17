@@ -18,6 +18,27 @@ someone else.
 | Commit and tag signing keys | one per maintainer | - | hardware security key (FIDO2 / OpenPGP card) |
 | Onion service keys (seed nodes, arbitrators, Electrum, market API) | one per service | - | the server; one offline backup |
 
+### The first mainnet root key set (17 Dec 2026)
+
+The build pins the first `VEY_MAINNET` root key set (Haveno 0226, `CairnportAdminRules.VEY_MAINNET_ROOT_PUB_KEYS`).
+It is any 2 of these 3 keys:
+
+| Key | Public key | Kept in |
+|---|---|---|
+| root 1 | `02c2f311d2405be98a0a56def1e9c5eefe29fd6cfa2827a71e7b77f428fa37b7ef` | Electrum wallet `cairnport-root-1`, PC 1 |
+| root 2 | `029de2ab012cc98bdb363c7c647e015c0b91197e2d1840fda90a3627865e5aa0b4` | Electrum wallet `cairnport-root-2`, PC 2 |
+| root 3 | `03dca3f2d11908461f2b1bef02ae4b9de0777b3022cd8f99ad5079ce95eb0b95da` | Electrum wallet `cairnport-root-3`, PC 3 |
+
+Each key proved it holds its private key by signing the message `Cairnport VEY_MAINNET root key N`
+(N = 1, 2, 3), and each signature was checked against its public key before pinning. Each wallet's
+seed words are on paper, kept apart from its PC.
+
+This first set does not yet meet the table above: the keys sit in software wallets, not hardware
+wallets, and they are not yet held by three different people. Close that gap with a root key switch
+(`ADMIN-GUIDE.md`, "Switching the root keys"). Two of these keys sign a `ROOT_ROTATE` to a set of
+hardware keys held by different people, and no new release is needed. Until then, keep the three
+PCs apart, keep the wallets encrypted, and use the keys only for root records.
+
 Note: the single privilege key is replaced by co-signed admin records (second sweep N-3/EP-1/P-1,
 review R4). Nodes from before that change still trust the old testnet key, so retire it in a
 recorded ceremony (`PRIVILEGE-KEYS.md`): one last, watched use to set a minimum version, then
