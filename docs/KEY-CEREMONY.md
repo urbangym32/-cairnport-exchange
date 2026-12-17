@@ -214,3 +214,9 @@ Write the contact tree before mainnet and keep a printed copy:
   (`CairnportAdminTool issue-cert --network VEY_TESTNET`, then `approve-cert`) at its next renewal,
   and have admins sign new records with an updated app. On any other network only network-bound
   signatures ever count.
+
+## The VEY mainnet burn address (17 Dec 2026)
+
+The burn address has no key ceremony, because no key is ever made. Its spend and view keys are
+hash-to-point images of public labels, so nobody can spend from it. `scripts/vey-burn-address/` rebuilds it
+from the VEY source, and the README there explains how to check it.
