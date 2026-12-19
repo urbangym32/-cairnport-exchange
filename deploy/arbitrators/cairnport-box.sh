@@ -31,6 +31,7 @@ cmd_install() {
     install -m 644 "$t/daemon.jar" "$OPT/daemon/$h/daemon.jar"
     ln -sfn "$OPT/daemon/$h" "$OPT/daemon/current"
     install -m 644 "$HERE/cpctl.py" "$LIB/cpctl.py"
+    python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cpctl; print("\n".join(cpctl.PINNED))' "$LIB" > "$LIB/pinned-arbitrators.txt"
     install -d -m 755 "$LIB/certs" && install -m 644 "$HERE"/mainnet-certs/*.b64 "$LIB/certs/"
     install -d -m 700 "$NODES"
     rm -rf "$t"
@@ -92,9 +93,20 @@ cmd_arbitrators() {
     for n in 1 2 3; do
         u=arb$n
         id "$u" >/dev/null 2>&1 || die "no login $u on this server"
-        dir="$(dirname "$(ls -d /home/$u/.local/share/*/cairnport-arbitrator-identity-VEY_MAINNET.txt 2>/dev/null | head -1)")"
-        [ -n "$dir" ] && [ "$dir" != . ] || die "$u: no Cairnport app folder with an identity file (never start a fresh one: its identity would differ from the release pin)"
-        say "Arbitrator $n: app folder $dir, identity $(cut -c1-20 "$dir/cairnport-arbitrator-identity-VEY_MAINNET.txt")..."
+        # the app folder whose identity file holds this arbitrator's pinned line (never a fresh folder: its identity
+        # would differ from the release pin)
+        local want f; want="$(sed -n "${n}p" "$LIB/pinned-arbitrators.txt")"
+        dir=""
+        while IFS= read -r f; do
+            [ "$(tr -d '[:space:]' < "$f")" = "$want" ] && { dir="$(dirname "$f")"; break; }
+        done < <(find /home/$u /root -maxdepth 6 -name cairnport-arbitrator-identity-VEY_MAINNET.txt 2>/dev/null)
+        if [ -z "$dir" ]; then
+            find /home/$u /root -maxdepth 6 -name cairnport-arbitrator-identity-VEY_MAINNET.txt -printf '%p: ' -exec cat {} \; 2>/dev/null || true
+            die "$u: no app folder holds the pinned identity ${want%%|*}; nothing started for it"
+        fi
+        case "$dir" in /home/$u/*) ;; *) die "$u: the pinned identity is in $dir, outside /home/$u; move that folder into /home/$u/.local/share/ first" ;; esac
+        say "Arbitrator $n: app folder $dir holds the pinned identity ${want%%.onion*}..."
+        systemctl stop "cairnport-$u" 2>/dev/null || true
         pkill -TERM -u "$u" -f 'java' 2>/dev/null && sleep 15 || true
         pkill -KILL -u "$u" -f 'java' 2>/dev/null || true
         node_files "$u" "$dir" "998$n" "$u"
