@@ -13,7 +13,7 @@ the placeholders before launch, and change it only in a signed commit.
 | Website | `https://<domain>` (only this domain; check the spelling) |
 | Website over Tor | `http://u34en5uenxl4jfsyx635mmoywituuc2a62uakbgffyofszbfw7qrpsid.onion/` |
 | Downloads | only the website's download page, which links to the releases at `https://github.com/<owner>/<repository>/releases` |
-| Release signing key | GPG fingerprint `<40 hex, in groups of 4>`; minisign key `<key>` |
+| Release signing key | minisign key `RWSGjfLcT97lL4ntL/dMbG9LhlLqtiTHZraFItiM3gsxKx+K9gafK4by` (`docs/wallet/RELEASE-KEY.md`) |
 | Support | `<support address or onion>` — the only one |
 | Announcements | signed release notes on the download page, and the in-app notice |
 
