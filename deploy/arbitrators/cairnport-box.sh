@@ -185,7 +185,7 @@ cmd_market() {
 market_onion() { # waits for the API's onion in the node's log and prints it
     local o=""
     for _ in $(seq 1 60); do
-        o="$(grep -ho 'market-data API onion service: http://[a-z2-7]\{56\}\.onion' /home/cpmarket/market/haveno.log 2>/dev/null | tail -n1 | sed 's#.*http://##')"
+        o="$(grep -ho 'market-data API onion service: http://[a-z2-7]\{56\}\.onion' /home/cpmarket/market/haveno.log 2>/dev/null | tail -n1 | sed 's#.*http://##' || true)"
         [ -n "$o" ] && break
         sleep 10
     done
@@ -217,6 +217,7 @@ case "${1:-}" in
     arbitrators) cmd_arbitrators ;;
     admin) shift; cmd_admin "$@" ;;
     market) cmd_market ;;
+    market-onion) market_onion ;;
     status) cmd_status ;;
     stop-admins) cmd_stop_admins ;;
     *) die "usage: $0 install | arbitrators | admin envy|pavilion|victus | market | status | stop-admins" ;;
