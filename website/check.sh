@@ -17,6 +17,7 @@ grep -n -E '\{\{' -- *.html && bad "unfilled placeholder"
 
 for f in *.html; do
     for ref in $(grep -o -E '(href|src)="[^"#]+' "$f" | sed -E 's/^(href|src)="//'); do
+        case "$ref" in downloads/*) continue ;; esac   # release files are added on the server at publish time
         [ -e "$ref" ] || bad "$f links to missing $ref"
     done
 done
