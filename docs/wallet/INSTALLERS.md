@@ -44,8 +44,9 @@ uploads `portwallet-release` with:
 
 ## What goes in, and how it is checked
 
-1. **VEY wallet-rpc** (`veylorah-wallet-rpc`): Veylorah source at `56207ef` (testnet code of
-   Veylorahlab/veylorah main, with upstream's security fixes since `806e8a8`) plus
+1. **VEY wallet-rpc** (`veylorah-wallet-rpc`): Veylorah source at `481e659`, the FCMP++ mainnet
+   release v0.19.0.0-fcmp24000 (the same source as the exchange's mainnet wallet binaries; the
+   older testnet pin `56207ef` refuses VEY mainnet), plus
    every patch in `patches/veylorah-fcmp/` (0001-0018 today; applied without fuzz), built with Veylorah's own static
    "depends" system for each platform. Its SHA-256 is compiled into the app; the app refuses
    any other wallet-rpc on mainnet. After bundling, the workflow unpacks each installer and
