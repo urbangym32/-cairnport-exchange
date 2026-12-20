@@ -14,6 +14,11 @@
 #    in Haveno's build.gradle.
 # 3. compare:            both sides' wallet-bins and jars must be byte for byte the same. If not, the
 #    job fails and uploads diffoscope output. Nothing is released from a pair that differs.
+#    Each side also cross-builds the same sources for Windows (HOST=x86_64-w64-mingw32) and builds a second
+#    desktop jar from them (desktop-windows.jar, -PcairnportTargetOs=windows: Windows wallet binaries and JavaFX).
+# 3b. windows-installer: jpackage on a Windows runner wraps the matching desktop-windows.jar and a pinned Java
+#    runtime into Cairnport-<version>-windows-x64.exe (installer) and .zip (portable), after a start-up smoke test.
+#    These two are not reproducible byte for byte; the jar inside them is, and their hashes go into SHA256SUMS.txt.
 # 4. release:            tags haveno-v* only: one SHA256SUMS.txt for the matching files, signed with
 #    the release key when one is configured (same secrets as the Portwallet release), and GitHub
 #    build provenance. Only this job may request an OIDC token or write attestations.
@@ -62,16 +67,21 @@ env:
   # Build JDK: the Liberica 21 build Haveno's own packaging pins (patches/haveno 0113, desktop/package/package.gradle).
   JDK_URL: https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-linux-amd64-full.tar.gz
   JDK_SHA256: 44e6036a72dd87065e546fde967f5c5cfe0b3a58322e52f2e7a4e196416bf643
+  # Java runtime bundled into the Windows installer (same Liberica 21 release, Windows x64 JDK: jpackage + runtime).
+  WIN_JDK_URL: https://download.bell-sw.com/java/21.0.13.1+5/bellsoft-jdk21.0.13.1+5-windows-amd64.zip
+  WIN_JDK_SHA256: ""
 
 jobs:
   wallet-bins:
-    name: VEY wallet binaries (${{ matrix.side }})
+    name: VEY wallet binaries (${{ matrix.os }}, ${{ matrix.side }})
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
     container:
-      image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+      # Linux: Ubuntu 22.04 (the pinned Linux archives were built there). Windows: Ubuntu 24.04, whose MinGW-w64 (GCC 13)
+      # builds the FCMP++ sources, as the Portwallet installers workflow does.
+      image: ${{ matrix.image }}
       env:
         DEBIAN_FRONTEND: noninteractive
     # The binaries record the source path (debug info, __FILE__), so the source always sits at this fixed path,
@@ -83,10 +93,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - side: a
-            runner: ubuntu-24.04
-          - side: b
-            runner: ubuntu-22.04
+          - { side: a, os: linux, runner: ubuntu-24.04, host: x86_64-unknown-linux-gnu, rust: x86_64-unknown-linux-gnu,
+              image: "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb" }
+          - { side: b, os: linux, runner: ubuntu-22.04, host: x86_64-unknown-linux-gnu, rust: x86_64-unknown-linux-gnu,
+              image: "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb" }
+          - { side: a, os: windows, runner: ubuntu-24.04, host: x86_64-w64-mingw32, rust: x86_64-pc-windows-gnu,
+              image: "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391" }
+          - { side: b, os: windows, runner: ubuntu-22.04, host: x86_64-w64-mingw32, rust: x86_64-pc-windows-gnu,
+              image: "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391" }
     steps:
       - name: Base packages
         # The compiler and C++ runtime end up in the binaries, so they come from a fixed Ubuntu snapshot: a plain
@@ -95,16 +109,26 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update && apt-get -y install --no-install-recommends ca-certificates
-          sed -i -E 's#https?://(archive|security)\.ubuntu\.com/ubuntu/?#https://snapshot.ubuntu.com/ubuntu/20261214T140000Z/#' /etc/apt/sources.list
+          # 22.04 lists its mirrors in sources.list, 24.04 in sources.list.d/ubuntu.sources
+          for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            [ -f "$f" ] && sed -i -E 's#https?://(archive|security)\.ubuntu\.com/ubuntu/?#https://snapshot.ubuntu.com/ubuntu/20261214T140000Z/#' "$f"
+          done
           apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=8 update
           apt-get -y install curl git gnupg patch build-essential cmake pkg-config python3
-          dpkg-query -W gcc-12-base libstdc++6 g++-11
+          if [ "${{ matrix.os }}" = windows ]; then
+            apt-get -y install g++-mingw-w64-x86-64
+            update-alternatives --set x86_64-w64-mingw32-g++ "$(command -v x86_64-w64-mingw32-g++-posix)"
+            update-alternatives --set x86_64-w64-mingw32-gcc "$(command -v x86_64-w64-mingw32-gcc-posix)"
+            dpkg-query -W g++-mingw-w64-x86-64-posix mingw-w64-common
+          else
+            dpkg-query -W gcc-12-base libstdc++6 g++-11
+          fi
       - name: Rust (FCMP++ library)
         run: |
           set -euo pipefail
           curl -fsSLO https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init
           echo "4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10  rustup-init" | sha256sum -c
-          chmod +x rustup-init && ./rustup-init -y --default-toolchain 1.93 --target x86_64-unknown-linux-gnu
+          chmod +x rustup-init && ./rustup-init -y --default-toolchain 1.93 --target ${{ matrix.rust }}
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -128,30 +152,42 @@ jobs:
         # the archive's tar mtime (2026-11-17 00:00 UTC) so two builds give the same bytes.
         env:
           SOURCE_DATE_EPOCH: "1794873600"
+          HOST: ${{ matrix.host }}
         run: |
           set -euo pipefail
-          make -C contrib/depends HOST=x86_64-unknown-linux-gnu -j"$(nproc)"
-          mkdir -p build/x86_64-unknown-linux-gnu/release && cd build/x86_64-unknown-linux-gnu/release
+          make -C contrib/depends HOST="$HOST" -j"$(nproc)"
+          mkdir -p "build/$HOST/release" && cd "build/$HOST/release"
           case $NET in testnet) netflag=-DVEYLORAH_PUBLIC_FCMP_TESTNET=ON;; mainnet) netflag=-DVEYLORAH_PUBLIC_FCMP_TESTNET=OFF;; *) exit 1;; esac
           echo "VEY network: $NET, Veylorah $VEYLORAH_COMMIT, $netflag"
-          USE_DEVICE_TREZOR_MANDATORY=1 cmake -DCMAKE_TOOLCHAIN_FILE="$VEY_SRC/contrib/depends/x86_64-unknown-linux-gnu/share/toolchain.cmake" \
+          USE_DEVICE_TREZOR_MANDATORY=1 cmake -DCMAKE_TOOLCHAIN_FILE="$VEY_SRC/contrib/depends/$HOST/share/toolchain.cmake" \
             "$netflag" ../../..
           make -j"$(nproc)" daemon wallet_rpc_server
-      - name: Pack cairnport-vey-bins-linux-x86_64.tar.gz (deterministic)
+      - name: Pack cairnport-vey-bins-${{ matrix.os }}-x86_64.tar.gz (deterministic)
+        env:
+          HOST: ${{ matrix.host }}
+          OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
           mkdir -p pack out
-          b=$VEY_SRC/build/x86_64-unknown-linux-gnu/release/bin
-          install -m 0755 "$b/veylorahd" pack/monerod
-          install -m 0755 "$b/veylorah-wallet-rpc" pack/monero-wallet-rpc
+          b=$VEY_SRC/build/$HOST/release/bin
+          x=""; [ "$OS" = windows ] && x=.exe
+          install -m 0755 "$b/veylorahd$x" "pack/monerod$x"
+          install -m 0755 "$b/veylorah-wallet-rpc$x" "pack/monero-wallet-rpc$x"
           tar --sort=name --mtime='2026-11-17 00:00:00Z' --owner=0 --group=0 --numeric-owner \
-              --format=gnu -C pack -cf - monerod monero-wallet-rpc | gzip -n -9 > out/cairnport-vey-bins-linux-x86_64.tar.gz
-          (cd pack && sha256sum monerod monero-wallet-rpc) > out/BINS-SHA256SUMS
-          (cd out && sha256sum cairnport-vey-bins-linux-x86_64.tar.gz) >> out/BINS-SHA256SUMS
-          cat out/BINS-SHA256SUMS
+              --format=gnu -C pack -cf - "monerod$x" "monero-wallet-rpc$x" | gzip -n -9 > "out/cairnport-vey-bins-$OS-x86_64.tar.gz"
+          sums=BINS-SHA256SUMS; [ "$OS" = windows ] && sums=BINS-SHA256SUMS-windows
+          (cd pack && sha256sum "monerod$x" "monero-wallet-rpc$x") > "out/$sums"
+          (cd out && sha256sum "cairnport-vey-bins-$OS-x86_64.tar.gz") >> "out/$sums"
+          cat "out/$sums"
+          if [ "$OS" = windows ]; then
+            # only system DLLs: the binaries must run on a plain Windows install
+            for f in pack/*.exe; do x86_64-w64-mingw32-objdump -p "$f" | awk '/DLL Name/{print $3}'; done | sort -u | tee /tmp/dlls
+            if grep -viE '^(kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|ws2_32|bcrypt|crypt32|ntdll|msvcrt|ucrtbase|api-ms-win-.*|userenv|iphlpapi|secur32|shlwapi|winmm|version|dbghelp|rpcrt4|setupapi|wininet|winhttp|psapi|mswsock|dnsapi|hid|wsock32)\.dll$' /tmp/dlls; then
+              echo "::error::non-system DLL dependency"; exit 1; fi
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: wallet-bins-${{ matrix.side }}
+          name: wallet-bins-${{ matrix.os }}-${{ matrix.side }}
           path: out/
           if-no-files-found: error
 
@@ -219,7 +255,11 @@ jobs:
           git log -1 --format='%H %s'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: wallet-bins-${{ matrix.side }}
+          name: wallet-bins-linux-${{ matrix.side }}
+          path: bins
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: wallet-bins-windows-${{ matrix.side }}
           path: bins
       - name: Dependency repository from source (.localnet/m2)
         env:
@@ -233,7 +273,7 @@ jobs:
           retry bash cairnport/scripts/build-jitpack-deps.sh "$PWD/haveno" "$RUNNER_TEMP/jitpack"
           retry bash cairnport/scripts/build-monero-java.sh "$PWD/haveno" "$RUNNER_TEMP/monero-java"
           # havenoDeps (build.gradle) refuses this archive unless it matches the SHA-256 pinned there.
-          install -m 0644 bins/cairnport-vey-bins-linux-x86_64.tar.gz haveno/.localnet/
+          install -m 0644 bins/cairnport-vey-bins-linux-x86_64.tar.gz bins/cairnport-vey-bins-windows-x86_64.tar.gz haveno/.localnet/
       - name: Build the jars
         working-directory: haveno
         run: |
@@ -241,6 +281,12 @@ jobs:
           umask 022
           ./gradlew --no-daemon --max-workers=2 -Porg.gradle.java.installations.auto-download=false -PcairnportVeyNetwork="$NET" \
             :daemon:shadowJar :seednode:shadowJar :desktop:shadowJar
+          # keep the Linux desktop jar, then build the Windows one (Windows wallet binaries and JavaFX) over it
+          mkdir -p desktop/build/libs-linux && mv desktop/build/libs/desktop-*all.jar desktop/build/libs-linux/
+          ./gradlew --no-daemon --max-workers=2 -Porg.gradle.java.installations.auto-download=false -PcairnportVeyNetwork="$NET" \
+            -PcairnportTargetOs=windows :desktop:shadowJar
+          unzip -l desktop/build/libs/desktop-*all.jar | grep -E ' bin/monero(d|-wallet-rpc)\.exe$|glass\.dll$'
+          ! unzip -l desktop/build/libs/desktop-*all.jar | grep -E ' bin/monero(d|-wallet-rpc)$|libglass.*\.so$'
       - name: Cairnport admin unit tests (side a, when asked)
         if: matrix.side == 'a' && inputs.unit_tests
         working-directory: haveno
@@ -254,17 +300,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir out
-          for m in daemon seednode desktop; do
+          for m in daemon seednode desktop desktop-windows; do
             # desktop sets a project version, so its jar is desktop-<version>-all.jar; take the one fat jar.
-            jars=(haveno/$m/build/libs/$m-*all.jar haveno/$m/build/libs/$m-all.jar)
+            case $m in
+              desktop) d=haveno/desktop/build/libs-linux; n=desktop;;
+              desktop-windows) d=haveno/desktop/build/libs; n=desktop;;
+              *) d=haveno/$m/build/libs; n=$m;;
+            esac
+            jars=($d/$n-*all.jar $d/$n-all.jar)
             jars=($( { ls -1 "${jars[@]}" 2>/dev/null || true; } | sort -u))
             [ "${#jars[@]}" -eq 1 ] || { echo "expected one $m fat jar, found: ${jars[*]:-none}" >&2; exit 1; }
             python3 -I cairnport/scripts/normalize-jar.py "${jars[0]}" "out/$m.jar"
           done
           cp bins/BINS-SHA256SUMS out/BINS-SHA256SUMS
+          cp bins/BINS-SHA256SUMS-windows out/BINS-SHA256SUMS-windows
           echo "$HAVENO_SERIES" > out/HAVENO-SERIES
           echo "$NET" > out/VEY-NETWORK
-          (cd out && sha256sum daemon.jar seednode.jar desktop.jar) > out/HAVENO-SHA256SUMS
+          (cd out && sha256sum daemon.jar seednode.jar desktop.jar desktop-windows.jar) > out/HAVENO-SHA256SUMS
           cat out/HAVENO-SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -290,17 +342,17 @@ jobs:
         run: |
           set -euo pipefail
           ok=1
-          for f in VEY-NETWORK HAVENO-SERIES HAVENO-SHA256SUMS BINS-SHA256SUMS daemon.jar seednode.jar desktop.jar; do
+          for f in VEY-NETWORK HAVENO-SERIES HAVENO-SHA256SUMS BINS-SHA256SUMS BINS-SHA256SUMS-windows daemon.jar seednode.jar desktop.jar desktop-windows.jar; do
             if cmp -s "a/$f" "b/$f"; then echo "same: $f"; else echo "::error::$f differs between the two builds"; ok=0; fi
           done
-          cat a/HAVENO-SHA256SUMS a/BINS-SHA256SUMS
+          cat a/HAVENO-SHA256SUMS a/BINS-SHA256SUMS a/BINS-SHA256SUMS-windows
           [ "$ok" = 1 ] || { echo "differ=1" >> "$GITHUB_OUTPUT"; exit 1; }
       - name: diffoscope (only when they differ)
         if: failure() && steps.cmp.outputs.differ == '1'
         run: |
           sudo apt-get update >/dev/null && sudo apt-get install -y --no-install-recommends diffoscope-minimal >/dev/null
           mkdir -p diff
-          for f in daemon.jar seednode.jar desktop.jar; do
+          for f in daemon.jar seednode.jar desktop.jar desktop-windows.jar; do
             cmp -s "a/$f" "b/$f" || diffoscope --text "diff/$f.txt" "a/$f" "b/$f" || true
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -312,16 +364,91 @@ jobs:
         run: |
           set -euo pipefail
           mkdir release
-          cp a/daemon.jar a/seednode.jar a/desktop.jar a/HAVENO-SHA256SUMS a/BINS-SHA256SUMS a/HAVENO-SERIES a/VEY-NETWORK release/
+          cp a/daemon.jar a/seednode.jar a/desktop.jar a/desktop-windows.jar a/HAVENO-SHA256SUMS a/BINS-SHA256SUMS \
+             a/BINS-SHA256SUMS-windows a/HAVENO-SERIES a/VEY-NETWORK release/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: haveno-jars-matching
           path: release/
           if-no-files-found: error
 
+  windows-installer:
+    name: Windows installer (jpackage)
+    needs: [compare]
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: cairnport
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: haveno-jars-matching
+          path: jars
+      - name: Java runtime (version and archive hash pinned)
+        run: |
+          set -euo pipefail
+          cd jars && sha256sum -c --strict --ignore-missing HAVENO-SHA256SUMS && cd ..
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/jdk.zip" "$WIN_JDK_URL"
+          have=$(sha256sum "$RUNNER_TEMP/jdk.zip" | cut -d' ' -f1)
+          echo "Windows JDK SHA-256: $have"
+          [ -n "$WIN_JDK_SHA256" ] || { echo "::error::WIN_JDK_SHA256 is not pinned yet (archive is $have)"; exit 1; }
+          [ "$have" = "$WIN_JDK_SHA256" ] || { echo "::error::Windows JDK archive does not match its pin"; exit 1; }
+          7z x -y -o"$RUNNER_TEMP/jdk" "$RUNNER_TEMP/jdk.zip" >/dev/null
+          jdk=$(ls -d "$RUNNER_TEMP"/jdk/*/ | head -n1)
+          echo "WJDK=$jdk" >> "$GITHUB_ENV"
+          "$jdk/bin/java.exe" -version
+      - name: jpackage (app image, installer, portable zip)
+        run: |
+          set -euo pipefail
+          ver=$(printf '%s' "$GITHUB_REF_NAME" | sed -nE 's/^haveno-v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p'); ver=${ver:-1.0.0}
+          net=$(tr -d '[:space:]' < jars/VEY-NETWORK)
+          case $net in mainnet) netarg=VEY_MAINNET;; testnet) netarg=VEY_TESTNET;; *) exit 1;; esac
+          echo "CP_VER=$ver" >> "$GITHUB_ENV"
+          mkdir -p in out
+          cp jars/desktop-windows.jar in/Cairnport.jar
+          common=(--name Cairnport --app-version "$ver" --vendor Cairnport --description "Cairnport Exchange"
+            --icon cairnport/deploy/windows/Cairnport.ico --input in --main-jar Cairnport.jar
+            --main-class haveno.desktop.app.HavenoAppMain --runtime-image "$WJDK"
+            --java-options "-XX:MaxRAMPercentage=40 -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism -Dfile.encoding=UTF-8"
+            --arguments "--baseCurrencyNetwork=$netarg")
+          "$WJDK/bin/jpackage.exe" --type app-image --dest out "${common[@]}"
+          # installer: per user (no administrator rights), Start menu entry and desktop shortcut, fixed upgrade id
+          "$WJDK/bin/jpackage.exe" --type exe --dest out "${common[@]}" --win-per-user-install --win-menu \
+            --win-menu-group Cairnport --win-shortcut --win-dir-chooser --win-upgrade-uuid 6b1d9a52-3c2e-4f0a-9a57-1c0a8e5d2f31
+          mv "out/Cairnport-$ver.exe" "out/Cairnport-$ver-windows-x64.exe"
+          (cd out && 7z a -tzip -mx=9 "Cairnport-$ver-windows-x64.zip" Cairnport >/dev/null)
+          ls -la out
+      - name: Smoke test (the app starts and stays up for 90 s)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "out\Cairnport\Cairnport.exe" -PassThru
+          Start-Sleep -Seconds 90
+          $alive = -not $p.HasExited
+          Get-ChildItem "$env:APPDATA" -Directory | Where-Object { $_.Name -like 'Cairnport*' } | ForEach-Object {
+            Get-ChildItem $_.FullName -Recurse -Filter 'haveno.log' -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "== $($_.FullName)"; Get-Content $_.FullName -Tail 60 } }
+          if (-not $alive) { Write-Host "::error::Cairnport exited during start-up (code $($p.ExitCode))"; exit 1 }
+          Stop-Process -Id $p.Id -Force
+          Get-Process -Name tor, monerod, monero-wallet-rpc -ErrorAction SilentlyContinue | Stop-Process -Force
+      - name: List
+        run: |
+          set -euo pipefail
+          mkdir upload
+          cp "out/Cairnport-$CP_VER-windows-x64.exe" "out/Cairnport-$CP_VER-windows-x64.zip" upload/
+          (cd upload && sha256sum ./*)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-installer
+          path: upload/
+          if-no-files-found: error
+
   release:
     name: Checksums, signature and provenance
-    needs: [compare]
+    needs: [compare, windows-installer]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/haveno-v')
     runs-on: ubuntu-24.04
     # The release key is an environment secret of the protected "release" environment (tags only).
@@ -335,6 +462,10 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: haveno-jars-matching
+          path: release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-installer
           path: release
       - name: SHA256SUMS.txt
         run: |
@@ -386,6 +517,9 @@ jobs:
             release/daemon.jar
             release/seednode.jar
             release/desktop.jar
+            release/desktop-windows.jar
+            release/Cairnport-*-windows-x64.exe
+            release/Cairnport-*-windows-x64.zip
             release/SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
