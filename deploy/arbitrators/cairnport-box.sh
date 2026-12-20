@@ -182,10 +182,13 @@ cmd_market() {
     market_onion
 }
 
-market_onion() { # waits for the API's onion in the node's log and prints it
-    local o=""
+market_onion() { # waits for the API's onion service and prints it (the log hides onion names, so read the key folder)
+    local o="" f
     for _ in $(seq 1 60); do
-        o="$(grep -ho 'market-data API onion service: http://[a-z2-7]\{56\}\.onion' /home/cpmarket/market/haveno.log 2>/dev/null | tail -n1 | sed 's#.*http://##' || true)"
+        if grep -aq 'market-data API onion service' /home/cpmarket/market/haveno.log 2>/dev/null; then
+            f="$(find /home/cpmarket/market -path '*cairnport-market-api*' -name hostname -type f 2>/dev/null | head -n1 || true)"
+            [ -n "$f" ] && o="$(grep -oE '^[a-z2-7]{56}\.onion' "$f" | head -n1 || true)"
+        fi
         [ -n "$o" ] && break
         sleep 10
     done
