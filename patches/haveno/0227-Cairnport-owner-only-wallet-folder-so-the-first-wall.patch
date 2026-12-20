@@ -1,0 +1,100 @@
+From b1af16cc2e36c01c31c67b0e782671942098a376 Mon Sep 17 00:00:00 2001
+From: Cairnport <noreply@cairnport.invalid>
+Date: Thu, 17 Dec 2026 23:00:24 +0000
+Subject: [PATCH] Cairnport: owner-only wallet folder so the first wallet can
+ be created
+
+The VEY mainnet wallet binaries (v0.19.0.0-fcmp24000) refuse to save a
+keys file into a folder that group or others can write to. Where the
+user's umask is 002 (Ubuntu's default for normal accounts) the wallet
+folder was created rwxrwxr-x, so the first start failed with
+"failed to save file haveno_XMR.keys" and left an empty keys file that
+every later start reported as unreadable.
+
+Make the wallet folder owner-only at start, and remove an empty keys
+file left by a failed creation (it holds no key material).
+---
+ .../main/java/haveno/common/config/Config.java    |  3 +++
+ .../java/haveno/common/config/ConfigTests.java    | 11 +++++++++++
+ .../haveno/core/xmr/wallet/XmrWalletService.java  | 15 +++++++++++++++
+ 3 files changed, 29 insertions(+)
+
+diff --git a/common/src/main/java/haveno/common/config/Config.java b/common/src/main/java/haveno/common/config/Config.java
+index a3fc1d2..43ef4ad 100644
+--- a/common/src/main/java/haveno/common/config/Config.java
++++ b/common/src/main/java/haveno/common/config/Config.java
+@@ -1001,6 +1001,9 @@ public class Config {
+         this.storageDir = mkdir(xmrNetworkDir, "db");
+         this.torDir = mkdir(xmrNetworkDir, "tor");
+         this.walletDir = mkdir(xmrNetworkDir, "wallet");
++        // the wallet binaries refuse to write keys into a directory other users can write to,
++        // and a group-writable directory is the default where users have a umask of 002 (Ubuntu)
++        haveno.common.file.FileUtil.setOwnerOnlyPermissions(walletDir.toPath());
+ 
+         // Assign values to special-case static fields
+         APP_DATA_DIR_VALUE = appDataDir;
+diff --git a/common/src/test/java/haveno/common/config/ConfigTests.java b/common/src/test/java/haveno/common/config/ConfigTests.java
+index 90369ef..647cd29 100644
+--- a/common/src/test/java/haveno/common/config/ConfigTests.java
++++ b/common/src/test/java/haveno/common/config/ConfigTests.java
+@@ -82,6 +82,17 @@ public class ConfigTests {
+         assertThat(config.configFile, equalTo(new File(config.appDataDir, DEFAULT_CONFIG_FILE_NAME)));
+     }
+ 
++    @Test
++    public void walletDirIsMadeOwnerOnlyEvenWhenItAlreadyExistsGroupWritable() throws IOException {
++        File appDataDir = createTempDirectory("myapp").toFile();
++        if (!Files.getFileStore(appDataDir.toPath()).supportsFileAttributeView(java.nio.file.attribute.PosixFileAttributeView.class)) return;
++        Config probe = configWithOpts(opt(APP_DATA_DIR, appDataDir));
++        // what a umask of 002 gives a new folder; the wallet binaries refuse to save keys there
++        Files.setPosixFilePermissions(probe.walletDir.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxr-x"));
++        Config config = configWithOpts(opt(APP_DATA_DIR, appDataDir));
++        assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(config.walletDir.toPath())));
++    }
++
+     @Test
+     public void whenAppDataDirOptionIsSet_thenDataDirPropertiesReflectItsValue() throws IOException {
+         File appDataDir = createTempDirectory("myapp").toFile();
+diff --git a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+index 3edf76b..e915dfc 100644
+--- a/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
++++ b/core/src/main/java/haveno/core/xmr/wallet/XmrWalletService.java
+@@ -445,6 +445,7 @@ public class XmrWalletService extends XmrWalletBase {
+         try {
+             log.info("{}.createWallet({})", getClass().getSimpleName(), walletName);
+             if (isShutDownStarted) throw new IllegalStateException("Cannot create wallet because shutting down");
++            removeEmptyKeysFile(walletName);
+             MoneroWalletConfig config = getWalletConfig(walletName);
+             PasswordChange change = passwordChange;
+             if (change != null) config.setPassword(change.newPassword());
+@@ -649,6 +650,19 @@ public class XmrWalletService extends XmrWalletBase {
+     }
+ 
+     // Complete a restore from seed interrupted after the current wallet was moved aside but before the restored wallet was moved.
++    // A creation that failed while saving its keys can leave an empty keys file, which holds no key
++    // material but makes the wallet look present and unreadable on every later start.
++    private void removeEmptyKeysFile(String walletName) {
++        assertNotPath(walletName);
++        File keys = new File(walletDir, walletName + KEYS_FILE_POSTFIX);
++        File cache = new File(walletDir, walletName);
++        if (!keys.isFile() || keys.length() != 0 || (cache.exists() && cache.length() != 0)) return;
++        log.warn("Removing the empty keys file of wallet {} left by a failed creation", walletName);
++        for (File file : new File[] {keys, cache, new File(walletDir, walletName + ADDRESS_FILE_POSTFIX)}) {
++            if (file.exists() && !file.delete()) throw new RuntimeException("Failed to delete wallet file " + Utilities.redactSensitiveInfo(file.toString()));
++        }
++    }
++
+     private void completeInterruptedRestore() {
+         String restoreName = MONERO_WALLET_NAME + "_restore";
+         if (!walletExists(MONERO_WALLET_NAME) && walletExists(restoreName)) {
+@@ -2690,6 +2704,7 @@ public class XmrWalletService extends XmrWalletBase {
+                 boolean isProxyApplied = isProxyApplied();
+                 log.info("Initializing main wallet with monerod=" + (monerod == null ? "null" : monerod.getRpcConnection().getUri()) + ", proxyUri=" + (monerod == null || !isProxyApplied ? "null" : monerod.getRpcConnection().getProxyUri()));
+                 completeInterruptedRestore(); // else a new wallet would be created
++                removeEmptyKeysFile(MONERO_WALLET_NAME);
+                 if (walletExists(MONERO_WALLET_NAME)) {
+                     wallet = openWallet(MONERO_WALLET_NAME, rpcBindPort, isProxyApplied, xmrConnectionService.isTrustedDaemon());
+ 
+-- 
+2.43.0
+
