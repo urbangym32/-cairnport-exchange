@@ -4,6 +4,7 @@
 #   ./cairnport-box.sh install              download + verify the release daemon, install the API client
 #   ./cairnport-box.sh arbitrators          start arbitrators 1-3 as services (asks each account password once) and register them
 #   ./cairnport-box.sh admin envy|pavilion|victus   set up that PC's admin key and sign its launch actions (paste signatures from Electrum)
+#   ./cairnport-box.sh market               public market-data node (open offers, volume) for the website
 #   ./cairnport-box.sh status               show services, registered arbitrators and the admin state
 #   ./cairnport-box.sh stop-admins          stop the admin nodes once the launch actions are done
 set -euo pipefail
@@ -38,9 +39,9 @@ cmd_install() {
     say "Installed release daemon $h. Next: ./cairnport-box.sh arbitrators"
 }
 
-# write_unit NAME USER DATADIR NODEPORT APIPORT HEAP [OPEN-FLAGS]
+# write_unit NAME USER DATADIR NODEPORT APIPORT HEAP [OPEN-FLAGS] [EXTRA-JVM-OPTIONS]
 write_unit() {
-    local name=$1 user=$2 dir=$3 np=$4 apip=$5 heap=$6 oflags=${7:-}
+    local name=$1 user=$2 dir=$3 np=$4 apip=$5 heap=$6 oflags=${7:-} jopts=${8:-}
     cat > "/etc/systemd/system/cairnport-$name.service" <<EOF
 [Unit]
 Description=Cairnport node $name (VEY mainnet)
@@ -53,7 +54,7 @@ Group=$user
 SupplementaryGroups=debian-tor cairnport-rpc
 WorkingDirectory=$dir
 StandardInput=null
-ExecStart=/usr/bin/java -Xmx$heap -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism \\
+ExecStart=/usr/bin/java -Xmx$heap -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism $jopts \\
   -Dcairnport.btcRpc=http://127.0.0.1:8332 -Dcairnport.btcRpcPasswordFile=/etc/cairnport/btc-rpc-password \\
   -Dcairnport.xmrCheckRpc=http://127.0.0.1:18083 -Dcairnport.xmrCheckDaemon=http://127.0.0.1:18081 \\
   -Dcairnport.xmrRpcPasswordFile=/etc/cairnport/xmr-rpc-password \\
@@ -165,11 +166,41 @@ cmd_admin() {
     esac
 }
 
+# The public market-data node: an ordinary node (no keys, no trades) that serves the read-only market-data API
+# (open offers, 24 h volume) on 127.0.0.1:8095 and as its own onion, for the website's live markets page.
+cmd_market() {
+    [ -e "$LIB/cpctl.py" ] || die "run './cairnport-box.sh install' first"
+    local dir=/home/cpmarket/market
+    id cpmarket >/dev/null 2>&1 || { adduser --disabled-password --comment "" cpmarket >/dev/null; usermod -aG debian-tor,cairnport-rpc cpmarket; chmod 750 /home/cpmarket; }
+    install -d -m 700 -o cpmarket -g cpmarket "$dir"
+    node_files market "$dir" 9987 cpmarket
+    [ -s "$NODES/market/account-password" ] || { openssl rand -hex 16 > "$NODES/market/account-password"; chmod 600 "$NODES/market/account-password"; }
+    write_unit market cpmarket "$dir" 9997 9987 1g "" "-Dcairnport.marketApiPort=8095 -Dcairnport.marketApiOnion=true"
+    systemctl daemon-reload; systemctl enable -q cairnport-market
+    say "Starting the market-data node (first start creates its wallet, a few minutes)"
+    systemctl restart cairnport-market || { journalctl -u cairnport-market -n 15 --no-pager | cut -c1-240; die "market-data node did not start"; }
+    market_onion
+}
+
+market_onion() { # waits for the API's onion in the node's log and prints it
+    local o=""
+    for _ in $(seq 1 60); do
+        o="$(grep -ho 'market-data API onion service: http://[a-z2-7]\{56\}\.onion' /home/cpmarket/market/haveno.log 2>/dev/null | tail -n1 | sed 's#.*http://##')"
+        [ -n "$o" ] && break
+        sleep 10
+    done
+    [ -n "$o" ] || die "the market-data onion did not appear within 10 minutes (see /home/cpmarket/market/haveno.log)"
+    echo "$o" > "$NODES/market/onion"
+    say "Market-data API onion (public; give this line to the website server):"
+    echo "market-api $o"
+}
+
 cmd_status() {
     local s
-    for s in cp-vey cp-btc cp-xmr cp-xmr-check cairnport-arb1 cairnport-arb2 cairnport-arb3 cairnport-adm-arb1 cairnport-adm-arb2 cairnport-adm-price; do
+    for s in cp-vey cp-btc cp-xmr cp-xmr-check cairnport-market cairnport-arb1 cairnport-arb2 cairnport-arb3 cairnport-adm-arb1 cairnport-adm-arb2 cairnport-adm-price; do
         systemctl cat "$s" >/dev/null 2>&1 && printf '  %-24s %s\n' "$s" "$(systemctl is-active "$s" || true)"
     done
+    [ -s "$NODES/market/onion" ] && echo "  market-api $(cat "$NODES/market/onion")"
     for s in adm-price adm-arb2 adm-arb1; do
         systemctl is-active -q "cairnport-$s" 2>/dev/null && { $CPCTL status "$s"; return; }
     done
@@ -185,7 +216,8 @@ case "${1:-}" in
     install) cmd_install ;;
     arbitrators) cmd_arbitrators ;;
     admin) shift; cmd_admin "$@" ;;
+    market) cmd_market ;;
     status) cmd_status ;;
     stop-admins) cmd_stop_admins ;;
-    *) die "usage: $0 install | arbitrators | admin envy|pavilion|victus | status | stop-admins" ;;
+    *) die "usage: $0 install | arbitrators | admin envy|pavilion|victus | market | status | stop-admins" ;;
 esac

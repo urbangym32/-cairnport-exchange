@@ -6,6 +6,8 @@
 #   sudo ./cairnport-website.sh publish [--site DIR] check the site, copy it in as a new version, switch to it
 #   sudo ./cairnport-website.sh rollback             go back to the version published before the current one
 #   sudo ./cairnport-website.sh status               what runs, the onion, the live version, a page check
+#   sudo ./cairnport-website.sh market-api ONION     show open offers and trade counts from this market-data onion
+#   sudo ./cairnport-website.sh vey-price USD        VEY price shown until the market-data onion answers
 #   sudo ./cairnport-website.sh backup-key           copy the onion key to one file to take off the server
 #   sudo ./cairnport-website.sh remove               stop and remove the website (onion key and versions are kept)
 #
@@ -86,6 +88,7 @@ cmd_prepare() {
     say "Checking that the website's ports are free (127.0.0.1:$WEB_PORT, Tor control $TOR_CONTROL)"
     port_check "$WEB_PORT" cairnport-web
     port_check "$TOR_CONTROL" "tor@$INSTANCE"
+    port_check 9183 "tor@$INSTANCE"
 
     say "Creating the cairnport-web user and folders"
     if ! id cairnport-web >/dev/null 2>&1; then
@@ -253,6 +256,7 @@ cmd_status() {
         printf '  %-32s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
     done
     [ -f "$WEBETC/onion.txt" ] && { echo; cat "$WEBETC/onion.txt"; }
+    [ -f "$WEBETC/market-api.txt" ] && echo "market data from  $(cat "$WEBETC/market-api.txt")"
     [ -L "$WWW/current" ] && echo "live  $(basename "$(readlink "$WWW/current")")"
     echo
     local code
@@ -285,6 +289,28 @@ cmd_backup_key() {
     echo "unless that server replaces this one."
 }
 
+cmd_market_api() { # cmd_market_api ONION: the market-data API onion the live markets page reads
+    need_root
+    local h="${1:-}"
+    h="${h#http://}"; h="${h%%/*}"; h="$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]')"
+    [[ "$h" =~ ^[a-z2-7]{56}\.onion(:[0-9]{1,5})?$ ]] || die "give the market-data onion, e.g. abc...xyz.onion (from 'cairnport-box.sh market')"
+    install -d -m 0755 "$WEBETC"
+    printf '%s\n' "$h" > "$WEBETC/market-api.txt"
+    chmod 0644 "$WEBETC/market-api.txt"
+    say "Market-data onion set. Refreshing the live markets page (the first onion connection can take a minute)"
+    systemctl start cairnport-web-live.service || say "WARNING: refresh failed (journalctl -u cairnport-web-live)"
+}
+
+cmd_vey_price() { # cmd_vey_price USD: the network's current VEY price, shown while no market-data onion answers
+    need_root
+    [[ "${1:-}" =~ ^[0-9]{1,6}(\.[0-9]{1,8})?$ ]] || die "give the VEY price in US dollars, e.g. 5"
+    install -d -m 0755 "$WEBETC"
+    printf '%s\n' "$1" > "$WEBETC/vey-usd.txt"
+    chmod 0644 "$WEBETC/vey-usd.txt"
+    systemctl start cairnport-web-live.service || say "WARNING: refresh failed (journalctl -u cairnport-web-live)"
+    say "VEY price on the live markets page: $1 USD"
+}
+
 cmd_remove() {
     need_root
     systemctl disable --now cairnport-web-live.timer "cairnport-vanguards@$INSTANCE.service" "tor@$INSTANCE.service" cairnport-web.service 2>/dev/null || true
@@ -299,6 +325,8 @@ case "${1:-}" in
     publish) shift; cmd_publish "$@" ;;
     rollback) cmd_rollback ;;
     status) cmd_status ;;
+    market-api) shift; cmd_market_api "$@" ;;
+    vey-price) shift; cmd_vey_price "$@" ;;
     backup-key) need_root; cmd_backup_key ;;
     remove) cmd_remove ;;
     *) sed -n '2,15p' "$0"; exit 1 ;;

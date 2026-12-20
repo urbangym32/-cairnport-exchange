@@ -12,6 +12,7 @@ Run as root on the arbitrator server, from a folder holding this directory's fil
     ./cairnport-box.sh admin victus     # pricing admin: activate, fixed price 5 USD on VEY/BTC and VEY/XMR
     ./cairnport-box.sh status
     ./cairnport-box.sh stop-admins      # when the launch actions are done
+    ./cairnport-box.sh market           # public market-data API node (onion) for the website's live page
 
 The admin keys stay in Electrum on the named PCs. For every action the script prints the exact
 `signmessage(...)` line for that PC's Electrum console and waits for the pasted signature; nothing else

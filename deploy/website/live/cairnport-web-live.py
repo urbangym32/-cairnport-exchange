@@ -4,7 +4,11 @@
 Run every two minutes by cairnport-web-live.timer (deploy/website). Reads only loopback services on this
 server, never the internet:
   - the Cairnport price node        http://127.0.0.1:8078/getAllMarketPrices  (it fetches prices over Tor)
-  - the VEY node's restricted RPC    http://127.0.0.1:58089/get_info            (optional)
+  - the VEY node's RPC               http://127.0.0.1:58089/get_info, else 127.0.0.1:58081/get_info
+                                     (read-only get_info only; optional)
+  - Cairnport's market-data API      http://<onion>/api/v1/...  (optional, through this website's own Tor,
+                                     SOCKS 127.0.0.1:9183, onion addresses only; set with
+                                     `cairnport-website.sh market-api <onion>`)
 It fills the <!--CAIRNPORT-LIVE--> marker in the published markets.html and writes the result to
 /var/lib/cairnport-web-live/markets.html, which nginx serves in place of the static copy. Every value is
 escaped; nothing from outside is ever inserted as markup. If a source is down, the page says so.
@@ -13,6 +17,8 @@ import html
 import json
 import os
 import sys
+import re
+import subprocess
 import tempfile
 import time
 import urllib.request
@@ -20,8 +26,15 @@ import urllib.request
 TEMPLATE = os.environ.get("CP_TEMPLATE", "/var/www/cairnport-web/current/markets.html")
 OUT = os.environ.get("CP_OUT", "/var/lib/cairnport-web-live/markets.html")
 PRICE_URL = os.environ.get("CP_PRICE_URL", "http://127.0.0.1:8078/getAllMarketPrices")
-VEY_URL = os.environ.get("CP_VEY_URL", "http://127.0.0.1:58089/get_info")
+# The restricted read-only port first; then the node's own loopback RPC, asked only the read-only get_info.
+VEY_URLS = os.environ.get("CP_VEY_URLS", "http://127.0.0.1:58089/get_info http://127.0.0.1:58081/get_info").split()
 MARKER = "<!--CAIRNPORT-LIVE-->"
+MARKET_API_FILE = os.environ.get("CP_MARKET_API_FILE", "/etc/cairnport/web/market-api.txt")
+TOR_SOCKS = os.environ.get("CP_TOR_SOCKS", "127.0.0.1:9183")
+ONION_RE = re.compile(r"^[a-z2-7]{56}\.onion(:[0-9]{1,5})?$")
+MARKETS = [("VEY_BTC", "VEY/BTC"), ("VEY_XMR", "VEY/XMR")]
+# Used only until the market-data API answers: the VEY price in USD (`cairnport-website.sh vey-price 5`).
+VEY_USD_FILE = os.environ.get("CP_VEY_USD_FILE", "/etc/cairnport/web/vey-usd.txt")
 
 # Coins shown first, in this order; any other coin the price node knows is listed after them.
 FIRST = ["BTC", "XMR", "ETH", "LTC", "BCH", "DOGE", "SOL", "ADA", "DOT", "TRX", "XRP", "USDT", "USDC", "DAI"]
@@ -38,6 +51,103 @@ def fetch_json(url, timeout=15):
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:  # loopback only (systemd IPAddressAllow=localhost)
         return json.loads(r.read(4_000_000))
+
+
+def market_api_host():
+    """The market-data API onion from market-api.txt, or None. Only a v3 onion address is accepted."""
+    try:
+        with open(MARKET_API_FILE, encoding="ascii") as f:
+            host = f.read().strip().lower()
+    except (OSError, UnicodeDecodeError):
+        return None
+    host = host.removeprefix("http://").split("/", 1)[0]
+    return host if ONION_RE.match(host) else None
+
+
+def fetch_onion_json(host, path, timeout=45):
+    """GET http://<onion><path> through this website's Tor (onion addresses only), parsed as JSON."""
+    out = subprocess.run(
+        ["curl", "-s", "-f", "--proto", "=http", "--max-time", str(timeout), "--max-filesize", "4000000",
+         "--socks5-hostname", TOR_SOCKS, "-H", "Accept: application/json", f"http://{host}{path}"],
+        capture_output=True, timeout=timeout + 5, check=True)
+    return json.loads(out.stdout)
+
+
+def num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if f >= 0 and f == f and f != float("inf") else 0.0
+
+
+def fmt_vey(v):
+    return f"{v:,.0f} VEY" if v >= 100 else f"{v:,.2f} VEY"
+
+
+def network_vey_usd(host):
+    """The VEY price in USD that the network's markets use now (from /api/v1/markets), or None."""
+    for m in fetch_onion_json(host, "/api/v1/markets"):
+        if isinstance(m, dict) and m.get("price_mode") == "FIXED" and num(m.get("fixed_usd_price")) > 0:
+            return num(m.get("fixed_usd_price"))
+    return None
+
+
+def file_vey_usd():
+    try:
+        with open(VEY_USD_FILE, encoding="ascii") as f:
+            v = num(f.read().strip())
+    except (OSError, UnicodeDecodeError):
+        return None
+    return v if 0 < v < 1_000_000 else None
+
+
+def fmt_coin(v):
+    return f"{v:.8f}".rstrip("0").rstrip(".") if v < 1 else f"{v:,.4f}"
+
+
+def vey_price_table(usd, prices):
+    rows = [("US dollar", fmt_usd(usd))]
+    for c, name in (("BTC", "Bitcoin"), ("XMR", "Monero")):
+        if c in prices and prices[c][0] > 0:
+            rows.append((name, f"{fmt_coin(usd / prices[c][0])} {c}"))
+    body = "".join(f"<tr><td>{html.escape(n)}</td><td style=\"text-align:right\"><strong>{html.escape(v)}</strong></td></tr>"
+                   for n, v in rows)
+    return ("<div class=\"table-wrap\"><table><thead><tr><th>1 VEY in</th><th style=\"text-align:right\">Price</th>"
+            "</tr></thead><tbody>" + body + "</tbody></table></div>")
+
+
+def market_activity(host, now):
+    """Per market: open sell offers, open buy offers, VEY on offer, trades and VEY traded in 24 hours."""
+    rows = []
+    tickers = {str(t.get("ticker_id")): t for t in fetch_onion_json(host, "/api/v1/tickers") if isinstance(t, dict)}
+    for tid, label in MARKETS:
+        book = fetch_onion_json(host, f"/api/v1/orderbook?ticker_id={tid}&depth=500")
+        asks = [a for a in book.get("asks", []) if isinstance(a, list) and len(a) >= 2]
+        bids = [b for b in book.get("bids", []) if isinstance(b, list) and len(b) >= 2]
+        trades = fetch_onion_json(host, f"/api/v1/historical_trades?ticker_id={tid}&limit=1000")
+        day = [t for t in trades if isinstance(t, dict) and now * 1000 - int(num(t.get("trade_timestamp"))) <= 86_400_000]
+        rows.append({
+            "label": label,
+            "sell": len(asks), "buy": len(bids),
+            "on_offer": sum(num(a[1]) for a in asks) + sum(num(b[1]) for b in bids),
+            "trades": len(day),
+            "volume": num(tickers.get(tid, {}).get("base_volume")),
+        })
+    return rows
+
+
+def activity_table(rows):
+    body = "".join(
+        f"<tr><td><strong>{html.escape(r['label'])}</strong></td>"
+        f"<td style=\"text-align:right\">{r['sell']:,}</td><td style=\"text-align:right\">{r['buy']:,}</td>"
+        f"<td style=\"text-align:right\">{html.escape(fmt_vey(r['on_offer']))}</td>"
+        f"<td style=\"text-align:right\">{r['trades']:,}</td>"
+        f"<td style=\"text-align:right\">{html.escape(fmt_vey(r['volume']))}</td></tr>" for r in rows)
+    return ("<div class=\"table-wrap\"><table><thead><tr><th>Market</th><th style=\"text-align:right\">Offers to sell VEY</th>"
+            "<th style=\"text-align:right\">Offers to buy VEY</th><th style=\"text-align:right\">VEY on offer</th>"
+            "<th style=\"text-align:right\">Trades (24 h)</th><th style=\"text-align:right\">VEY traded (24 h)</th>"
+            "</tr></thead><tbody>" + body + "</tbody></table></div>")
 
 
 def usd_prices(data):
@@ -115,7 +225,16 @@ def build():
 
     # VEY network
     try:
-        info = fetch_json(VEY_URL, timeout=8)
+        info = None
+        for url in VEY_URLS:
+            try:
+                info = fetch_json(url, timeout=15)
+                if isinstance(info, dict) and "height" in info:
+                    break
+            except Exception:  # noqa: BLE001
+                info = None
+        if not isinstance(info, dict):
+            raise ValueError("no answer")
         height = int(info.get("height", 0))
         diff = int(info.get("difficulty", 0))
         hashrate = diff / 120 if diff else 0
@@ -123,11 +242,51 @@ def build():
         hr = f"{hashrate / 1e6:,.2f} MH/s" if hashrate >= 1e6 else f"{hashrate / 1e3:,.1f} kH/s"
         status.append(("VEY network", "up" if synced else "syncing", f"block {height:,}, about {hr} of mining"))
     except Exception:  # noqa: BLE001
-        status.append(("VEY network", "unknown", "this server's VEY node is not answering on its public read-only port"))
+        status.append(("VEY network", "unknown", "this server's VEY node is not answering right now"))
 
-    status.append(("Exchange markets", "up", "VEY/BTC and VEY/XMR are open in the Cairnport Exchange app"))
+    # VEY price: the network's current price, from the market-data API, else the configured value
+    host = market_api_host()
+    vey_usd = None
+    if host:
+        try:
+            vey_usd = network_vey_usd(host)
+        except Exception:  # noqa: BLE001
+            vey_usd = None
+    if vey_usd is None:
+        vey_usd = file_vey_usd()
+    if vey_usd:
+        vey_part = ("<h2>VEY price</h2>" + vey_price_table(vey_usd, prices) +
+                    "<p class=\"muted small\" style=\"margin-top:10px\">Trades are at the current price on the network. "
+                    "The Bitcoin and Monero figures are worked out from the coin prices below and move with them. "
+                    "The app shows the exact total and every fee before you accept.</p>")
+    else:
+        vey_part = None
+
+    # open offers and trades, from the market-data API (optional)
+    activity = None
+    if host:
+        try:
+            activity = market_activity(host, now)
+        except Exception as e:  # noqa: BLE001
+            status.append(("Market data", "down", f"the market-data service did not answer ({type(e).__name__})"))
+    if activity is not None:
+        offers = sum(r["sell"] + r["buy"] for r in activity)
+        trades = sum(r["trades"] for r in activity)
+        status.append(("Exchange markets", "up", f"VEY/BTC and VEY/XMR are open: {offers:,} open offers, "
+                                                 f"{trades:,} trades in the last 24 hours"))
+        parts.insert(0, "<h2>Open offers and trades</h2>" + activity_table(activity) +
+                     "<p class=\"muted small\" style=\"margin-top:10px\">Counted from the offers and finished trades "
+                     "the Cairnport network shares with every app. Open the Cairnport Exchange app to see each offer "
+                     "and its price.</p>")
+    else:
+        status.append(("Exchange markets", "up", "VEY/BTC and VEY/XMR are open in the Cairnport Exchange app"))
+        if host:
+            parts.insert(0, "<h2>Open offers and trades</h2><p class=\"muted\">Offer and trade counts are not "
+                            "available right now. Try again in a few minutes.</p>")
     status.append(("Atomic swaps", "later", "switched off on mainnet until a later release"))
 
+    if vey_part:
+        parts.insert(0, vey_part)
     pill = {"up": "pill-launch", "down": "pill-soon", "syncing": "pill-soon", "unknown": "pill-later", "later": "pill-later"}
     srows = "".join(
         f"<tr><td>{html.escape(n)}</td><td><span class=\"pill {pill.get(s, 'pill-later')}\">{html.escape(s)}</span></td>"
