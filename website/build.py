@@ -23,6 +23,7 @@ OUT = HERE / "site"
 
 NAV = [
     ("index", "Home"),
+    ("markets", "Live markets"),
     ("exchange", "Exchange"),
     ("wallet", "Portwallet"),
     ("swaps", "Swaps"),

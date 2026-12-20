@@ -91,3 +91,13 @@ Every version is kept in `/var/www/cairnport-web/versions` (newest 10) and the s
   `/var/lib/tor-instances/cpweb/web` before `prepare`. Users should still check the full address.
 - **A clearnet mirror** is deliberately not part of this kit. If one is added, it can send an `Onion-Location`
   header so Tor Browser offers the onion.
+
+## Live markets page
+
+`markets.html` is refreshed every two minutes by `cairnport-web-live.timer` (`live/cairnport-web-live.py`, user
+`cairnport-weblive`). It reads only services on this server, over loopback: the Cairnport price node
+(`127.0.0.1:8078`, which itself fetches prices over Tor) and, if present, the VEY node's restricted RPC
+(`127.0.0.1:58089`). It fills the `<!--CAIRNPORT-LIVE-->` marker of the published page and writes
+`/var/lib/cairnport-web-live/markets.html`; nginx serves that file, or the static copy if it is missing. The
+page still has no scripts. On a server without a price node it shows "prices not available".
+`prepare` installs it; `status` shows when it last refreshed.
