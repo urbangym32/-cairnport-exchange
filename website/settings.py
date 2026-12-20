@@ -10,9 +10,8 @@ TAGLINE = "Trade directly. On your terms."
 
 # Shown at the top of every page until the first Cairnport release is out.
 NOTICE = (
-    "<strong>VEY is live. Cairnport Exchange and Portwallet are coming soon.</strong> Downloads appear on "
-    "this site once the first Cairnport release is signed. Until then, anyone offering you a Cairnport "
-    "download is not us."
+    "<strong>Cairnport Exchange 1.0.0 is live on the VEY network.</strong> Get it only from this site's "
+    "<a href=\"download.html\">download page</a> and check its signature. Portwallet and atomic swaps are coming soon."
 )
 
 FOOTER_FINE = (
@@ -23,9 +22,9 @@ FOOTER_FINE = (
 
 # Release details. Leave a value empty until it exists: the pages then say "published when Cairnport opens".
 WEB_ONION = "u34en5uenxl4jfsyx635mmoywituuc2a62uakbgffyofszbfw7qrpsid.onion"  # this site (tor@cpweb on 85.190.124.73)
-SOURCE_URL = ""          # public source code (AGPL-3.0 and GPL-3.0 need this before a release)
+SOURCE_URL = "github.com/urbangym32/-cairnport-exchange"          # public source code (AGPL-3.0 and GPL-3.0 need this before a release)
 SUPPORT = ""             # the one official support contact
-MINISIGN_KEY = ""        # release signing key (docs/RELEASE-SIGNING.md)
+MINISIGN_KEY = "RWSGjfLcT97lL4ntL/dMbG9LhlLqtiTHZraFItiM3gsxKx+K9gafK4by"        # release signing key (docs/RELEASE-SIGNING.md)
 GPG_FINGERPRINT = ""     # optional second release key
 
 
@@ -40,7 +39,8 @@ SUBST = {
     "BRAND_SHORT": BRAND_SHORT,
     "WALLET": WALLET,
     "TAGLINE": TAGLINE,
-    "SOURCE": (_or_soon("") if not SOURCE_URL else f'<a href="{SOURCE_URL}">{SOURCE_URL}</a>'),
+    # shown as text, not a link: this onion site links only to itself
+    "SOURCE": _or_soon(SOURCE_URL),
     "WEB_ONION": f"<code>http://{WEB_ONION}/</code>",
     "SUPPORT": _or_soon(SUPPORT),
     "MINISIGN_KEY": _or_soon(MINISIGN_KEY),
