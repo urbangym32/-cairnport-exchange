@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# The installed watchdog under a real systemd, with a fake Tor (no Tor, no network). For a throwaway machine (CI):
+# it installs units named tor@default and cairnport-arb1.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+[ "${CI:-}" = true ] || { echo "only for a throwaway CI machine"; exit 1; }
+U=/etc/systemd/system; T=/run/fake-tor; W=cairnport-tor-watchdog
+fail() { echo "FAIL: $*"; systemctl status --no-pager tor@default cairnport-arb1 || true; journalctl -u $W --no-pager | tail -40; exit 1; }
+pid() { systemctl show -p MainPID --value "$1"; }
+
+install -D -m 0644 tests/tor-watchdog/fake_tor.py /usr/local/lib/fake-tor/fake_tor.py
+mkdir -p $T /run/tor; head -c 32 /dev/urandom > /run/tor/control.authcookie
+cat > $U/tor@.service <<EOT
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/fake-tor/fake_tor.py 9050 9051 $T/stuck
+EOT
+cat > $U/cairnport-arb1.service <<'EOT'
+[Service]
+ExecStart=/bin/sh -c 'exec sleep infinity' -- --torControlPort=9051
+EOT
+systemctl daemon-reload
+systemctl start tor@default; sleep 12; systemctl start cairnport-arb1
+
+deploy/tor-watchdog/cairnport-tor-watchdog.sh install | tee /tmp/install.txt
+grep -q 'tor@default: WORKS' /tmp/install.txt || fail "check does not see the fake Tor"
+systemctl is-active -q $W.timer || fail "timer not active"
+systemctl list-timers --no-pager $W.timer
+systemctl stop $W.timer      # rounds by hand from here, with short waits and a local stand-in for "online"
+sed -i 's/^GRACE = .*/GRACE = 0/; s/^STALE_MARGIN = .*/STALE_MARGIN = 0/; s/^WAIT_HEALTHY, WAIT_STEP = .*/WAIT_HEALTHY, WAIT_STEP = 20, 1/' \
+    /usr/local/lib/cairnport/$W.py
+sed -i '/^def log/i AUTHORITIES = [("127.0.0.1", 9051)]\n' /usr/local/lib/cairnport/$W.py
+round() { systemctl start $W.service || fail "round failed"; }
+
+tor1=$(pid tor@default); arb1=$(pid cairnport-arb1)
+round
+[ "$(pid tor@default)" = "$tor1" ] || fail "restarted a working Tor"
+echo "$tor1" > $T/stuck
+round; round
+[ "$(pid tor@default)" = "$tor1" ] || fail "restarted too early"
+round; sleep 2
+[ "$(pid tor@default)" != "$tor1" ] || fail "did not restart the stuck Tor"
+[ "$(pid cairnport-arb1)" != "$arb1" ] || fail "did not restart the service that used it"
+ls /var/lib/$W/report-default-* >/dev/null || fail "no report"
+echo "OK: stuck Tor and its service were restarted"
+
+arb2=$(pid cairnport-arb1); systemctl restart tor@default; sleep 1; round; sleep 2
+[ "$(pid cairnport-arb1)" != "$arb2" ] || fail "service kept its dead onion after Tor was restarted by someone else"
+echo "OK: service restarted after someone else restarted Tor"
+
+tor3=$(pid tor@default); echo all > $T/stuck; round; round; round; round
+[ "$(pid tor@default)" = "$tor3" ] || fail "restarted again within the first hour"
+echo "OK: no second restart within the back-off"
+deploy/tor-watchdog/cairnport-tor-watchdog.sh status
+deploy/tor-watchdog/cairnport-tor-watchdog.sh remove
+[ ! -e $U/$W.timer ] || fail "remove left the timer"
+echo "ALL OK"

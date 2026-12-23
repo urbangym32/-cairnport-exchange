@@ -45,7 +45,7 @@ write_unit() {
     cat > "/etc/systemd/system/cairnport-$name.service" <<EOF
 [Unit]
 Description=Cairnport node $name (VEY mainnet)
-After=network-online.target tor.service cp-vey.service
+After=network-online.target tor.service tor@default.service cp-vey.service
 Wants=network-online.target
 
 [Service]
@@ -200,7 +200,7 @@ market_onion() { # waits for the API's onion service and prints it (the log hide
 
 cmd_status() {
     local s
-    for s in cp-vey cp-btc cp-xmr cp-xmr-check cairnport-market cairnport-arb1 cairnport-arb2 cairnport-arb3 cairnport-adm-arb1 cairnport-adm-arb2 cairnport-adm-price; do
+    for s in cp-vey cp-btc cp-xmr cp-xmr-check cairnport-market cairnport-arb1 cairnport-arb2 cairnport-arb3 cairnport-adm-arb1 cairnport-adm-arb2 cairnport-adm-price cairnport-tor-watchdog.timer; do
         systemctl cat "$s" >/dev/null 2>&1 && printf '  %-24s %s\n' "$s" "$(systemctl is-active "$s" || true)"
     done
     [ -s "$NODES/market/onion" ] && echo "  market-api $(cat "$NODES/market/onion")"

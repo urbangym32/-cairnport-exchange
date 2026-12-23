@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Cairnport Tor watchdog: restarts a Tor that is running but no longer works. See README.md in this folder.
+
+    cairnport-tor-watchdog.py run      one round (the timer runs this every 5 minutes)
+    cairnport-tor-watchdog.py check    show what works now; changes nothing
+
+A Tor counts as stuck only when every probe through it fails, in 3 rounds in a row, while the server itself is online.
+After a Tor restart (by this program, a package update or a person) it also restarts the Cairnport services whose
+onions lived in the old Tor process: they register them once, at start, and never again.
+"""
+import json, os, queue, random, re, socket, struct, subprocess, sys, threading, time
+
+STATE_DIR = "/var/lib/cairnport-tor-watchdog"
+FAILS_NEEDED = 3            # bad rounds in a row before a restart
+GRACE = 600                 # a Tor younger than this is still warming up; onions took minutes on arb1
+MAX_GAP = 1800              # bad rounds further apart than this do not add up
+BACKOFF_FIRST, BACKOFF_MAX = 3600, 12 * 3600   # least time between two restarts: 1 h, 2 h, 4 h, 8 h, 12 h
+BACKOFF_RESET = 24 * 3600   # a day without a restart starts the back-off again
+WAIT_HEALTHY, WAIT_STEP = 600, 30
+STALE_MARGIN = 10           # seconds; a service started together with Tor (boot) registers after Tor is up
+KEEP_REPORTS = 20
+
+# Cairnport's own Tor instances (deploy/servers, deploy/website) and the arbitrator server's system Tor.
+INSTANCES = {
+    "default": {"socks": 9050, "control": 9051, "cookie": "/run/tor/control.authcookie"},
+    "cpseed": {"socks": 9160, "control": 9161},
+    "cpprice": {"dns": 9171, "control": 9172},      # no SOCKS port: its traffic is exits only
+    "cpweb": {"socks": 9183, "control": 9182},
+}
+# Independent onions: two well-known ones and Cairnport's own (public, ../servers/ONIONS.md). One answer is enough.
+ONIONS = [
+    ("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 80),
+    ("duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", 443),
+    ("gopwyxkt5tk2f45dmvbtkuuuoeryk3erorjpclp7fdz2ntlageok4nad.onion", 80),
+    ("2yje6bpot7ilu45chactrff4etag23wycki6ga5fn7327euowlpfiiqd.onion", 2002),
+    ("ia5m3lvrp3vgs2lktdpqr6agcb53dxzfjgfpjzcf2r6uygnjx7cvrbqd.onion", 2002),
+    ("likkwybn7z7ij3ent2b56xk3iiswedeemomoeu65nfrefcxlj6hd3tad.onion", 2002),
+]
+NAMES = ["www.torproject.org", "www.debian.org", "api.kraken.com", "www.wikipedia.org"]
+# Tor's directory authorities. Used only to tell "Tor is stuck" from "the server is offline": a bare TCP connect to
+# addresses every Tor connects to anyway, so it shows nothing new to anyone watching.
+AUTHORITIES = [("193.23.244.244", 443), ("45.66.35.11", 443), ("216.218.219.41", 443), ("131.188.40.189", 443),
+               ("199.58.81.140", 443), ("91.223.231.13", 443), ("204.13.164.118", 443), ("217.196.147.77", 443)]
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def sh(*args, timeout=180):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "timed out")
+
+
+# --- probes ---------------------------------------------------------------------------------------------------------
+
+def read_exact(s, n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise OSError("closed")
+        b += c
+    return b
+
+
+def probe_onion(port, target, timeout):
+    """True if Tor connected to the onion. A fresh SOCKS login each time, so no old circuit can answer for a dead Tor."""
+    host, dport = target[0].encode(), target[1]
+    end = time.monotonic() + timeout
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.settimeout(5)
+        s.sendall(b"\x05\x01\x02")
+        if read_exact(s, 2) != b"\x05\x02":
+            return False
+        login = os.urandom(8).hex().encode()
+        s.sendall(b"\x01" + bytes([len(login)]) + login + b"\x01x")
+        if read_exact(s, 2)[1] != 0:
+            return False
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host + struct.pack(">H", dport))
+        s.settimeout(max(1, end - time.monotonic()))
+        return read_exact(s, 2)[1] == 0
+
+
+def probe_dns(port, name, timeout):
+    """True if Tor's DNSPort looked the name up, which takes a working exit circuit."""
+    qid = os.urandom(2)
+    q = qid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00\x00\x01\x00\x01"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.connect(("127.0.0.1", port))
+        s.send(q)
+        r = s.recv(2048)
+    return len(r) >= 12 and r[:2] == qid and r[3] & 15 == 0 and struct.unpack(">H", r[6:8])[0] > 0
+
+
+def probe_tcp(addr, timeout):
+    with socket.create_connection(addr, timeout=timeout):
+        return True
+
+
+def any_ok(jobs, timeout):
+    """Runs (function, args...) jobs together; the first that returns True, else None."""
+    q = queue.Queue()
+
+    def one(job):
+        try:
+            q.put((job, bool(job[0](*job[1:], timeout))))
+        except (OSError, ValueError, IndexError):
+            q.put((job, False))
+    for j in jobs:
+        threading.Thread(target=one, args=(j,), daemon=True).start()
+    end = time.monotonic() + timeout + 10
+    for _ in jobs:
+        try:
+            job, ok = q.get(timeout=max(0.1, end - time.monotonic()))
+        except queue.Empty:
+            return None
+        if ok:
+            return job
+    return None
+
+
+def tor_works(name, quick=45, full=90):
+    """Two targets first; only if both fail, all of them with more time. Returns the target that answered, or None."""
+    c = INSTANCES[name]
+    if "dns" in c:
+        jobs = [(probe_dns, c["dns"], n) for n in NAMES]
+    else:
+        jobs = [(probe_onion, c["socks"], t) for t in ONIONS]
+    hit = any_ok(random.sample(jobs, 2), quick) or any_ok(jobs, full)
+    if not hit:
+        return None
+    return hit[2] if isinstance(hit[2], str) else hit[2][0]
+
+
+def server_online():
+    return any_ok([(probe_tcp, a) for a in AUTHORITIES], 10) is not None
+
+
+# --- systemd --------------------------------------------------------------------------------------------------------
+
+def show(unit):
+    r = sh("systemctl", "show", unit, "-p", "LoadState,ActiveState,ExecMainStartTimestampMonotonic,ExecStart")
+    d = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    try:
+        d["started"] = int(d.get("ExecMainStartTimestampMonotonic", "0")) / 1e6
+    except ValueError:
+        d["started"] = 0.0
+    return d
+
+
+def dependents(control_port):
+    """Running Cairnport services that register their onion over this Tor's control port: {unit: start time}.
+
+    The seed node is not one of them: its onion is in Tor's own settings (--hiddenServiceAddress), and systemd
+    restarts it with its Tor (Requires=).
+    """
+    r = sh("systemctl", "list-units", "--type=service", "--state=active,activating", "--plain", "--no-legend", "cairnport-*")
+    out = {}
+    for unit in (line.split()[0] for line in r.stdout.splitlines() if line.strip()):
+        d = show(unit)
+        cmd = d.get("ExecStart", "")
+        if re.search(rf"--torControlPort={control_port}(?!\d)", cmd) and "--hiddenServiceAddress" not in cmd and d["started"] > 0:
+            out[unit] = d["started"]
+    return out
+
+
+def stale(name, tor_started):
+    return sorted(u for u, t in dependents(INSTANCES[name]["control"]).items() if t < tor_started - STALE_MARGIN)
+
+
+def watched():
+    for name in INSTANCES:
+        d = show(f"tor@{name}")
+        if d.get("ActiveState") not in ("active", "failed"):
+            continue                # not on this server, being started, or stopped by someone on purpose
+        # The system Tor belongs to other programs (VEY) on the seed and price servers: watched only where
+        # Cairnport services use it.
+        if name == "default" and not dependents(INSTANCES[name]["control"]):
+            continue
+        yield name, d
+
+
+def restart_stale(name):
+    """Restarts services older than their Tor. Their onions are gone, so nobody can reach them: nothing is cut off."""
+    units = stale(name, show(f"tor@{name}")["started"])
+    for i, unit in enumerate(units):
+        if i:
+            time.sleep(20)          # not all Java starts at once
+        log(f"{unit} started before the current tor@{name}, so its onion is gone: restarting it")
+        r = sh("systemctl", "try-restart", "--no-block", unit)
+        if r.returncode:
+            log(f"{unit}: restart failed: {r.stderr.strip()}")
+    return units
+
+
+# --- evidence -------------------------------------------------------------------------------------------------------
+
+def control(name, *commands):
+    """Answers of the control port. Read-only questions, cookie login."""
+    c = INSTANCES[name]
+    try:
+        with open(c.get("cookie", f"/run/tor-instances/{name}/control.authcookie"), "rb") as f:
+            cookie = f.read().hex()
+        with socket.create_connection(("127.0.0.1", c["control"]), timeout=10) as s:
+            s.sendall("".join(x + "\r\n" for x in [f"AUTHENTICATE {cookie}", *commands, "QUIT"]).encode())
+            b = b""
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    return b.decode(errors="replace")
+                b += d
+    except OSError as e:
+        return f"control port: {e}\n"
+
+
+def save_report(name):
+    """What Tor looked like before the restart, for finding the cause. Root only. No onion names: circuits as counts."""
+    circuits = {}
+    for line in control(name, "GETINFO circuit-status").splitlines():
+        m = re.match(r"\d+ (LAUNCHED|BUILT|EXTENDED|FAILED|CLOSED|GUARD_WAIT)\b", line)
+        if m:
+            p = re.search(r"PURPOSE=(\S+)", line)
+            k = f"{m[1]} {p[1] if p else '?'}"
+            circuits[k] = circuits.get(k, 0) + 1
+    ask = ["version", "status/version/current", "uptime", "status/bootstrap-phase", "status/circuit-established",
+           "status/enough-dir-info", "network-liveness", "dormant", "consensus/valid-until", "entry-guards"]
+    parts = [("tor", control(name, *("GETINFO " + a for a in ask))), ("circuits", json.dumps(circuits, indent=1))]
+    for title, cmd in (("memory", ["free", "-m"]), ("clock", ["timedatectl"]),
+                       ("log", ["journalctl", "-u", f"tor@{name}", "-n", "300", "--no-pager"])):
+        parts.append((title, sh(*cmd, timeout=30).stdout))
+    path = os.path.join(STATE_DIR, f"report-{name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.txt")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        for title, text in parts:
+            f.write(f"== {title}\n{text}\n")
+    old = sorted((x for x in os.listdir(STATE_DIR) if x.startswith("report-")), key=lambda x: x.rsplit("-", 1)[1])
+    for x in old[:-KEEP_REPORTS]:
+        os.unlink(os.path.join(STATE_DIR, x))
+    return path
+
+
+# --- one round ------------------------------------------------------------------------------------------------------
+
+def load_state():
+    try:
+        with open(os.path.join(STATE_DIR, "state.json")) as f:
+            s = json.load(f)
+            return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    tmp = os.path.join(STATE_DIR, "state.json.new")
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, os.path.join(STATE_DIR, "state.json"))
+
+
+def backoff_left(st, now):
+    n = st.get("restarts", 0)
+    if not n:
+        return 0
+    age = max(0, now - st.get("last_restart", 0))
+    return max(0, min(BACKOFF_FIRST * 2 ** (n - 1), BACKOFF_MAX) - age)
+
+
+def round_for(name, d, state):
+    st = state.setdefault(name, {})
+    now = time.time()
+    if st.get("restarts") and now - st.get("last_restart", 0) > BACKOFF_RESET:
+        st["restarts"] = 0
+    failed_unit = d["ActiveState"] == "failed"
+    if not failed_unit:
+        if tor_works(name):
+            if st.get("fails"):
+                log(f"tor@{name} works again")
+            st.update(fails=0, last_ok=now)
+            restart_stale(name)
+            return
+        if time.monotonic() - d["started"] < GRACE:
+            log(f"tor@{name} started less than {GRACE // 60} minutes ago and is not ready yet; waiting")
+            return
+    if not server_online():
+        st["fails"] = 0
+        log(f"tor@{name} does not work, but this server cannot reach the internet at all; a restart would not help")
+        return
+    st["fails"] = (st.get("fails", 0) if now - st.get("last_fail", 0) < MAX_GAP else 0) + 1
+    st["last_fail"] = now
+    log(f"tor@{name} {'has failed' if failed_unit else 'is running, but nothing answers through it'} "
+        f"(round {st['fails']} of {FAILS_NEEDED})")
+    if st["fails"] < FAILS_NEEDED:
+        return
+    left = backoff_left(st, now)
+    if left:
+        log(f"tor@{name} was restarted {st['restarts']} time(s) lately; next restart in {int(left // 60) + 1} minutes at the earliest")
+        return
+    try:
+        log(f"report: {save_report(name)}")
+    except OSError as e:
+        log(f"no report: {e}")
+    st.update(fails=0, restarts=st.get("restarts", 0) + 1, last_restart=now)
+    save_state(state)               # before the restart, so a crash here cannot cause a restart loop
+    log(f"restarting tor@{name}")
+    r = sh("systemctl", "restart", f"tor@{name}", timeout=400)
+    if r.returncode:
+        log(f"tor@{name}: restart failed: {r.stderr.strip()}")
+        return
+    end = time.monotonic() + WAIT_HEALTHY
+    while time.monotonic() < end:
+        if tor_works(name):
+            log(f"tor@{name} works again after the restart")
+            st["last_ok"] = time.time()
+            restart_stale(name)
+            return
+        time.sleep(WAIT_STEP)
+    log(f"tor@{name} still does not work {WAIT_HEALTHY // 60} minutes after the restart; the next rounds go on")
+
+
+def cmd_run():
+    state = load_state()
+    for name, d in list(watched()):
+        try:
+            round_for(name, d, state)
+        finally:
+            save_state(state)
+
+
+def cmd_check():
+    state, found = load_state(), False
+    for name, d in watched():
+        found = True
+        if d["ActiveState"] == "failed":
+            print(f"tor@{name}: FAILED (systemd could not keep it running)")
+            continue
+        hit = tor_works(name)
+        print(f"tor@{name}: {'WORKS' if hit else 'NOT WORKING'}, up {int((time.monotonic() - d['started']) // 3600)} h, "
+              f"restarted by the watchdog lately: {state.get(name, {}).get('restarts', 0)}")
+        v = control(name, "GETINFO version", "GETINFO status/version/current")
+        m, s = re.search(r"250-version=(\S+)", v), re.search(r"status/version/current=(\S+)", v)
+        if m:
+            print(f"  Tor version {m[1]}" + (f", the Tor network calls it: {s[1]}" if s else ""))
+        for u in stale(name, d["started"]):
+            print(f"  {u} is older than this Tor: its onion is gone until it restarts")
+    if not found:
+        print("No Cairnport Tor runs on this server.")
+    print(f"Server online without Tor: {'yes' if server_online() else 'NO'}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["run"]:
+        cmd_run()
+    elif sys.argv[1:] == ["check"]:
+        cmd_check()
+    else:
+        sys.exit(__doc__)

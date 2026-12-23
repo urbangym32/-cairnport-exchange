@@ -1,0 +1,65 @@
+# Tor watchdog
+
+A Tor program can keep running and still stop working: systemd says `active`, but no circuit gets built. It
+happened to the price nodes' Tor (19 December 2026) and to the arbitrator server's Tor (23 December, after 9 days).
+All three arbitrators were unreachable until someone restarted Tor. This watchdog notices and does it.
+
+    sudo ./cairnport-tor-watchdog.sh install    # the same on every server; running it again updates it
+    sudo ./cairnport-tor-watchdog.sh status
+    sudo ./cairnport-tor-watchdog.sh remove
+
+It needs only python3. For maintenance: `systemctl stop cairnport-tor-watchdog.timer`, later `start`.
+
+## What it watches
+
+| Server | Tor | Test | Restarted after its Tor |
+|---|---|---|---|
+| arbitrators | `tor@default` | onions | arbitrators, admin nodes, market data (those that run) |
+| seed | `tor@cpseed` | onions | seed node, by systemd (`Requires=`) |
+| price | `tor@cpprice` | name lookups through Tor exits | price node, by systemd |
+| website | `tor@cpweb` | onions | nothing (its onion is in Tor's settings) |
+
+It finds out by itself which of these the server has. The system Tor (`tor@default`) on the seed and price servers
+belongs to VEY and is never touched. A Tor that someone stopped on purpose is left alone.
+
+## When it restarts
+
+- Every 5 minutes it tries two targets through each Tor, and all of them if both fail. **One answer means Tor
+  works**, so one slow or dead onion changes nothing.
+- It restarts after **3 bad rounds in a row**, about 15 to 20 minutes after Tor got stuck.
+- If the server itself is offline (none of Tor's directory authorities accepts a connection), it waits.
+- A Tor younger than 10 minutes gets time: on the arbitrator server onions took several minutes after a restart.
+- **No restart loops:** after a restart the next one comes at the earliest 1 hour later, then 2, 4, 8 and 12 hours,
+  until a day passes without one. An attack on the whole Tor network, which a restart cannot fix, therefore costs a
+  few restarts a day.
+
+## Why it restarts the exchange services, and open trades
+
+The arbitrators, admin nodes and the market-data node register their onions over Tor's control port once, when they
+start. A new Tor process does not know those onions, and the app does not register them again. So once Tor works, the
+watchdog restarts every such service that is **older than its Tor**, whoever restarted Tor: the watchdog, a person or
+a package update. A service in that state cannot be reached by anyone, so restarting it cuts nothing off. Trades and
+disputes are saved on disk and go on when it is back, a few minutes later. Stopped services stay stopped.
+
+What remains: if every test fails for 15 minutes while some old connection still works, the restart breaks that
+connection. The apps connect again.
+
+## Finding the cause
+
+Before each restart it saves a report in `/var/lib/cairnport-tor-watchdog/` (readable by root only): Tor's version,
+what Tor says about its own state and guards, the number of circuits of each kind, memory, clock and the last log
+lines.
+
+The cause of the December failures is not proven. Two things fit:
+
+- Both happened during the denial-of-service attack on Tor's relays and onion directories that the Tor Project has
+  been releasing fixes for since autumn 2026.
+- The arbitrator server ran Tor 0.4.9.11, Ubuntu's package. Tor 0.4.9.14 fixed circuit timeouts that could stay too
+  low, and cancelled circuits that disrupted working guard connections; 0.4.9.12 fixed a way to make clients treat
+  good relays as unusable. `docs/TOR.md` asks for the Tor Project's own package, which gets such fixes at once.
+  `status` shows the version and what the Tor network says about it.
+
+## Tests
+
+`python3 -I tests/tor-watchdog/test_watchdog.py` runs offline. `tests/tor-watchdog/systemd-test.sh` installs it
+under a real systemd with a fake Tor (CI only).
