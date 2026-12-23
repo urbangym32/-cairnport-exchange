@@ -90,7 +90,10 @@ cat > /usr/local/bin/cairnport <<EOF
 #!/bin/sh
 # Cairnport desktop app ($TAG, VEY $net)
 mem=\$(awk '/MemTotal/ {print int(\$2/1024/2)}' /proc/meminfo); [ "\$mem" -gt 4096 ] && mem=4096
-exec java -Xmx\${mem}m -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism \\
+exec java -Xmx\${mem}m -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:-OmitStackTraceInFastThrow -XX:-UseBASE64Intrinsics \\
+  -XX:+DisableAttachMechanism -Xss1280k -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 \\
+  --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED \\
+  --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \\
   -jar /opt/cairnport/current/desktop.jar --baseCurrencyNetwork=$NETARG "\$@"
 EOF
 chmod 755 /usr/local/bin/cairnport
