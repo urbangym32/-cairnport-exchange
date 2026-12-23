@@ -408,12 +408,96 @@ jobs:
           net=$(tr -d '[:space:]' < jars/VEY-NETWORK)
           case $net in mainnet) netarg=VEY_MAINNET;; testnet) netarg=VEY_TESTNET;; *) exit 1;; esac
           echo "CP_VER=$ver" >> "$GITHUB_ENV"
+          # Haveno's desktop JVM flags (build.gradle havenoDesktopJvmArgs), JavaFX on the classpath as in the jar. The
+          # java.base opens are required: JFoenix reaches AccessibleObject.setAccessible0 through java.lang.reflect, and
+          # without that open every skin field it reads is null (1.0.1: "this.textNode is null" in the offer book search
+          # field, prompt text drawn twice). The javafx.* opens of the module-path start script do not apply here.
+          JOPTS="-XX:MaxRAM=4g -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:-OmitStackTraceInFastThrow -XX:-UseBASE64Intrinsics"
+          JOPTS="$JOPTS -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -XX:+DisableAttachMechanism -Xss1280k"
+          for o in java.lang.reflect java.lang java.util java.nio sun.nio.ch; do JOPTS="$JOPTS --add-opens=java.base/$o=ALL-UNNAMED"; done
+          # the reflection JFoenix needs must work with these flags (fails the build otherwise)
+          cat > ReflectCheck.java <<'JEOF'
+          public class ReflectCheck {
+              public static void main(String[] a) throws Exception {
+                  Object v = com.jfoenix.adapters.ReflectionHelper.getFieldContent(java.util.ArrayList.class, new java.util.ArrayList<>(java.util.List.of(1, 2)), "size");
+                  if (!Integer.valueOf(2).equals(v)) throw new IllegalStateException("JFoenix getFieldContent returned " + v);
+                  System.out.println("JFoenix reflection OK");
+              }
+          }
+          JEOF
+          "$WJDK/bin/java.exe" $JOPTS -cp jars/desktop-windows.jar ReflectCheck.java
+          # and without the opens it must fail, so the check is real
+          if "$WJDK/bin/java.exe" -cp jars/desktop-windows.jar ReflectCheck.java 2>/dev/null; then echo "::error::reflection check passes without the opens"; exit 1; fi
+          # the app's text fields and areas (offer book search, payment account form, seed words page) must build, take
+          # input and lay out with these flags, and must fail without them (1.0.1 showed blank forms, no Save button)
+          cat > SkinCheck.java <<'JEOF'
+          import javafx.application.Platform;
+          import javafx.scene.Scene;
+          import javafx.scene.control.Control;
+          import javafx.scene.layout.VBox;
+          import javafx.stage.Stage;
+          import java.util.List;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.atomic.AtomicReference;
+
+          // Builds the text fields and areas the app's forms use (offer book search, payment account form, seed words page),
+          // shows them, types into them and lays them out. Any exception, or a skin field JFoenix failed to read, fails.
+          public class SkinCheck {
+              public static void main(String[] a) throws Exception {
+                  AtomicReference<Throwable> err = new AtomicReference<>();
+                  Thread.setDefaultUncaughtExceptionHandler((t, e) -> err.compareAndSet(null, e));
+                  CountDownLatch done = new CountDownLatch(1);
+                  Platform.startup(() -> {
+                      try {
+                          Thread.currentThread().setUncaughtExceptionHandler((t, e) -> err.compareAndSet(null, e));
+                          List<Control> cs = List.of(new haveno.desktop.components.InputTextField(),
+                                  new haveno.desktop.components.HavenoTextField("x"),
+                                  new haveno.desktop.components.PasswordTextField(),
+                                  new haveno.desktop.components.HavenoTextArea(),
+                                  new haveno.desktop.components.InputTextArea());
+                          VBox box = new VBox();
+                          for (Control c : cs) { c.setPrefWidth(400); box.getChildren().add(c); }
+                          Stage st = new Stage();
+                          st.setScene(new Scene(box, 500, 600));
+                          st.show();
+                          for (Control c : cs) {
+                              ((javafx.scene.control.TextInputControl) c).setPromptText("Search");
+                              ((javafx.scene.control.TextInputControl) c).setText("bc1qexampleaddress");
+                              c.requestFocus();
+                          }
+                          box.applyCss(); box.layout();
+                          for (Control c : cs) {
+                              Object skin = c.getSkin();
+                              if (skin == null) throw new IllegalStateException("no skin on " + c.getClass().getSimpleName());
+                              if (skin instanceof haveno.desktop.components.JFXTextFieldSkinHavenoStyle)
+                                  for (String f : new String[]{"textNode", "textTranslateX", "textRight"}) {
+                                      var fld = skin.getClass().getDeclaredField(f); fld.setAccessible(true);
+                                      if (fld.get(skin) == null) throw new IllegalStateException(c.getClass().getSimpleName() + " skin field " + f + " is null");
+                                  }
+                          }
+                          st.close();
+                      } catch (Throwable e) { err.compareAndSet(null, e); }
+                      finally { done.countDown(); }
+                  });
+                  if (!done.await(60, TimeUnit.SECONDS)) throw new IllegalStateException("FX thread did not finish");
+                  Thread.sleep(500);
+                  Platform.exit();
+                  if (err.get() != null) { err.get().printStackTrace(); System.exit(1); }
+                  System.out.println("Text field and area skins OK");
+                  System.exit(0);
+              }
+          }
+          JEOF
+          "$WJDK/bin/java.exe" $JOPTS -cp jars/desktop-windows.jar SkinCheck.java
+          if "$WJDK/bin/java.exe" -cp jars/desktop-windows.jar SkinCheck.java >/dev/null 2>&1; then echo "::error::skin check passes without the opens"; exit 1; fi
+          echo "JOPTS=$JOPTS" >> "$GITHUB_ENV"
           mkdir -p in out
           cp jars/desktop-windows.jar in/Cairnport.jar
           common=(--name Cairnport --app-version "$ver" --vendor Cairnport --description "Cairnport Exchange"
             --icon cairnport/deploy/windows/Cairnport.ico --input in --main-jar Cairnport.jar
             --main-class haveno.desktop.app.HavenoAppMain --runtime-image "$WJDK"
-            --java-options "-XX:MaxRAMPercentage=40 -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism -Dfile.encoding=UTF-8"
+            --java-options "$JOPTS"
             --arguments "--baseCurrencyNetwork=$netarg")
           "$WJDK/bin/jpackage.exe" --type app-image --dest out "${common[@]}"
           # installer: per user (no administrator rights), Start menu entry and desktop shortcut, fixed upgrade id
@@ -422,7 +506,7 @@ jobs:
           mv "out/Cairnport-$ver.exe" "out/Cairnport-$ver-windows-x64.exe"
           (cd out && 7z a -tzip -mx=9 "Cairnport-$ver-windows-x64.zip" Cairnport >/dev/null)
           ls -la out
-      - name: Smoke test (the app starts and stays up for 90 s)
+      - name: Smoke test (the app starts, stays up for 90 s, logs no uncaught exception)
         shell: pwsh
         run: |
           $p = Start-Process -FilePath "out\Cairnport\Cairnport.exe" -PassThru
@@ -432,6 +516,10 @@ jobs:
             Get-ChildItem $_.FullName -Recurse -Filter 'haveno.log' -ErrorAction SilentlyContinue | ForEach-Object {
               Write-Host "== $($_.FullName)"; Get-Content $_.FullName -Tail 60 } }
           if (-not $alive) { Write-Host "::error::Cairnport exited during start-up (code $($p.ExitCode))"; exit 1 }
+          $bad = Get-ChildItem "$env:APPDATA" -Directory | Where-Object { $_.Name -like 'Cairnport*' } | ForEach-Object {
+            Get-ChildItem $_.FullName -Recurse -Filter 'haveno.log' -ErrorAction SilentlyContinue } |
+            Select-String -Pattern 'Uncaught Exception|InaccessibleObjectException'
+          if ($bad) { $bad | ForEach-Object { Write-Host $_.Line }; Write-Host "::error::the app logged an uncaught exception during start-up"; exit 1 }
           Stop-Process -Id $p.Id -Force
           Get-Process -Name tor, monerod, monero-wallet-rpc -ErrorAction SilentlyContinue | Stop-Process -Force
       - name: List
