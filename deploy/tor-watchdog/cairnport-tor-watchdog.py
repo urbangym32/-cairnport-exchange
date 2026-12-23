@@ -6,12 +6,15 @@
 
 A Tor counts as stuck only when every probe through it fails, in 3 rounds in a row, while the server itself is online.
 After a Tor restart (by this program, a package update or a person) it also restarts the Cairnport services whose
-onions lived in the old Tor process: they register them once, at start, and never again.
+onions lived in the old Tor process: they register them once, at start, and never again. And it checks those services'
+own onions, and restarts one whose onion stays unreachable while Tor works.
 """
 import json, os, queue, random, re, socket, struct, subprocess, sys, threading, time
 
 STATE_DIR = "/var/lib/cairnport-tor-watchdog"
 FAILS_NEEDED = 3            # bad rounds in a row before a restart
+OWN_FAILS_NEEDED = 4        # rounds in a row in which a service's own onion does not answer, before that service restarts
+OWN_GRACE = 1200            # a service younger than this may still be starting or announcing its onion
 GRACE = 600                 # a Tor younger than this is still warming up; onions took minutes on arb1
 MAX_GAP = 1800              # bad rounds further apart than this do not add up
 BACKOFF_FIRST, BACKOFF_MAX = 3600, 12 * 3600   # least time between two restarts: 1 h, 2 h, 4 h, 8 h, 12 h
@@ -169,6 +172,32 @@ def dependents(control_port):
     return out
 
 
+def own_onion(unit):
+    """(onion, port) of a running service, from the identity file it writes each time Tor has announced its onion."""
+    m = re.search(r"--appDataDir=(\S+)", show(unit).get("ExecStart", ""))
+    try:
+        with open(os.path.join(m[1], "cairnport-arbitrator-identity-VEY_MAINNET.txt")) as f:
+            m = re.match(r"([a-z2-7]{56}\.onion):(\d+)\|", f.read())
+        return m[1], int(m[2])
+    except (OSError, TypeError):
+        return None
+
+
+def own_onions(name, units, timeout=90):
+    """{unit: True, False, or None if its onion is not known}, tested at the same time through the same Tor."""
+    out = {}
+
+    def one(u):
+        t = own_onion(u)
+        out[u] = t and any_ok([(probe_onion, INSTANCES[name]["socks"], t)], timeout) is not None
+    ts = [threading.Thread(target=one, args=(u,), daemon=True) for u in units]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout + 30)
+    return out
+
+
 def stale(name, tor_started):
     return sorted(u for u, t in dependents(INSTANCES[name]["control"]).items() if t < tor_started - STALE_MARGIN)
 
@@ -196,6 +225,31 @@ def restart_stale(name):
         if r.returncode:
             log(f"{unit}: restart failed: {r.stderr.strip()}")
     return units
+
+
+def check_own_onions(name, st):
+    """Tor works, but does each service's own onion? One that stays unreachable is restarted, with the same back-off."""
+    if "socks" not in INSTANCES[name]:
+        return
+    now, mono, own = time.time(), time.monotonic(), st.setdefault("own", {})
+    units = [u for u, t in dependents(INSTANCES[name]["control"]).items() if mono - t > OWN_GRACE]
+    for unit, ok in sorted(own_onions(name, units).items()):
+        o = own.setdefault(unit, {})
+        if o.get("restarts") and now - o.get("last_restart", 0) > BACKOFF_RESET:
+            o["restarts"] = 0
+        if ok or ok is None:
+            if o.get("fails"):
+                log(f"{unit}: its onion answers again")
+            o["fails"] = 0
+            continue
+        o["fails"] = (o.get("fails", 0) if now - o.get("last_fail", 0) < MAX_GAP else 0) + 1
+        o["last_fail"] = now
+        log(f"{unit}: Tor works, but its own onion does not answer (round {o['fails']} of {OWN_FAILS_NEEDED})")
+        if o["fails"] < OWN_FAILS_NEEDED or backoff_left(o, now):
+            continue
+        o.update(fails=0, restarts=o.get("restarts", 0) + 1, last_restart=now)
+        log(f"restarting {unit}")
+        sh("systemctl", "try-restart", "--no-block", unit)
 
 
 # --- evidence -------------------------------------------------------------------------------------------------------
@@ -280,7 +334,8 @@ def round_for(name, d, state):
             if st.get("fails"):
                 log(f"tor@{name} works again")
             st.update(fails=0, last_ok=now)
-            restart_stale(name)
+            if not restart_stale(name):
+                check_own_onions(name, st)
             return
         if time.monotonic() - d["started"] < GRACE:
             log(f"tor@{name} started less than {GRACE // 60} minutes ago and is not ready yet; waiting")
@@ -344,8 +399,13 @@ def cmd_check():
         m, s = re.search(r"250-version=(\S+)", v), re.search(r"status/version/current=(\S+)", v)
         if m:
             print(f"  Tor version {m[1]}" + (f", the Tor network calls it: {s[1]}" if s else ""))
-        for u in stale(name, d["started"]):
+        old = stale(name, d["started"])
+        for u in old:
             print(f"  {u} is older than this Tor: its onion is gone until it restarts")
+        if hit and "socks" in INSTANCES[name]:
+            units = [u for u in dependents(INSTANCES[name]["control"]) if u not in old]
+            for u, ok in sorted(own_onions(name, units).items()):
+                print(f"  {u}: own onion {'REACHABLE' if ok else 'not known yet' if ok is None else 'NOT REACHABLE'}")
     if not found:
         print("No Cairnport Tor runs on this server.")
     print(f"Server online without Tor: {'yes' if server_online() else 'NO'}")

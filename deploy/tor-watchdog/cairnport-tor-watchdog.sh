@@ -30,7 +30,7 @@ case "${1:-}" in
         systemctl daemon-reload
         systemctl enable -q cairnport-tor-watchdog.timer
         systemctl restart cairnport-tor-watchdog.timer
-        say "Watchdog installed. What works now (up to 3 minutes):"
+        say "Watchdog installed. What works now (up to 5 minutes):"
         python3 -I $PY check
         printf 'Timer: %s\n' "$(systemctl is-active cairnport-tor-watchdog.timer)" ;;
     status)

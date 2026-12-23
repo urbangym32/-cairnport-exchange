@@ -41,8 +41,22 @@ watchdog restarts every such service that is **older than its Tor**, whoever res
 a package update. A service in that state cannot be reached by anyone, so restarting it cuts nothing off. Trades and
 disputes are saved on disk and go on when it is back, a few minutes later. Stopped services stay stopped.
 
+It also tests each of those services' own onion while Tor works. One that does not answer in 4 rounds in a row (and has
+run for 20 minutes) is restarted, with the same growing waits. `status` lists each as REACHABLE or not.
+
 What remains: if every test fails for 15 minutes while some old connection still works, the restart breaks that
 connection. The apps connect again.
+
+## Updating Tor
+
+    sudo ./cairnport-tor-update.sh update
+    sudo ./cairnport-tor-update.sh rollback
+
+Moves the server from Ubuntu's Tor package to the Tor Project's own signed one, which `docs/TOR.md` asks for. It saves
+the current package first, checks the signing key, refuses if anything but Tor would change, keeps `/etc/tor` and the
+onion keys, waits until Tor works before the services restart, and puts the old Tor back by itself if it does not work
+within 15 minutes. After that, new Tor versions arrive with Ubuntu's automatic updates, if those are on. It restarts
+every Tor on the server, also VEY's on the seed and price servers.
 
 ## Finding the cause
 
@@ -62,4 +76,5 @@ The cause of the December failures is not proven. Two things fit:
 ## Tests
 
 `python3 -I tests/tor-watchdog/test_watchdog.py` runs offline. `tests/tor-watchdog/systemd-test.sh` installs it
-under a real systemd with a fake Tor (CI only).
+under a real systemd with a fake Tor (CI only). `tests/tor-watchdog/test_update.sh` tests the update's decisions with
+stand-ins for apt and Tor; it has not been run against the real packages.

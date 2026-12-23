@@ -34,6 +34,8 @@ class Decisions(unittest.TestCase):
                                         strftime=lambda f, t: str(int(self.now)), gmtime=lambda: None)
         wd.tor_works = lambda name: "x.onion" if self.works else None
         wd.server_online = lambda: self.online
+        self.own = True
+        wd.own_onions = lambda name, units: {u: self.own for u in units}
         wd.save_report = lambda name: "report"
         wd.sh = self.sh
 
@@ -139,6 +141,25 @@ class Decisions(unittest.TestCase):
         self.rounds(3)
         self.assertEqual(len(self.tor_restarts()), 1)
 
+    def test_own_onion_dead_while_tor_works(self):
+        self.own = False
+        self.rounds(3)
+        self.assertEqual(self.calls, [])
+        self.rounds(1)
+        self.assertEqual([c[-1] for c in self.calls], ["cairnport-arb1.service", "cairnport-arb2.service"])
+        self.rounds(284)            # a day: backs off, never touches Tor
+        self.assertLessEqual(len(self.calls), 12)
+        self.assertEqual(self.tor_restarts(), [])
+
+    def test_own_onion_unknown_or_service_young(self):
+        self.own = None
+        self.rounds(10)
+        self.own = False
+        for u in "cairnport-arb1.service", "cairnport-arb2.service":
+            self.units[u][1] = self.wd.time.monotonic()
+        self.rounds(4)
+        self.assertEqual(self.calls, [])
+
     def test_seed_node_is_left_to_systemd(self):
         self.units = {"tor@cpseed": ["active", 500.0, "tor"], "cairnport-seed.service": ["active", 50.0, SEED]}
         self.rounds(2)
@@ -175,6 +196,16 @@ class Probes(unittest.TestCase):
             f.write("all")
         for name in "a", "b":
             self.assertIsNone(self.wd.tor_works(name, 1, 1))
+
+    def test_own_onions(self):
+        d = os.path.dirname(self.stuck)
+        with open(os.path.join(d, "cairnport-arbitrator-identity-VEY_MAINNET.txt"), "w") as f:
+            f.write("a" * 56 + ".onion:9991|" + "0" * 64 + "\n")
+        self.wd.show = lambda u: {"ExecStart": f"java --appDataDir={d if u == 'x' else '/nowhere'} --nodePort=9991"}
+        self.assertEqual(self.wd.own_onions("a", ["x", "y"], 2), {"x": True, "y": None})
+        with open(self.stuck, "w") as f:
+            f.write("all")
+        self.assertEqual(self.wd.own_onions("a", ["x"], 1), {"x": False})
 
     def test_nothing_listens(self):
         self.wd.INSTANCES["a"]["socks"] = 1
