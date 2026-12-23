@@ -76,8 +76,9 @@ network itself or the server's connection is the problem.
     sudo ./cairnport-tor-watchdog.sh load
 
 For a minute it counts new, finished and failed circuits per onion, and changes nothing. `HS_SERVICE_REND` is somebody
-contacting that onion; many a second mean a flood or clients that keep retrying. An onion that is not Cairnport's own
-is shown shortened; on the arbitrator server that is most likely the one Bitcoin Core makes for itself.
+contacting that onion; many a second mean a flood or clients that keep retrying. It also says why circuits ended, and
+how many connections the programs on the server asked for: many circuits for few connections means that the onion does
+not answer and Tor keeps trying. An onion it does not know is shown shortened; on the arbitrator server that is most likely the one Bitcoin Core makes for itself.
 
 Tor's limit on introductions (`HiddenServiceEnableIntroDoSDefense`) works only for onions in `torrc`, not for those the
 app registers. The app asks for Tor's proof-of-work defence for its trading onion instead.

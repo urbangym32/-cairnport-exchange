@@ -41,6 +41,15 @@ ONIONS = [
     ("ia5m3lvrp3vgs2lktdpqr6agcb53dxzfjgfpjzcf2r6uygnjx7cvrbqd.onion", 2002),
     ("likkwybn7z7ij3ent2b56xk3iiswedeemomoeu65nfrefcxlj6hd3tad.onion", 2002),
 ]
+LABELS = {  # for `load`; the public onions of ../servers/ONIONS.md and the two well-known ones above
+    "gopwyxkt5tk2f45dmvbtkuuuoeryk3erorjpclp7fdz2ntlageok4nad": "Cairnport price node 1",
+    "pm5oox6vl4dgdmc2usww6pav6hw3coqanu3pal5fb5zrybjwu6suz7yd": "Cairnport price node 2",
+    "2yje6bpot7ilu45chactrff4etag23wycki6ga5fn7327euowlpfiiqd": "Cairnport seed 1",
+    "ia5m3lvrp3vgs2lktdpqr6agcb53dxzfjgfpjzcf2r6uygnjx7cvrbqd": "Cairnport seed 2",
+    "likkwybn7z7ij3ent2b56xk3iiswedeemomoeu65nfrefcxlj6hd3tad": "Cairnport seed 3",
+    "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid": "torproject.org (this check's test)",
+    "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad": "DuckDuckGo (this check's test)",
+}
 NAMES = ["www.torproject.org", "www.debian.org", "api.kraken.com", "www.wikipedia.org"]
 # Tor's directory authorities. Used only to tell "Tor is stuck" from "the server is offline": a bare TCP connect to
 # addresses every Tor connects to anyway, so it shows nothing new to anyone watching.
@@ -398,7 +407,7 @@ def cmd_run():
 
 def onion_names():
     """{onion without .onion: who it is}, as far as this server's own files tell."""
-    names = {}
+    names = dict(LABELS)
     r = sh("systemctl", "list-units", "--type=service", "--state=active,activating", "--plain", "--no-legend", "cairnport-*")
     for unit in (line.split()[0] for line in r.stdout.splitlines() if line.strip()):
         t = own_onion(unit)
@@ -421,14 +430,16 @@ def onion_names():
 
 
 def watch_circuits(name, seconds):
-    """Counts circuit events: {(purpose, onion or "-"): {status: n}} and {(purpose, reason): n} for the failed ones."""
+    """Counts circuit and connection events. Returns three dicts:
+    {(purpose, onion or "-"): {status: n}}, {(status, purpose, onion or "-", reason): n} for circuits that ended,
+    {(onion or "-", port): {status: n}} for the connections programs here asked for."""
     c = INSTANCES[name]
     with open(c.get("cookie", f"/run/tor-instances/{name}/control.authcookie"), "rb") as f:
         cookie = f.read().hex()
-    counts, reasons = {}, {}
+    counts, reasons, streams = {}, {}, {}
     end = time.monotonic() + seconds
     with socket.create_connection(("127.0.0.1", c["control"]), timeout=5) as s:
-        s.sendall(f"AUTHENTICATE {cookie}\r\nSETEVENTS CIRC\r\n".encode())
+        s.sendall(f"AUTHENTICATE {cookie}\r\nSETEVENTS CIRC STREAM\r\n".encode())
         buf = b""
         while time.monotonic() < end:
             s.settimeout(max(0.1, end - time.monotonic()))
@@ -440,36 +451,52 @@ def watch_circuits(name, seconds):
                 break
             *lines, buf = (buf + d).split(b"\r\n")
             for line in lines:
-                m = re.match(r"650 CIRC \d+ (LAUNCHED|BUILT|FAILED|CLOSED)\b", line.decode(errors="replace"))
+                line = line.decode(errors="replace")
+                m = re.match(r"650 STREAM \d+ (NEW|SUCCEEDED|FAILED|CLOSED|DETACHED) \S+ (\S+):(\d+)", line)
+                if m:
+                    onion = m[2].split(".")[-2] if m[2].endswith(".onion") else "-"
+                    e = streams.setdefault((onion, m[3] if onion != "-" else "any"), {})
+                    e[m[1]] = e.get(m[1], 0) + 1
+                    continue
+                m = re.match(r"650 CIRC \d+ (LAUNCHED|BUILT|FAILED|CLOSED)\b", line)
                 if not m:
                     continue
-                f = dict(x.split("=", 1) for x in line.decode(errors="replace").split() if "=" in x)
+                f = dict(x.split("=", 1) for x in line.split() if "=" in x)
                 p = f.get("PURPOSE", "?")
                 e = counts.setdefault((p, f.get("REND_QUERY", "-")), {})
                 e[m[1]] = e.get(m[1], 0) + 1
-                if m[1] == "FAILED":
-                    r = (p, f.get("REMOTE_REASON") or f.get("REASON", "?"))
+                if m[1] in ("FAILED", "CLOSED"):
+                    why = f.get("REASON", "?") + ("/" + f["REMOTE_REASON"] if "REMOTE_REASON" in f else "")
+                    r = (m[1].lower(), p, f.get("REND_QUERY", "-"), " ".join(filter(None, [why, f.get("HS_STATE")])))
                     reasons[r] = reasons.get(r, 0) + 1
-    return counts, reasons
+    return counts, reasons, streams
 
 
 def cmd_load(seconds=60):
     names = onion_names()
+
+    def who(onion):
+        return "" if onion == "-" else names.get(onion, "unknown onion " + onion[:10] + "...")
+
     for name, d in watched():
         if d["ActiveState"] != "active":
             continue
         print(f"tor@{name}: circuits in {seconds} seconds", flush=True)
         try:
-            counts, reasons = watch_circuits(name, seconds)
+            counts, reasons, streams = watch_circuits(name, seconds)
         except OSError as e:
             print(f"  control port: {e}")
             continue
         # HS_SERVICE_REND = someone contacted that onion; HS_CLIENT_* = a program here contacts it
         for (p, onion), n in sorted(counts.items(), key=lambda x: -sum(x[1].values()))[:25]:
-            who = "" if onion == "-" else names.get(onion, "not Cairnport's own: " + onion[:10] + "...")
-            print(f"  {p:20} {' '.join(f'{k.lower()} {v}' for k, v in sorted(n.items())):45} {who}")
-        for (p, r), n in sorted(reasons.items(), key=lambda x: -x[1])[:10]:
-            print(f"  failed: {p} {r} {n}")
+            print(f"  {p:20} {' '.join(f'{k.lower()} {v}' for k, v in sorted(n.items())):45} {who(onion)}")
+        print("  Why circuits ended:")
+        for (s, p, onion, r), n in sorted(reasons.items(), key=lambda x: -x[1])[:15]:
+            print(f"    {n:4} {s} {p} {r} {who(onion)}")
+        print("  Connections the programs on this server asked for:")
+        for (onion, port), n in sorted(streams.items(), key=lambda x: -sum(x[1].values()))[:15]:
+            where = "outside onions" if onion == "-" else f"{who(onion)} port {port}"
+            print(f"    {' '.join(f'{k.lower()} {v}' for k, v in sorted(n.items())):45} {where}")
 
 
 def cmd_check():

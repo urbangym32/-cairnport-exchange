@@ -247,10 +247,12 @@ class Probes(unittest.TestCase):
         self.assertIsNotNone(self.wd.any_ok([(lambda t: False,), (lambda t: True,)], 2))
 
     def test_circuit_counts_per_onion(self):
-        counts, reasons = self.wd.watch_circuits("a", 1)
+        counts, reasons, streams = self.wd.watch_circuits("a", 1)
         self.assertEqual(counts[("HS_SERVICE_REND", "b" * 56)], {"LAUNCHED": 2, "FAILED": 1})
         self.assertEqual(counts[("GENERAL", "-")], {"BUILT": 1})
-        self.assertEqual(reasons, {("HS_SERVICE_REND", "TIMEOUT"): 1})
+        self.assertEqual(reasons, {("failed", "HS_SERVICE_REND", "b" * 56, "TIMEOUT HSSR_CONNECTING"): 1})
+        self.assertEqual(streams, {("b" * 56, "80"): {"NEW": 1}, ("-", "any"): {"NEW": 1}})
+        self.assertEqual({o[:-6] for o, _ in self.wd.ONIONS} - set(self.wd.LABELS), set())
 
     def test_report_has_counts_and_no_onions(self):
         path = self.wd.save_report("a")

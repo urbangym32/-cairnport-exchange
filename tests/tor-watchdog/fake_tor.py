@@ -36,11 +36,13 @@ def start(socks, control, stuck_file, dns=None):
                     self.wfile.write(b"250+circuit-status=\r\n1 BUILT $AA PURPOSE=GENERAL\r\n2 BUILT $BB PURPOSE=GENERAL"
                                      b"\r\n3 LAUNCHED PURPOSE=HS_CLIENT_REND REND_QUERY=secretonion\r\n.\r\n")
                 self.wfile.write(b"250 OK\r\n")
-                if cmd == "SETEVENTS CIRC":
+                if cmd == "SETEVENTS CIRC STREAM":
                     rend = b"PURPOSE=HS_SERVICE_REND HS_STATE=HSSR_CONNECTING REND_QUERY=" + b"b" * 56
                     self.wfile.write(b"650 CIRC 7 LAUNCHED " + rend + b"\r\n650 CIRC 8 LAUNCHED " + rend +
                                      b"\r\n650 CIRC 7 FAILED $AA~x " + rend + b" REASON=TIMEOUT\r\n"
-                                     b"650 CIRC 9 BUILT $AA~x,$BB~y BUILD_FLAGS=NEED_CAPACITY PURPOSE=GENERAL\r\n")
+                                     b"650 CIRC 9 BUILT $AA~x,$BB~y BUILD_FLAGS=NEED_CAPACITY PURPOSE=GENERAL\r\n"
+                                     b"650 STREAM 5 NEW 0 " + b"b" * 56 + b".onion:80 SOURCE_ADDR=127.0.0.1:4 PURPOSE=USER\r\n"
+                                     b"650 STREAM 6 NEW 0 example.com:443 PURPOSE=USER\r\n")
                 if cmd == "QUIT":
                     return
 
