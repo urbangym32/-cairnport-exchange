@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests of deploy/tor-watchdog: probes against a fake Tor, decisions against a fake systemd and clock."""
-import contextlib, importlib.util, io, os, shutil, subprocess, sys, tempfile, types, unittest
+import contextlib, http.server, importlib.util, io, os, shutil, subprocess, sys, tempfile, threading, types, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -29,7 +29,7 @@ class Decisions(unittest.TestCase):
         self.works, self.online, self.heals = True, True, True
         self.units = {"tor@default": ["active", 0.0, "tor"],
                       "cairnport-arb1.service": ["active", 50.0, ARB], "cairnport-arb2.service": ["active", 51.0, ARB]}
-        self.calls = []
+        self.calls, self.stopped = [], 0
         wd.time = types.SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now - 900_000, sleep=self.sleep,
                                         strftime=lambda f, t: str(int(self.now)), gmtime=lambda: None)
         wd.tor_works = lambda name: "x.onion" if self.works else None
@@ -49,7 +49,7 @@ class Decisions(unittest.TestCase):
         out = ""
         if a[1] == "show":
             s = self.units.get(a[2], ["inactive", 0, ""])
-            out = f"ActiveState={s[0]}\nExecMainStartTimestampMonotonic={int(s[1] * 1e6)}\nExecStart={{ argv[]={s[2]} ; }}\n"
+            out = f"ActiveState={s[0]}\nExecMainStartTimestampMonotonic={int(s[1] * 1e6)}\nUnitFileState=enabled\nInactiveEnterTimestampMonotonic={int(self.stopped * 1e6)}\nExecStart={{ argv[]={s[2]} ; }}\n"
         elif a[1] == "list-units":
             out = "".join(f"{u} loaded active running x\n" for u, s in self.units.items() if u.startswith("cairnport-") and s[0] == "active")
         else:
@@ -189,6 +189,53 @@ class Decisions(unittest.TestCase):
         self.rounds(3)
         self.assertEqual(self.calls, [("restart", "tor@cpseed")])
 
+    def price_server(self):
+        self.units = {"tor@cpprice": ["active", 0.0, "tor"], "tor@cpseed": ["active", 0.0, "tor"],
+                      "cairnport-price.service": ["active", 50.0, "price"]}
+        self.prices = self.onion = True
+        self.wd.torrc_onion = lambda n: (("p.onion", 80), ("127.0.0.1", 8078)) if n == "cpprice" else None
+        self.wd.program_answers = lambda n, local: self.prices
+        self.wd.onion_answers = lambda n, onion: self.onion
+        self.rounds(1)
+        self.assertEqual(self.calls, [])
+
+    def test_price_node_without_prices(self):
+        self.price_server()
+        self.prices = False
+        self.rounds(3)
+        self.assertEqual(self.calls, [])
+        self.rounds(1)
+        self.assertEqual(self.calls, [("try-restart", "--no-block", "cairnport-price.service")])
+        self.rounds(284)            # a day: backs off, never touches Tor
+        self.assertLessEqual(len(self.calls), 6)
+        self.assertEqual({c[-1] for c in self.calls}, {"cairnport-price.service"})
+
+    def test_price_onion_dead_while_its_tor_looks_names_up(self):
+        self.price_server()
+        self.onion = None           # nothing can tell
+        self.rounds(10)
+        self.assertEqual(self.calls, [])
+        self.onion = False
+        self.rounds(4)
+        self.assertEqual(self.calls, [("restart", "tor@cpprice")])
+        self.rounds(284)
+        self.assertLessEqual(len(self.calls), 6)
+
+    def test_price_node_stopped_with_its_tor_is_started(self):
+        self.price_server()
+        self.units["cairnport-price.service"][:1] = ["inactive"]
+        self.units["tor@cpprice"][1] = 5000.0
+        self.stopped = 4990.0
+        self.rounds(1)
+        self.assertEqual(self.calls, [("start", "--no-block", "cairnport-price.service")])
+
+    def test_price_node_stopped_by_a_person_stays_stopped(self):
+        self.price_server()
+        self.units["cairnport-price.service"][:1] = ["inactive"]
+        self.stopped = 4000.0
+        self.rounds(5)
+        self.assertEqual(self.calls, [])
+
     def test_similar_control_port_does_not_match(self):
         self.units["cairnport-x.service"] = ["active", 1.0, "java --torControlPort=90510"]
         self.assertNotIn("cairnport-x.service", self.wd.dependents(9051))
@@ -253,6 +300,44 @@ class Probes(unittest.TestCase):
         self.assertEqual(reasons, {("failed", "HS_SERVICE_REND", "b" * 56, "TIMEOUT HSSR_CONNECTING"): 1})
         self.assertEqual(streams, {("b" * 56, "80"): {"NEW": 1}, ("-", "any"): {"NEW": 1}})
         self.assertEqual({o[:-6] for o, _ in self.wd.ONIONS} - set(self.wd.LABELS), set())
+
+    def test_onion_in_tors_settings(self):
+        d = os.path.dirname(self.stuck)
+        self.wd.TORRC = os.path.join(d, "torrc.{}")
+        with open(os.path.join(HERE, "../../deploy/servers/files/torrc.cpprice")) as f, open(self.wd.TORRC.format("cpprice"), "w") as g:
+            g.write(f.read().replace("/var/lib/tor-instances/cpprice/price", d))
+        self.assertIsNone(self.wd.torrc_onion("cpprice"))
+        with open(os.path.join(d, "hostname"), "w") as f:
+            f.write("p.onion\n")
+        self.assertEqual(self.wd.torrc_onion("cpprice"), (("p.onion", 80), ("127.0.0.1", 8078)))
+        self.wd.INSTANCES = {"cpseed": self.wd.INSTANCES["a"], "cpprice": self.wd.INSTANCES["b"], "cpweb": {"dns": 1}}
+        self.wd.show = lambda u: {"ActiveState": "active"}
+        self.assertTrue(self.wd.onion_answers("cpprice", ("p.onion", 80), 2))
+        self.wd.show = lambda u: {"ActiveState": "inactive"}
+        self.assertIsNone(self.wd.onion_answers("cpprice", ("p.onion", 80), 2))
+
+    def test_prices(self):
+        body = [b'{"data": [{"price": 1}]}']
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body[0])
+
+            def log_message(self, *a):
+                pass
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.wd.PRICES = f"http://127.0.0.1:{s.server_address[1]}/getAllMarketPrices"
+        self.assertTrue(self.wd.program_answers("cpprice", None))
+        for bad in b'{"data": []}', b"[]", b"oops":
+            body[0] = bad
+            self.assertFalse(self.wd.program_answers("cpprice", None))
+        self.wd.PRICES = "http://127.0.0.1:1/"
+        self.assertFalse(self.wd.program_answers("cpprice", None))
 
     def test_report_has_counts_and_no_onions(self):
         path = self.wd.save_report("a")

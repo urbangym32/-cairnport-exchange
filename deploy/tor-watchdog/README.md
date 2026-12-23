@@ -17,7 +17,7 @@ It needs only python3. For maintenance: `systemctl stop cairnport-tor-watchdog.t
 | arbitrators | `tor@default` | onions | arbitrators, admin nodes, market data (those that run) |
 | arbitrators, after `cairnport-own-tor.sh move` | `tor@cparb` | onions | the same services |
 | seed | `tor@cpseed` | onions | seed node, by systemd (`Requires=`) |
-| price | `tor@cpprice` | name lookups through Tor exits | price node, by systemd |
+| price | `tor@cpprice` | name lookups through Tor exits, and the checks below | price node, by systemd |
 | website | `tor@cpweb` | onions | nothing (its onion is in Tor's settings) |
 
 It finds out by itself which of these the server has. The system Tor (`tor@default`) on the seed and price servers
@@ -45,6 +45,20 @@ disputes are saved on disk and go on when it is back, a few minutes later. Stopp
 
 It also tests each of those services' own onion while Tor works. One that does not answer in 4 rounds in a row (and has
 run for 20 minutes) is restarted, with the same growing waits. `status` lists each as REACHABLE or not.
+
+## Onions in Tor's own settings: price, seed and website servers
+
+A price node can be down while its Tor looks healthy: on 23 December 2026 one price node's onion did not answer, and
+fixed-price offers need both. So while a Tor works, the watchdog also checks what is behind it:
+
+- **The price node has prices** on this server. If not in 4 rounds in a row, the price node is restarted.
+- **The onion answers** (price, seed, website), tested through another Cairnport Tor on the same server where there is
+  one. If the program works but its onion does not answer in 4 rounds in a row, that Tor is restarted.
+- **A program stopped together with its Tor is started again.** systemd stops the price and seed node when their Tor is
+  stopped, for example by a package update, and does not start them when it comes back. One that a person stopped at
+  another time stays stopped.
+
+The same growing waits apply, and the same rule that a test must have worked once.
 
 What remains: if every test fails for 15 minutes while some old connection still works, the restart breaks that
 connection. The apps connect again.

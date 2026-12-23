@@ -50,6 +50,21 @@ echo "OK: service restarted after someone else restarted Tor"
 tor3=$(pid tor@default); echo all > $T/stuck; round; round; round; round
 [ "$(pid tor@default)" = "$tor3" ] || fail "restarted again within the first hour"
 echo "OK: no second restart within the back-off"
+
+# a price node: Requires= stops it with its Tor, and a Tor that comes back does not start it
+mkdir -p /etc/tor/instances/cpprice /run/fake-price $U/tor@cpprice.service.d
+sed 's|^HiddenServiceDir.*|HiddenServiceDir /run/fake-price|' deploy/servers/files/torrc.cpprice > /etc/tor/instances/cpprice/torrc
+echo p.onion > /run/fake-price/hostname
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I /usr/local/lib/fake-tor/fake_tor.py 9170 9172 /nowhere 9171\n' > $U/tor@cpprice.service.d/t.conf
+printf '[Unit]\nRequires=tor@cpprice.service\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' > $U/cairnport-price.service
+systemctl daemon-reload; systemctl enable --now cairnport-price; sleep 1
+systemctl stop tor@cpprice; systemctl start tor@cpprice; sleep 1
+! systemctl is-active -q cairnport-price || fail "systemd behaves differently: the price node came back by itself"
+rm $T/stuck; round; sleep 1
+systemctl is-active -q cairnport-price || fail "did not start the price node that was stopped with its Tor"
+systemctl stop cairnport-price; round; sleep 1
+! systemctl is-active -q cairnport-price || fail "started a price node that a person had stopped"
+echo "OK: price node stopped with its Tor was started; one stopped by a person was not"
 deploy/tor-watchdog/cairnport-tor-watchdog.sh status
 deploy/tor-watchdog/cairnport-tor-watchdog.sh remove
 [ ! -e $U/$W.timer ] || fail "remove left the timer"

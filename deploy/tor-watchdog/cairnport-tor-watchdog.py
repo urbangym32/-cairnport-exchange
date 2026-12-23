@@ -9,8 +9,10 @@ A Tor counts as stuck only when every probe through it fails, in 3 rounds in a r
 After a Tor restart (by this program, a package update or a person) it also restarts the Cairnport services whose
 onions lived in the old Tor process: they register them once, at start, and never again. And it checks those services'
 own onions, and restarts one whose onion stays unreachable while Tor works.
+On the seed, price and website servers the onions are in Tor's settings. There it tests that each onion answers, that
+the program behind it answers, and that the price node has prices, and restarts the part that does not work.
 """
-import json, os, queue, random, re, socket, struct, subprocess, sys, threading, time
+import json, os, queue, random, re, socket, struct, subprocess, sys, threading, time, urllib.request
 
 STATE_DIR = "/var/lib/cairnport-tor-watchdog"
 FAILS_NEEDED = 3            # bad rounds in a row before a restart
@@ -32,6 +34,10 @@ INSTANCES = {
     "cpprice": {"dns": 9171, "control": 9172},      # no SOCKS port: its traffic is exits only
     "cpweb": {"socks": 9183, "control": 9182},
 }
+# The program behind the onion that is in a Tor's own settings.
+SERVED = {"cpseed": "cairnport-seed.service", "cpprice": "cairnport-price.service", "cpweb": "cairnport-web.service"}
+PRICES = "http://127.0.0.1:8078/getAllMarketPrices"
+TORRC = "/etc/tor/instances/{}/torrc"
 # Independent onions: two well-known ones and Cairnport's own (public, ../servers/ONIONS.md). One answer is enough.
 ONIONS = [
     ("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 80),
@@ -158,12 +164,14 @@ def server_online():
 # --- systemd --------------------------------------------------------------------------------------------------------
 
 def show(unit):
-    r = sh("systemctl", "show", unit, "-p", "LoadState,ActiveState,ExecMainStartTimestampMonotonic,ExecStart")
+    r = sh("systemctl", "show", unit, "-p", "LoadState,ActiveState,UnitFileState,ExecMainStartTimestampMonotonic,"
+           "InactiveEnterTimestampMonotonic,ExecStart")
     d = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
-    try:
-        d["started"] = int(d.get("ExecMainStartTimestampMonotonic", "0")) / 1e6
-    except ValueError:
-        d["started"] = 0.0
+    for key, prop in ("started", "ExecMainStartTimestampMonotonic"), ("stopped", "InactiveEnterTimestampMonotonic"):
+        try:
+            d[key] = int(d.get(prop, "0")) / 1e6
+        except ValueError:
+            d[key] = 0.0
     return d
 
 
@@ -269,6 +277,103 @@ def check_own_onions(name, st):
         sh("systemctl", "try-restart", "--no-block", unit)
 
 
+def bad_round(st, key, what, now):
+    """Counts bad rounds in a row for one test in st[key]. True when it is time to restart what the test is about."""
+    o = st.setdefault(key, {})
+    if o.get("restarts") and now - o.get("last_restart", 0) > BACKOFF_RESET:
+        o["restarts"] = 0
+    o["fails"] = (o.get("fails", 0) if now - o.get("last_fail", 0) < MAX_GAP else 0) + 1
+    o["last_fail"] = now
+    log(f"{what} (round {o['fails']} of {OWN_FAILS_NEEDED})")
+    if o["fails"] < OWN_FAILS_NEEDED or backoff_left(o, now):
+        return False
+    if not o.get("last_ok"):
+        log("this test has never worked on this server, so the test may be wrong; not restarting")
+        return False
+    o.update(fails=0, restarts=o.get("restarts", 0) + 1, last_restart=now)
+    return True
+
+
+def good_round(st, key, now):
+    st.setdefault(key, {}).update(fails=0, last_ok=now)
+
+
+def torrc_onion(name):
+    """((onion, port), (local host, port)) of the onion in this Tor's own settings, or None."""
+    try:
+        with open(TORRC.format(name)) as f:
+            text = f.read()
+        d = re.search(r"^HiddenServiceDir\s+(\S+)", text, re.M)[1]
+        p = re.search(r"^HiddenServicePort\s+(\d+)\s+(127\.0\.0\.1):(\d+)", text, re.M)
+        with open(os.path.join(d, "hostname")) as f:
+            return (f.read().strip(), int(p[1])), (p[2], int(p[3]))
+    except (OSError, TypeError):
+        return None
+
+
+def program_answers(name, local):
+    """Does the program behind the onion answer on this server? For the price node: does it have prices?"""
+    try:
+        if name != "cpprice":
+            return probe_tcp(local, 10)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(PRICES, timeout=20) as r:
+            return bool(json.load(r)["data"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def onion_answers(name, onion, timeout=90):
+    """True or False, or None if no other working Tor on this server can tell. A Tor without a SOCKS port cannot test
+    its own onion, and a test through another Tor is closer to what a visitor sees."""
+    via = [n for n in SERVED if n != name and "socks" in INSTANCES[n] and show(f"tor@{n}").get("ActiveState") == "active"]
+    if "socks" in INSTANCES[name]:
+        via.append(name)
+    for n in via:
+        if any_ok([(probe_onion, INSTANCES[n]["socks"], onion)], timeout):
+            return True
+    return False if any(tor_works(n) for n in via) else None
+
+
+def check_served(name, tor, st):
+    """Tor works, and its settings hold an onion: do the program behind it and the onion itself answer?"""
+    conf = torrc_onion(name)
+    if name not in SERVED or not conf:
+        return
+    onion, local = conf
+    unit, now, mono = SERVED[name], time.time(), time.monotonic()
+    d = show(unit)
+    if d.get("ActiveState") == "inactive":
+        # Requires= stops it when its Tor is stopped, and nothing starts it again when Tor comes back, for example
+        # after a package update. One that a person stopped at another time is left alone.
+        if d.get("UnitFileState") == "enabled" and d["started"] > 0 and tor["started"] - 120 < d["stopped"] < tor["started"]:
+            log(f"{unit} was stopped together with its Tor and not started again: starting it")
+            sh("systemctl", "start", "--no-block", unit)
+        return
+    if d.get("ActiveState") != "active" or mono - d["started"] < OWN_GRACE:
+        return
+    if not program_answers(name, local):
+        if name != "cpprice":       # only said: systemd restarts the seed node and the website when they end
+            log(f"{unit} runs, but does not answer on this server")
+        elif bad_round(st, "program", f"{unit} runs, but has no prices", now):
+            log(f"restarting {unit}")
+            sh("systemctl", "try-restart", "--no-block", unit)
+        return
+    good_round(st, "program", now)
+    if mono - tor["started"] < OWN_GRACE:
+        return
+    ok = onion_answers(name, onion)
+    if ok:
+        good_round(st, "onion", now)
+    elif ok is False and bad_round(st, "onion", f"tor@{name}: {unit} works, but its onion does not answer", now):
+        try:
+            log(f"report: {save_report(name)}")
+        except OSError as e:
+            log(f"no report: {e}")
+        log(f"restarting tor@{name}")       # systemd restarts the program with it (Requires=)
+        sh("systemctl", "restart", f"tor@{name}", timeout=400)
+
+
 # --- evidence -------------------------------------------------------------------------------------------------------
 
 def control(name, *commands):
@@ -353,6 +458,7 @@ def round_for(name, d, state):
             st.update(fails=0, last_ok=now)
             if not restart_stale(name):
                 check_own_onions(name, st)
+                check_served(name, d, st)
             return
         if time.monotonic() - d["started"] < GRACE:
             log(f"tor@{name} started less than {GRACE // 60} minutes ago and is not ready yet; waiting")
@@ -520,6 +626,12 @@ def cmd_check():
             units = [u for u in dependents(INSTANCES[name]["control"]) if u not in old]
             for u, ok in sorted(own_onions(name, units).items()):
                 print(f"  {u}: own onion {'REACHABLE' if ok else 'not known yet' if ok is None else 'NOT REACHABLE'}")
+        conf = torrc_onion(name) if name in SERVED else None
+        if conf:
+            unit = SERVED[name]
+            print(f"  {unit}: {show(unit).get('ActiveState')}, "
+                  + ("prices " if name == "cpprice" else "answers here ") + ("OK" if program_answers(name, conf[1]) else "MISSING")
+                  + ", onion " + {True: "REACHABLE", False: "NOT REACHABLE", None: "not testable now"}[onion_answers(name, conf[0])])
     if not found:
         print("No Cairnport Tor runs on this server.")
     print(f"Server online without Tor: {'yes' if server_online() else 'NO'}")
