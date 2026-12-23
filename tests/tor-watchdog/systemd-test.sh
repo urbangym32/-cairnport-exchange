@@ -29,7 +29,7 @@ systemctl stop $W.timer      # rounds by hand from here, with short waits and a 
 sed -i 's/^GRACE = .*/GRACE = 0/; s/^STALE_MARGIN = .*/STALE_MARGIN = 0/; s/^WAIT_HEALTHY, WAIT_STEP = .*/WAIT_HEALTHY, WAIT_STEP = 20, 1/' \
     /usr/local/lib/cairnport/$W.py
 sed -i '/^def log/i AUTHORITIES = [("127.0.0.1", 9051)]\n' /usr/local/lib/cairnport/$W.py
-round() { systemctl start $W.service || fail "round failed"; }
+round() { systemctl reset-failed $W.service 2>/dev/null || true; systemctl start $W.service || fail "round failed"; }  # reset: rounds this close hit the start limit
 
 tor1=$(pid tor@default); arb1=$(pid cairnport-arb1)
 round
