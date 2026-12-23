@@ -74,6 +74,23 @@ onion keys, waits until Tor works before the services restart, and puts the old 
 within 15 minutes. After that, new Tor versions arrive with Ubuntu's automatic updates, if those are on. It restarts
 every Tor on the server, also VEY's on the seed and price servers.
 
+## A likely part of the cause: a spoiled circuit history
+
+Tor remembers how long its last 1000 circuits took and sets its time limit for new ones from that. When the network is
+bad for a while the history can fill up with circuits that were given up. Tor then gives up new ones too, and a
+restart loads the same history from disk again. Tor 0.4.9.14 fixed one way to get there (bug 41420). Others have
+described the same failure, up to a Tor that stops at "Bootstrapped 95%", cured by removing the history
+([1](https://github.com/p2pool-starter-stack/pithead/issues/2747), [2](https://github.com/p2pool-starter-stack/pithead/issues/3052)).
+The arbitrator server's log of 23 December has the matching line, "No valid circuit build time data", 492 times in ten minutes.
+For the price node that jammed the same day this is not shown: its log had circuit times after the restart.
+
+So whenever the watchdog restarts a Tor, and in a Tor update, it removes that history if 90% or more of it was given
+up. Guards and onion keys stay. `status` shows the numbers. To do it at once, without waiting for the rounds:
+
+    sudo ./cairnport-tor-watchdog.sh repair
+
+It restarts only a Cairnport Tor that does not work, whose onion does not answer, or whose history is spoiled.
+
 ## A Tor of their own for the arbitrators
 
     sudo ./cairnport-own-tor.sh move
@@ -103,7 +120,7 @@ Before each restart it saves a report in `/var/lib/cairnport-tor-watchdog/` (rea
 what Tor says about its own state and guards, the number of circuits of each kind, memory, clock and the last log
 lines.
 
-The cause of the December failures is not proven. Two things fit:
+The cause of the December failures is not proven. The spoiled history above fits best, and these fit with it:
 
 - Both happened during the denial-of-service attack on Tor's relays and onion directories that the Tor Project has
   been releasing fixes for since autumn 2026.

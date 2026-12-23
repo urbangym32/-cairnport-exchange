@@ -20,6 +20,9 @@ stub gpg 'case "$1" in --show-keys) echo "fpr:::::::::$(cat $T/fpr):";; *) touch
 stub systemctl 'echo "systemctl $*" >> $T/calls; [ "$1" != list-units ] || echo "tor@default.service loaded active"'
 export PATH=$T/bin:$PATH CAIRNPORT_TEST_WAIT=0
 cat > /usr/local/lib/cairnport/cairnport-tor-watchdog.py <<EOT
+import subprocess, sys
+if sys.argv[1] == "restart-tor":
+    sys.exit(subprocess.call(["systemctl", "restart", "tor@" + sys.argv[2]]))
 new = open("$T/version").read().startswith("0.4.9.18")
 print("tor@default: " + ("NOT WORKING" if new and open("$T/broken").read().strip() == "1" else "WORKS"))
 EOT

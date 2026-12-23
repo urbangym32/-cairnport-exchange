@@ -51,6 +51,16 @@ tor3=$(pid tor@default); echo all > $T/stuck; round; round; round; round
 [ "$(pid tor@default)" = "$tor3" ] || fail "restarted again within the first hour"
 echo "OK: no second restart within the back-off"
 
+# a spoiled circuit history is cleared while Tor is stopped, by the timer's own service (its sandbox must allow it)
+mkdir -p /var/lib/tor
+printf 'Guard in=default\nTotalBuildTimes 1000\nCircuitBuildAbandonedCount 1000\n' > /var/lib/tor/state
+echo '{"default": {"fails": 2, "last_fail": '"$(date +%s)"', "last_ok": 1}}' > /var/lib/$W/state.json
+tor4=$(pid tor@default); echo all > $T/stuck; systemctl reset-failed $W.service 2>/dev/null || true
+systemctl start --no-block $W.service; for _ in $(seq 40); do [ "$(pid tor@default)" = "$tor4" ] || [ "$(pid tor@default)" = 0 ] || break; sleep 1; done
+rm $T/stuck; sleep 5
+[ "$(cat /var/lib/tor/state)" = "Guard in=default" ] || fail "spoiled circuit history not cleared"
+echo "OK: spoiled circuit history cleared, guards kept"
+
 # a price node: Requires= stops it with its Tor, and a Tor that comes back does not start it
 mkdir -p /etc/tor/instances/cpprice /run/fake-price $U/tor@cpprice.service.d
 sed 's|^HiddenServiceDir.*|HiddenServiceDir /run/fake-price|' deploy/servers/files/torrc.cpprice > /etc/tor/instances/cpprice/torrc
@@ -60,7 +70,7 @@ printf '[Unit]\nRequires=tor@cpprice.service\n[Service]\nExecStart=/bin/sleep in
 systemctl daemon-reload; systemctl enable --now cairnport-price; sleep 1
 systemctl stop tor@cpprice; systemctl start tor@cpprice; sleep 1
 ! systemctl is-active -q cairnport-price || fail "systemd behaves differently: the price node came back by itself"
-rm $T/stuck; round; sleep 1
+round; sleep 1
 systemctl is-active -q cairnport-price || fail "did not start the price node that was stopped with its Tor"
 systemctl stop cairnport-price; round; sleep 1
 ! systemctl is-active -q cairnport-price || fail "started a price node that a person had stopped"

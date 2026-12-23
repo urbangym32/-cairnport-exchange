@@ -25,7 +25,7 @@ export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 say() { printf '\n[cairnport] %s\n' "$*"; }
 die() { printf '\n[cairnport] ERROR: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run this as root (sudo)"
-[ -e $LIB/$WD.py ] || die "install the watchdog first: ./cairnport-tor-watchdog.sh install"
+grep -q restart-tor $LIB/$WD.py 2>/dev/null || die "install this version of the watchdog first: ./cairnport-tor-watchdog.sh install"
 
 version() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null || true; }
 settings() { find /etc/tor -type f -exec sha256sum {} + | sort | sha256sum; }
@@ -49,7 +49,7 @@ wait_works() {
 restart_tors() {
     local u
     for u in $(systemctl list-units --type=service --state=active,failed --plain --no-legend 'tor@*' | awk '{print $1}'); do
-        systemctl restart "$u" || say "$u did not restart"
+        u=${u#tor@}; python3 -I $LIB/$WD.py restart-tor "${u%.service}" || say "tor@$u did not restart"
     done
 }
 

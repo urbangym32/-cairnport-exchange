@@ -29,7 +29,8 @@ class Decisions(unittest.TestCase):
         self.works, self.online, self.heals = True, True, True
         self.units = {"tor@default": ["active", 0.0, "tor"],
                       "cairnport-arb1.service": ["active", 50.0, ARB], "cairnport-arb2.service": ["active", 51.0, ARB]}
-        self.calls, self.stopped = [], 0
+        self.calls, self.stops, self.stopped = [], [], 0
+        wd.state_file = lambda name: os.path.join(tmp.name, "tor-state-" + name)
         wd.time = types.SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now - 900_000, sleep=self.sleep,
                                         strftime=lambda f, t: str(int(self.now)), gmtime=lambda: None)
         wd.tor_works = lambda name: "x.onion" if self.works else None
@@ -52,8 +53,14 @@ class Decisions(unittest.TestCase):
             out = f"ActiveState={s[0]}\nExecMainStartTimestampMonotonic={int(s[1] * 1e6)}\nUnitFileState=enabled\nInactiveEnterTimestampMonotonic={int(self.stopped * 1e6)}\nExecStart={{ argv[]={s[2]} ; }}\n"
         elif a[1] == "list-units":
             out = "".join(f"{u} loaded active running x\n" for u, s in self.units.items() if u.startswith("cairnport-") and s[0] == "active")
+        elif a[1] == "stop":
+            self.assertTrue(a[2].startswith("tor@"))
+            self.stops.append(a[2])
         else:
-            self.calls.append(a[1:])
+            tor_start = a[1] == "start" and a[-1].startswith("tor@")
+            if tor_start:
+                self.assertEqual(self.stops.pop(), a[-1])
+            self.calls.append(("restart", a[-1]) if tor_start else a[1:])
             self.units[a[-1]][:2] = ["active", self.wd.time.monotonic()]
             if a[-1].startswith("tor@"):
                 self.works = self.heals
@@ -96,6 +103,45 @@ class Decisions(unittest.TestCase):
         self.works = False
         self.rounds(6, step=3600)
         self.assertEqual(self.calls, [])
+
+    STATE = "Guard in=default rsa_id=AA\nTotalBuildTimes 1000\nCircuitBuildAbandonedCount {}\nCircuitBuildTimeBin 325 9\nTorVersion x\n"
+
+    def tor_state(self, name, abandoned):
+        with open(self.wd.state_file(name), "w") as f:
+            f.write(self.STATE.format(abandoned))
+
+    def test_spoiled_history_is_cleared_only_when_spoiled(self):
+        for abandoned, kept in (100, True), (1000, False):
+            self.tor_state("default", abandoned)
+            self.assertEqual(self.wd.spoiled("default"), not kept)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(self.wd.restart_tor("default"))
+            with open(self.wd.state_file("default")) as f:
+                self.assertEqual(f.read(), self.STATE.format(abandoned) if kept else "Guard in=default rsa_id=AA\nTorVersion x\n")
+        self.assertEqual(self.wd.history("default"), (0, 0))
+
+    def test_tor_is_started_even_if_clearing_fails(self):
+        def interrupted(name):
+            raise SystemExit(1)
+        self.tor_state("default", 1000)
+        self.wd.clear_history = interrupted
+        self.assertRaises(SystemExit, self.wd.restart_tor, "default")
+        self.assertEqual(self.calls, [("restart", "tor@default")])
+
+    def test_repair(self):
+        def repair():
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.wd.cmd_repair()
+        self.tor_state("default", 100)
+        repair()
+        self.assertEqual(self.calls, [])
+        self.tor_state("default", 990)
+        repair()
+        self.assertEqual(self.tor_restarts(), [("restart", "tor@default")])
+        self.assertEqual(len(self.calls), 3)        # and the two services that used it
+        self.works = False
+        repair()
+        self.assertEqual(len(self.tor_restarts()), 2)
 
     def test_server_offline(self):
         self.works = self.online = False

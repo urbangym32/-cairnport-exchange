@@ -3,6 +3,8 @@
 
     cairnport-tor-watchdog.py run      one round (the timer runs this every 5 minutes)
     cairnport-tor-watchdog.py check    show what works now; changes nothing
+    cairnport-tor-watchdog.py repair   restart now each Cairnport Tor that does not work or whose circuit history is spoiled
+    cairnport-tor-watchdog.py restart-tor NAME   restart one Tor, clearing a spoiled circuit history first
     cairnport-tor-watchdog.py load     count for a minute which onion uses which circuits; changes nothing
 
 A Tor counts as stuck only when every probe through it fails, in 3 rounds in a row, while the server itself is online.
@@ -12,7 +14,7 @@ own onions, and restarts one whose onion stays unreachable while Tor works.
 On the seed, price and website servers the onions are in Tor's settings. There it tests that each onion answers, that
 the program behind it answers, and that the price node has prices, and restarts the part that does not work.
 """
-import json, os, queue, random, re, socket, struct, subprocess, sys, threading, time, urllib.request
+import json, os, queue, random, re, signal, socket, struct, subprocess, sys, threading, time, urllib.request
 
 STATE_DIR = "/var/lib/cairnport-tor-watchdog"
 FAILS_NEEDED = 3            # bad rounds in a row before a restart
@@ -25,6 +27,7 @@ BACKOFF_RESET = 24 * 3600   # a day without a restart starts the back-off again
 WAIT_HEALTHY, WAIT_STEP = 600, 30
 STALE_MARGIN = 10           # seconds; a service started together with Tor (boot) registers after Tor is up
 KEEP_REPORTS = 20
+SPOILED_MIN, SPOILED_SHARE = 100, 0.9    # circuit history: this many entries, this share of them abandoned
 
 # Cairnport's own Tor instances (deploy/servers, deploy/website) and the arbitrator server's system Tor.
 INSTANCES = {
@@ -370,8 +373,69 @@ def check_served(name, tor, st):
             log(f"report: {save_report(name)}")
         except OSError as e:
             log(f"no report: {e}")
-        log(f"restarting tor@{name}")       # systemd restarts the program with it (Requires=)
-        sh("systemctl", "restart", f"tor@{name}", timeout=400)
+        log(f"restarting tor@{name}")
+        restart_tor(name)
+
+
+# --- circuit history --------------------------------------------------------------------------------------------------
+
+def state_file(name):
+    return "/var/lib/tor/state" if name == "default" else f"/var/lib/tor-instances/{name}/state"
+
+
+def history(name):
+    """(abandoned, all) circuits in the build-time history that Tor keeps in its state file, or None."""
+    try:
+        with open(state_file(name)) as f:
+            text = f.read()
+    except OSError:
+        return None
+    n = [re.search(rf"^{k} (\d+)$", text, re.M) for k in ("CircuitBuildAbandonedCount", "TotalBuildTimes")]
+    return tuple(int(m[1]) if m else 0 for m in n)
+
+
+def spoiled(name):
+    """Almost every circuit in the history was given up. Tor then has no sensible time limit for new ones and gives them
+    up too, so it can neither work nor recover, and a restart alone loads the same history again (Tor bug 41420, fixed
+    in 0.4.9.14, is one way to get there)."""
+    h = history(name)
+    return bool(h) and h[1] >= SPOILED_MIN and h[0] >= SPOILED_SHARE * h[1]
+
+
+def clear_history(name):
+    """Removes only the build times. Guards and everything else stay. Tor must be stopped: it writes the file at exit."""
+    path = state_file(name)
+    with open(path) as f:
+        lines = f.readlines()
+    st = os.stat(path)
+    tmp = path + ".cairnport"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.writelines(x for x in lines if not re.match(r"(CircuitBuildAbandonedCount|CircuitBuildTimeBin|TotalBuildTimes) ", x))
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+
+
+def restart_tor(name):
+    """systemctl restart, with a spoiled history cleared in between. Returns True if systemd started it."""
+    unit = f"tor@{name}"
+    # programs that systemd stops together with this Tor (Requires=) and would not start again after a stop and start
+    r = sh("systemctl", "show", unit, "-p", "RequiredBy", "--value")
+    need = [u for u in r.stdout.split() if u.startswith("cairnport-") and show(u).get("ActiveState") in ("active", "activating")]
+    try:
+        sh("systemctl", "stop", unit, timeout=400)
+        if spoiled(name):
+            h = history(name)
+            clear_history(name)
+            log(f"{unit}: {h[0]} of the last {h[1]} circuits were given up; cleared this history (guards and keys stay)")
+    except OSError as e:
+        log(f"{unit}: could not clear its circuit history: {e}")
+    finally:                        # also when this program is being stopped: never leave Tor down
+        r = sh("systemctl", "start", unit, timeout=400)
+    if r.returncode:
+        log(f"{unit}: start failed: {r.stderr.strip()}")
+    for u in need:
+        sh("systemctl", "start", "--no-block", u)
+    return not r.returncode
 
 
 # --- evidence -------------------------------------------------------------------------------------------------------
@@ -487,19 +551,21 @@ def round_for(name, d, state):
     st.update(fails=0, restarts=st.get("restarts", 0) + 1, last_restart=now)
     save_state(state)               # before the restart, so a crash here cannot cause a restart loop
     log(f"restarting tor@{name}")
-    r = sh("systemctl", "restart", f"tor@{name}", timeout=400)
-    if r.returncode:
-        log(f"tor@{name}: restart failed: {r.stderr.strip()}")
-        return
+    if restart_tor(name):
+        wait_healthy(name, st)
+
+
+def wait_healthy(name, st):
     end = time.monotonic() + WAIT_HEALTHY
     while time.monotonic() < end:
         if tor_works(name):
             log(f"tor@{name} works again after the restart")
             st["last_ok"] = time.time()
             restart_stale(name)
-            return
+            return True
         time.sleep(WAIT_STEP)
     log(f"tor@{name} still does not work {WAIT_HEALTHY // 60} minutes after the restart; the next rounds go on")
+    return False
 
 
 def cmd_run():
@@ -508,6 +574,29 @@ def cmd_run():
         try:
             round_for(name, d, state)
         finally:
+            save_state(state)
+
+
+def cmd_repair():
+    """For a person who does not want to wait for the timer's rounds and back-off."""
+    state = load_state()
+    for name, d in list(watched()):
+        h, conf = history(name), torrc_onion(name) if name in SERVED else None
+        why = ("systemd could not keep it running" if d["ActiveState"] == "failed"
+               else "its circuit history is spoiled" if spoiled(name)
+               else "nothing answers through it" if not tor_works(name)
+               else "its onion does not answer" if conf and time.monotonic() - d["started"] > GRACE
+               and program_answers(name, conf[1]) and onion_answers(name, conf[0]) is False else None)
+        log(f"tor@{name}: circuit history {f'{h[0]} of {h[1]} given up' if h else 'not found'}; "
+            + (f"restarting it, because {why}" if why else "left alone"))
+        if not why:
+            continue
+        try:
+            log(f"report: {save_report(name)}")
+        except OSError as e:
+            log(f"no report: {e}")
+        if restart_tor(name):
+            wait_healthy(name, state.setdefault(name, {}))
             save_state(state)
 
 
@@ -619,6 +708,9 @@ def cmd_check():
         m, s = re.search(r"250-version=(\S+)", v), re.search(r"status/version/current=(\S+)", v)
         if m:
             print(f"  Tor version {m[1]}" + (f", the Tor network calls it: {s[1]}" if s else ""))
+        h = history(name)
+        if h:
+            print(f"  circuit history: {h[0]} of {h[1]} given up" + (" (SPOILED: run repair)" if spoiled(name) else ""))
         old = stale(name, d["started"])
         for u in old:
             print(f"  {u} is older than this Tor: its onion is gone until it restarts")
@@ -638,10 +730,17 @@ def cmd_check():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     if sys.argv[1:] == ["run"]:
         cmd_run()
     elif sys.argv[1:] == ["check"]:
         cmd_check()
+    elif sys.argv[1:] == ["repair"]:
+        cmd_repair()
+    elif sys.argv[1:2] == ["restart-tor"] and len(sys.argv) == 3 and re.fullmatch(r"[a-z0-9-]+", sys.argv[2]):
+        # Only Cairnport's own: the update also restarts VEY's, whose files stay untouched
+        ours = sys.argv[2] in [n for n, _ in watched()]
+        sys.exit(0 if (restart_tor(sys.argv[2]) if ours else not sh("systemctl", "restart", "tor@" + sys.argv[2]).returncode) else 1)
     elif sys.argv[1:] == ["load"]:
         cmd_load()
     else:
