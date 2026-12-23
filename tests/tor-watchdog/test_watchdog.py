@@ -172,6 +172,15 @@ class Decisions(unittest.TestCase):
         self.rounds(4)
         self.assertEqual(self.calls, [])
 
+    def test_system_tor_stays_watched_after_the_move(self):
+        self.units["tor@cparb"] = ["active", 0.0, "tor"]
+        for u in "cairnport-arb1.service", "cairnport-arb2.service":
+            self.units[u][2] = ARB.replace("9051", "9191")
+        self.assertEqual([n for n, _ in self.wd.watched()], ["default", "cparb"])
+        self.units["tor@cparb"][1] = 5000.0
+        self.rounds(1)
+        self.assertEqual([c[-1] for c in self.calls], ["cairnport-arb1.service", "cairnport-arb2.service"])
+
     def test_seed_node_is_left_to_systemd(self):
         self.units = {"tor@cpseed": ["active", 500.0, "tor"], "cairnport-seed.service": ["active", 50.0, SEED]}
         self.rounds(2)
@@ -236,6 +245,12 @@ class Probes(unittest.TestCase):
 
     def test_one_answer_is_enough(self):
         self.assertIsNotNone(self.wd.any_ok([(lambda t: False,), (lambda t: True,)], 2))
+
+    def test_circuit_counts_per_onion(self):
+        counts, reasons = self.wd.watch_circuits("a", 1)
+        self.assertEqual(counts[("HS_SERVICE_REND", "b" * 56)], {"LAUNCHED": 2, "FAILED": 1})
+        self.assertEqual(counts[("GENERAL", "-")], {"BUILT": 1})
+        self.assertEqual(reasons, {("HS_SERVICE_REND", "TIMEOUT"): 1})
 
     def test_report_has_counts_and_no_onions(self):
         path = self.wd.save_report("a")

@@ -4,6 +4,7 @@
 #
 #   sudo ./cairnport-tor-watchdog.sh install   install or update it, start its timer, show what works now
 #   sudo ./cairnport-tor-watchdog.sh status    what works now, the last messages, saved reports
+#   sudo ./cairnport-tor-watchdog.sh load      count for a minute which onion uses which circuits (changes nothing)
 #   sudo ./cairnport-tor-watchdog.sh remove    stop and remove it (reports are kept)
 set -euo pipefail
 umask 022
@@ -40,10 +41,11 @@ case "${1:-}" in
         echo "Last messages:"
         journalctl -u cairnport-tor-watchdog -n 15 --no-pager -o short-iso || true
         ls -1 /var/lib/cairnport-tor-watchdog/report-* 2>/dev/null || echo "No reports: it has not restarted Tor." ;;
+    load) python3 -I "$HERE/cairnport-tor-watchdog.py" load ;;
     remove)
         systemctl disable --now cairnport-tor-watchdog.timer 2>/dev/null || true
         rm -f $UNITS/cairnport-tor-watchdog.service $UNITS/cairnport-tor-watchdog.timer $PY
         systemctl daemon-reload
         say "Watchdog removed. Reports stay in /var/lib/cairnport-tor-watchdog" ;;
-    *) die "usage: $0 install | status | remove" ;;
+    *) die "usage: $0 install | status | load | remove" ;;
 esac

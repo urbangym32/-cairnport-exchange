@@ -15,6 +15,7 @@ It needs only python3. For maintenance: `systemctl stop cairnport-tor-watchdog.t
 | Server | Tor | Test | Restarted after its Tor |
 |---|---|---|---|
 | arbitrators | `tor@default` | onions | arbitrators, admin nodes, market data (those that run) |
+| arbitrators, after `cairnport-own-tor.sh move` | `tor@cparb` | onions | the same services |
 | seed | `tor@cpseed` | onions | seed node, by systemd (`Requires=`) |
 | price | `tor@cpprice` | name lookups through Tor exits | price node, by systemd |
 | website | `tor@cpweb` | onions | nothing (its onion is in Tor's settings) |
@@ -59,6 +60,28 @@ onion keys, waits until Tor works before the services restart, and puts the old 
 within 15 minutes. After that, new Tor versions arrive with Ubuntu's automatic updates, if those are on. It restarts
 every Tor on the server, also VEY's on the seed and price servers.
 
+## A Tor of their own for the arbitrators
+
+    sudo ./cairnport-own-tor.sh move
+    sudo ./cairnport-own-tor.sh back
+
+On the arbitrator server the Bitcoin and Monero nodes and the exchange services share `tor@default`. `move` starts a
+second Tor, `tor@cparb`, waits until it reaches onions, and only then points the exchange services at it and restarts
+them. If the new Tor does not work within 15 minutes, nothing is moved. The onion addresses stay the same: their keys
+are in the app folders. The watchdog then watches both Tors. This separates the load; it does not help if the Tor
+network itself or the server's connection is the problem.
+
+## Who uses the circuits
+
+    sudo ./cairnport-tor-watchdog.sh load
+
+For a minute it counts new, finished and failed circuits per onion, and changes nothing. `HS_SERVICE_REND` is somebody
+contacting that onion; many a second mean a flood or clients that keep retrying. An onion that is not Cairnport's own
+is shown shortened; on the arbitrator server that is most likely the one Bitcoin Core makes for itself.
+
+Tor's limit on introductions (`HiddenServiceEnableIntroDoSDefense`) works only for onions in `torrc`, not for those the
+app registers. The app asks for Tor's proof-of-work defence for its trading onion instead.
+
 ## Finding the cause
 
 Before each restart it saves a report in `/var/lib/cairnport-tor-watchdog/` (readable by root only): Tor's version,
@@ -78,4 +101,5 @@ The cause of the December failures is not proven. Two things fit:
 
 `python3 -I tests/tor-watchdog/test_watchdog.py` runs offline. `tests/tor-watchdog/systemd-test.sh` installs it
 under a real systemd with a fake Tor (CI only). `tests/tor-watchdog/test_update.sh` tests the update's decisions with
-stand-ins for apt and Tor; it has not been run against the real packages.
+stand-ins for apt and Tor; it has not been run against the real packages. `tests/tor-watchdog/test_own_tor.sh` tests
+the move and the way back with stand-ins for systemd and Tor.

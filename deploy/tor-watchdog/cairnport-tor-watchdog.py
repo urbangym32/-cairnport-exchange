@@ -3,6 +3,7 @@
 
     cairnport-tor-watchdog.py run      one round (the timer runs this every 5 minutes)
     cairnport-tor-watchdog.py check    show what works now; changes nothing
+    cairnport-tor-watchdog.py load     count for a minute which onion uses which circuits; changes nothing
 
 A Tor counts as stuck only when every probe through it fails, in 3 rounds in a row, while the server itself is online.
 After a Tor restart (by this program, a package update or a person) it also restarts the Cairnport services whose
@@ -26,6 +27,7 @@ KEEP_REPORTS = 20
 # Cairnport's own Tor instances (deploy/servers, deploy/website) and the arbitrator server's system Tor.
 INSTANCES = {
     "default": {"socks": 9050, "control": 9051, "cookie": "/run/tor/control.authcookie"},
+    "cparb": {"socks": 9190, "control": 9191},      # the exchange services' own Tor (cairnport-own-tor.sh)
     "cpseed": {"socks": 9160, "control": 9161},
     "cpprice": {"dns": 9171, "control": 9172},      # no SOCKS port: its traffic is exits only
     "cpweb": {"socks": 9183, "control": 9182},
@@ -208,8 +210,9 @@ def watched():
         if d.get("ActiveState") not in ("active", "failed"):
             continue                # not on this server, being started, or stopped by someone on purpose
         # The system Tor belongs to other programs (VEY) on the seed and price servers: watched only where
-        # Cairnport services use it.
-        if name == "default" and not dependents(INSTANCES[name]["control"]):
+        # Cairnport services use it, or did before they got their own (its Bitcoin and Monero nodes still do).
+        if name == "default" and not dependents(INSTANCES[name]["control"]) \
+                and show("tor@cparb").get("ActiveState") != "active":
             continue
         yield name, d
 
@@ -393,6 +396,82 @@ def cmd_run():
             save_state(state)
 
 
+def onion_names():
+    """{onion without .onion: who it is}, as far as this server's own files tell."""
+    names = {}
+    r = sh("systemctl", "list-units", "--type=service", "--state=active,activating", "--plain", "--no-legend", "cairnport-*")
+    for unit in (line.split()[0] for line in r.stdout.splitlines() if line.strip()):
+        t = own_onion(unit)
+        if t:
+            names[t[0][:-6]] = unit
+    try:
+        with open("/etc/cairnport/nodes/market/onion") as f:
+            names[f.read().strip().replace(".onion", "")] = "market-data API"
+    except OSError:
+        pass
+    for base in ["/var/lib/tor"] + ["/var/lib/tor-instances/" + n for n in INSTANCES]:
+        for d, _, files in os.walk(base):
+            if "hostname" in files:
+                try:
+                    with open(os.path.join(d, "hostname")) as f:
+                        names[f.read().split()[0].replace(".onion", "")] = d
+                except (OSError, IndexError):
+                    pass
+    return names
+
+
+def watch_circuits(name, seconds):
+    """Counts circuit events: {(purpose, onion or "-"): {status: n}} and {(purpose, reason): n} for the failed ones."""
+    c = INSTANCES[name]
+    with open(c.get("cookie", f"/run/tor-instances/{name}/control.authcookie"), "rb") as f:
+        cookie = f.read().hex()
+    counts, reasons = {}, {}
+    end = time.monotonic() + seconds
+    with socket.create_connection(("127.0.0.1", c["control"]), timeout=5) as s:
+        s.sendall(f"AUTHENTICATE {cookie}\r\nSETEVENTS CIRC\r\n".encode())
+        buf = b""
+        while time.monotonic() < end:
+            s.settimeout(max(0.1, end - time.monotonic()))
+            try:
+                d = s.recv(65536)
+            except socket.timeout:
+                break
+            if not d:
+                break
+            *lines, buf = (buf + d).split(b"\r\n")
+            for line in lines:
+                m = re.match(r"650 CIRC \d+ (LAUNCHED|BUILT|FAILED|CLOSED)\b", line.decode(errors="replace"))
+                if not m:
+                    continue
+                f = dict(x.split("=", 1) for x in line.decode(errors="replace").split() if "=" in x)
+                p = f.get("PURPOSE", "?")
+                e = counts.setdefault((p, f.get("REND_QUERY", "-")), {})
+                e[m[1]] = e.get(m[1], 0) + 1
+                if m[1] == "FAILED":
+                    r = (p, f.get("REMOTE_REASON") or f.get("REASON", "?"))
+                    reasons[r] = reasons.get(r, 0) + 1
+    return counts, reasons
+
+
+def cmd_load(seconds=60):
+    names = onion_names()
+    for name, d in watched():
+        if d["ActiveState"] != "active":
+            continue
+        print(f"tor@{name}: circuits in {seconds} seconds", flush=True)
+        try:
+            counts, reasons = watch_circuits(name, seconds)
+        except OSError as e:
+            print(f"  control port: {e}")
+            continue
+        # HS_SERVICE_REND = someone contacted that onion; HS_CLIENT_* = a program here contacts it
+        for (p, onion), n in sorted(counts.items(), key=lambda x: -sum(x[1].values()))[:25]:
+            who = "" if onion == "-" else names.get(onion, "not Cairnport's own: " + onion[:10] + "...")
+            print(f"  {p:20} {' '.join(f'{k.lower()} {v}' for k, v in sorted(n.items())):45} {who}")
+        for (p, r), n in sorted(reasons.items(), key=lambda x: -x[1])[:10]:
+            print(f"  failed: {p} {r} {n}")
+
+
 def cmd_check():
     state, found = load_state(), False
     for name, d in watched():
@@ -424,5 +503,7 @@ if __name__ == "__main__":
         cmd_run()
     elif sys.argv[1:] == ["check"]:
         cmd_check()
+    elif sys.argv[1:] == ["load"]:
+        cmd_load()
     else:
         sys.exit(__doc__)

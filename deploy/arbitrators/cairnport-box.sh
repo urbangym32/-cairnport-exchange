@@ -42,16 +42,19 @@ cmd_install() {
 # write_unit NAME USER DATADIR NODEPORT APIPORT HEAP [OPEN-FLAGS] [EXTRA-JVM-OPTIONS]
 write_unit() {
     local name=$1 user=$2 dir=$3 np=$4 apip=$5 heap=$6 oflags=${7:-} jopts=${8:-}
+    # the services' own Tor once ../tor-watchdog/cairnport-own-tor.sh has moved them to it, else the system Tor
+    local tor=default ctl=9051 cookie=/run/tor/control.authcookie grp=debian-tor
+    [ -e /etc/cairnport/own-tor ] && { tor=cparb ctl=9191 cookie=/run/tor-instances/cparb/control.authcookie grp=_tor-cparb; }
     cat > "/etc/systemd/system/cairnport-$name.service" <<EOF
 [Unit]
 Description=Cairnport node $name (VEY mainnet)
-After=network-online.target tor.service tor@default.service cp-vey.service
+After=network-online.target tor.service tor@$tor.service cp-vey.service
 Wants=network-online.target
 
 [Service]
 User=$user
 Group=$user
-SupplementaryGroups=debian-tor cairnport-rpc
+SupplementaryGroups=$grp cairnport-rpc
 WorkingDirectory=$dir
 StandardInput=null
 ExecStart=/usr/bin/java -Xmx$heap -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism $jopts \\
@@ -60,7 +63,7 @@ ExecStart=/usr/bin/java -Xmx$heap -XX:-UseBASE64Intrinsics -XX:+DisableAttachMec
   -Dcairnport.xmrRpcPasswordFile=/etc/cairnport/xmr-rpc-password \\
   -cp $OPT/daemon/current/daemon.jar haveno.daemon.app.HavenoDaemonMain \\
   --baseCurrencyNetwork=VEY_MAINNET --appDataDir=$dir --nodePort=$np --apiPort=$apip \\
-  --torControlPort=9051 --torControlCookieFile=/run/tor/control.authcookie --torControlUseSafeCookieAuth \\
+  --torControlPort=$ctl --torControlCookieFile=$cookie --torControlUseSafeCookieAuth \\
   --xmrNode=http://127.0.0.1:58089
 ExecStartPost=+$CPCTL open $name $oflags
 Restart=on-failure
