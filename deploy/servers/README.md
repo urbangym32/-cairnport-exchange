@@ -125,6 +125,8 @@ For a new release, run the same command with the new files. Each version is kept
 ## Day to day
 
 - `sudo ./cairnport-server.sh status`: what runs, the onions, the leak counters, a price check.
+- Install the Tor watchdog once on every server: `sudo ./cairnport-tor-watchdog.sh install` from
+  `deploy/tor-watchdog`. It restarts `tor@cpseed`, `tor@cpprice` or `tor@cpweb` when it runs but no longer works.
 - Logs: `journalctl -u cairnport-seed`, `journalctl -u cairnport-price`, `journalctl -u tor@cpseed`.
 - Keep Ubuntu's automatic security updates on. After a Tor update: `sudo systemctl restart tor@cpseed tor@cpprice`.
 - Watch Tor's log for "not recommended" (`journalctl -u tor@cpseed | grep -i recommended`).
