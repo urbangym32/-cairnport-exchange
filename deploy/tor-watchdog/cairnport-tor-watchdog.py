@@ -241,11 +241,16 @@ def check_own_onions(name, st):
             if o.get("fails"):
                 log(f"{unit}: its onion answers again")
             o["fails"] = 0
+            if ok:
+                o["last_ok"] = now
             continue
         o["fails"] = (o.get("fails", 0) if now - o.get("last_fail", 0) < MAX_GAP else 0) + 1
         o["last_fail"] = now
         log(f"{unit}: Tor works, but its own onion does not answer (round {o['fails']} of {OWN_FAILS_NEEDED})")
         if o["fails"] < OWN_FAILS_NEEDED or backoff_left(o, now):
+            continue
+        if not o.get("last_ok"):
+            log(f"{unit}: this test has never worked for it, so the test may be wrong; not restarting")
             continue
         o.update(fails=0, restarts=o.get("restarts", 0) + 1, last_restart=now)
         log(f"restarting {unit}")
@@ -349,6 +354,9 @@ def round_for(name, d, state):
     log(f"tor@{name} {'has failed' if failed_unit else 'is running, but nothing answers through it'} "
         f"(round {st['fails']} of {FAILS_NEEDED})")
     if st["fails"] < FAILS_NEEDED:
+        return
+    if not st.get("last_ok") and not failed_unit:
+        log(f"tor@{name}: this test has never worked on this server, so the test may be wrong; not restarting")
         return
     left = backoff_left(st, now)
     if left:

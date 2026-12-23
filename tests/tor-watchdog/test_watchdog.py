@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests of deploy/tor-watchdog: probes against a fake Tor, decisions against a fake systemd and clock."""
-import contextlib, importlib.util, io, os, sys, tempfile, types, unittest
+import contextlib, importlib.util, io, os, shutil, subprocess, sys, tempfile, types, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -38,6 +38,9 @@ class Decisions(unittest.TestCase):
         wd.own_onions = lambda name, units: {u: self.own for u in units}
         wd.save_report = lambda name: "report"
         wd.sh = self.sh
+
+        self.rounds(1)              # it has worked once
+        self.assertEqual(self.calls, [])
 
     def sleep(self, s):
         self.now += s
@@ -151,6 +154,15 @@ class Decisions(unittest.TestCase):
         self.assertLessEqual(len(self.calls), 12)
         self.assertEqual(self.tor_restarts(), [])
 
+    def test_a_test_that_never_worked_restarts_nothing(self):
+        os.unlink(os.path.join(self.wd.STATE_DIR, "state.json"))
+        self.own = False
+        self.assertIn("never worked for it", self.rounds(10))
+        os.unlink(os.path.join(self.wd.STATE_DIR, "state.json"))
+        self.works = False
+        self.assertIn("never worked on this server", self.rounds(10))
+        self.assertEqual(self.calls, [])
+
     def test_own_onion_unknown_or_service_young(self):
         self.own = None
         self.rounds(10)
@@ -206,6 +218,17 @@ class Probes(unittest.TestCase):
         with open(self.stuck, "w") as f:
             f.write("all")
         self.assertEqual(self.wd.own_onions("a", ["x"], 1), {"x": False})
+
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    def test_fake_tor_speaks_real_socks5(self):
+        """curl, an independent client, agrees with the probe about the same server: refused, then connected."""
+        def curl():
+            return subprocess.run(["curl", "-s", "-m", "3", "--proxy", f"socks5h://u:p@127.0.0.1:{self.wd.INSTANCES['a']['socks']}",
+                                   "http://x.onion/"], env={"PATH": os.environ["PATH"]}).returncode
+        self.assertEqual(curl(), 52)        # connected through the proxy, then an empty answer
+        with open(self.stuck, "w") as f:
+            f.write("all")
+        self.assertEqual(curl(), 97)        # the proxy refused
 
     def test_nothing_listens(self):
         self.wd.INSTANCES["a"]["socks"] = 1

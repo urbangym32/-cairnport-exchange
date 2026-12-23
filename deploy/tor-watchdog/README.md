@@ -27,6 +27,7 @@ belongs to VEY and is never touched. A Tor that someone stopped on purpose is le
 - Every 5 minutes it tries two targets through each Tor, and all of them if both fail. **One answer means Tor
   works**, so one slow or dead onion changes nothing.
 - It restarts after **3 bad rounds in a row**, about 15 to 20 minutes after Tor got stuck.
+- It never restarts anything on the word of a test that has not worked at least once on that server.
 - If the server itself is offline (none of Tor's directory authorities accepts a connection), it waits.
 - A Tor younger than 10 minutes gets time: on the arbitrator server onions took several minutes after a restart.
 - **No restart loops:** after a restart the next one comes at the earliest 1 hour later, then 2, 4, 8 and 12 hours,
