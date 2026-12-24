@@ -119,7 +119,7 @@ setting() { sed -n "s/^$1=//p" "$ETC/settings" 2>/dev/null; }
 
 wait_peer() { # wait_peer UNIT TEXT: the peer id from the unit's log line containing TEXT
     local id="" i
-    for i in $(seq 1 90); do
+    for i in $(seq 1 300); do
         id="$(journalctl -u "$1" -o cat --no-pager -n 400 2>/dev/null | grep -F "$2" | grep -oE "$PEER" | tail -n1 || true)"
         [ -n "$id" ] && { printf '%s' "$id"; return 0; }
         sleep 2
@@ -162,7 +162,7 @@ cmd_install() {
     say "Seller (fixed price $price BTC per VEY, buys from $min to $max BTC)"
     write_config "$price" "$min" "$max"
     systemctl enable cairnport-seller.service >/dev/null 2>&1; systemctl restart cairnport-seller.service
-    wait_peer cairnport-seller "Network layer initialized" > "$ETC/seller.peer" || die "seller did not start (journalctl -u cairnport-seller)"
+    wait_peer cairnport-seller "New listen address reported" > "$ETC/seller.peer" || die "seller did not start (journalctl -u cairnport-seller)"
     # The rendezvous point always lets Cairnport's own seller register (--verified-seller).
     printf 'VERIFIED_SELLER_ARGS=--verified-seller %s\n' "$(cat "$ETC/seller.peer")" > "$ETC/rendezvous.env"
     systemctl restart cairnport-rendezvous.service
