@@ -17,8 +17,8 @@
 # It touches nothing else on the server: its own user (cpseller), its own Tor instance
 # (tor@cpseller: SOCKS 127.0.0.1:9160, onions for the seller 9939 and the rendezvous point 8888),
 # its own folders (/opt/cairnport-seller, /etc/cairnport/seller, /var/lib/cairnport-seller).
-# It needs a VEY mainnet node with RPC on this machine (default http://127.0.0.1:58089, as on the
-# Cairnport servers); override with VEY_NODE=http://127.0.0.1:PORT. Bitcoin comes from public
+# It needs a VEY mainnet node with RPC on this machine (tries http://127.0.0.1:58089, then
+# :58081); override with VEY_NODE=http://127.0.0.1:PORT. Bitcoin comes from public
 # Electrum servers over Tor (no Bitcoin node needed).
 set -euo pipefail
 umask 022
@@ -30,7 +30,7 @@ ETC=/etc/cairnport/seller
 VAR=/var/lib/cairnport-seller
 INSTANCE=cpseller
 HS=/var/lib/tor-instances/$INSTANCE
-VEY_NODE=${VEY_NODE:-http://127.0.0.1:58089}
+VEY_NODE=${VEY_NODE:-}
 PEER='12D3KooW[1-9A-HJ-NP-Za-km-z]{44}'
 # The same independent public TLS servers the app uses (eigenwallet patch 0098).
 ELECTRUM='"ssl://electrum.blockstream.info:50002", "ssl://bitcoin.stackwallet.com:50002", "ssl://btc-electrum.cakewallet.com:50002", "ssl://bitcoin.mullvad.net:5010", "ssl://electrum.diynodes.com:50022", "ssl://electrum.acinq.co:50002"'
@@ -54,6 +54,18 @@ price_btc() {
         --btc) [[ "${2:-}" =~ ^0?\.[0-9]{1,8}$|^[0-9]+(\.[0-9]{1,8})?$ ]] || die "--btc needs a number like 0.00005"; printf '%s' "$2" ;;
         *) die "give the price as --btc N (BTC per VEY)" ;;
     esac
+}
+
+vey_ok() { curl -fsS --max-time 10 "$1/get_info" 2>/dev/null | grep -qE '"mainnet": *true'; }
+
+# The given VEY_NODE, else the restricted RPC 58089, else the loopback-only full RPC 58081 (some
+# nodes reset connections on 58089 when its per-IP connection limit is reached). Retries each.
+find_vey_node() {
+    local u i
+    for u in ${VEY_NODE:-http://127.0.0.1:58089 http://127.0.0.1:58081}; do
+        for i in 1 2 3; do vey_ok "$u" && { printf '%s' "$u"; return 0; }; sleep 3; done
+    done
+    return 1
 }
 
 write_config() { # write_config PRICE MIN MAX
@@ -98,7 +110,7 @@ price_ticker_source_bitfinex_enabled = false
 price_ticker_source_htx_enabled = false
 price_ticker_source_hyperliquid_enabled = false
 EOF
-    printf 'PRICE=%s\nMIN=%s\nMAX=%s\n' "$1" "$2" "$3" > "$ETC/settings"
+    printf 'PRICE=%s\nMIN=%s\nMAX=%s\nVEY_NODE=%s\n' "$1" "$2" "$3" "$VEY_NODE" > "$ETC/settings"
 }
 
 setting() { sed -n "s/^$1=//p" "$ETC/settings" 2>/dev/null; }
@@ -120,8 +132,8 @@ cmd_install() {
     for b in cairnport-swap-seller rendezvous-node veylorah-wallet-rpc; do
         [ -x "$HERE/$b" ] || [ -f "$HERE/$b" ] || die "$b is missing: run this from the unpacked cairnport-swap-seller folder"
     done
-    curl -fsS --max-time 10 -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":"0","method":"get_info"}' "$VEY_NODE/json_rpc" \
-        | grep -q '"mainnet": *true' || die "no VEY mainnet node answers at $VEY_NODE (set VEY_NODE=...)"
+    VEY_NODE="$(find_vey_node)" || die "no VEY mainnet node answers on 127.0.0.1:58089 or :58081 (set VEY_NODE=http://127.0.0.1:PORT)"
+    say "VEY node: $VEY_NODE"
     port_check 9939 cairnport-seller; port_check 8888 cairnport-rendezvous; port_check 8889 cairnport-rendezvous; port_check 9160 "tor@$INSTANCE"
 
     say "Packages (tor)"
@@ -172,12 +184,12 @@ EOF
 
 restart_seller() { systemctl restart cairnport-seller.service; say "Seller restarted"; }
 
-cmd_price() { need_root; write_config "$(price_btc "$@")" "$(setting MIN)" "$(setting MAX)"; restart_seller; say "Price now $(setting PRICE) BTC per VEY"; }
+cmd_price() { need_root; VEY_NODE="$(setting VEY_NODE)"; write_config "$(price_btc "$@")" "$(setting MIN)" "$(setting MAX)"; restart_seller; say "Price now $(setting PRICE) BTC per VEY"; }
 
 cmd_limits() {
     need_root
     [[ "${1:-}" =~ ^[0-9]*\.?[0-9]+$ && "${2:-}" =~ ^[0-9]*\.?[0-9]+$ ]] || die "usage: limits MIN_BTC MAX_BTC (e.g. limits 0.0001 0.002)"
-    write_config "$(setting PRICE)" "$1" "$2"; restart_seller
+    VEY_NODE="$(setting VEY_NODE)"; write_config "$(setting PRICE)" "$1" "$2"; restart_seller
 }
 
 seller_cmd() { # run a seller command as cpseller while the service is stopped
