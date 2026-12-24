@@ -91,3 +91,20 @@ Every version is kept in `/var/www/cairnport-web/versions` (newest 10) and the s
   `/var/lib/tor-instances/cpweb/web` before `prepare`. Users should still check the full address.
 - **A clearnet mirror** is deliberately not part of this kit. If one is added, it can send an `Onion-Location`
   header so Tor Browser offers the onion.
+
+## Live markets page
+
+`markets.html` is refreshed every two minutes by `cairnport-web-live.timer` (`live/cairnport-web-live.py`, user
+`cairnport-weblive`). It reads only services on this server, over loopback: the Cairnport price node
+(`127.0.0.1:8078`, which itself fetches prices over Tor) and, if present, the VEY node's `get_info` (restricted
+RPC `127.0.0.1:58089`, else the node's loopback RPC `127.0.0.1:58081`, read-only call only). It fills the `<!--CAIRNPORT-LIVE-->` marker of the published page and writes
+`/var/lib/cairnport-web-live/markets.html`; nginx serves that file, or the static copy if it is missing. The
+page still has no scripts. On a server without a price node it shows "prices not available".
+`prepare` installs it; `status` shows when it last refreshed.
+
+- **VEY price, open offers, trades.** `sudo ./cairnport-website.sh market-api <onion>` points the page at
+  Cairnport's market-data API onion (run `./cairnport-box.sh market` on the arbitrator box to start that node and
+  print its onion). The page then shows the network's current VEY price (USD, and in BTC and XMR from the coin
+  prices), open offers to buy and sell per market, and trades and VEY traded in the last 24 hours. The job reaches
+  the onion only through the website's own Tor (`SocksPort 127.0.0.1:9183 OnionTrafficOnly`).
+- Until that onion answers, `sudo ./cairnport-website.sh vey-price 5` sets the VEY price shown (USD).

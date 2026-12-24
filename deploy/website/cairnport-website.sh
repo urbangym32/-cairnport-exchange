@@ -6,6 +6,8 @@
 #   sudo ./cairnport-website.sh publish [--site DIR] check the site, copy it in as a new version, switch to it
 #   sudo ./cairnport-website.sh rollback             go back to the version published before the current one
 #   sudo ./cairnport-website.sh status               what runs, the onion, the live version, a page check
+#   sudo ./cairnport-website.sh market-api ONION     show open offers and trade counts from this market-data onion
+#   sudo ./cairnport-website.sh vey-price USD        VEY price shown until the market-data onion answers
 #   sudo ./cairnport-website.sh backup-key           copy the onion key to one file to take off the server
 #   sudo ./cairnport-website.sh remove               stop and remove the website (onion key and versions are kept)
 #
@@ -86,6 +88,7 @@ cmd_prepare() {
     say "Checking that the website's ports are free (127.0.0.1:$WEB_PORT, Tor control $TOR_CONTROL)"
     port_check "$WEB_PORT" cairnport-web
     port_check "$TOR_CONTROL" "tor@$INSTANCE"
+    port_check 9183 "tor@$INSTANCE"
 
     say "Creating the cairnport-web user and folders"
     if ! id cairnport-web >/dev/null 2>&1; then
@@ -108,6 +111,18 @@ cmd_prepare() {
     say "Starting the website (cairnport-web.service, 127.0.0.1:$WEB_PORT only)"
     systemctl enable cairnport-web.service
     systemctl restart cairnport-web.service
+
+    say "Setting up the live markets page (refreshed every two minutes from this server's price node)"
+    if ! id cairnport-weblive >/dev/null 2>&1; then
+        useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group cairnport-weblive
+    fi
+    install -d -m 0755 /opt/cairnport /opt/cairnport/web-live
+    install -m 0755 "$HERE/live/cairnport-web-live.py" /opt/cairnport/web-live/cairnport-web-live.py
+    install -d -o cairnport-weblive -g cairnport-weblive -m 0755 /var/lib/cairnport-web-live
+    install -m 0644 "$FILES/cairnport-web-live.service" "$FILES/cairnport-web-live.timer" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable --now cairnport-web-live.timer
+    systemctl start cairnport-web-live.service || say "WARNING: first live refresh failed (journalctl -u cairnport-web-live)"
 
     say "Starting Cairnport's own Tor for the website (tor@$INSTANCE)"
     # tor@.service needs the instance user (_tor-cpweb) as well as the folder; create both whenever either is
@@ -215,6 +230,7 @@ cmd_publish() {
     local src
     src="$(find_site "$site")" || exit 1     # die inside $(...) only ends the subshell
     cmd_publish_inner "$src"
+    systemctl start cairnport-web-live.service 2>/dev/null || true
     # keep the newest 10 versions (and whatever current and previous point at)
     local keep cur prev v
     cur="$(readlink -f "$WWW/current")"; prev="$(readlink -f "$WWW/previous" 2>/dev/null || true)"
@@ -240,11 +256,17 @@ cmd_status() {
         printf '  %-32s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
     done
     [ -f "$WEBETC/onion.txt" ] && { echo; cat "$WEBETC/onion.txt"; }
+    [ -f "$WEBETC/market-api.txt" ] && echo "market data from  $(cat "$WEBETC/market-api.txt")"
     [ -L "$WWW/current" ] && echo "live  $(basename "$(readlink "$WWW/current")")"
     echo
     local code
     code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$WEB_PORT/" || true)"
     echo "Home page on 127.0.0.1:$WEB_PORT: HTTP $code (should be 200)"
+    if [ -f /var/lib/cairnport-web-live/markets.html ]; then
+        echo "Live markets page: last refreshed $(( ($(date +%s) - $(stat -c %Y /var/lib/cairnport-web-live/markets.html)) / 60 )) min ago (timer: $(systemctl is-active cairnport-web-live.timer 2>/dev/null || true))"
+    else
+        echo "Live markets page: not written yet (journalctl -u cairnport-web-live)"
+    fi
     if ss -Hltn "sport = :$WEB_PORT" | grep -v -E '127\.0\.0\.1:' | grep -q .; then
         echo "WARNING: something listens on port $WEB_PORT on an address other than 127.0.0.1"
     fi
@@ -267,10 +289,32 @@ cmd_backup_key() {
     echo "unless that server replaces this one."
 }
 
+cmd_market_api() { # cmd_market_api ONION: the market-data API onion the live markets page reads
+    need_root
+    local h="${1:-}"
+    h="${h#http://}"; h="${h%%/*}"; h="$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]')"
+    [[ "$h" =~ ^[a-z2-7]{56}\.onion(:[0-9]{1,5})?$ ]] || die "give the market-data onion, e.g. abc...xyz.onion (from 'cairnport-box.sh market')"
+    install -d -m 0755 "$WEBETC"
+    printf '%s\n' "$h" > "$WEBETC/market-api.txt"
+    chmod 0644 "$WEBETC/market-api.txt"
+    say "Market-data onion set. Refreshing the live markets page (the first onion connection can take a minute)"
+    systemctl start cairnport-web-live.service || say "WARNING: refresh failed (journalctl -u cairnport-web-live)"
+}
+
+cmd_vey_price() { # cmd_vey_price USD: the network's current VEY price, shown while no market-data onion answers
+    need_root
+    [[ "${1:-}" =~ ^[0-9]{1,6}(\.[0-9]{1,8})?$ ]] || die "give the VEY price in US dollars, e.g. 5"
+    install -d -m 0755 "$WEBETC"
+    printf '%s\n' "$1" > "$WEBETC/vey-usd.txt"
+    chmod 0644 "$WEBETC/vey-usd.txt"
+    systemctl start cairnport-web-live.service || say "WARNING: refresh failed (journalctl -u cairnport-web-live)"
+    say "VEY price on the live markets page: $1 USD"
+}
+
 cmd_remove() {
     need_root
-    systemctl disable --now "cairnport-vanguards@$INSTANCE.service" "tor@$INSTANCE.service" cairnport-web.service 2>/dev/null || true
-    rm -f /etc/systemd/system/cairnport-web.service "$ETC/vanguards-$INSTANCE.env"
+    systemctl disable --now cairnport-web-live.timer "cairnport-vanguards@$INSTANCE.service" "tor@$INSTANCE.service" cairnport-web.service 2>/dev/null || true
+    rm -f /etc/systemd/system/cairnport-web.service /etc/systemd/system/cairnport-web-live.service /etc/systemd/system/cairnport-web-live.timer "$ETC/vanguards-$INSTANCE.env"
     systemctl daemon-reload
     say "Website stopped and removed. Kept: the onion key ($HSDIR), the site versions ($WWW), nginx and Tor packages."
     say "To publish again later at the same address: sudo ./cairnport-website.sh prepare"
@@ -281,6 +325,8 @@ case "${1:-}" in
     publish) shift; cmd_publish "$@" ;;
     rollback) cmd_rollback ;;
     status) cmd_status ;;
+    market-api) shift; cmd_market_api "$@" ;;
+    vey-price) shift; cmd_vey_price "$@" ;;
     backup-key) need_root; cmd_backup_key ;;
     remove) cmd_remove ;;
     *) sed -n '2,15p' "$0"; exit 1 ;;
