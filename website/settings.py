@@ -10,7 +10,7 @@ TAGLINE = "Trade directly. On your terms."
 
 # Shown at the top of every page until the first Cairnport release is out.
 NOTICE = (
-    "<strong>Cairnport Exchange 1.0.0 is live on the VEY network.</strong> Get it only from this site's "
+    "<strong>Cairnport Exchange 1.0.2 is live on the VEY network.</strong> Get it only from this site's "
     "<a href=\"download.html\">download page</a> and check its signature. Portwallet and atomic swaps are coming soon."
 )
 
