@@ -167,7 +167,7 @@ cmd_install() {
     printf 'VERIFIED_SELLER_ARGS=--verified-seller %s\n' "$(cat "$ETC/seller.peer")" > "$ETC/rendezvous.env"
     systemctl restart cairnport-rendezvous.service
     cmd_ids
-    say "Next: write down the seeds (sudo ./cairnport-seller.sh backup), then send VEY to the address from: sudo ./cairnport-seller.sh address"
+    say "Next: back up the wallet secrets to a file (sudo ./cairnport-seller.sh backup), then send VEY to the address from: sudo ./cairnport-seller.sh address"
 }
 
 cmd_ids() {
