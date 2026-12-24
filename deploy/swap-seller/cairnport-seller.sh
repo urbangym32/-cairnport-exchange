@@ -3,9 +3,9 @@
 # rendezvous point on an Ubuntu server, Tor only. See deploy/swap-seller/README.md. Run as root
 # (sudo) from the unpacked cairnport-swap-seller folder of a signed Portwallet release:
 #
-#   sudo ./cairnport-seller.sh install --usd 5        install, start, print the release lines
-#   sudo ./cairnport-seller.sh install --btc 0.00005  same, price given in BTC per VEY
-#   sudo ./cairnport-seller.sh price --usd 5          change the fixed price (or --btc N)
+#   sudo ./cairnport-seller.sh install --btc 0.00011  install, start, print the release lines
+#                                                     (fixed price in BTC per VEY)
+#   sudo ./cairnport-seller.sh price --btc 0.00011    change the fixed price
 #   sudo ./cairnport-seller.sh limits MIN MAX         smallest and largest buy, in BTC
 #   sudo ./cairnport-seller.sh ids                    the lines for swap/portwallet/release-inputs/
 #   sudo ./cairnport-seller.sh address                the seller's VEY address (send its VEY here)
@@ -31,7 +31,6 @@ VAR=/var/lib/cairnport-seller
 INSTANCE=cpseller
 HS=/var/lib/tor-instances/$INSTANCE
 VEY_NODE=${VEY_NODE:-http://127.0.0.1:58089}
-PRICE_NODE=${PRICE_NODE:-http://127.0.0.1:8078/getAllMarketPrices}
 PEER='12D3KooW[1-9A-HJ-NP-Za-km-z]{44}'
 # The same independent public TLS servers the app uses (eigenwallet patch 0098).
 ELECTRUM='"ssl://electrum.blockstream.info:50002", "ssl://bitcoin.stackwallet.com:50002", "ssl://btc-electrum.cakewallet.com:50002", "ssl://bitcoin.mullvad.net:5010", "ssl://electrum.diynodes.com:50022", "ssl://electrum.acinq.co:50002"'
@@ -48,19 +47,12 @@ port_check() { # free, or held by our own unit
 
 onion() { cat "$HS/$1/hostname" 2>/dev/null | sed 's/\.onion$//'; }
 
-# BTC per VEY from --usd N (needs the price node on this server for BTC/USD) or --btc N.
+# BTC per VEY from --btc N. (No USD option: the price node quotes in XMR terms, so a USD
+# conversion there would be easy to get wrong; work it out from the BTC price yourself.)
 price_btc() {
     case "${1:-}" in
         --btc) [[ "${2:-}" =~ ^0?\.[0-9]{1,8}$|^[0-9]+(\.[0-9]{1,8})?$ ]] || die "--btc needs a number like 0.00005"; printf '%s' "$2" ;;
-        --usd)
-            [[ "${2:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--usd needs a number like 5"
-            curl -fsS --max-time 20 "$PRICE_NODE" | python3 -I -c '
-import json, sys
-usd = float(sys.argv[1]); d = json.load(sys.stdin)
-rows = d.get("data", d) if isinstance(d, dict) else d
-btc_usd = next(float(r["price"]) for r in rows if r.get("currencyCode") == "USD")
-print("%.8f" % (usd / btc_usd))' "$2" || die "could not read BTC/USD from $PRICE_NODE; use --btc instead" ;;
-        *) die "give the price as --usd N or --btc N" ;;
+        *) die "give the price as --btc N (BTC per VEY)" ;;
     esac
 }
 

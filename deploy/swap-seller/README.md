@@ -17,13 +17,13 @@ release's signed `SHA256SUMS.txt`). It holds `cairnport-swap-seller`, `rendezvou
 ## Use
 
     tar xzf cairnport-swap-seller-linux-x86_64.tar.gz && cd cairnport-swap-seller
-    sudo ./cairnport-seller.sh install --usd 5     # or --btc 0.00005 (BTC per VEY)
+    sudo ./cairnport-seller.sh install --btc 0.00011   # fixed price, BTC per VEY
     sudo ./cairnport-seller.sh backup              # write the seeds down, offline
     sudo ./cairnport-seller.sh address             # send the VEY to sell here
 
 `install` prints the lines for `swap/portwallet/release-inputs/verified-sellers.txt` and
-`rendezvous.txt`. `--usd` reads BTC/USD from the Cairnport price node on the same server
-(`127.0.0.1:8078`) once; the price stays fixed until you run `price` again. Limits default to
+`rendezvous.txt`. The price stays fixed until you run `price --btc N` again (5 USD per VEY
+with BTC at 46,000 USD is 5 / 46000 = 0.00011). Limits default to
 0.0001-0.001 BTC per swap (`limits MIN MAX`).
 
 The seller's coins sit in its own hot wallets on the server. Keep only what you are willing to
