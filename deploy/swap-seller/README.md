@@ -18,7 +18,7 @@ release's signed `SHA256SUMS.txt`). It holds `cairnport-swap-seller`, `rendezvou
 
     tar xzf cairnport-swap-seller-linux-x86_64.tar.gz && cd cairnport-swap-seller
     sudo ./cairnport-seller.sh install --btc 0.00011   # fixed price, BTC per VEY
-    sudo ./cairnport-seller.sh backup              # write the seeds down, offline
+    sudo ./cairnport-seller.sh backup              # secrets to one file: copy it off, then shred it
     sudo ./cairnport-seller.sh address             # send the VEY to sell here
 
 `install` prints the lines for `swap/portwallet/release-inputs/verified-sellers.txt` and

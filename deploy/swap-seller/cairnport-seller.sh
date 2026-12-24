@@ -10,7 +10,7 @@
 #   sudo ./cairnport-seller.sh ids                    the lines for swap/portwallet/release-inputs/
 #   sudo ./cairnport-seller.sh address                the seller's VEY address (send its VEY here)
 #   sudo ./cairnport-seller.sh balance                the seller's VEY and BTC balances
-#   sudo ./cairnport-seller.sh backup                 print the wallet seeds once, to write down
+#   sudo ./cairnport-seller.sh backup                 write the wallet secrets to one file (never shown)
 #   sudo ./cairnport-seller.sh status                 what runs, prices, recent log lines
 #   sudo ./cairnport-seller.sh remove                 stop and disable (wallets and onion keys stay)
 #
@@ -213,10 +213,19 @@ cmd_address() {
 cmd_balance() { need_root; seller_cmd balance; }
 
 cmd_backup() {
+    # Never prints a secret: writes the VEY wallet seed and seed.pem (Bitcoin wallet, peer id and
+    # swap keys all derive from it) to one 0600 file for the operator to copy off the server and
+    # then shred. Nothing to copy from the screen, nothing to paste anywhere.
     need_root
-    say "Write these down on paper and keep them offline. Anyone with them can take the seller's coins."
-    seller_cmd export-monero-wallet
-    seller_cmd export-bitcoin-wallet
+    local d out
+    out="/root/cairnport-seller-backup-$(date +%Y%m%d%H%M).tar"
+    d="$(mktemp -d)"; chmod 0700 "$d"
+    seller_cmd export-monero-wallet > "$d/vey-wallet-seed.txt" 2>/dev/null
+    grep -q 'Seed' "$d/vey-wallet-seed.txt" || { rm -rf "$d"; die "could not read the VEY wallet seed"; }
+    cp "$VAR/seller/seed.pem" "$d/btc-and-identity-seed.pem"
+    (umask 077; tar -C "$d" -cf "$out" .)
+    rm -rf "$d"
+    say "Backup written to $out (secret: copy it to an offline place, then: shred -u $out). It was not shown on screen; never paste it anywhere."
 }
 
 cmd_status() {
