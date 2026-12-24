@@ -97,15 +97,15 @@ them once the files are filled.
 
 - `swap/portwallet/release-inputs/electrum-mainnet.txt`: Cairnport's own Electrum servers (see
   `deploy/electrum/README.md`), one per line, `ssl://host:port` or `tcp://<56-char>.onion:port`.
-  **Required for a release** (at least two): a tag build fails without them. A manual run without
-  them builds (with a warning), but its artifacts are development builds (`-dev-unsigned`), never
-  a release. The app always adds a fixed list of independent public Electrum servers (TLS,
+  **Optional** (Dave, 24 Dec 2026): with no server listed, the app uses the independent public
+  servers below alone, over Tor, as eigenwallet does; the release's Bitcoin checkpoint keeps a
+  lying server from faking the chain. The app always adds a fixed list of independent public Electrum servers (TLS,
   `INDEPENDENT_ELECTRUM_MAINNET` in `src-gui/src/store/defaults.ts`) after Cairnport's, so the
   wallet's view of the Bitcoin chain never depends on Cairnport alone. Onion addresses of
   independent operators may be added to that list once checked against what the operators
   publish themselves. A swap also refuses an Electrum list whose servers all belong to one operator
-  (swap patch 0027). Builds without servers in the file (pull requests, development) use
-  upstream's public list.
+  (swap patch 0027). Builds without servers in the file use only that independent TLS list
+  (eigenwallet patch 0098), never plain `tcp://` to a clearnet host.
 - `swap/portwallet/release-inputs/btc-checkpoints.txt`: the Bitcoin mainnet checkpoint compiled
   into the app, one line `<height> <block hash> <80-byte block header in hex>`. **Required for a
   release**: a tag build fails without it, and so does a checkpoint more than about twelve weeks
@@ -145,6 +145,12 @@ them once the files are filled.
   sellers on the operator's signed seller list, one per line. **Required for a release** (at
   least one). The same ids go to the rendezvous node (`--verified-seller <peer id>`, once per
   seller), so these sellers can always register.
+- `swap/portwallet/release-inputs/rendezvous.txt`: Cairnport's rendezvous points, one per line,
+  `/onion3/<56-character onion>:<port>/p2p/<rendezvous peer id>` (onion only). Baked into the
+  app as `VITE_CAIRNPORT_RENDEZVOUS_POINTS` (eigenwallet patch 0099), so it finds the sellers
+  with no setup. **Required for a release** (at least one). The seller kit
+  (`deploy/swap-seller`) prints the line; the rendezvous node runs with
+  `--no-onion --listen-ip 127.0.0.1` behind its own Tor onion service.
 - If repository variables `CAIRNPORT_RELEASE_NOTICE_KEY`, `CAIRNPORT_RELEASE_NOTICE_URL` or
   `CAIRNPORT_VERIFIED_SELLERS` are set, they must equal these files or the build fails.
 - Before a tag: the trust-anchor manifest must be signed by a key in `security/allowed_signers`
