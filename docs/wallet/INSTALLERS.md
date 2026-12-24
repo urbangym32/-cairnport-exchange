@@ -140,7 +140,9 @@ them once the files are filled.
   The notice is JSON with `app`, `version`, `page`, `message`, `sequence`, `issued` and
   `expires` (unix seconds). Raise `sequence` with every notice, keep `expires - issued` at 90
   days or less, and publish a fresh notice at least every 30 days, or users see "could not check
-  for a current notice".
+  for a current notice". `scripts/release-notice.sh keygen KEYFILE` makes the key (prints the
+  `key` line) and `scripts/release-notice.sh sign KEYFILE VERSION PAGE [MESSAGE]` writes
+  `notice.json` and `notice.json.sig` (plain OpenSSL 3, valid 60 days).
 - `swap/portwallet/release-inputs/verified-sellers.txt` (review L-3): the libp2p peer ids of the
   sellers on the operator's signed seller list, one per line. **Required for a release** (at
   least one). The same ids go to the rendezvous node (`--verified-seller <peer id>`, once per
