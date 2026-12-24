@@ -72,7 +72,9 @@ write_config() { # write_config PRICE MIN MAX
     local s r rid
     s="$(onion seller)"; r="$(onion rendezvous)"; rid="$(cat "$ETC/rendezvous.peer" 2>/dev/null || true)"
     [ -n "$s" ] && [ -n "$r" ] && [ -n "$rid" ] || die "onions or rendezvous peer id missing (run install)"
-    install -m 0640 -o root -g cpseller /dev/stdin "$ETC/config.toml" <<EOF
+    # Plain redirection: some install(1) builds (uutils, Ubuntu 25.10+) refuse /dev/stdin.
+    : > "$ETC/config.toml"; chgrp cpseller "$ETC/config.toml"; chmod 0640 "$ETC/config.toml"
+    cat > "$ETC/config.toml" <<EOF
 # Written by deploy/swap-seller/cairnport-seller.sh. Change it with that script (price, limits).
 [data]
 dir = "$VAR/seller"
