@@ -15,7 +15,7 @@
 #   sudo ./cairnport-seller.sh remove                 stop and disable (wallets and onion keys stay)
 #
 # It touches nothing else on the server: its own user (cpseller), its own Tor instance
-# (tor@cpseller: SOCKS 127.0.0.1:9160, onions for the seller 9939 and the rendezvous point 8888),
+# (tor@cpseller: SOCKS 127.0.0.1:9190, onions for the seller 9939 and the rendezvous point 8888),
 # its own folders (/opt/cairnport-seller, /etc/cairnport/seller, /var/lib/cairnport-seller).
 # It needs a VEY mainnet node with RPC on this machine (tries http://127.0.0.1:58089, then
 # :58081); override with VEY_NODE=http://127.0.0.1:PORT. Bitcoin comes from public
@@ -134,7 +134,7 @@ cmd_install() {
     done
     VEY_NODE="$(find_vey_node)" || die "no VEY mainnet node answers on 127.0.0.1:58089 or :58081 (set VEY_NODE=http://127.0.0.1:PORT)"
     say "VEY node: $VEY_NODE"
-    port_check 9939 cairnport-seller; port_check 8888 cairnport-rendezvous; port_check 8889 cairnport-rendezvous; port_check 9160 "tor@$INSTANCE"
+    port_check 9939 cairnport-seller; port_check 8888 cairnport-rendezvous; port_check 8889 cairnport-rendezvous; port_check 9190 "tor@$INSTANCE"
 
     say "Packages (tor)"
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q tor curl python3 >/dev/null
@@ -195,7 +195,7 @@ cmd_limits() {
 seller_cmd() { # run a seller command as cpseller while the service is stopped
     systemctl stop cairnport-seller.service
     trap 'systemctl start cairnport-seller.service' EXIT
-    runuser -u cpseller -- env HOME="$VAR" NO_COLOR=1 CAIRNPORT_NETWORK=tor CAIRNPORT_TOR_SOCKS=127.0.0.1:9160 \
+    runuser -u cpseller -- env HOME="$VAR" NO_COLOR=1 CAIRNPORT_NETWORK=tor CAIRNPORT_TOR_SOCKS=127.0.0.1:9190 \
         CAIRNPORT_VEY_WALLET_RPC="$OPT/bin/veylorah-wallet-rpc" $(cat "$ETC/seller.env") \
         "$OPT/bin/cairnport-swap-seller" --config "$ETC/config.toml" "$@"
 }

@@ -6,7 +6,7 @@ is needed: the seller uses the same independent public Electrum servers over Tor
 
 Needs: Ubuntu 24.04 or later, a VEY mainnet node with RPC on the same machine (default
 `http://127.0.0.1:58089`, as on the Cairnport servers; else `VEY_NODE=http://127.0.0.1:PORT`), and
-about 1 GB of disk. Free ports 9939, 8888, 8889, 9160 on loopback.
+about 1 GB of disk. Free ports 9939, 8888, 8889, 9190 on loopback (the seed kit uses 9160-9161, the price node 9170-9172, the website 9182-9183).
 
 ## Get it
 
