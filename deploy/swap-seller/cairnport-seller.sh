@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Cairnport swap seller kit: run Cairnport's VEY seller (BTC -> VEY atomic swaps) and Cairnport's
+# rendezvous point on an Ubuntu server, Tor only. See deploy/swap-seller/README.md. Run as root
+# (sudo) from the unpacked cairnport-swap-seller folder of a signed Portwallet release:
+#
+#   sudo ./cairnport-seller.sh install --usd 5        install, start, print the release lines
+#   sudo ./cairnport-seller.sh install --btc 0.00005  same, price given in BTC per VEY
+#   sudo ./cairnport-seller.sh price --usd 5          change the fixed price (or --btc N)
+#   sudo ./cairnport-seller.sh limits MIN MAX         smallest and largest buy, in BTC
+#   sudo ./cairnport-seller.sh ids                    the lines for swap/portwallet/release-inputs/
+#   sudo ./cairnport-seller.sh address                the seller's VEY address (send its VEY here)
+#   sudo ./cairnport-seller.sh balance                the seller's VEY and BTC balances
+#   sudo ./cairnport-seller.sh backup                 print the wallet seeds once, to write down
+#   sudo ./cairnport-seller.sh status                 what runs, prices, recent log lines
+#   sudo ./cairnport-seller.sh remove                 stop and disable (wallets and onion keys stay)
+#
+# It touches nothing else on the server: its own user (cpseller), its own Tor instance
+# (tor@cpseller: SOCKS 127.0.0.1:9160, onions for the seller 9939 and the rendezvous point 8888),
+# its own folders (/opt/cairnport-seller, /etc/cairnport/seller, /var/lib/cairnport-seller).
+# It needs a VEY mainnet node with RPC on this machine (default http://127.0.0.1:58089, as on the
+# Cairnport servers); override with VEY_NODE=http://127.0.0.1:PORT. Bitcoin comes from public
+# Electrum servers over Tor (no Bitcoin node needed).
+set -euo pipefail
+umask 022
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FILES="$HERE/files"
+OPT=/opt/cairnport-seller
+ETC=/etc/cairnport/seller
+VAR=/var/lib/cairnport-seller
+INSTANCE=cpseller
+HS=/var/lib/tor-instances/$INSTANCE
+VEY_NODE=${VEY_NODE:-http://127.0.0.1:58089}
+PRICE_NODE=${PRICE_NODE:-http://127.0.0.1:8078/getAllMarketPrices}
+PEER='12D3KooW[1-9A-HJ-NP-Za-km-z]{44}'
+# The same independent public TLS servers the app uses (eigenwallet patch 0098).
+ELECTRUM='"ssl://electrum.blockstream.info:50002", "ssl://bitcoin.stackwallet.com:50002", "ssl://btc-electrum.cakewallet.com:50002", "ssl://bitcoin.mullvad.net:5010", "ssl://electrum.diynodes.com:50022", "ssl://electrum.acinq.co:50002"'
+
+say()  { printf '\n[cairnport-seller] %s\n' "$*"; }
+die()  { printf '\n[cairnport-seller] ERROR: %s\n' "$*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "run this with sudo"; }
+
+port_check() { # free, or held by our own unit
+    [ -z "$(ss -Hltn "sport = :$1" 2>/dev/null)" ] && return 0
+    systemctl is-active --quiet "$2" && return 0
+    die "port $1 is already used by another program: $(ss -Hltnp "sport = :$1" || true)"
+}
+
+onion() { cat "$HS/$1/hostname" 2>/dev/null | sed 's/\.onion$//'; }
+
+# BTC per VEY from --usd N (needs the price node on this server for BTC/USD) or --btc N.
+price_btc() {
+    case "${1:-}" in
+        --btc) [[ "${2:-}" =~ ^0?\.[0-9]{1,8}$|^[0-9]+(\.[0-9]{1,8})?$ ]] || die "--btc needs a number like 0.00005"; printf '%s' "$2" ;;
+        --usd)
+            [[ "${2:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--usd needs a number like 5"
+            curl -fsS --max-time 20 "$PRICE_NODE" | python3 -I -c '
+import json, sys
+usd = float(sys.argv[1]); d = json.load(sys.stdin)
+rows = d.get("data", d) if isinstance(d, dict) else d
+btc_usd = next(float(r["price"]) for r in rows if r.get("currencyCode") == "USD")
+print("%.8f" % (usd / btc_usd))' "$2" || die "could not read BTC/USD from $PRICE_NODE; use --btc instead" ;;
+        *) die "give the price as --usd N or --btc N" ;;
+    esac
+}
+
+write_config() { # write_config PRICE MIN MAX
+    local s r rid
+    s="$(onion seller)"; r="$(onion rendezvous)"; rid="$(cat "$ETC/rendezvous.peer" 2>/dev/null || true)"
+    [ -n "$s" ] && [ -n "$r" ] && [ -n "$rid" ] || die "onions or rendezvous peer id missing (run install)"
+    install -m 0640 -o root -g cpseller /dev/stdin "$ETC/config.toml" <<EOF
+# Written by deploy/swap-seller/cairnport-seller.sh. Change it with that script (price, limits).
+[data]
+dir = "$VAR/seller"
+
+[network]
+listen = ["/ip4/127.0.0.1/tcp/9939"]
+rendezvous_point = ["/onion3/$r:8888/p2p/$rid"]
+external_addresses = ["/onion3/$s:9939"]
+
+[bitcoin]
+electrum_rpc_urls = [$ELECTRUM]
+target_block = 3
+network = "Mainnet"
+use_mempool_space_fee_estimation = false
+
+[monero]
+daemon_url = "$VEY_NODE"
+network = "Mainnet"
+trusted_daemon = true
+
+[tor]
+register_hidden_service = false
+hidden_service_num_intro_points = 3
+wormhole_enabled = false
+
+[maker]
+min_buy_btc = $2
+max_buy_btc = $3
+ask_spread = 0
+cairnport_fixed_price_btc_per_vey = $1
+developer_tip = 0
+hermes_enabled = false
+price_ticker_source_kraken_enabled = false
+price_ticker_source_bitfinex_enabled = false
+price_ticker_source_htx_enabled = false
+price_ticker_source_hyperliquid_enabled = false
+EOF
+    printf 'PRICE=%s\nMIN=%s\nMAX=%s\n' "$1" "$2" "$3" > "$ETC/settings"
+}
+
+setting() { sed -n "s/^$1=//p" "$ETC/settings" 2>/dev/null; }
+
+wait_peer() { # wait_peer UNIT TEXT: the peer id from the unit's log line containing TEXT
+    local id="" i
+    for i in $(seq 1 90); do
+        id="$(journalctl -u "$1" -o cat --no-pager -n 400 2>/dev/null | grep -F "$2" | grep -oE "$PEER" | tail -n1 || true)"
+        [ -n "$id" ] && { printf '%s' "$id"; return 0; }
+        sleep 2
+    done
+    return 1
+}
+
+cmd_install() {
+    need_root
+    local price min max
+    price="$(price_btc "$@")"; min="${MIN_BTC:-0.0001}"; max="${MAX_BTC:-0.001}"
+    for b in cairnport-swap-seller rendezvous-node veylorah-wallet-rpc; do
+        [ -x "$HERE/$b" ] || [ -f "$HERE/$b" ] || die "$b is missing: run this from the unpacked cairnport-swap-seller folder"
+    done
+    curl -fsS --max-time 10 -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":"0","method":"get_info"}' "$VEY_NODE/json_rpc" \
+        | grep -q '"mainnet": *true' || die "no VEY mainnet node answers at $VEY_NODE (set VEY_NODE=...)"
+    port_check 9939 cairnport-seller; port_check 8888 cairnport-rendezvous; port_check 8889 cairnport-rendezvous; port_check 9160 "tor@$INSTANCE"
+
+    say "Packages (tor)"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q tor curl python3 >/dev/null
+    id cpseller >/dev/null 2>&1 || useradd --system --home-dir "$VAR" --shell /usr/sbin/nologin cpseller
+    install -d -m 0755 "$OPT/bin"; install -d -m 0750 -o root -g cpseller "$ETC"
+    install -d -m 0700 -o cpseller -g cpseller "$VAR" "$VAR/seller" "$VAR/rendezvous"
+    for b in cairnport-swap-seller rendezvous-node veylorah-wallet-rpc; do install -m 0755 "$HERE/$b" "$OPT/bin/$b"; done
+    printf 'CAIRNPORT_VEY_WALLET_RPC_SHA256=%s\n' "$(sha256sum "$OPT/bin/veylorah-wallet-rpc" | cut -d' ' -f1)" > "$ETC/seller.env"
+
+    say "Tor instance tor@$INSTANCE (seller and rendezvous onions)"
+    if [ ! -d "/etc/tor/instances/$INSTANCE" ] || ! id "_tor-$INSTANCE" >/dev/null 2>&1; then tor-instance-create "$INSTANCE"; fi
+    install -m 0644 "$FILES/torrc.$INSTANCE" "/etc/tor/instances/$INSTANCE/torrc"
+    systemctl enable "tor@$INSTANCE.service" >/dev/null 2>&1; systemctl restart "tor@$INSTANCE.service"
+    for i in $(seq 1 60); do [ -n "$(onion seller)" ] && [ -n "$(onion rendezvous)" ] && break; sleep 2; done
+    [ -n "$(onion seller)" ] && [ -n "$(onion rendezvous)" ] || die "Tor did not create the onions (journalctl -u tor@$INSTANCE)"
+
+    say "Rendezvous point"
+    install -m 0644 "$FILES/cairnport-rendezvous.service" "$FILES/cairnport-seller.service" /etc/systemd/system/
+    [ -f "$ETC/rendezvous.env" ] || printf 'VERIFIED_SELLER_ARGS=\n' > "$ETC/rendezvous.env"
+    systemctl daemon-reload; systemctl enable cairnport-rendezvous.service >/dev/null 2>&1; systemctl restart cairnport-rendezvous.service
+    wait_peer cairnport-rendezvous "Rendezvous server peer id" > "$ETC/rendezvous.peer" || die "rendezvous point did not start (journalctl -u cairnport-rendezvous)"
+
+    say "Seller (fixed price $price BTC per VEY, buys from $min to $max BTC)"
+    write_config "$price" "$min" "$max"
+    systemctl enable cairnport-seller.service >/dev/null 2>&1; systemctl restart cairnport-seller.service
+    wait_peer cairnport-seller "Network layer initialized" > "$ETC/seller.peer" || die "seller did not start (journalctl -u cairnport-seller)"
+    # The rendezvous point always lets Cairnport's own seller register (--verified-seller).
+    printf 'VERIFIED_SELLER_ARGS=--verified-seller %s\n' "$(cat "$ETC/seller.peer")" > "$ETC/rendezvous.env"
+    systemctl restart cairnport-rendezvous.service
+    cmd_ids
+    say "Next: write down the seeds (sudo ./cairnport-seller.sh backup), then send VEY to the address from: sudo ./cairnport-seller.sh address"
+}
+
+cmd_ids() {
+    local s r rid sid
+    s="$(onion seller)"; r="$(onion rendezvous)"; rid="$(cat "$ETC/rendezvous.peer" 2>/dev/null)"; sid="$(cat "$ETC/seller.peer" 2>/dev/null)"
+    [ -n "$rid" ] && [ -n "$sid" ] || die "not installed yet"
+    cat <<EOF
+
+==== CAIRNPORT SELLER LINES (send these back) ====
+verified-sellers.txt: $sid
+rendezvous.txt: /onion3/$r:8888/p2p/$rid
+seller address: /onion3/$s:9939/p2p/$sid
+==================================================
+EOF
+}
+
+restart_seller() { systemctl restart cairnport-seller.service; say "Seller restarted"; }
+
+cmd_price() { need_root; write_config "$(price_btc "$@")" "$(setting MIN)" "$(setting MAX)"; restart_seller; say "Price now $(setting PRICE) BTC per VEY"; }
+
+cmd_limits() {
+    need_root
+    [[ "${1:-}" =~ ^[0-9]*\.?[0-9]+$ && "${2:-}" =~ ^[0-9]*\.?[0-9]+$ ]] || die "usage: limits MIN_BTC MAX_BTC (e.g. limits 0.0001 0.002)"
+    write_config "$(setting PRICE)" "$1" "$2"; restart_seller
+}
+
+seller_cmd() { # run a seller command as cpseller while the service is stopped
+    systemctl stop cairnport-seller.service
+    trap 'systemctl start cairnport-seller.service' EXIT
+    runuser -u cpseller -- env HOME="$VAR" NO_COLOR=1 CAIRNPORT_NETWORK=tor CAIRNPORT_TOR_SOCKS=127.0.0.1:9160 \
+        CAIRNPORT_VEY_WALLET_RPC="$OPT/bin/veylorah-wallet-rpc" $(cat "$ETC/seller.env") \
+        "$OPT/bin/cairnport-swap-seller" --config "$ETC/config.toml" "$@"
+}
+
+cmd_address() {
+    need_root
+    local a
+    a="$(journalctl -u cairnport-seller -o cat --no-pager -n 2000 | grep -F 'Monero wallet address' | grep -oE '[1-9A-HJ-NP-Za-km-z]{90,110}' | tail -n1 || true)"
+    [ -n "$a" ] || die "address not in the log yet; wait a minute (sudo ./cairnport-seller.sh status)"
+    printf '\nSeller VEY address (send the VEY to sell here):\n%s\n' "$a"
+}
+
+cmd_balance() { need_root; seller_cmd balance; }
+
+cmd_backup() {
+    need_root
+    say "Write these down on paper and keep them offline. Anyone with them can take the seller's coins."
+    seller_cmd export-monero-wallet
+    seller_cmd export-bitcoin-wallet
+}
+
+cmd_status() {
+    for u in "tor@$INSTANCE" cairnport-rendezvous cairnport-seller; do printf '  %-24s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"; done
+    [ -f "$ETC/settings" ] && printf '  price %s BTC per VEY, buys %s to %s BTC\n' "$(setting PRICE)" "$(setting MIN)" "$(setting MAX)"
+    echo; journalctl -u cairnport-seller -o cat --no-pager -n 15 2>/dev/null || true
+}
+
+cmd_remove() {
+    need_root
+    systemctl disable --now cairnport-seller.service cairnport-rendezvous.service "tor@$INSTANCE.service" 2>/dev/null || true
+    say "Stopped. Wallets ($VAR), onion keys ($HS) and settings ($ETC) are kept."
+}
+
+case "${1:-}" in
+    install) shift; cmd_install "$@" ;;
+    price)   shift; cmd_price "$@" ;;
+    limits)  shift; cmd_limits "$@" ;;
+    ids)     cmd_ids ;;
+    address) cmd_address ;;
+    balance) cmd_balance ;;
+    backup)  cmd_backup ;;
+    status)  cmd_status ;;
+    remove)  cmd_remove ;;
+    *) sed -n '2,16p' "$0"; exit 1 ;;
+esac
