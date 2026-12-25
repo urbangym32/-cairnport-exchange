@@ -8,10 +8,15 @@ BRAND_SHORT = "Cairnport"
 WALLET = "Portwallet"
 TAGLINE = "Trade directly. On your terms."
 
+# BTC -> VEY swaps in Portwallet: set True only after the first real mainnet swap has worked. It changes
+# every swap pill and sentence on the site, and the live markets page's status (site/status/swaps.txt).
+SWAPS_LIVE = False
+
 # Shown at the top of every page.
 NOTICE = (
-    "<strong>Cairnport Exchange 1.0.1 for Windows and Linux is live on the VEY network.</strong> Get it only from this site's "
-    "<a href=\"download.html\">download page</a> and check its signature. Portwallet 5.1.0, with BTC → VEY swaps, is out too."
+    "<strong>Cairnport Exchange 1.0.2 for Windows and Linux is live on the VEY network.</strong> Get it only from this site's "
+    "<a href=\"download.html\">download page</a> and check its signature. Portwallet 5.1.0 is out too, " +
+    ("with BTC → VEY swaps." if SWAPS_LIVE else "with BTC → VEY swaps opening soon.")
 )
 
 FOOTER_FINE = (
@@ -45,4 +50,13 @@ SUBST = {
     "SUPPORT": _or_soon(SUPPORT),
     "MINISIGN_KEY": _or_soon(MINISIGN_KEY),
     "GPG_FINGERPRINT": _or_soon(GPG_FINGERPRINT),
+    # BTC -> VEY swap status (SWAPS_LIVE above)
+    "SWAP_PILL": ('<span class="pill pill-launch">live</span>' if SWAPS_LIVE
+                  else '<span class="pill pill-soon">opening soon</span>'),
+    "SWAP_PILL_LONG": ('<span class="pill pill-launch">BTC → VEY live</span>' if SWAPS_LIVE
+                       else '<span class="pill pill-soon">BTC → VEY opening soon</span>'),
+    "SWAP_STATE": ("BTC → VEY swaps are on in " + WALLET + " 5.1.0: open Buy VEY, and the app finds the sellers on "
+                   "the network." if SWAPS_LIVE else
+                   "BTC → VEY swaps are built into " + WALLET + " 5.1.0 and open soon, once the first sellers are "
+                   "ready. Until then the Buy VEY screen may find no sellers."),
 }

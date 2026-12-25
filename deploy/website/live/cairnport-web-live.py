@@ -29,6 +29,7 @@ PRICE_URL = os.environ.get("CP_PRICE_URL", "http://127.0.0.1:8078/getAllMarketPr
 # The restricted read-only port first; then the node's own loopback RPC, asked only the read-only get_info.
 VEY_URLS = os.environ.get("CP_VEY_URLS", "http://127.0.0.1:58089/get_info http://127.0.0.1:58081/get_info").split()
 MARKER = "<!--CAIRNPORT-LIVE-->"
+SWAPS_FILE = os.environ.get("CP_SWAPS_FILE", "/var/www/cairnport-web/current/status/swaps.txt")
 MARKET_API_FILE = os.environ.get("CP_MARKET_API_FILE", "/etc/cairnport/web/market-api.txt")
 TOR_SOCKS = os.environ.get("CP_TOR_SOCKS", "127.0.0.1:9183")
 ONION_RE = re.compile(r"^[a-z2-7]{56}\.onion(:[0-9]{1,5})?$")
@@ -283,11 +284,19 @@ def build():
         if host:
             parts.insert(0, "<h2>Open offers and trades</h2><p class=\"muted\">Offer and trade counts are not "
                             "available right now. Try again in a few minutes.</p>")
-    status.append(("Atomic swaps", "up", "BTC → VEY swaps are on in Portwallet 5.1.0"))
+    try:
+        with open(SWAPS_FILE, encoding="ascii") as f:
+            swaps_live = f.read().strip() == "live"
+    except (OSError, UnicodeDecodeError):
+        swaps_live = False
+    if swaps_live:
+        status.append(("Atomic swaps", "up", "BTC → VEY swaps are on in Portwallet 5.1.0"))
+    else:
+        status.append(("Atomic swaps", "soon", "BTC → VEY swaps are in Portwallet 5.1.0 and open soon"))
 
     if vey_part:
         parts.insert(0, vey_part)
-    pill = {"up": "pill-launch", "down": "pill-soon", "syncing": "pill-soon", "unknown": "pill-later", "later": "pill-later"}
+    pill = {"up": "pill-launch", "down": "pill-soon", "syncing": "pill-soon", "unknown": "pill-later", "later": "pill-later", "soon": "pill-soon"}
     srows = "".join(
         f"<tr><td>{html.escape(n)}</td><td><span class=\"pill {pill.get(s, 'pill-later')}\">{html.escape(s)}</span></td>"
         f"<td>{html.escape(t)}</td></tr>" for n, s, t in status)
