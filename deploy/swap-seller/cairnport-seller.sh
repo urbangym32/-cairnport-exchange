@@ -12,6 +12,7 @@
 #   sudo ./cairnport-seller.sh balance                the seller's VEY and BTC balances
 #   sudo ./cairnport-seller.sh backup                 write the wallet secrets to one file (never shown)
 #   sudo ./cairnport-seller.sh status                 what runs, prices, recent log lines
+#   sudo ./cairnport-seller.sh rekey                  new seed, wallets and peer id (old data kept aside)
 #   sudo ./cairnport-seller.sh remove                 stop and disable (wallets and onion keys stay)
 #
 # It touches nothing else on the server: its own user (cpseller), its own Tor instance
@@ -117,10 +118,10 @@ EOF
 
 setting() { sed -n "s/^$1=//p" "$ETC/settings" 2>/dev/null; }
 
-wait_peer() { # wait_peer UNIT TEXT: the peer id from the unit's log line containing TEXT
+wait_peer() { # wait_peer UNIT TEXT SINCE: the peer id from the unit's log line containing TEXT, logged after SINCE (unix time)
     local id="" i
     for i in $(seq 1 300); do
-        id="$(journalctl -u "$1" -o cat --no-pager -n 400 2>/dev/null | grep -F "$2" | grep -oE "$PEER" | tail -n1 || true)"
+        id="$(journalctl -u "$1" -o cat --no-pager --since "@$3" 2>/dev/null | grep -F "$2" | grep -oE "$PEER" | tail -n1 || true)"
         [ -n "$id" ] && { printf '%s' "$id"; return 0; }
         sleep 2
     done
@@ -156,18 +157,48 @@ cmd_install() {
     say "Rendezvous point"
     install -m 0644 "$FILES/cairnport-rendezvous.service" "$FILES/cairnport-seller.service" /etc/systemd/system/
     [ -f "$ETC/rendezvous.env" ] || printf 'VERIFIED_SELLER_ARGS=\n' > "$ETC/rendezvous.env"
-    systemctl daemon-reload; systemctl enable cairnport-rendezvous.service >/dev/null 2>&1; systemctl restart cairnport-rendezvous.service
-    wait_peer cairnport-rendezvous "Rendezvous server peer id" > "$ETC/rendezvous.peer" || die "rendezvous point did not start (journalctl -u cairnport-rendezvous)"
+    systemctl daemon-reload; systemctl enable cairnport-rendezvous.service >/dev/null 2>&1
+    t=$(date +%s); systemctl restart cairnport-rendezvous.service
+    wait_peer cairnport-rendezvous "Rendezvous server peer id" "$t" > "$ETC/rendezvous.peer" || die "rendezvous point did not start (journalctl -u cairnport-rendezvous)"
 
     say "Seller (fixed price $price BTC per VEY, buys from $min to $max BTC)"
     write_config "$price" "$min" "$max"
-    systemctl enable cairnport-seller.service >/dev/null 2>&1; systemctl restart cairnport-seller.service
-    wait_peer cairnport-seller "New listen address reported" > "$ETC/seller.peer" || die "seller did not start (journalctl -u cairnport-seller)"
+    systemctl enable cairnport-seller.service >/dev/null 2>&1
+    start_seller_and_verify
+    cmd_ids
+    say "Next: back up the wallet secrets to a file (sudo ./cairnport-seller.sh backup), then send VEY to the address from: sudo ./cairnport-seller.sh address"
+}
+
+start_seller_and_verify() { # (re)start the seller, read its peer id, let the rendezvous point trust it
+    local t; t=$(date +%s)
+    systemctl restart cairnport-seller.service
+    wait_peer cairnport-seller "New listen address reported" "$t" > "$ETC/seller.peer" || die "seller did not report its address within 10 minutes (journalctl -u cairnport-seller)"
     # The rendezvous point always lets Cairnport's own seller register (--verified-seller).
     printf 'VERIFIED_SELLER_ARGS=--verified-seller %s\n' "$(cat "$ETC/seller.peer")" > "$ETC/rendezvous.env"
     systemctl restart cairnport-rendezvous.service
+}
+
+# New seller identity (after its secrets were exposed): the old data folder is moved aside, not
+# deleted, a new seed and wallets are made, and the new peer id is verified at the rendezvous
+# point. The onions stay. Then the old wallets' balances are read, for information only.
+cmd_rekey() {
+    need_root
+    [ -d "$VAR/seller" ] || die "not installed"
+    local old="$VAR/seller.replaced-$(date +%Y%m%d%H%M%S)"
+    systemctl stop cairnport-seller.service
+    mv "$VAR/seller" "$old"
+    install -d -m 0700 -o cpseller -g cpseller "$VAR/seller"
+    say "Old seller data kept in $old; starting a new seller (can take a few minutes)"
+    start_seller_and_verify
     cmd_ids
-    say "Next: back up the wallet secrets to a file (sudo ./cairnport-seller.sh backup), then send VEY to the address from: sudo ./cairnport-seller.sh address"
+    say "Old wallets' balances (information only; reading can take a few minutes over Tor)"
+    sed "s#^dir = .*#dir = \"$old\"#" "$ETC/config.toml" > "$ETC/config-old.toml"
+    chgrp cpseller "$ETC/config-old.toml"; chmod 0640 "$ETC/config-old.toml"
+    runuser -u cpseller -- env HOME="$VAR" NO_COLOR=1 CAIRNPORT_NETWORK=tor CAIRNPORT_TOR_SOCKS=127.0.0.1:9190 \
+        CAIRNPORT_VEY_WALLET_RPC="$OPT/bin/veylorah-wallet-rpc" $(cat "$ETC/seller.env") \
+        timeout 900 "$OPT/bin/cairnport-swap-seller" --config "$ETC/config-old.toml" balance 2>&1 \
+        | grep -viE 'xprv|tprv|seed|mnemonic|spend.?key|view.?key|descriptor' | grep -iE 'balance|error|fail' | tail -n 8 || true
+    rm -f "$ETC/config-old.toml"
 }
 
 cmd_ids() {
@@ -250,5 +281,6 @@ case "${1:-}" in
     backup)  cmd_backup ;;
     status)  cmd_status ;;
     remove)  cmd_remove ;;
-    *) sed -n '2,16p' "$0"; exit 1 ;;
+    rekey)   cmd_rekey ;;
+    *) sed -n '2,17p' "$0"; exit 1 ;;
 esac
