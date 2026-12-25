@@ -8,10 +8,10 @@ BRAND_SHORT = "Cairnport"
 WALLET = "Portwallet"
 TAGLINE = "Trade directly. On your terms."
 
-# Shown at the top of every page until the first Cairnport release is out.
+# Shown at the top of every page.
 NOTICE = (
     "<strong>Cairnport Exchange 1.0.1 for Windows and Linux is live on the VEY network.</strong> Get it only from this site's "
-    "<a href=\"download.html\">download page</a> and check its signature. Portwallet and atomic swaps are coming soon."
+    "<a href=\"download.html\">download page</a> and check its signature. Portwallet 5.1.0, with BTC → VEY swaps, is out too."
 )
 
 FOOTER_FINE = (

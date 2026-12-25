@@ -283,7 +283,7 @@ def build():
         if host:
             parts.insert(0, "<h2>Open offers and trades</h2><p class=\"muted\">Offer and trade counts are not "
                             "available right now. Try again in a few minutes.</p>")
-    status.append(("Atomic swaps", "later", "switched off on mainnet until a later release"))
+    status.append(("Atomic swaps", "up", "BTC → VEY swaps are on in Portwallet 5.1.0"))
 
     if vey_part:
         parts.insert(0, vey_part)
