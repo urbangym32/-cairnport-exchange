@@ -93,14 +93,29 @@ class FileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'expected'):
             ri.read_checkpoints(self.root)
 
-    def test_release_needs_checkpoint_and_two_servers(self):
+    def test_release_needs_checkpoint_but_no_own_servers(self):
         with self.assertRaisesRegex(ValueError, 'no checkpoint'):
             ri.read_checkpoints(self.root, release=True)
+        self.el.write_text('')
+        self.assertEqual(ri.read_electrum(self.root, release=True), [])
         self.el.write_text('tcp://%s:50001\n' % ONION)
-        with self.assertRaisesRegex(ValueError, 'at least 2'):
-            ri.read_electrum(self.root, release=True)
+        self.assertEqual(len(ri.read_electrum(self.root, release=True)), 1)
         self.el.write_text('tcp://%s:50001\nssl://electrum.cairnport-example.net:50002\n' % ONION)
         self.assertEqual(len(ri.read_electrum(self.root, release=True)), 2)
+
+    def test_rendezvous_points(self):
+        peer = '12D3KooWEptgaMFJDto8vaAKYkB6bqUgpPxi2pdY6vAPFgUmJmH9'
+        rdv = self.root / ri.RENDEZVOUS
+        with self.assertRaisesRegex(ValueError, 'no rendezvous point'):
+            ri.read_rendezvous(self.root, release=True)
+        good = '/onion3/%s:8888/p2p/%s' % (ONION[:-6], peer)
+        rdv.write_text('# comment\n%s\n' % good)
+        self.assertEqual(ri.read_rendezvous(self.root, release=True), [good])
+        for bad in ('/ip4/1.2.3.4/tcp/8888/p2p/%s' % peer, '/onion3/%s:8888' % ONION[:-6],
+                    '/onion3/%s:70000/p2p/%s' % (ONION[:-6], peer), good + '\n' + good):
+            rdv.write_text(bad + '\n')
+            with self.assertRaises(ValueError):
+                ri.read_rendezvous(self.root)
 
     def test_electrum_format(self):
         for bad in ('tcp://electrum.example.net:50001', 'http://%s:50001' % ONION, 'tcp://short.onion:50001',

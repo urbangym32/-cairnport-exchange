@@ -10,16 +10,20 @@ goes through review, signed commits and the signed release tag:
   swap/portwallet/release-inputs/release-notice.txt    "key <ed25519 public key hex>" and
                                                        "url <https or onion URL>" (review L-3)
   swap/portwallet/release-inputs/verified-sellers.txt  one seller peer id per line (review L-3)
+  swap/portwallet/release-inputs/rendezvous.txt        one rendezvous point per line,
+                                                       /onion3/<onion>:<port>/p2p/<peer id>
 
 Commands:
   check [--release]                validate the files offline (full header: hash, proof of work
                                    against the target in its own bits, the minimum-work floor,
-                                   the time); --release also needs a checkpoint and 2+ servers
+                                   the time); --release also needs a checkpoint, the notice, a
+                                   verified seller and a rendezvous point
   env --github-env FILE [--release] [--var-btc V] [--var-electrum V] [--var-notice-key V]
       [--var-notice-url V] [--var-sellers V]
                                    check, then export CAIRNPORT_BTC_CHECKPOINTS,
                                    VITE_CAIRNPORT_ELECTRUM_MAINNET, CAIRNPORT_RELEASE_NOTICE_KEY,
-                                   CAIRNPORT_RELEASE_NOTICE_URL and CAIRNPORT_VERIFIED_SELLERS;
+                                   CAIRNPORT_RELEASE_NOTICE_URL, CAIRNPORT_VERIFIED_SELLERS and
+                                   VITE_CAIRNPORT_RENDEZVOUS_POINTS;
                                    fails if a repository variable is set and differs from the
                                    file; --release needs all of them
   manifest OUT                     write RELEASE-INPUTS.txt (goes into the signed SHA256SUMS)
@@ -42,6 +46,8 @@ CHECKPOINTS = Path('swap/portwallet/release-inputs/btc-checkpoints.txt')
 ELECTRUM = Path('swap/portwallet/release-inputs/electrum-mainnet.txt')
 NOTICE = Path('swap/portwallet/release-inputs/release-notice.txt')
 SELLERS = Path('swap/portwallet/release-inputs/verified-sellers.txt')
+RENDEZVOUS = Path('swap/portwallet/release-inputs/rendezvous.txt')
+RENDEZVOUS_ADDR = re.compile(r'/onion3/[a-z2-7]{56}:([1-9][0-9]{0,4})/p2p/(12D3KooW[1-9A-HJ-NP-Za-km-z]{44})')
 PEER_ID = re.compile(r'(?:12D3Koo|Qm)[1-9A-HJ-NP-Za-km-z]{39,52}')
 NOTICE_URL = re.compile(r'https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/[A-Za-z0-9._~/%-]*|http://[a-z2-7]{56}\.onion(?::[0-9]{1,5})?/[A-Za-z0-9._~/%-]*')
 
@@ -148,8 +154,9 @@ def read_electrum(root, release=False):
         if line in servers:
             raise ValueError('%s:%d: duplicate server' % (ELECTRUM, n))
         servers.append(line)
-    if release and len(servers) < 2:
-        raise ValueError('%s needs at least 2 servers for a release' % ELECTRUM)
+    # No minimum (Dave, 24 Dec 2026): the app always adds the independent public TLS servers
+    # (INDEPENDENT_ELECTRUM_MAINNET), so a release may ship with none of Cairnport's own; the
+    # Bitcoin checkpoint, which a release must have, keeps a lying server from faking the chain.
     return servers
 
 
@@ -183,6 +190,21 @@ def read_sellers(root, release=False):
     if release and not sellers:
         raise ValueError('%s names no verified seller (a release needs at least one)' % SELLERS)
     return sellers
+
+
+def read_rendezvous(root, release=False):
+    """Cairnport's rendezvous points, baked into the app so it finds the sellers (onion only)."""
+    points = []
+    for n, line in content_lines(root / RENDEZVOUS):
+        m = RENDEZVOUS_ADDR.fullmatch(line)
+        if not m or int(m.group(1)) > 65535:
+            raise ValueError('%s:%d: expected /onion3/<v3 onion>:<port>/p2p/<peer id>' % (RENDEZVOUS, n))
+        if line in points:
+            raise ValueError('%s:%d: duplicate rendezvous point' % (RENDEZVOUS, n))
+        points.append(line)
+    if release and not points:
+        raise ValueError('%s names no rendezvous point (a release needs at least one)' % RENDEZVOUS)
+    return points
 
 
 def compare_exact(name, variable, from_file):
@@ -243,8 +265,9 @@ def main():
             servers = read_electrum(root, a.release)
             key, url = read_notice(root, a.release)
             sellers = read_sellers(root, a.release)
-            print('release inputs OK: %d checkpoint(s), %d Electrum server(s), release notice %s, %d verified seller(s)'
-                  % (len(points), len(servers), 'set' if key else 'not set', len(sellers)))
+            rdv = read_rendezvous(root, a.release)
+            print('release inputs OK: %d checkpoint(s), %d Electrum server(s), release notice %s, %d verified seller(s), '
+                  '%d rendezvous point(s)' % (len(points), len(servers), 'set' if key else 'not set', len(sellers), len(rdv)))
         elif a.cmd == 'env':
             points = read_checkpoints(root, a.release)
             servers = read_electrum(root, a.release)
@@ -256,8 +279,10 @@ def main():
             compare_variable('CAIRNPORT_RELEASE_NOTICE_KEY', a.var_notice_key, key)
             compare_exact('CAIRNPORT_RELEASE_NOTICE_URL', a.var_notice_url, url)
             compare_exact('CAIRNPORT_VERIFIED_SELLERS', a.var_sellers, sellers)
+            rdv = ','.join(read_rendezvous(root, a.release))
             text = ('CAIRNPORT_BTC_CHECKPOINTS=%s\nVITE_CAIRNPORT_ELECTRUM_MAINNET=%s\nCAIRNPORT_RELEASE_NOTICE_KEY=%s\n'
-                    'CAIRNPORT_RELEASE_NOTICE_URL=%s\nCAIRNPORT_VERIFIED_SELLERS=%s\n' % (btc, electrum, key, url, sellers))
+                    'CAIRNPORT_RELEASE_NOTICE_URL=%s\nCAIRNPORT_VERIFIED_SELLERS=%s\nVITE_CAIRNPORT_RENDEZVOUS_POINTS=%s\n'
+                    % (btc, electrum, key, url, sellers, rdv))
             with open(a.github_env, 'a') as out:
                 out.write(text)
             print(text, end='')
@@ -271,7 +296,8 @@ def main():
             if key:
                 lines += ['release-notice-key %s' % key, 'release-notice-url %s' % url]
             lines += ['verified-seller %s' % s for s in read_sellers(root)]
-            for rel in (CHECKPOINTS, ELECTRUM, NOTICE, SELLERS):
+            lines += ['rendezvous-point %s' % r for r in read_rendezvous(root)]
+            for rel in (CHECKPOINTS, ELECTRUM, NOTICE, SELLERS, RENDEZVOUS):
                 if not (root / rel).exists():
                     continue
                 lines.append('file-sha256 %s %s' % (hashlib.sha256((root / rel).read_bytes()).hexdigest(), rel))
