@@ -86,6 +86,9 @@ uploads `portwallet-release` with:
 
 ## Settings for a release
 
+Step by step for the owner, one command at a time: [RELEASE-RUNBOOK.md](RELEASE-RUNBOOK.md).
+`scripts/portwallet-release-check.py` prints which inputs are ready, missing or about to run out.
+
 Release trust inputs live in reviewed files in the repository, not in GitHub repository
 variables (second sweep EP-5): a variable can be changed by anyone with admin access shortly before
 a tag, leaves no trace in git, and is covered by neither the signed tag nor the signed checksums.
