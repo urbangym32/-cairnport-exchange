@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 23 Dec 2026 12:01:31 +0000
+Subject: [PATCH] Cairnport: ask a failing price node less often and the feed's
+ node only once
+
+Every app asks each price node once a minute for the price quorum, and one of
+them a second time for the ordinary price feed. A node whose onion does not
+answer was asked every minute for ever, and every try makes Tor build several
+circuits (seen on 23 December 2026: about 50 a minute from one server).
+
+The periodic round now leaves a failing node alone for 1, 2, 4 and then 5
+minutes, and leaves the feed's own node to the feed while its answers arrive.
+A price needed at once (taking or making an offer) still asks every node.
+---
+ .../core/provider/price/PriceFeedService.java |  7 ++-
+ .../trade/cairnport/CairnportPriceQuorum.java | 50 ++++++++++++++++++-
+ .../cairnport/CairnportSecurityPassTest.java  | 27 ++++++++++
+ 3 files changed, 81 insertions(+), 3 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/provider/price/PriceFeedService.java b/core/src/main/java/haveno/core/provider/price/PriceFeedService.java
+index 3818ac5..3179562 100644
+--- a/core/src/main/java/haveno/core/provider/price/PriceFeedService.java
++++ b/core/src/main/java/haveno/core/provider/price/PriceFeedService.java
+@@ -218,18 +218,21 @@ public class PriceFeedService {
+         executor.scheduleWithFixedDelay(() -> requestQuorum(false), 0, PERIOD_SEC, TimeUnit.SECONDS);
+     }
+ 
+-    // asks each price node not already being asked; with wait, returns once they answered or after 30 seconds
++    // asks each price node not already being asked; with wait, returns once they answered or after 30 seconds. Without
++    // wait (the periodic round) a node that keeps failing is asked less often, and the feed's own node is left to it.
+     private void requestQuorum(boolean wait) {
+         if (cairnportQuorum == null || shutDownRequested) return;
+         List<Thread> started = new java.util.ArrayList<>();
+         for (String baseUrl : providersRepository.getProviderList()) {
++            if (!wait && !cairnportQuorum.due(baseUrl, priceProvider.getBaseUrl(), CairnportPriceQuorum.clock())) continue;
+             if (!quorumRequestsInFlight.add(baseUrl)) continue;
+             Thread t = new Thread(() -> {
+                 try {
+                     PriceHttpClient client = quorumClients.computeIfAbsent(baseUrl, u -> ((PriceHttpClient) httpClient).newClient());
+                     cairnportQuorum.record(baseUrl, new PriceProvider(client, baseUrl).getAll());
+                 } catch (Throwable e) {
+-                    log.info("Cairnport: price node {} did not answer: {}", baseUrl, e.toString());
++                    long pause = cairnportQuorum.failed(baseUrl, CairnportPriceQuorum.clock());
++                    log.info("Cairnport: price node {} did not answer, next try in about {} min: {}", baseUrl, pause / 60_000, e.toString());
+                 } finally {
+                     quorumRequestsInFlight.remove(baseUrl);
+                 }
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java
+index 267fe7e..97ec7d7 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPriceQuorum.java
+@@ -95,10 +95,58 @@ public final class CairnportPriceQuorum {
+     /** The latest answer of each price node host. */
+     private final Map<String, Map<String, MarketPrice>> latestByHost = new ConcurrentHashMap<>();
+ 
++    /** The regular time between two questions to a price node, and the longest wait for one that keeps failing. */
++    public static final long PERIOD_MS = 60_000;
++    static final long MAX_BACKOFF_MS = 5 * PERIOD_MS;
++
++    /** Failures in a row, and the time ({@link #clock()}) of the last failure and of the last answer, per host. */
++    private final Map<String, Integer> failures = new ConcurrentHashMap<>();
++    private final Map<String, Long> failedAt = new ConcurrentHashMap<>();
++    private final Map<String, Long> answeredAt = new ConcurrentHashMap<>();
++
++    /** Milliseconds that never jump with the computer's clock. */
++    public static long clock() {
++        return System.nanoTime() / 1_000_000;
++    }
++
+     /** Records a price node's full answer (replacing its earlier one). */
+     public void record(String baseUrl, @Nullable Map<String, MarketPrice> prices) {
++        record(baseUrl, prices, clock());
++    }
++
++    void record(String baseUrl, @Nullable Map<String, MarketPrice> prices, long now) {
+         if (baseUrl == null || prices == null) return;
+-        latestByHost.put(host(baseUrl), Map.copyOf(prices));
++        String host = host(baseUrl);
++        latestByHost.put(host, Map.copyOf(prices));
++        answeredAt.put(host, now);
++        failures.remove(host);
++        failedAt.remove(host);
++    }
++
++    /** Notes that a price node did not answer; returns how long to leave it alone (ms). */
++    public long failed(String baseUrl, long now) {
++        String host = host(baseUrl);
++        failedAt.put(host, now);
++        return backoff(failures.merge(host, 1, Integer::sum));
++    }
++
++    /** 1, 2, 4 and then every 5 minutes: every try costs several Tor circuits when a node's onion is unreachable. */
++    static long backoff(int failures) {
++        return failures <= 0 ? 0 : Math.min(MAX_BACKOFF_MS, PERIOD_MS << Math.min(failures - 1, 10));
++    }
++
++    /**
++     * Whether the periodic round should ask this price node now: not while it is left alone after failures, and not
++     * when the ordinary price feed is asking the same node every minute anyway (its answers are recorded here too).
++     */
++    public boolean due(String baseUrl, @Nullable String feedUrl, long now) {
++        String host = host(baseUrl);
++        Long failed = failedAt.get(host);
++        // half a period of slack, so a round that starts a moment early does not skip a whole turn
++        if (failed != null && now - failed < backoff(failures.getOrDefault(host, 1)) - PERIOD_MS / 2) return false;
++        Long answered = answeredAt.get(host);
++        boolean servedByFeed = feedUrl != null && !feedUrl.isEmpty() && host(feedUrl).equals(host);
++        return !(servedByFeed && answered != null && now - answered < PERIOD_MS + PERIOD_MS / 2);
+     }
+ 
+     /** The payment coin's USD price agreed by the price nodes, or null when they do not agree or too few answered. */
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index eeae704..40f7fec 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -1317,6 +1317,33 @@ public class CairnportSecurityPassTest {
+         assertTrue(CairnportPriceQuorum.providers(List.of("http://evil.onion/")).stream().noneMatch(u -> u.contains("evil")));
+     }
+ 
++    @Test
++    public void failingPriceNodeIsAskedLessOftenAndTheFeedsNodeNotTwice() {
++        String a = "http://a.onion/", b = "http://b.onion/";
++        CairnportPriceQuorum quorum = new CairnportPriceQuorum();
++        assertTrue(quorum.due(a, a, 0)); // nothing known yet: ask every node
++        assertTrue(quorum.due(b, a, 0));
++        quorum.record(a, prices(150.0, 0.0015, 1), 2_000);
++        quorum.record(b, prices(150.0, 0.0015, 1), 2_000);
++        assertFalse(quorum.due(a, a, 60_000)); // the feed asks a itself
++        assertTrue(quorum.due(b, a, 60_000));
++        assertTrue(quorum.due(a, b, 60_000)); // the feed moved on to b
++        assertTrue(quorum.due(a, a, 120_000)); // the feed's answers stopped
++        // the periodic rounds that ask b while it stays dead: after 1, 2, 4 and then every 5 minutes
++        java.util.List<Long> asked = new java.util.ArrayList<>();
++        for (long minute = 1; minute <= 20; minute++) {
++            if (!quorum.due(b, a, minute * 60_000)) continue;
++            asked.add(minute);
++            quorum.failed(b, minute * 60_000 + 5_000);
++        }
++        assertEquals(List.of(1L, 2L, 4L, 8L, 13L, 18L), asked);
++        // one answer (here through the feed) ends the waiting
++        quorum.record(b, prices(150.0, 0.0015, 1), 20 * 60_000);
++        assertTrue(quorum.due(b, a, 21 * 60_000));
++        assertEquals(60_000, quorum.failed(b, 21 * 60_000));
++        assertEquals(300_000, CairnportPriceQuorum.backoff(1_000_000));
++    }
++
+     @Test
+     public void n7DataCompleteNeedsTwoSeeds() {
+         // two different seeds must have answered in full; one fast seed withholding the newest PAUSE is not enough
+-- 
+2.43.0
+
