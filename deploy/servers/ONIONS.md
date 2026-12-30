@@ -12,3 +12,7 @@ Seed nodes:
 Price nodes:
 - `http://gopwyxkt5tk2f45dmvbtkuuuoeryk3erorjpclp7fdz2ntlageok4nad.onion/`
 - `http://pm5oox6vl4dgdmc2usww6pav6hw3coqanu3pal5fb5zrybjwu6suz7yd.onion/`
+- `http://hua7siz2piprt62ncwwpw4b5vmczalb2iafz4ucu4uez6dt7dvj4suid.onion/` (1.0.4, Haveno 0242)
+
+Rollback witness (deploy/witness, `CairnportTradeSafety.MAINNET_WITNESS_URL`, 1.0.4):
+- `http://rovcfl5me3ugph2sgbb6fbip4chydq3uxhcipwcrc5advd3ebkv7ymid.onion/`

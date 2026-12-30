@@ -137,7 +137,7 @@ those rounds must use jars built from the whole series, with their sums regenera
 
     git -C <haveno> am <repo>/patches/haveno/*.patch                 # the whole series
     scripts/build-jitpack-deps.sh <haveno>                            # as above
-    scripts/build-monero-java.sh <haveno>                             # monero-java 0.8.65-vey7 now; it prints the
+    scripts/build-monero-java.sh <haveno>                             # monero-java 0.8.65-vey8 now; it prints the
                                                                       # expected hash, and Gradle's verification
                                                                       # metadata refuses any other jar
     cp <wallet-bins archive> <haveno>/.localnet/cairnport-vey-bins-linux-x86_64.tar.gz

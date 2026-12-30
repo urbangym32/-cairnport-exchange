@@ -1,0 +1,201 @@
+From 4581f2d3c4663a76b84e5cbc65fbac1e7ed8191e Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Wed, 30 Dec 2026 04:13:36 +0000
+Subject: [PATCH 237/238] Cairnport: witness review fixes (enrolment proof of
+ work, lost key not replaced, join again after a witness reset)
+
+---
+ .../trade/cairnport/CairnportTradeSafety.java | 119 ++++++++++++++++--
+ 1 file changed, 109 insertions(+), 10 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+index e1ecb60..361b29a 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportTradeSafety.java
+@@ -131,6 +131,23 @@ public final class CairnportTradeSafety {
+         return (WITNESS_URL_SETTING.isEmpty() && url.equals(MAINNET_WITNESS_URL)) || Boolean.getBoolean("cairnport.witnessOpenEnrolment");
+     }
+ 
++    /** A trade whose guard state is already bound to a witness (its pin set), or null. */
++    private static String tradeBoundToAWitness() {
++        for (File dir : new File[] {getAnchorDir(), getMirrorDir()}) {
++            File[] files = dir.listFiles((d, n) -> n.endsWith(".json"));
++            if (files == null) continue;
++            for (File g : files) {
++                try {
++                    State st = GSON.fromJson(Files.readString(g.toPath(), StandardCharsets.UTF_8), State.class);
++                    if (st != null && st.witnessPin != null) return g.getName().replaceFirst("\\.json$", "");
++                } catch (Exception e) {
++                    return g.getName(); // unreadable: treat as bound (fail closed)
++                }
++            }
++        }
++        return null;
++    }
++
+     static File ownWitnessKeyFile() {
+         return new File(Config.appDataDir(), "cairnport" + File.separator + "witness-key");
+     }
+@@ -144,20 +161,37 @@ public final class CairnportTradeSafety {
+                 if (!t.matches("[0-9a-f]{64}")) throw new IllegalStateException("Cairnport: the witness key file " + f + " is damaged; restore it from a backup");
+                 return t;
+             }
++            // review H5: a trade already bound to a witness key would be stranded by a new key: never replace a lost key
++            // silently, ask for the backup instead
++            String bound = tradeBoundToAWitness();
++            if (bound != null)
++                throw new IllegalStateException("Cairnport: this node's witness key (" + f + ") is missing, but trade " + bound
++                        + " is protected with it. Restore the file witness-key from your backup of the Cairnport data folder;"
++                        + " a new key cannot sign for that trade");
+             byte[] b = new byte[32];
+             new java.security.SecureRandom().nextBytes(b);
+             String t = HexFormat.of().formatHex(b);
+             File dir = f.getParentFile();
+             if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+-            File tmp = new File(dir, f.getName() + ".tmp");
+-            Files.writeString(tmp.toPath(), t, StandardCharsets.UTF_8);
+-            haveno.common.file.FileUtil.setOwnerOnlyPermissions(tmp.toPath());
+-            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp, true)) {
++            File tmp = new File(dir, f.getName() + ".new-" + HexFormat.of().formatHex(b, 0, 4));
++            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
++                out.write(t.getBytes(StandardCharsets.UTF_8));
+                 out.getFD().sync();
+             }
+-            Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+-            log.info("Cairnport: made this node's own witness key ({})", f);
+-            return t;
++            haveno.common.file.FileUtil.setOwnerOnlyPermissions(tmp.toPath());
++            try {
++                Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE); // never over an existing key
++            } catch (java.nio.file.FileAlreadyExistsException race) {
++                Files.deleteIfExists(tmp.toPath());
++            }
++            try (java.nio.channels.FileChannel d = java.nio.channels.FileChannel.open(dir.toPath(), java.nio.file.StandardOpenOption.READ)) {
++                d.force(true); // the new name survives a crash (not possible on every system)
++            } catch (IOException | UnsupportedOperationException ignored) {
++            }
++            String kept = Files.readString(f.toPath(), StandardCharsets.UTF_8).trim(); // the key on disk is the one used
++            if (!kept.matches("[0-9a-f]{64}")) throw new IllegalStateException("Cairnport: the new witness key file " + f + " is damaged");
++            log.info("Cairnport: made this node's own witness key ({}); keep it in your backups", f);
++            return kept;
+         } catch (IOException e) {
+             throw new IllegalStateException("Cairnport: cannot read or make the witness key " + f + ": " + e.getMessage(), e);
+         }
+@@ -169,7 +203,7 @@ public final class CairnportTradeSafety {
+      */
+     private static volatile String witnessToken;
+ 
+-    private static String witnessToken() {
++    private static synchronized String witnessToken() { // review M3: one key even when threads start together
+         if (witnessToken == null) witnessToken = openEnrolment() ? ownWitnessToken() : readToken(System.getProperty("cairnport.witnessTokenFile", "").replace("%n", nodeName()));
+         return witnessToken;
+     }
+@@ -678,6 +712,8 @@ public final class CairnportTradeSafety {
+          */
+         static synchronized void enrol(String node) throws Exception {
+             if (enrolled) return;
++            String urlProblem = witnessUrlProblem(witnessUrl());
++            if (urlProblem != null) throw new IOException(urlProblem + "; not enrolling"); // the key travels in the request
+             String key = sha256(witnessToken());
+             byte[] n = new byte[16];
+             NONCES.nextBytes(n);
+@@ -688,8 +724,9 @@ public final class CairnportTradeSafety {
+             java.util.Map<String, String> body = new java.util.LinkedHashMap<>();
+             body.put("node", node);
+             body.put("key", key);
++            body.put("work", enrolmentWork(node, key));
+             haveno.common.cairnport.CairnportHttp.Response r = haveno.common.cairnport.CairnportHttp.request("POST", URI.create(witnessBase() + "/v2/enrol"),
+-                    headers, new Gson().toJson(body).getBytes(StandardCharsets.UTF_8), Duration.ofSeconds(30), Duration.ofSeconds(30));
++                    headers, new Gson().toJson(body).getBytes(StandardCharsets.UTF_8), Duration.ofSeconds(15), Duration.ofSeconds(15));
+             String expected = mac("cairnport-witness-v2|enrol|" + node + "|" + nonce + "|" + r.status + "|" + sha256(r.body()));
+             String got = r.header("X-Cairnport-Mac") == null ? "" : r.header("X-Cairnport-Mac");
+             if (r.status != 200) throw new IOException("the witness refused this node's enrolment (HTTP " + r.status + "): " + r.body());
+@@ -699,7 +736,68 @@ public final class CairnportTradeSafety {
+             log.info("Cairnport: joined the external witness as {}", node);
+         }
+ 
++        static final int ENROL_BITS = 22;
++
++        /**
++         * Review H2: the witness asks a proof of work for a new enrolment (about 2^22 hashes, a few seconds once). It is
++         * kept next to the key, so it is made once per key.
++         */
++        static String enrolmentWork(String node, String key) throws Exception {
++            File f = new File(ownWitnessKeyFile().getPath() + ".work");
++            if (f.exists()) {
++                String w = Files.readString(f.toPath(), StandardCharsets.UTF_8).trim();
++                if (workOk(node, key, w)) return w;
++            }
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            String prefix = "cairnport-witness-enrol|" + node + "|" + key + "|";
++            for (long n = 0; ; n++) {
++                byte[] d = md.digest((prefix + n).getBytes(StandardCharsets.UTF_8));
++                if (leadingZeroBits(d) >= ENROL_BITS) {
++                    String w = Long.toString(n);
++                    try {
++                        Files.writeString(f.toPath(), w, StandardCharsets.UTF_8);
++                    } catch (IOException e) {
++                        log.warn("Cairnport: cannot keep the witness enrolment work: {}", e.getMessage());
++                    }
++                    return w;
++                }
++            }
++        }
++
++        static boolean workOk(String node, String key, String w) throws Exception {
++            if (!w.matches("[0-9]{1,20}")) return false;
++            byte[] d = MessageDigest.getInstance("SHA-256").digest(("cairnport-witness-enrol|" + node + "|" + key + "|" + w).getBytes(StandardCharsets.UTF_8));
++            return leadingZeroBits(d) >= ENROL_BITS;
++        }
++
++        static int leadingZeroBits(byte[] d) {
++            int bits = 0;
++            for (byte b : d) {
++                if (b == 0) { bits += 8; continue; }
++                return bits + Integer.numberOfLeadingZeros(b & 0xff) - 24;
++            }
++            return bits;
++        }
++
+         private static haveno.common.cairnport.CairnportHttp.Response send(String method, String node, String trade, String body) throws Exception {
++            try {
++                return sendOnce(method, node, trade, body);
++            } catch (WitnessForgotUs e) {
++                // review M2: the witness no longer knows this node (its enrolment list was lost or this node was
++                // forgotten as unused): enrol again once, then repeat the request
++                enrolled = false;
++                log.warn("Cairnport: the witness does not know this node any more; enrolling again");
++                return sendOnce(method, node, trade, body);
++            }
++        }
++
++        static final class WitnessForgotUs extends IOException {
++            WitnessForgotUs() {
++                super("the witness does not know this node");
++            }
++        }
++
++        private static haveno.common.cairnport.CairnportHttp.Response sendOnce(String method, String node, String trade, String body) throws Exception {
+             if (openEnrolment()) enrol(node);
+             String base = witnessBase();
+             String path = "/v1/" + node + "/" + trade;
+@@ -718,6 +816,7 @@ public final class CairnportTradeSafety {
+                     body == null ? null : body.getBytes(StandardCharsets.UTF_8), Duration.ofSeconds(5), Duration.ofSeconds(10));
+             String expected = mac("cairnport-witness-v2|resp|" + method + "|" + path + "|" + nonce + "|" + r.status + "|" + sha256(r.body()));
+             String got = r.header("X-Cairnport-Mac") == null ? "" : r.header("X-Cairnport-Mac");
++            if (r.status == 401 && got.isEmpty() && openEnrolment() && enrolled) throw new WitnessForgotUs(); // retried once by send
+             if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), got.getBytes(StandardCharsets.UTF_8))) {
+                 throw new IOException("witness response not authenticated (HTTP " + r.status + "): not the witness holding this node's key, or altered");
+             }
+@@ -775,7 +874,7 @@ public final class CairnportTradeSafety {
+         if (state.witnessOffered == null) state.witnessOffered = new ArrayList<>();
+         final long ack = state.witnessAcked;
+         state.witnessOffered.removeIf(o -> o.seq < ack); // the persisted acknowledgement covers these
+-        if (!witnessUrl().isEmpty() && state.witnessPin == null && pinProblem() == null) state.witnessPin = witnessPinNow(); // bound at first use
++        if (!witnessUrl().isEmpty() && witnessUrlProblem(witnessUrl()) == null && state.witnessPin == null && pinProblem() == null) state.witnessPin = witnessPinNow(); // bound at first use
+         if (!witnessUrl().isEmpty() && state.witnessOffered.size() < maxWitnessOffers()) {
+             // recorded in the same write as the state, before the PUT that may make the witness hold it
+             WitnessOffer o = new WitnessOffer();
+-- 
+2.43.0
+
