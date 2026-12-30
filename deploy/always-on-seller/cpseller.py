@@ -420,10 +420,17 @@ def cmd_withdraw(address):
     print("Sent:", *d("Wallets", "RelayXmrTxs", d.pb.Relay(metadatas=[t.metadata for t in txs]), 600).hashes)
 
 
-def cmd_status():
-    i = vey_info()
-    print(f"VEY node: block {i['height']}, in sync: {'yes' if i.get('synchronized') else 'no'}")
+def cmd_nodes():
+    try:
+        i = vey_info()
+        print(f"VEY node: block {i['height']} of {max(i.get('target_height') or 0, i['height'])}, in sync: {'yes' if i.get('synchronized') else 'not yet'}")
+    except (OSError, ValueError):
+        print("VEY node: starting")
     print("Bitcoin nodes:", btc_problem() or "both in sync and agree")
+
+
+def cmd_status():
+    cmd_nodes()
     d = Daemon()
     try:
         b = d("Wallets", "GetBalances", d.s("")).balances.xmr

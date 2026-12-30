@@ -1,6 +1,7 @@
 #!/bin/bash
 # Cairnport always-on seller: one dedicated Ubuntu 24.04/26.04 server that keeps VEY offers up and finishes the sales
 # while the seller's own computer is off. Run as root:
+#   ./cairnport-seller-box.sh nodes         first step: updates, firewall, key-only login, the VEY and Bitcoin nodes; no wallet, no app
 #   ./cairnport-seller-box.sh setup         install everything, start it, link the Bitcoin payout wallet (safe to run again)
 #   ./cairnport-seller-box.sh status        what runs, how far the nodes are, balance, offers, open sales
 #   ./cairnport-seller-box.sh sell SIZE OPEN TOTAL   keep OPEN offers of SIZE VEY each up until TOTAL VEY is sold or on offer
@@ -10,7 +11,7 @@
 #   ./cairnport-seller-box.sh lock-login    key-only SSH login; refuses unless this very login used a key
 set -Eeuo pipefail
 trap 'echo "== FAILED at line $LINENO (exit $?): $BASH_COMMAND" >&2' ERR
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 TAG=${CAIRNPORT_TAG:-haveno-v1.0.4-mainnet}
 REL=https://github.com/urbangym32/-cairnport-exchange/releases/download/$TAG
 MINISIGN_KEY=RWSGjfLcT97lL4ntL/dMbG9LhlLqtiTHZraFItiM3gsxKx+K9gafK4by
@@ -59,10 +60,16 @@ packages() {
     timedatectl set-ntp true 2>/dev/null || true
 }
 
+updates() {
+    say "Installing Ubuntu's own updates (a few minutes), and switching on automatic security updates"
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+    apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -y -q upgrade >/dev/null
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' | write_file /etc/apt/apt.conf.d/20auto-upgrades 644
+}
+
 firewall() {
-    local port; port="$(awk '{print $4}' <<<"${SSH_CONNECTION:-}")"
-    ufw allow 22/tcp >/dev/null
-    [ -z "$port" ] || ufw allow "$port/tcp" >/dev/null
+    # every port this server's SSH answers on stays open, so the firewall cannot lock anyone out
+    local port; for port in 22 $(sshd -T 2>/dev/null | awk '/^port /{print $2}'); do ufw allow "$port/tcp" >/dev/null; done
     ufw default deny incoming >/dev/null; ufw default allow outgoing >/dev/null
     ufw --force enable >/dev/null
 }
@@ -175,6 +182,33 @@ U
     fi
 }
 
+kit_files() {
+    install -m 644 "$HERE/cpseller.py" "$LIB/cpseller.py"; install -m 755 "$HERE/seller-watch.sh" "$LIB/seller-watch.sh"
+    install -d -m 755 $OPT/seller-kit/always-on-seller $OPT/seller-kit/vey-node
+    [ "$HERE" = "$OPT/seller-kit/always-on-seller" ] || { cp "$HERE"/*.sh "$HERE"/*.py $OPT/seller-kit/always-on-seller/; cp "$HERE/../vey-node/vey-node-upgrade.py" $OPT/seller-kit/vey-node/; }
+    ln -sfn $OPT/seller-kit/always-on-seller/cairnport-seller-box.sh /usr/local/sbin/cairnport-seller
+    write_file /etc/systemd/system/cairnport-seller-watch.service 644 <<U
+[Unit]
+Description=Cairnport seller: second Bitcoin node and own-onion check
+
+[Service]
+Type=oneshot
+ExecStart=$LIB/seller-watch.sh
+TimeoutStartSec=3h
+U
+    write_file /etc/systemd/system/cairnport-seller-watch.timer 644 <<'U'
+[Unit]
+Description=Cairnport seller check every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target
+U
+}
+
 daemon() {
     say "Cairnport $TAG"
     local t h; t="$(mktemp -d)"
@@ -187,10 +221,6 @@ daemon() {
     h="$(sha256sum "$t/daemon.jar" | cut -c1-16)"
     install -d -m 755 "$OPT/daemon/$h"; install -m 644 "$t/daemon.jar" "$OPT/daemon/$h/daemon.jar"; ln -sfn "$OPT/daemon/$h" "$OPT/daemon/current"
     rm -rf "$t"
-    install -m 644 "$HERE/cpseller.py" "$LIB/cpseller.py"; install -m 755 "$HERE/seller-watch.sh" "$LIB/seller-watch.sh"
-    install -d -m 755 $OPT/seller-kit/always-on-seller $OPT/seller-kit/vey-node
-    [ "$HERE" = "$OPT/seller-kit/always-on-seller" ] || { cp "$HERE"/*.sh "$HERE"/*.py $OPT/seller-kit/always-on-seller/; cp "$HERE/../vey-node/vey-node-upgrade.py" $OPT/seller-kit/vey-node/; }
-    ln -sfn $OPT/seller-kit/always-on-seller/cairnport-seller-box.sh /usr/local/sbin/cairnport-seller
     local f; for f in api-password account-password; do
         [ -s $NODE/$f ] || openssl rand -hex 24 | tr -d '\n' | write_file $NODE/$f 640 root:cpseller
     done
@@ -255,35 +285,20 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 U
-    write_file /etc/systemd/system/cairnport-seller-watch.service 644 <<U
-[Unit]
-Description=Cairnport seller: second Bitcoin node and own-onion check
-
-[Service]
-Type=oneshot
-ExecStart=$LIB/seller-watch.sh
-TimeoutStartSec=3h
-U
-    write_file /etc/systemd/system/cairnport-seller-watch.timer 644 <<'U'
-[Unit]
-Description=Cairnport seller check every 5 minutes
-
-[Timer]
-OnBootSec=5min
-OnUnitInactiveSec=5min
-
-[Install]
-WantedBy=timers.target
-U
     [ -e $ETC/seller.json ] || echo '{"enabled": false, "size": 0, "open": 0, "total": 0}' | write_file $ETC/seller.json 644
 }
 
-start_all() {
+start_nodes() {
     systemctl daemon-reload
-    systemctl enable -q cp-vey cp-btc1 cairnport-seller cairnport-seller-offers cairnport-seller-watch.timer
+    systemctl enable -q cp-vey cp-btc1 cairnport-seller-watch.timer
     systemctl restart cp-vey cp-btc1
     if [ -e /var/lib/cpnodes/.btc-ready ]; then systemctl enable -q cp-btc2; systemctl restart cp-btc2; fi
     systemctl start cairnport-seller-watch.timer
+}
+
+start_all() {
+    start_nodes
+    systemctl enable -q cairnport-seller cairnport-seller-offers
     say "Waiting for the VEY node to catch up (this can take an hour on a new server)"
     $PY wait-vey
     say "Starting Cairnport (the first start creates its wallet, up to 10 minutes)"
@@ -291,8 +306,25 @@ start_all() {
     systemctl restart cairnport-seller-offers
 }
 
+cmd_nodes() {
+    preflight; packages; updates; firewall; users; tor_setup; vey_node; bitcoin_nodes; kit_files
+    touch $ETC/seller-installed
+    say "Starting the VEY node and the first Bitcoin node"
+    start_nodes
+    sleep 20
+    local u; for u in tor@default cp-vey cp-btc1; do systemctl is-active -q $u || { journalctl -u $u -n 20 --no-pager | cut -c1-240; die "$u did not start"; }; done
+    say "Login"
+    (cmd_lock_login) || echo "Password login stays on for now; everything else is fine."
+    cmd_status
+    echo "== SERVER READY. The nodes download by themselves from here; your PC can be off."
+    if [ -e /run/reboot-required ] && [ ! -e $ETC/no-reboot ]; then
+        echo "== The server restarts once now, to use its updates. The nodes start again by themselves."
+        systemd-run -q --on-active=5 systemctl reboot
+    fi
+}
+
 cmd_setup() {
-    preflight; packages; firewall; users; tor_setup; vey_node; bitcoin_nodes; daemon
+    preflight; packages; firewall; users; tor_setup; vey_node; bitcoin_nodes; kit_files; daemon
     touch $ETC/seller-installed
     start_all
     $PY link-wallet
@@ -315,21 +347,28 @@ cmd_status() {
         printf '%-30s %s, at boot: %s\n' "$s" "$(systemctl is-active "$s" || true)" "$(systemctl is-enabled "$s" 2>/dev/null || true)"
     done
     df -h --output=avail,pcent /var | tail -1 | awk '{print "disk free: "$1" ("$2" used)"}'
-    $PY status
+    if [ -s $NODE/api-password ]; then $PY status; else $PY nodes; fi
 }
 
 cmd_lock_login() {
-    local pid; pid="$(awk '{print $2}' <<<"${SSH_CONNECTION:-}")"
+    # sudo drops SSH_CONNECTION: find the login this command came from
+    local pid c="${SSH_CONNECTION:-}" p=$$
+    while [ -z "$c" ] && [ "$p" -gt 1 ]; do
+        c="$(tr '\0' '\n' < /proc/$p/environ | sed -n 's/^SSH_CONNECTION=//p' | head -n1)"
+        p="$(awk '/^PPid:/{print $2}' /proc/$p/status)"
+    done
+    pid="$(awk '{print $2}' <<<"$c")"
     [ -n "$pid" ] || die "run this from an SSH login"
-    journalctl -q --no-pager -t sshd -t sshd-session --since -1day | grep -q "Accepted publickey for root from .* port $pid " || die "this login did not use a key; password login is left on"
+    journalctl -q --no-pager -t sshd -t sshd-session -t sshd-auth --since -1day | grep -q -E "Accepted publickey for [^ ]+ from .* port $pid " || die "this login did not use a key; password login is left on"
     printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' | write_file /etc/ssh/sshd_config.d/00-cairnport.conf 644
     if ! sshd -t; then rm -f /etc/ssh/sshd_config.d/00-cairnport.conf; die "ssh settings refused, nothing changed"; fi
-    systemctl reload ssh
+    systemctl reload ssh 2>/dev/null || systemctl try-restart ssh || true   # on a socket-started ssh each login reads the new settings
     sshd -T -C user=root,host=x,addr=127.0.0.1 | grep -q '^passwordauthentication no' || die "password login is still on"
     echo "== Login now needs the key on your PC; password login is off"
 }
 
 case "${1:-}" in
+    nodes) cmd_nodes ;;
     setup) cmd_setup ;;
     status) cmd_status ;;
     sell) shift; $PY sell "$@" ;;
@@ -338,5 +377,5 @@ case "${1:-}" in
     backup) cmd_backup ;;
     link-wallet) $PY link-wallet ;;
     lock-login) cmd_lock_login ;;
-    *) die "usage: cairnport-seller setup | status | sell SIZE OPEN TOTAL | stop | withdraw ADDRESS | backup | link-wallet | lock-login" ;;
+    *) die "usage: cairnport-seller nodes | setup | status | sell SIZE OPEN TOTAL | stop | withdraw ADDRESS | backup | link-wallet | lock-login" ;;
 esac
