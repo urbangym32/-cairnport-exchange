@@ -11,6 +11,8 @@ from electrum.commands import Commands  # noqa: E402
 from electrum.simple_config import SimpleConfig  # noqa: E402
 from electrum.wallet import create_new_wallet  # noqa: E402
 
+# Electrum's thread would keep a failed test alive
+sys.excepthook = lambda *e: (sys.__excepthook__(*e), sys.stderr.flush(), os._exit(1))
 loop, stop, thread = util.create_and_start_event_loop()
 config = SimpleConfig({"electrum_path": "/tmp/el-home"})
 
@@ -29,7 +31,7 @@ def console(w, line):
 
 os.makedirs("/tmp/el-home", exist_ok=True)
 good, other = wallet("good"), wallet("other")
-p = pexpect.spawn("bash", [box, "setup"], timeout=5400, encoding="utf-8", dimensions=(50, 4000))
+p = pexpect.spawn("bash", [box, "setup"], timeout=3000, encoding="utf-8", dimensions=(50, 4000))
 p.logfile_read = sys.stdout
 p.expect("Is this true for you")
 p.sendline("yes")
@@ -49,4 +51,5 @@ print("\nTEST first address by the kit:", p.match.group(1))
 p.expect("== SETUP DONE")
 p.expect(pexpect.EOF)
 p.close()
-sys.exit(p.exitstatus)
+sys.stdout.flush()
+os._exit(p.exitstatus or 0)

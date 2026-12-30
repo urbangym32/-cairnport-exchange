@@ -72,7 +72,7 @@ service Trades {
   rpc CompleteTrade (S) returns (E) {}
   rpc ConfirmPaymentReceived (S) returns (E) {}
 }
-message TradesRequest { optional int32 category = 1; }
+message TradesRequest { oneof o { int32 category = 1; } }
 message Trade { string trade_id = 2; string short_id = 3; uint64 date = 4; string role = 5; uint64 amount = 6; string phase = 21; string dispute_state = 24;
   bool is_payment_received = 29; bool is_payout_published = 30; bool is_payout_unlocked = 32; bool is_completed = 33; string trade_volume = 36; }
 message TradesReply { repeated Trade trades = 1; }

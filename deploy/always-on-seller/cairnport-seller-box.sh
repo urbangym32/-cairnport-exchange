@@ -249,7 +249,7 @@ Group=cpseller
 SupplementaryGroups=debian-tor cairnport-rpc
 WorkingDirectory=/var/lib/cpseller
 StandardInput=null
-ExecStart=/usr/bin/java -Xmx1800m -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism -XX:+ExitOnOutOfMemoryError \\
+ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xmx1800m -XX:-UseBASE64Intrinsics -XX:+DisableAttachMechanism -XX:+ExitOnOutOfMemoryError \\
   -Dcairnport.btcRpc=http://127.0.0.1:8332,http://127.0.0.1:8342 -Dcairnport.btcRpcUser=cairnport -Dcairnport.btcRpcPasswordFile=$ETC/btc-rpc-password \\
   -cp $OPT/daemon/current/daemon.jar haveno.daemon.app.HavenoDaemonMain \\
   --baseCurrencyNetwork=VEY_MAINNET --appDataDir=$DATA --nodePort=9990 --apiPort=9980 \\
