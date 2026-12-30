@@ -110,7 +110,13 @@ class Daemon:
 
     def __call__(self, service, method, req=None, timeout=180):
         stub = getattr(self.g, service + "Stub")(self.ch)
-        return getattr(stub, method)(req if req is not None else self.pb.E(), metadata=self.md, timeout=timeout)
+        for wait in (1.2, 2, 5, 15, None):
+            try:
+                return getattr(stub, method)(req if req is not None else self.pb.E(), metadata=self.md, timeout=timeout)
+            except self.grpc.RpcError as e:  # the app allows about one call of a kind per second
+                if wait is None or "maximum allowed number" not in (e.details() or ""):
+                    raise
+                time.sleep(wait)
 
     def s(self, v):
         return self.pb.S(v=v)
