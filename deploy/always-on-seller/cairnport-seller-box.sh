@@ -7,6 +7,7 @@
 #   ./cairnport-seller-box.sh sell SIZE OPEN TOTAL   keep OPEN offers of SIZE VEY each up until TOTAL VEY is sold or on offer
 #   ./cairnport-seller-box.sh stop          take the offers down and place no more (open sales still finish)
 #   ./cairnport-seller-box.sh withdraw ADDRESS       send every free VEY on this server to ADDRESS
+#   ./cairnport-seller-box.sh release SALE      release one sale by hand (status says when one needs it); checks both Bitcoin nodes first
 #   ./cairnport-seller-box.sh backup        write /root/cairnport-seller-backup.tar (keys inside: copy it off, then delete)
 #   ./cairnport-seller-box.sh lock-login    key-only SSH login; refuses unless this very login used a key
 set -Eeuo pipefail
@@ -382,8 +383,9 @@ case "${1:-}" in
     sell) shift; $PY sell "$@" ;;
     stop) $PY stop ;;
     withdraw) shift; $PY withdraw "$@" ;;
+    release) shift; $PY release "$@" ;;
     backup) cmd_backup ;;
     link-wallet) $PY link-wallet ;;
     lock-login) cmd_lock_login ;;
-    *) die "usage: cairnport-seller nodes | setup | status | sell SIZE OPEN TOTAL | stop | withdraw ADDRESS | backup | link-wallet | lock-login" ;;
+    *) die "usage: cairnport-seller nodes | setup | status | sell SIZE OPEN TOTAL | stop | withdraw ADDRESS | release SALE | backup | link-wallet | lock-login" ;;
 esac

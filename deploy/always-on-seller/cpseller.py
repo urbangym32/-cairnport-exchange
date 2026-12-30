@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Client for the always-on seller's Cairnport daemon and its two Bitcoin nodes (see cairnport-seller-box.sh)."""
+from decimal import Decimal
 import base64, hashlib, json, os, re, secrets, socket, struct, sys, tempfile, time, urllib.error, urllib.request
 
 NODE = "/etc/cairnport/nodes/seller"
@@ -69,6 +70,7 @@ service Trades {
   rpc GetTrades (TradesRequest) returns (TradesReply) {}
   rpc GetDepositFeeQuote (QuoteRequest) returns (S) {}
   rpc CompleteTrade (S) returns (E) {}
+  rpc ConfirmPaymentReceived (S) returns (E) {}
 }
 message TradesRequest { optional int32 category = 1; }
 message Trade { string trade_id = 2; string short_id = 3; uint64 date = 4; string role = 5; uint64 amount = 6; string phase = 21; string dispute_state = 24;
@@ -131,12 +133,12 @@ class RpcError(Exception):
     pass
 
 
-def btc(port, method, *params):
+def btc(port, method, *params, timeout=60):
     auth = base64.b64encode(("cairnport:" + read("/etc/cairnport/btc-rpc-password")).encode()).decode()
     r = urllib.request.Request(f"http://127.0.0.1:{port}/", json.dumps({"method": method, "params": params}).encode(),
                                {"Authorization": "Basic " + auth, "Content-Type": "application/json"})
     try:
-        body = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=60).read()
+        body = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=timeout).read()
     except urllib.error.HTTPError as e:
         body = e.read()
     out = json.loads(body)
@@ -410,6 +412,39 @@ def cmd_stop():
     print("Selling is off. Open sales still finish by themselves.")
 
 
+def by_hand(trade_id):
+    """True when the app leaves this sale's release to the seller (the paying transaction moves more than 15 BTC in all)."""
+    try:
+        return json.loads(read(DATA + "/cairnport-payment-watch-state.json"))["trades"][trade_id].get("confirmations", 0) > 100
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def cmd_release(short):
+    """Release one sale by hand, but only when both Bitcoin nodes show its full payment."""
+    d = Daemon()
+    t = next((t for t in d("Trades", "GetTrades", d.pb.TradesRequest(category=0)).trades if t.short_id == short), None)
+    if not t:
+        sys.exit("no open sale " + short)
+    if t.is_payout_published:
+        sys.exit("this sale is already released")
+    if t.dispute_state not in ("", "NO_DISPUTE"):
+        sys.exit("this sale is with the arbitrator (" + t.dispute_state + ")")
+    address = json.loads(read(DATA + "/cairnport-payment-watch-state.json"))["trades"][t.trade_id]["address"]
+    due = Decimal(t.trade_volume)
+    print(f"Looking for {due} BTC on {address}, on both Bitcoin nodes (a few minutes)...", flush=True)
+    for name, port in (("1", 8332), ("2", 8342)):
+        r = btc(port, "scantxoutset", "start", [f"addr({address})"], timeout=1800)
+        got = sum(Decimal(str(u["amount"])) for u in r["unspents"] if r["height"] - u["height"] + 1 >= 6)
+        print(f"  Bitcoin node {name}: {got} BTC with 6 or more confirmations")
+        if got < due:
+            sys.exit("not released: the full payment is not there yet")
+    if not ask_yes(f"Release {t.amount / VEY:g} VEY to the buyer? It cannot be undone."):
+        sys.exit("nothing released")
+    d("Trades", "ConfirmPaymentReceived", d.s(t.trade_id), 900)
+    print("Released.")
+
+
 def cmd_withdraw(address):
     if conf()["enabled"]:
         sys.exit("run 'cairnport-seller stop' first")
@@ -450,6 +485,8 @@ def cmd_status():
         st = {t.trade_id: t.text or t.code for t in d("CairnportUser", "GetPaymentStatus", d.s("")).trades}
         for t in trades:
             print(f"  sale {t.short_id}: {t.amount / VEY:g} VEY, {'finished' if t.is_completed else st.get(t.trade_id, t.phase)}")
+            if not t.is_payout_published and by_hand(t.trade_id):
+                print(f"    This one needs you: the buyer paid from a very large Bitcoin transaction. Run: cairnport-seller release {t.short_id}")
         print("Ready to sell:", not_ready(d) or "yes")
     except d.grpc.RpcError as e:
         print("Cairnport does not answer yet:", why(e))
