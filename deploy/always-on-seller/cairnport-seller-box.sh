@@ -347,7 +347,7 @@ cmd_status() {
         printf '%-30s %s, at boot: %s\n' "$s" "$(systemctl is-active "$s" || true)" "$(systemctl is-enabled "$s" 2>/dev/null || true)"
     done
     df -h --output=avail,pcent /var | tail -1 | awk '{print "disk free: "$1" ("$2" used)"}'
-    if [ -s $NODE/api-password ]; then $PY status; else $PY nodes; fi
+    if [ -s $NODE/api-password ]; then $PY status; else $PY nodes; echo "Cairnport app: not installed yet (second step)"; fi
 }
 
 cmd_lock_login() {
