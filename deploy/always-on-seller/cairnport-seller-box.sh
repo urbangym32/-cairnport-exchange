@@ -364,11 +364,14 @@ cmd_lock_login() {
     done
     pid="$(awk '{print $2}' <<<"$c")"
     [ -n "$pid" ] || die "run this from an SSH login"
-    journalctl -q --no-pager -t sshd -t sshd-session -t sshd-auth --since -1day | grep -q -E "Accepted publickey for [^ ]+ from .* port $pid " || die "this login did not use a key; password login is left on"
+    # read all output before looking (grep -q would close the pipe early, which pipefail counts as a failure)
+    local out; out="$(journalctl -q --no-pager -t sshd -t sshd-session -t sshd-auth --since -1day | grep -E "Accepted publickey for [^ ]+ from .* port $pid " || true)"
+    [ -n "$out" ] || die "this login did not use a key; password login is left on"
     printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' | write_file /etc/ssh/sshd_config.d/00-cairnport.conf 644
     if ! sshd -t; then rm -f /etc/ssh/sshd_config.d/00-cairnport.conf; die "ssh settings refused, nothing changed"; fi
     systemctl reload ssh 2>/dev/null || systemctl try-restart ssh || true   # on a socket-started ssh each login reads the new settings
-    sshd -T -C user=root,host=x,addr=127.0.0.1 | grep -q '^passwordauthentication no' || die "password login is still on"
+    out="$(sshd -T -C user=root,host=x,addr=127.0.0.1)"
+    [[ "$out" == *"passwordauthentication no"* ]] || die "password login is still on"
     echo "== Login now needs the key on your PC; password login is off"
 }
 
