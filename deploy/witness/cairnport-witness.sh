@@ -14,7 +14,11 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-PORT=48190
+UNIT_FILE=/etc/systemd/system/cairnport-witness.service
+# The local port: the one the installed service uses, else 46190 (outside every VEY port range: the public VEY testnet node holds 48190 on .82). Install moves to the next free port (46191-46199)
+# if another program already holds it, and leaves that program alone.
+PORT="$(sed -n 's/.* --port \([0-9][0-9]*\) .*/\1/p' "$UNIT_FILE" 2>/dev/null | head -1)"
+PORT="${PORT:-46190}"
 DATA=/var/lib/cairnport-witness
 OPT=/opt/cairnport-witness
 HS=/var/lib/tor-instances/cpwitness/witness
@@ -29,14 +33,24 @@ cmd_install() {
         say "Installing Tor from Ubuntu (no upgrade of anything else)"
         DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-upgrade tor >/dev/null
     fi
-    if ss -ltnH "sport = :$PORT" | grep -q . && ! systemctl is-active --quiet cairnport-witness; then
-        die "port $PORT is in use by another program"
+    # a leftover witness of our own (from an earlier try) is stopped, never anything else
+    systemctl stop cairnport-witness 2>/dev/null || true
+    pkill -f "^/usr/bin/python3 -I $OPT/witness.py " 2>/dev/null || true
+    sleep 1
+    local p free=""
+    for p in "$PORT" $(seq 46190 46199); do
+        ss -ltnH "sport = :$p" | grep -q . || { free=$p; break; }
+    done
+    [ -n "$free" ] || die "ports 46190-46199 are all in use by other programs; nothing was changed"
+    if [ "$free" != "$PORT" ]; then
+        say "Port $PORT is used by another program ($(ss -ltnpH "sport = :$PORT" | grep -o 'users:(("[^"]*"' | head -1 | cut -d'"' -f2)); it is left alone and the witness uses $free"
     fi
+    PORT=$free
     id cpwitness >/dev/null 2>&1 || useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin cpwitness
     install -d -m 0700 -o cpwitness -g cpwitness "$DATA" "$DATA/records"
     install -d -m 0755 "$OPT"
     install -m 0644 "$REPO/tools/witness/witness.py" "$OPT/witness.py"
-    cat > /etc/systemd/system/cairnport-witness.service <<UNIT
+    cat > "$UNIT_FILE" <<UNIT
 [Unit]
 Description=Cairnport rollback witness (VEY mainnet)
 After=network.target
