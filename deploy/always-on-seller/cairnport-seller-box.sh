@@ -50,7 +50,7 @@ preflight() {
 
 packages() {
     say "Installing Ubuntu packages (a few minutes)"
-    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
     local o=(-o DPkg::Lock::Timeout=600 -y -q)
     apt-get "${o[@]}" update >/dev/null
     apt-get "${o[@]}" install tor minisign openjdk-21-jre-headless python3-grpcio python3-grpc-tools curl openssl ufw unattended-upgrades rsync >/dev/null
@@ -62,8 +62,13 @@ packages() {
 
 updates() {
     say "Installing Ubuntu's own updates (a few minutes), and switching on automatic security updates"
-    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
-    apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -y -q upgrade >/dev/null
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
+    local log=/var/log/cairnport-seller-updates.log
+    if ! apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -y -q upgrade </dev/null >$log 2>&1; then
+        # one package that cannot update must not stop the seller; the automatic updates try it again every day
+        dpkg --configure -a --force-confold </dev/null >>$log 2>&1 || true
+        say "Some updates did not install, going on without them (details: $log)"; grep -A4 -m3 'error processing' $log || true
+    fi
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' | write_file /etc/apt/apt.conf.d/20auto-upgrades 644
 }
 
