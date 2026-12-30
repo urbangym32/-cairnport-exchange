@@ -44,7 +44,7 @@ After=network.target
 [Service]
 User=cpwitness
 Group=cpwitness
-ExecStart=/usr/bin/python3 -I $OPT/witness.py --dir $DATA/records --bind 127.0.0.1 --port $PORT --open-enrolment $DATA/enrolled.jsonl
+ExecStart=/usr/bin/python3 -I $OPT/witness.py --dir $DATA/records --bind 127.0.0.1 --port $PORT --open-enrolment $DATA/enrolled.jsonl --proxy-protocol --max-connections 256 --max-per-client 4
 Restart=always
 RestartSec=5
 UMask=0077
@@ -70,11 +70,13 @@ SocksPort 0
 ClientUseIPv6 0
 HiddenServiceDir $HS
 HiddenServicePort 80 127.0.0.1:$PORT
+# the witness limits connections per Tor circuit (it reads the circuit from this PROXY line)
+HiddenServiceExportCircuitID haproxy
 HiddenServicePoWDefensesEnabled 1
 HiddenServicePoWQueueRate 25
 HiddenServicePoWQueueBurst 100
 HiddenServiceEnableIntroDoSDefense 1
-HiddenServiceMaxStreams 50
+HiddenServiceMaxStreams 8
 HiddenServiceMaxStreamsCloseCircuit 1
 AvoidDiskWrites 1
 HiddenServiceStatistics 0
@@ -99,8 +101,14 @@ TORRC
     say "Next: sudo bash $0 backup-keys, and keep that file off this server."
 }
 
-local_check() { # an unknown enrolment path answers 404 from the witness itself
-    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST "http://127.0.0.1:$PORT/v2/none")" = 404 ]
+local_check() { # an unknown enrolment path answers 404 from the witness itself (sent with a PROXY line, as Tor does)
+    python3 -I - "$PORT" <<'PY'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
+s.sendall(b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 80\r\nPOST /v2/none HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+s.settimeout(5)
+sys.exit(0 if b" 404 " in s.recv(40)[:20] else 1)
+PY
 }
 
 cmd_status() {
@@ -108,18 +116,20 @@ cmd_status() {
     [ -s "$HS/hostname" ] && echo "WITNESS: http://$(cat "$HS/hostname")/"
     echo "enrolled nodes: $(grep -c . "$DATA/enrolled.jsonl" 2>/dev/null || echo 0)"
     echo "records: $(find "$DATA/records" -name '*.json' 2>/dev/null | wc -l)"
+    echo "disk free: $(df -h --output=avail "$DATA" | tail -1 | tr -d ' ')"
     local_check && echo "local answer: ok" || echo "local answer: FAILED"
     if [ -s "$HS/hostname" ] && ss -ltnH "sport = :9050" | grep -q .; then
-        echo "over its onion: $(curl -s -o /dev/null -w '%{http_code}' -m 60 --socks5-hostname 127.0.0.1:9050 -X POST "http://$(cat "$HS/hostname")/v2/none" || true) (404 = ok; needs a Tor SOCKS port on 9050)"
+        echo "over its onion: $(curl -s -o /dev/null -w '%{http_code}' -m 90 --socks5-hostname 127.0.0.1:9050 -X POST "http://$(cat "$HS/hostname")/v2/none" || true) (404 = ok; a new onion can take a few minutes)"
     fi
 }
 
 cmd_backup_keys() {
+    # Only the onion key and the enrolment list. NOT the trade records: putting old records back would roll the witness
+    # back, which is the very thing it exists to catch (review M1). Lost records make the affected trades ask for recovery.
     local out
-    out="/root/cairnport-witness-backup-$(date +%Y%m%d-%H%M%S).tar"
-    tar -C / -cf "$out" "${HS#/}" "${DATA#/}"
-    chmod 0600 "$out"
-    say "Backup written: $out (onion key + enrolments + records). Copy it off this server, then delete it here."
+    out="/root/cairnport-witness-key-$(date +%Y%m%d-%H%M%S).tar"
+    (umask 077; tar -C / -cf "$out" "${HS#/}" "${DATA#/}/enrolled.jsonl")
+    say "Backup written: $out (onion key + enrolment list, no trade records). Copy it off this server, then delete it here."
 }
 
 cmd_remove() {

@@ -310,4 +310,21 @@ PY
     wdown
   fi
 fi
+# 1.0.4 (review H5, M2): open enrolment. A node whose witness key file is lost does not silently make a new one while
+# a trade is bound to the old one; a witness that lost its enrolment list is joined again by itself.
+if [[ ${SKIP_WITNESS:-0} != 1 && ${OPEN_ENROL:-0} == 1 ]]; then
+  WPORT=$((20000 + RANDOM % 20000)); WOPT="-Dcairnport.witnessUrl=http://127.0.0.1:$WPORT $KOPT"
+  oe() { python3 -I tools/witness/witness.py --dir "$1" --port $WPORT --open-enrolment "$2" > /dev/null 2>&1 & WPID=$!; sleep 1; }
+  wrun() { java $WOPT -cp "$JAR:$W/cls" GuardChecks "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(wbase|wsign|recoveryRequired=|touch)" ; }
+  check() { local ok=PASS; [[ $2 == *"$3"* ]] || { ok=FAIL; status=1; }; echo "$ok open: $1 -> $2"; }
+  d="$W/oe"; mkdir -p "$d"; oe "$W/oewd" "$W/oe-enrolled.jsonl"
+  wrun wbase "$d" >/dev/null
+  cp -a "$d" "$d.keyless"; rm -f "$d.keyless/node/cairnport/witness-key"
+  check "lost witness key with a bound trade: no new key, asked to restore it" "$(wrun wsign "$d.keyless" 'buyer=A:1;seller=B:2')" "this_node's_witness_key"
+  check "no new key file was made" "$(ls "$d.keyless/node/cairnport/" | grep -c '^witness-key$')" "0"
+  wdown; rm -f "$W/oe-enrolled.jsonl"; oe "$W/oewd" "$W/oe-enrolled.jsonl"
+  check "witness lost its enrolment list: node joins again by itself and signs" "$(wrun wsign "$d" 'buyer=A:1;seller=B:2')" "-> signed recoveryRequired=false"
+  check "after joining again a conflicting allocation is still refused" "$(wrun wsign "$d" 'buyer=A:2;seller=B:1')" "a_different_payout"
+  wdown
+fi
 exit $status
