@@ -19,6 +19,10 @@ The admin keys stay in Electrum on the named PCs. For every action the script pr
 leaves the PC. Each arbitrator keeps its existing app folder, so its identity stays the one pinned in the
 release; the script refuses to register an identity that is not pinned and never creates a new arbitrator account.
 
+Then install the Tor watchdog (`../tor-watchdog`). The services register their onions with Tor once, when they
+start, so after any restart of `tor@default` they are unreachable until they are restarted too; the watchdog does
+that, and restarts Tor itself when it stops working.
+
 Secrets the script makes or is given (API passwords, the arbitrators' account passwords, the admin nodes'
 account passwords) are kept in `/etc/cairnport/nodes/<node>/`, readable by root only, so the services can
 restart unattended. `mainnet-certs/` holds the public admin certificates and root approvals (already signed).

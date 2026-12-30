@@ -84,6 +84,8 @@ A global `proxy=` would send clearnet peers through Tor exits, which lets exits 
 
 **Exchange app with an external Tor:** `--torControlPort=9051 --torControlCookieFile=/run/tor/control.authcookie --torControlUseSafeCookieAuth`. The app's onion keys (P2P, market API, in-app seller) stay in its data folder, so its addresses survive restarts. Operator nodes (seed nodes, arbitrators, the market-data API) should run this way, on the system Tor from deb.torproject.org (above), not on the bundled Tor, which only changes with a new release (second sweep TOR-3).
 
+**Tor watchdog for operator servers:** a Tor can stay `active` for days and build no more circuits (the price nodes' Tor on 19 December 2026, the arbitrator server's on 23 December). systemd does not notice. `deploy/tor-watchdog` checks through each Cairnport Tor every 5 minutes, restarts one that is stuck, and restarts the exchange services whose onions were registered in the old Tor process: the app publishes its onions once, at start, and does not publish them again when a system Tor comes back (the R4-4 guard only re-attaches wallets and swaps). A package update that restarts Tor has the same effect.
+
 **Vanguards for long-lived operator onions** (second sweep N-8): seed nodes, arbitrators, the market-data API and the Electrum servers keep the same onion for years, which is what guard-discovery attacks need. Tor's built-in vanguards-lite is not enough for them. Run the full vanguards add-on (Debian package `vanguards`) against each of these Tors:
 ```
 apt install vanguards
