@@ -16,7 +16,9 @@ for u in veynode veywallet veypool; do useradd -r -M -s /usr/sbin/nologin $u; do
 install -d -o veynode -g veynode /var/lib/veylorah-node /var/lib/vey-test
 install -d -o veywallet -g veywallet /var/lib/veylorah-wallet /var/log/veylorah-wallet
 install -d /etc/veylorah-pool /opt/veylorah-pool/bin && echo -n pw > /etc/veylorah-pool/wallet.pass && chmod 600 /etc/veylorah-pool/wallet.pass
-/opt/old/bin/veylorah-wallet-cli --offline --generate-new-wallet /var/lib/veylorah-wallet/pool --password pw --mnemonic-language English --command exit </dev/null >/tmp/cli.out 2>&1 || true
+install -d /tmp/newwallet
+/opt/old/bin/veylorah-wallet-cli --offline --generate-new-wallet /tmp/newwallet/pool --password pw --mnemonic-language English --command exit </dev/null >/tmp/cli.out 2>&1 || true
+mv /tmp/newwallet/* /var/lib/veylorah-wallet/ || true
 [ -s /var/lib/veylorah-wallet/pool.keys ] || { tail -3 /tmp/cli.out; bad "test wallet not made"; }
 chown -R veywallet:veywallet /var/lib/veylorah-wallet
 cd /etc/systemd/system
