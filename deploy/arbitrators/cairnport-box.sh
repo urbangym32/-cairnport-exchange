@@ -62,7 +62,7 @@ ExecStart=/usr/bin/java -Xmx$heap -XX:-UseBASE64Intrinsics -XX:+DisableAttachMec
   -cp $OPT/daemon/current/daemon.jar haveno.daemon.app.HavenoDaemonMain \\
   --baseCurrencyNetwork=VEY_MAINNET --appDataDir=$dir --nodePort=$np --apiPort=$apip \\
   --torControlPort=9051 --torControlCookieFile=/run/tor/control.authcookie --torControlUseSafeCookieAuth \\
-  --xmrNode=http://127.0.0.1:58089
+  --xmrNode=http://127.0.0.1:58081
 ExecStartPost=+$CPCTL open $name $oflags
 Restart=on-failure
 RestartSec=30
@@ -203,7 +203,18 @@ cmd_upgrade() { # upgrade TAG: verify and install that release's daemon, then re
     local tag="${1:-}" before s
     [[ $tag =~ ^haveno-v[0-9]+\.[0-9]+\.[0-9]+-mainnet$ ]] || die "give the release tag, for example: ./cairnport-box.sh upgrade haveno-v1.0.4-mainnet"
     before="$(readlink -f "$OPT/daemon/current" 2>/dev/null || true)"
+    local code f
+    code="$(curl -s -m 10 -o /dev/null -w '%{http_code}' -d '{}' http://127.0.0.1:58081/get_transaction_pool || true)"
+    [ "$code" = 200 ] || die "the VEY node's full RPC 127.0.0.1:58081 does not answer get_transaction_pool (got '$code'); nothing changed"
     CAIRNPORT_TAG="$tag" bash "$0" install
+    # 1.0.5: the arbitrators need the node's full RPC (127.0.0.1 only): the restricted port 58089 answers 404 to
+    # get_transaction_pool, which they need to check reserve and deposit transactions, so every offer was refused.
+    for f in /etc/systemd/system/cairnport-arb1.service /etc/systemd/system/cairnport-arb2.service /etc/systemd/system/cairnport-arb3.service /etc/systemd/system/cairnport-market.service; do
+        [ -f "$f" ] && grep -q -- '--xmrNode=http://127.0.0.1:58089' "$f" || continue
+        sed -i 's#--xmrNode=http://127.0.0.1:58089#--xmrNode=http://127.0.0.1:58081#' "$f"
+        say "$(basename "$f" .service) now uses the node's full RPC 127.0.0.1:58081"
+    done
+    systemctl daemon-reload
     for s in cairnport-arb1 cairnport-arb2 cairnport-arb3 cairnport-market; do
         systemctl is-active --quiet "$s" || continue
         say "Restarting $s on the new daemon"
