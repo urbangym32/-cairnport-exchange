@@ -135,6 +135,9 @@ def main() -> None:
             raise SystemExit(f"{src.name}: unknown {{{{...}}}} placeholder left")
         (OUT / src.name).write_text(page(src.stem, title, desc, body), encoding="utf-8")
         print("built", src.name)
+    # read by the live markets job on the server (deploy/website/live)
+    (OUT / "status").mkdir(exist_ok=True)
+    (OUT / "status" / "swaps.txt").write_text("live\n" if S.SWAPS_LIVE else "soon\n", encoding="ascii")
 
 
 if __name__ == "__main__":
