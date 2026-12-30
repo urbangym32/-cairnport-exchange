@@ -7,9 +7,10 @@
 #   ./cairnport-box.sh market               public market-data node (open offers, volume) for the website
 #   ./cairnport-box.sh status               show services, registered arbitrators and the admin state
 #   ./cairnport-box.sh stop-admins          stop the admin nodes once the launch actions are done
+#   ./cairnport-box.sh upgrade TAG          install the signed release TAG's daemon and restart the running nodes on it
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-TAG=haveno-v1.0.0-mainnet
+TAG=${CAIRNPORT_TAG:-haveno-v1.0.0-mainnet}
 REL=https://github.com/urbangym32/-cairnport-exchange/releases/download/$TAG
 MINISIGN_KEY=RWSGjfLcT97lL4ntL/dMbG9LhlLqtiTHZraFItiM3gsxKx+K9gafK4by
 OPT=/opt/cairnport
@@ -198,6 +199,19 @@ market_onion() { # waits for the API's onion service and prints it (the log hide
     echo "market-api $o"
 }
 
+cmd_upgrade() { # upgrade TAG: verify and install that release's daemon, then restart every node that runs
+    local tag="${1:-}" before s
+    [[ $tag =~ ^haveno-v[0-9]+\.[0-9]+\.[0-9]+-mainnet$ ]] || die "give the release tag, for example: ./cairnport-box.sh upgrade haveno-v1.0.4-mainnet"
+    before="$(readlink -f "$OPT/daemon/current" 2>/dev/null || true)"
+    CAIRNPORT_TAG="$tag" bash "$0" install
+    for s in cairnport-arb1 cairnport-arb2 cairnport-arb3 cairnport-market; do
+        systemctl is-active --quiet "$s" || continue
+        say "Restarting $s on the new daemon"
+        systemctl restart "$s" || { journalctl -u "$s" -n 15 --no-pager | cut -c1-240; die "$s did not start again (the old daemon is kept in $before: ln -sfn $before $OPT/daemon/current, then restart)"; }
+    done
+    say "Upgraded to $tag. The arbitrators' onions need a few minutes to be reachable again."
+}
+
 cmd_status() {
     local s
     for s in cp-vey cp-btc cp-xmr cp-xmr-check cairnport-market cairnport-arb1 cairnport-arb2 cairnport-arb3 cairnport-adm-arb1 cairnport-adm-arb2 cairnport-adm-price; do
@@ -223,5 +237,6 @@ case "${1:-}" in
     market-onion) market_onion ;;
     status) cmd_status ;;
     stop-admins) cmd_stop_admins ;;
+    upgrade) shift; cmd_upgrade "$@" ;;
     *) die "usage: $0 install | arbitrators | admin envy|pavilion|victus | market | status | stop-admins" ;;
 esac
