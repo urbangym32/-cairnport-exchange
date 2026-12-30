@@ -1,0 +1,281 @@
+From 785beb33e51ab838b04cdf166c1f684e35c3e439 Mon Sep 17 00:00:00 2001
+From: Cairnport <cairnport@localhost>
+Date: Tue, 29 Dec 2026 16:57:50 +0000
+Subject: [PATCH] Cairnport: VEY display prices from the fixed policy price,
+ not Monero's feed price
+
+On Cairnport networks the price feed's entries are Monero's prices. Balance estimates (Funds > Receive, header, withdrawal), the offer form's price and total preview, maker fee estimates, market charts, closed trade values and the arbitrator's dispute note used them as if they were VEY's price. They now use CairnportPolicyPricing.displayPrice: the FIXED policy price for the BTC and Monero markets, and the policy's USD price at the feed's fiat/USD cross rate for fiat estimates. No estimate is shown without a FIXED policy or a recent feed price. Trades were never affected: offers, limits and deposits already used the policy price or VEY amounts.
+---
+ .../java/haveno/core/offer/OfferUtil.java     |  2 +-
+ .../core/support/dispute/DisputeManager.java  |  2 +-
+ .../cairnport/CairnportPolicyPricing.java     | 45 +++++++++++++++++++
+ .../cairnport/CairnportSecurityPassTest.java  | 14 ++++++
+ .../java/haveno/desktop/main/MainView.java    |  2 +-
+ .../main/funds/withdrawal/WithdrawalView.java |  2 +-
+ .../offerbook/OfferBookChartViewModel.java    |  2 +-
+ .../main/market/spread/SpreadViewModel.java   |  2 +-
+ .../main/offer/MutableOfferViewModel.java     | 10 ++---
+ .../closedtrades/ClosedTradesDataModel.java   |  2 +-
+ .../presentation/MarketPricePresentation.java |  4 +-
+ .../java/haveno/desktop/util/GUIUtil.java     |  2 +-
+ 12 files changed, 74 insertions(+), 15 deletions(-)
+
+diff --git a/core/src/main/java/haveno/core/offer/OfferUtil.java b/core/src/main/java/haveno/core/offer/OfferUtil.java
+index 22d6f49..eb4a4e5 100644
+--- a/core/src/main/java/haveno/core/offer/OfferUtil.java
++++ b/core/src/main/java/haveno/core/offer/OfferUtil.java
+@@ -257,7 +257,7 @@ public class OfferUtil {
+     }
+ 
+     private Optional<Volume> getFeeInUserFiatCurrency(BigInteger makerFee, String userCurrencyCode, CoinFormatter formatter) {
+-        MarketPrice marketPrice = priceFeedService.getMarketPrice(userCurrencyCode);
++        MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, userCurrencyCode);
+         if (marketPrice != null && makerFee != null) {
+             long marketPriceAsLong = roundDoubleToLong(scaleUpByPowerOf10(marketPrice.getPrice(), TraditionalMoney.SMALLEST_UNIT_EXPONENT));
+             Price userCurrencyPrice = Price.valueOf(userCurrencyCode, marketPriceAsLong);
+diff --git a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+index fa8370e..795f913 100644
+--- a/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
++++ b/core/src/main/java/haveno/core/support/dispute/DisputeManager.java
+@@ -1439,7 +1439,7 @@ public abstract class DisputeManager<T extends DisputeList<Dispute>> extends Sup
+ 
+     @Nullable
+     private Price getPrice(String currencyCode) {
+-        MarketPrice marketPrice = priceFeedService.getMarketPrice(currencyCode);
++        MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currencyCode);
+         if (marketPrice != null && marketPrice.isRecentExternalPriceAvailable()) {
+             double marketPriceAsDouble = marketPrice.getPrice();
+             try {
+diff --git a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+index 628f1af..f685e88 100644
+--- a/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
++++ b/core/src/main/java/haveno/core/trade/cairnport/CairnportPolicyPricing.java
+@@ -314,6 +314,51 @@ public final class CairnportPolicyPricing {
+         return BigDecimal.valueOf(p.getPrice());
+     }
+ 
++    /**
++     * What one VEY is worth in {@code code}, for display only (balance estimates, the offer form preview, the dispute
++     * note), never for a trade. Off Cairnport networks it is the feed's own price. On Cairnport networks the feed's
++     * entries are Monero's prices, so instead: a payment coin market (BTC, XMRM) shows its FIXED policy price; a fiat
++     * currency shows the FIXED policy's USD price at the feed's fiat/USD cross rate (both entries are Monero priced in
++     * that currency); anything else, or no FIXED policy, or no recent feed price, gives null (no estimate shown).
++     */
++    @Nullable
++    public static MarketPrice displayPrice(@Nullable PriceFeedService feed, @Nullable String code) {
++        if (feed == null || code == null) return null;
++        if (!CairnportMarkets.active()) return feed.getMarketPrice(code);
++        return cairnportDisplayPrice(feed, code);
++    }
++
++    @Nullable
++    static MarketPrice cairnportDisplayPrice(PriceFeedService feed, String code) {
++        if (CairnportPaymentWatcher.BTC.equals(code) || CairnportPaymentWatcher.XMR.equals(code)) {
++            CairnportAdminState.MarketPolicy policy = currentPolicy(code);
++            if (policy == null || policy.getMode() != CairnportAdminState.Mode.FIXED) return null;
++            long units = priceValue(policy.getUsdPrice(), coinUsdPrice(code, feed));
++            if (units < MIN_PRICE_UNITS) return null;
++            return new MarketPrice(code, BigDecimal.valueOf(units).movePointLeft(PRICE_DECIMALS).doubleValue(), System.currentTimeMillis(), true);
++        }
++        if (!haveno.core.locale.CurrencyUtil.isTraditionalCurrency(code)) return null;
++        BigDecimal usdPerVey = displayUsdPerVey();
++        MarketPrice usdEntry = feed.getMarketPrice("USD");
++        MarketPrice fiatEntry = feed.getMarketPrice(code);
++        BigDecimal usdPerXmr = recent(usdEntry);
++        BigDecimal fiatPerXmr = recent(fiatEntry);
++        if (usdPerVey == null || usdPerXmr == null || fiatPerXmr == null) return null;
++        double value = usdPerVey.multiply(fiatPerXmr).divide(usdPerXmr, 8, RoundingMode.HALF_UP).doubleValue();
++        return new MarketPrice(code, value, Math.min(usdEntry.getTimestampMs(), fiatEntry.getTimestampMs()), true);
++    }
++
++    /** The operator's USD price per VEY for display: the BTC market's FIXED price, else the Monero market's, else null. */
++    @Nullable
++    static BigDecimal displayUsdPerVey() {
++        for (String market : new String[]{CairnportPaymentWatcher.BTC, CairnportPaymentWatcher.XMR}) {
++            CairnportAdminState.MarketPolicy policy = currentPolicy(market);
++            if (policy != null && policy.getMode() == CairnportAdminState.Mode.FIXED && policy.getUsdPrice() != null && policy.getUsdPrice().signum() > 0)
++                return policy.getUsdPrice();
++        }
++        return null;
++    }
++
+     /** Review 8 I-2: a policy offer's price follows the admin and the feed; a seller's trigger price would misfire. */
+     public static void checkTriggerPrice(Offer offer, long triggerPrice) {
+         if (triggerPrice != 0 && isPolicyOffer(offer))
+diff --git a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+index eeae704..9938370 100644
+--- a/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
++++ b/core/src/test/java/haveno/core/trade/cairnport/CairnportSecurityPassTest.java
+@@ -588,6 +588,20 @@ public class CairnportSecurityPassTest {
+             assertNull(CairnportPolicyPricing.coinUsdPrice("BTC", feed));
+             org.mockito.Mockito.when(feed.getMarketPrice("USD")).thenReturn(new haveno.core.provider.price.MarketPrice("USD", 150.0, now - 11 * 60 * 1000L, true));
+             assertNull(CairnportPolicyPricing.coinUsdPrice("XMRM", feed));
++            // display prices (balance estimates, offer form, dispute note): the policy price, never Monero's feed price
++            CairnportPolicyPricing.policyForTest = m -> fixed;
++            org.mockito.Mockito.when(feed.getMarketPrice("USD")).thenReturn(new haveno.core.provider.price.MarketPrice("USD", 150.0, now, true));
++            org.mockito.Mockito.when(feed.getMarketPrice("BTC")).thenReturn(new haveno.core.provider.price.MarketPrice("BTC", 0.0015, now, true));
++            org.mockito.Mockito.when(feed.getMarketPrice("GBP")).thenReturn(new haveno.core.provider.price.MarketPrice("GBP", 120.0, now, true));
++            assertEquals(0.0001, CairnportPolicyPricing.cairnportDisplayPrice(feed, "BTC").getPrice(), 1e-12);
++            assertEquals(fixed.getUsdPrice().doubleValue() * 120.0 / 150.0, CairnportPolicyPricing.cairnportDisplayPrice(feed, "GBP").getPrice(), 1e-8);
++            assertEquals(fixed.getUsdPrice().doubleValue(), CairnportPolicyPricing.cairnportDisplayPrice(feed, "USD").getPrice(), 1e-8);
++            assertNull(CairnportPolicyPricing.cairnportDisplayPrice(feed, "ETH"));
++            org.mockito.Mockito.when(feed.getMarketPrice("GBP")).thenReturn(new haveno.core.provider.price.MarketPrice("GBP", 120.0, now - 11 * 60 * 1000L, true));
++            assertNull(CairnportPolicyPricing.cairnportDisplayPrice(feed, "GBP")); // stale cross rate: no estimate
++            CairnportPolicyPricing.policyForTest = m -> null;
++            assertNull(CairnportPolicyPricing.cairnportDisplayPrice(feed, "USD")); // no FIXED policy: no estimate
++            assertNull(CairnportPolicyPricing.cairnportDisplayPrice(feed, "BTC"));
+         } finally {
+             CairnportPolicyPricing.policyForTest = null;
+         }
+diff --git a/desktop/src/main/java/haveno/desktop/main/MainView.java b/desktop/src/main/java/haveno/desktop/main/MainView.java
+index cf37b94..3e543ba 100644
+--- a/desktop/src/main/java/haveno/desktop/main/MainView.java
++++ b/desktop/src/main/java/haveno/desktop/main/MainView.java
+@@ -611,7 +611,7 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
+     private String getPriceProviderTooltipString() {
+ 
+         String selectedCurrencyCode = model.getPriceFeedService().getCurrencyCode();
+-        MarketPrice selectedMarketPrice = model.getPriceFeedService().getMarketPrice(selectedCurrencyCode);
++        MarketPrice selectedMarketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(model.getPriceFeedService(), selectedCurrencyCode);
+ 
+         return Res.get("mainView.marketPrice.tooltip",
+                 Res.brandText("Haveno Price Index for ") + selectedCurrencyCode,
+diff --git a/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java b/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java
+index 865de10..474bb86 100644
+--- a/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java
++++ b/desktop/src/main/java/haveno/desktop/main/funds/withdrawal/WithdrawalView.java
+@@ -610,7 +610,7 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
+     private MarketPrice marketPrice() {
+         TradeCurrency currency = preferences.getPreferredTradeCurrency();
+         if (currency == null) return null;
+-        MarketPrice price = priceFeedService.getMarketPrice(currency.getCode());
++        MarketPrice price = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currency.getCode());
+         return DisplayUtils.isValidEstimatePrice(price) ? price : null;
+     }
+ 
+diff --git a/desktop/src/main/java/haveno/desktop/main/market/offerbook/OfferBookChartViewModel.java b/desktop/src/main/java/haveno/desktop/main/market/offerbook/OfferBookChartViewModel.java
+index 95f7097..d7a40ec 100644
+--- a/desktop/src/main/java/haveno/desktop/main/market/offerbook/OfferBookChartViewModel.java
++++ b/desktop/src/main/java/haveno/desktop/main/market/offerbook/OfferBookChartViewModel.java
+@@ -305,7 +305,7 @@ class OfferBookChartViewModel extends ActivatableViewModel {
+ 
+     // Only a recent feed price is trusted, matching the offer book's price deviation column.
+     public Optional<Double> getMarketPriceAsDouble() {
+-        MarketPrice marketPrice = priceFeedService.getMarketPrice(getCurrencyCode());
++        MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, getCurrencyCode());
+         if (marketPrice == null || !marketPrice.isRecentExternalPriceAvailable()) return Optional.empty();
+         return Optional.of(marketPrice.getPrice());
+     }
+diff --git a/desktop/src/main/java/haveno/desktop/main/market/spread/SpreadViewModel.java b/desktop/src/main/java/haveno/desktop/main/market/spread/SpreadViewModel.java
+index 9a2a63e..942fb1c 100644
+--- a/desktop/src/main/java/haveno/desktop/main/market/spread/SpreadViewModel.java
++++ b/desktop/src/main/java/haveno/desktop/main/market/spread/SpreadViewModel.java
+@@ -169,7 +169,7 @@ class SpreadViewModel extends ActivatableViewModel {
+             Price bestBuyOfferPrice = buyOffers.isEmpty() ? null : buyOffers.get(0).getPrice();
+             if (bestBuyOfferPrice != null && bestSellOfferPrice != null &&
+                     sellOffers.get(0).getCounterCurrencyCode().equals(buyOffers.get(0).getCounterCurrencyCode())) {
+-                MarketPrice marketPrice = priceFeedService.getMarketPrice(sellOffers.get(0).getCounterCurrencyCode());
++                MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, sellOffers.get(0).getCounterCurrencyCode());
+ 
+                 // There have been some bug reports that an offer caused an overflow exception.
+                 // We never found out which offer it was. So add here a try/catch to get better info if it
+diff --git a/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferViewModel.java b/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferViewModel.java
+index c39af63..ea50a93 100644
+--- a/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferViewModel.java
++++ b/desktop/src/main/java/haveno/desktop/main/offer/MutableOfferViewModel.java
+@@ -358,7 +358,7 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
+                         } else {
+                             marketPriceMarginValidationResult.set(new InputValidator.ValidationResult(true));
+                             final String currencyCode = dataModel.getTradeCurrencyCode().get();
+-                            MarketPrice marketPrice = priceFeedService.getMarketPrice(currencyCode);
++                            MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currencyCode);
+                             if (marketPrice != null && marketPrice.isRecentExternalPriceAvailable()) {
+                                 percentage = MathUtils.roundDouble(percentage, 4);
+                                 double marketPriceAsDouble = marketPrice.getPrice();
+@@ -533,7 +533,7 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
+ 
+ 
+     private void updateMarketPriceAvailable() {
+-        marketPrice = priceFeedService.getMarketPrice(dataModel.getTradeCurrencyCode().get());
++        marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, dataModel.getTradeCurrencyCode().get());
+         marketPriceAvailableProperty.set(marketPrice == null || !marketPrice.isExternallyProvidedPrice() ? 0 : 1);
+         dataModel.setMarketPriceAvailable(marketPrice != null && marketPrice.isExternallyProvidedPrice());
+     }
+@@ -691,7 +691,7 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
+     public void onCurrencySelected(TradeCurrency tradeCurrency) {
+         dataModel.onCurrencySelected(tradeCurrency);
+ 
+-        marketPrice = priceFeedService.getMarketPrice(dataModel.getTradeCurrencyCode().get());
++        marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, dataModel.getTradeCurrencyCode().get());
+         marketPriceAvailableProperty.set(marketPrice == null || !marketPrice.isExternallyProvidedPrice() ? 0 : 1);
+         updateButtonDisableState();
+     }
+@@ -859,7 +859,7 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
+         triggerPriceValidationResult.set(new InputValidator.ValidationResult(true));
+ 
+         String currencyCode = dataModel.getTradeCurrencyCode().get();
+-        MarketPrice marketPrice = priceFeedService.getMarketPrice(currencyCode);
++        MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currencyCode);
+ 
+         InputValidator.ValidationResult result = PriceUtil.isTriggerPriceValid(triggerPriceAsString,
+                 marketPrice,
+@@ -1375,7 +1375,7 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
+         if (marketPriceMargin.get() != null && !marketPriceMargin.get().isEmpty()) return;
+         if (price.get() != null && !price.get().isEmpty()) return;
+         String currencyCode = dataModel.getTradeCurrencyCode().get();
+-        MarketPrice marketPrice = priceFeedService.getMarketPrice(currencyCode);
++        MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currencyCode);
+         if (marketPrice == null || !marketPrice.isRecentExternalPriceAvailable()) return;
+         int precision = CurrencyUtil.isTraditionalCurrency(currencyCode) ?
+                 TraditionalMoney.SMALLEST_UNIT_EXPONENT : CryptoMoney.SMALLEST_UNIT_EXPONENT;
+diff --git a/desktop/src/main/java/haveno/desktop/main/portfolio/closedtrades/ClosedTradesDataModel.java b/desktop/src/main/java/haveno/desktop/main/portfolio/closedtrades/ClosedTradesDataModel.java
+index a61010e..2372251 100644
+--- a/desktop/src/main/java/haveno/desktop/main/portfolio/closedtrades/ClosedTradesDataModel.java
++++ b/desktop/src/main/java/haveno/desktop/main/portfolio/closedtrades/ClosedTradesDataModel.java
+@@ -105,7 +105,7 @@ class ClosedTradesDataModel extends ActivatableDataModel {
+     }
+ 
+     Optional<Volume> getVolume(BigInteger amount, String currencyCode) {
+-        MarketPrice marketPrice = priceFeedService.getMarketPrice(currencyCode);
++        MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currencyCode);
+         if (marketPrice == null) {
+             return Optional.empty();
+         }
+diff --git a/desktop/src/main/java/haveno/desktop/main/presentation/MarketPricePresentation.java b/desktop/src/main/java/haveno/desktop/main/presentation/MarketPricePresentation.java
+index 89123f4..238c8d3 100644
+--- a/desktop/src/main/java/haveno/desktop/main/presentation/MarketPricePresentation.java
++++ b/desktop/src/main/java/haveno/desktop/main/presentation/MarketPricePresentation.java
+@@ -157,7 +157,7 @@ public class MarketPricePresentation {
+             balancePriceExpiryTimer = null;
+         }
+         TradeCurrency currency = preferences.getPreferredTradeCurrency();
+-        MarketPrice price = currency == null ? null : priceFeedService.getMarketPrice(currency.getCode());
++        MarketPrice price = currency == null ? null : haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currency.getCode());
+         if (!DisplayUtils.isValidEstimatePrice(price)) {
+             balancePrice.set(null);
+             return;
+@@ -230,7 +230,7 @@ public class MarketPricePresentation {
+ 
+     private void setMarketPriceInItem(PriceFeedComboBoxItem item) {
+         String currencyCode = item.currencyCode;
+-        MarketPrice marketPrice = priceFeedService.getMarketPrice(currencyCode);
++        MarketPrice marketPrice = haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currencyCode);
+         boolean priceAvailable = marketPrice != null && marketPrice.isPriceAvailable() && Double.isFinite(marketPrice.getPrice());
+         item.setPriceAvailable(priceAvailable);
+         item.setExternallyProvidedPrice(priceAvailable && marketPrice.isExternallyProvidedPrice());
+diff --git a/desktop/src/main/java/haveno/desktop/util/GUIUtil.java b/desktop/src/main/java/haveno/desktop/util/GUIUtil.java
+index 10adb01..3fdfc6b 100644
+--- a/desktop/src/main/java/haveno/desktop/util/GUIUtil.java
++++ b/desktop/src/main/java/haveno/desktop/util/GUIUtil.java
+@@ -732,7 +732,7 @@ public class GUIUtil {
+         if (atomicAmount == null || atomicAmount.signum() <= 0 || priceFeedService == null || preferences == null) return null;
+         TradeCurrency currency = preferences.getPreferredTradeCurrency();
+         if (currency == null) return null;
+-        return DisplayUtils.formatBalanceEstimate(atomicAmount, priceFeedService.getMarketPrice(currency.getCode()));
++        return DisplayUtils.formatBalanceEstimate(atomicAmount, haveno.core.trade.cairnport.CairnportPolicyPricing.displayPrice(priceFeedService, currency.getCode()));
+     }
+ 
+     public static void updateConfidence(MoneroTx tx,
+-- 
+2.43.0
+
