@@ -13,7 +13,7 @@
 set -Eeuo pipefail
 trap 'echo "== FAILED at line $LINENO (exit $?): $BASH_COMMAND" >&2' ERR
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-TAG=${CAIRNPORT_TAG:-haveno-v1.0.4-mainnet}
+TAG=${CAIRNPORT_TAG:-haveno-v1.0.5-mainnet}
 REL=https://github.com/urbangym32/-cairnport-exchange/releases/download/$TAG
 MINISIGN_KEY=RWSGjfLcT97lL4ntL/dMbG9LhlLqtiTHZraFItiM3gsxKx+K9gafK4by
 BTC_VERSION=31.3
