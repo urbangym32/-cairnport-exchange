@@ -365,8 +365,10 @@ def step(d, log):
     # up at the same time differ a little: 100, 99, 98...
     taken = {o.amount for o in offers} | {t.amount for t in trades if not t.is_completed}
     size = next(z for z in (int(round(c["size"] * (100 - k) / 100 * 10 ** 4)) * 10 ** 8 for k in range(60)) if z not in taken)
-    if len(offers) >= c["open"]:
-        return f"{len(offers)} offers up"
+    # RESERVED without a sale is left over from a purchase that failed half-way; it must not block new offers
+    up = sum(o.state != "RESERVED" for o in offers)
+    if up >= c["open"]:
+        return f"{up} offers up"
     if used + size > int(round(c["total"] * VEY)):
         return "the agreed total is on offer or sold"
     fee = int(json.loads(d("Trades", "GetDepositFeeQuote", d.pb.QuoteRequest(amount=size, as_seller=True, security_deposit_pct=0.15)).v)["configured_limit"])
@@ -376,7 +378,7 @@ def step(d, log):
     o = d("Offers", "PostOffer", d.pb.PostOfferRequest(currency_code="BTC", direction="SELL", use_market_based_price=True, amount=size, min_amount=size,
           security_deposit_pct=0.15, reserve_exact_amount=True, payment_account_id=next(iter(linked())), approved_max_deposit_fee=fee), 900).offer
     log(f"offer {o.id[:8]} placed: {size / VEY:g} VEY for {o.volume} BTC")
-    return f"{len(offers) + 1} offers up"
+    return f"{up + 1} offers up"
 
 
 def cmd_offers_loop():
@@ -409,8 +411,11 @@ def cmd_stop():
     time.sleep(2)
     for _ in range(2):  # a second pass catches an offer that was being placed just now
         for o in d("Offers", "GetMyOffers", d.pb.OffersRequest(direction="SELL", currency_code="BTC")).offers:
-            d("Offers", "CancelOffer", d.s(o.id), 300)
-            print("offer", o.id[:8], "taken down")
+            try:
+                d("Offers", "CancelOffer", d.s(o.id), 300)
+                print("offer", o.id[:8], "taken down")
+            except d.grpc.RpcError as e:
+                print("offer", o.id[:8], "stays:", why(e))
         time.sleep(5)
     print("Selling is off. Open sales still finish by themselves.")
 
