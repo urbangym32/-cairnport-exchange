@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build monero-java 0.8.65 (woodser/monero-java v0.8.65, 6cdb4efd) with the VEY address-prefix patch as
-# 0.8.65-vey7 (0007: Tor mode guard for direct requests) (0002: top fee tier for deposits under backlog; 0003-0006: Phase 5 FCMP++ incomplete multisig sets, Carrot outputs, provable self-payments, proposals without key images) and install it into <haveno>/.localnet/m2, where the patched Haveno resolves it.
+# 0.8.65-vey8 (0008: no idle keep-alive connections to the node) (0007: Tor mode guard for direct requests) (0002: top fee tier for deposits under backlog; 0003-0006: Phase 5 FCMP++ incomplete multisig sets, Carrot outputs, provable self-payments, proposals without key images) and install it into <haveno>/.localnet/m2, where the patched Haveno resolves it.
 # Only the Java classes are used by Haveno (it talks to monero-wallet-rpc over RPC; the JNI library is not built).
 set -euo pipefail
 HAVENO=${1:?usage: build-monero-java.sh <haveno checkout> [workdir]}
@@ -20,12 +20,13 @@ git -C "$d" apply "$HERE/patches/monero-java/0004-cairnport-phase-5-parse-FCMP-C
 git -C "$d" apply "$HERE/patches/monero-java/0005-cairnport-phase-5-provable-self-payments.patch"
 git -C "$d" apply "$HERE/patches/monero-java/0006-cairnport-phase-5-fcmp-multisig-proposal-no-key-images.patch"
 git -C "$d" apply "$HERE/patches/monero-java/0007-cairnport-tor-mode-direct-request-guard.patch"
-grep -q "<version>0.8.65-vey7</version>" "$d/pom.xml" || { echo "patch did not set version 0.8.65-vey7" >&2; exit 1; }
+git -C "$d" apply "$HERE/patches/monero-java/0008-cairnport-no-idle-node-connections.patch"
+grep -q "<version>0.8.65-vey8</version>" "$d/pom.xml" || { echo "patch did not set version 0.8.65-vey8" >&2; exit 1; }
 (cd "$d" && mvn -B -q -Dmaven.test.skip=true -Dmaven.javadoc.skip=true -Dgpg.skip -Dmaven.repo.local="$WORK/m2" \
    -Dproject.build.outputTimestamp=2026-11-17T00:00:00Z package)
 # zip timestamps and the pom.properties date differ per build; normalize so the pinned hash holds
-python3 -I "$HERE/scripts/normalize-jar.py" --maven "$d/target/monero-java-0.8.65-vey7.jar" "$WORK/monero-java-normalized.jar"
+python3 -I "$HERE/scripts/normalize-jar.py" --maven "$d/target/monero-java-0.8.65-vey8.jar" "$WORK/monero-java-normalized.jar"
 mvn -B -q install:install-file -Dfile="$WORK/monero-java-normalized.jar" -DpomFile="$d/pom.xml" \
    -DlocalRepositoryPath="$OUT" -Dmaven.repo.local="$WORK/m2"
-sha256sum "$OUT/io/github/woodser/monero-java/0.8.65-vey7/monero-java-0.8.65-vey7.jar"
-echo "expected (verification-metadata.xml, Haveno Tor patch): e6a5a70e93e990265e0e6f17dbf572beeb9c788d4cf31215ea58d9976199c47a (vey7, normalized; patches/haveno 0220)"
+sha256sum "$OUT/io/github/woodser/monero-java/0.8.65-vey8/monero-java-0.8.65-vey8.jar"
+echo "expected (verification-metadata.xml, Haveno Tor patch): c2349efb... (vey8, normalized; patches/haveno 0241)"
