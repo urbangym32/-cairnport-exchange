@@ -358,9 +358,9 @@ cmd_start_selling() { # like sell, then waits for the first offer and makes a ne
     $PY sell "$@"
     say "Waiting for the first offer (up to 15 minutes)"
     local n
-    for n in $(seq 90); do
+    for n in $(seq 15); do   # not faster: the app answers only 3 questions about offers per minute, and the offers loop needs them
+        sleep 60
         if [ -s "$DATA/cairnport/witness-key" ] && [[ "$($PY status)" == *"  offer "* ]]; then cmd_backup; cmd_status; echo "== SELLING. Your PC can be off."; return; fi
-        sleep 10
     done
     cmd_status; die "no offer is up yet; selling stays on and keeps trying. The last lines above say what it waits for"
 }
