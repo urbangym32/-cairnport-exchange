@@ -3,6 +3,7 @@
 
   check     show what runs here and what an upgrade would do (changes nothing)
   upgrade   install v0.20.0.0 next to the old version, switch the services, check them
+  more-connections   let programs on this server open more connections to the node (one node restart)
   undo      switch the services back (only makes sense before block 32410)
 
 It never edits an existing unit file, never touches chain data, Tor or other programs,
@@ -571,6 +572,59 @@ def ensure_seed_port():
     return [f"port {port} could not be added; the node's own settings were put back"]
 
 
+def more_connections(per_ip=200, total=400):
+    """All programs here reach the node from 127.0.0.1 and share its limit of 25 connections."""
+    nodes = [i for i in survey()[0] if i["active"] and not i["test"] and i["name"] == "veylorahd"]
+    if len(nodes) != 1 or not is_new(nodes[0]):
+        raise Stop("expected one running v0.20 mainnet node here, nothing changed")
+    i = nodes[0]
+    names = {"rpc-max-connections-per-private-ip": per_ip, "rpc-max-connections": total}
+    if all(int(option(i["rest"], n) or 0) >= v for n, v in names.items()):
+        say("the higher limit is already set, nothing changed\n== FINISHED OK")
+        return
+    rest = i["rest"]
+    for n, v in names.items():
+        rest = re.sub(rf"\s*--{n}(=|\s+)\S+", "", rest) + f" --{n}={v}"
+    before = (node_info(i) or {}).get("height", 0)
+    others = active_services()
+    p = f"{ETC}/{i['unit']}.d/zzzzzz-more-rpc-connections.conf"
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if "login" in rest else 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write("# Added by vey-node-upgrade.py. Delete this file to go back.\n[Service]\nTimeoutStopSec=180\n"
+                f"ExecStart=\nExecStart={i['prefix']}{i['path']} {rest}\n")
+    run("systemctl", "daemon-reload")
+    say(f"Restarting {i['unit']} with room for {per_ip} connections from this server (was "
+        f"{option(i['rest'], 'rpc-max-connections-per-private-ip') or 25})")
+    run("systemctl", "restart", i["unit"])
+    ports, end, good = rpc_ports(i), time.time() + WAIT, False
+    while time.time() < end and not good:
+        time.sleep(3)
+        try:
+            live = open(f"/proc/{pid_of(i['unit'])}/cmdline").read()
+            good = f"--rpc-max-connections-per-private-ip={per_ip}" in live and \
+                all(rpc(a, "get_info")["height"] >= before for a in ports)
+        except Exception:
+            pass
+    if not good:
+        os.remove(p)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "restart", i["unit"])
+    start_missing(others)
+    if not good:
+        raise Stop("the node did not come up with the new limit; its previous settings are back")
+    for a in ports:
+        n = 0
+        for _ in range(30):
+            try:
+                n += rpc(a, "get_info")["height"] > 0
+            except Exception:
+                pass
+            time.sleep(0.5)
+        say(f"  port {a[1]}: answered {n} of 30 calls")
+    say("== FINISHED OK")
+
+
 def switch_back(units):
     for i in reversed(units):
         if i["name"] != "veylorahd":
@@ -618,12 +672,12 @@ def check():
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) == 2 else ""
-    if cmd not in ("check", "upgrade", "undo"):
+    if cmd not in ("check", "upgrade", "more-connections", "undo"):
         sys.exit(__doc__)
     if os.geteuid():
         sys.exit("run it with sudo")
     try:
-        sys.exit({"check": check, "upgrade": upgrade, "undo": undo}[cmd]() or 0)
+        sys.exit({"check": check, "upgrade": upgrade, "more-connections": more_connections, "undo": undo}[cmd]() or 0)
     except (Stop, subprocess.SubprocessError, OSError) as e:
         say(f"== STOPPED: {e}")
         sys.exit(1)

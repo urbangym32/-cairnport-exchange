@@ -158,7 +158,17 @@ VEY_SEED_CONF=/tmp/seed.conf python3 -I "$T" upgrade | tail -14; up; all_active
 curl -s 127.0.0.1:58089/get_info | grep -q '"height"' || bad "port 58089 not added"
 p=$(systemctl show -p MainPID --value veylorah-node); VEY_SEED_CONF=/tmp/seed.conf python3 -I "$T" upgrade >/dev/null
 [ "$p" = "$(systemctl show -p MainPID --value veylorah-node)" ] && ok "seed port, and no restart the next time"
-rm /etc/systemd/system/veylorah-node.service.d/zzzzz-*; systemctl daemon-reload
+
+echo "=== more connections"
+hold() { python3 -c '
+import socket,time,sys
+s=[socket.create_connection(("127.0.0.1",58089)) for _ in range(40)]; time.sleep(12)' & sleep 3; }
+hold; if curl -s -m 5 127.0.0.1:58089/get_info | grep -q height; then bad "the limit of 25 was not reached"; fi; wait || true
+python3 -I "$T" more-connections | tee /tmp/more.out; grep -c "answered 30 of 30" /tmp/more.out | grep -q 2 || bad "calls failed"; all_active
+hold; curl -s -m 5 127.0.0.1:58089/get_info | grep -q height || bad "still limited"; wait || true
+p=$(systemctl show -p MainPID --value veylorah-node); python3 -I "$T" more-connections | grep -q "already set" || bad "second run"
+[ "$p" = "$(systemctl show -p MainPID --value veylorah-node)" ] && ok "more connections"
+rm /etc/systemd/system/veylorah-node.service.d/zzzzz*; systemctl daemon-reload
 
 echo "=== undo"
 python3 -I "$T" undo; up; all_active
