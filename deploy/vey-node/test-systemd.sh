@@ -149,6 +149,17 @@ echo "=== a second run changes nothing"
 p=$(systemctl show -p MainPID --value veylorah-node); python3 -I "$T" upgrade | tail -8
 [ "$p" = "$(systemctl show -p MainPID --value veylorah-node)" ] && ok "second run"
 
+echo "=== the port the Cairnport seed needs is put back"
+sed -i 's/--rpc-restricted-bind-[a-z]*=[0-9.]*//g' /etc/systemd/system/veylorah-node.service.d/*.conf
+systemctl daemon-reload; systemctl restart veylorah-node; sleep 5; up
+curl -s 127.0.0.1:58089/get_info && bad "port 58089 still there" || true
+echo VEY_RPC_PORT=58089 > /tmp/seed.conf
+VEY_SEED_CONF=/tmp/seed.conf python3 -I "$T" upgrade | tail -14; up; all_active
+curl -s 127.0.0.1:58089/get_info | grep -q '"height"' || bad "port 58089 not added"
+p=$(systemctl show -p MainPID --value veylorah-node); VEY_SEED_CONF=/tmp/seed.conf python3 -I "$T" upgrade >/dev/null
+[ "$p" = "$(systemctl show -p MainPID --value veylorah-node)" ] && ok "seed port, and no restart the next time"
+rm /etc/systemd/system/veylorah-node.service.d/zzzzz-*; systemctl daemon-reload
+
 echo "=== undo"
 python3 -I "$T" undo; up; all_active
 [ "$(exe veylorah-node)" = /opt/old/libexec/veylorahd ] && [ "$(exe veylorah-pool-wallet-rpc)" = /opt/old/libexec/veylorah-wallet-rpc ] && ok undo

@@ -19,6 +19,7 @@ FORK = 32410
 DEST = os.environ.get("VEY_DEST", f"/opt/veylorah-v{VER}")
 ETC = os.environ.get("VEY_ETC", "/etc/systemd/system")
 STATE = os.environ.get("VEY_STATE", f"/root/veylorah-before-v{VER}")
+SEED_CONF = os.environ.get("VEY_SEED_CONF", "/etc/cairnport/firewall.conf")
 DROPIN = f"zzzz-veylorah-v{VER}.conf"      # sorts after every drop-in in use, so it wins
 PROGS = ("veylorahd", "veylorah-wallet-rpc")
 WAIT = int(os.environ.get("VEY_WAIT", "300"))
@@ -499,6 +500,7 @@ def upgrade():
             run("systemctl", "enable", u, check=True)
             say(f"  {u} now starts at boot")
     start_missing(before)
+    problems += ensure_seed_port()
     time.sleep(SETTLE)
     say("\nRESULT")
     bad = False
@@ -520,6 +522,53 @@ def upgrade():
         say("  NOTE: " + p)
     say("== NOT FINISHED, send this output" if bad else "== FINISHED OK")
     return 1 if bad else 0
+
+
+def ensure_seed_port():
+    """A Cairnport seed on this server reads the VEY node through its restricted port. Give the node
+    that port if its start command has lost it. Needs one short restart of the node."""
+    try:
+        m = re.search(r"^VEY_RPC_PORT=(\d+)$", open(SEED_CONF).read(), re.M)
+    except OSError:
+        return []
+    port = m.group(1) if m else "58089"
+    nodes = [i for i in survey()[0] if i["active"] and not i["test"] and i["name"] == "veylorahd"]
+    if len(nodes) != 1:
+        return [f"Cairnport seed port {port} not checked: {len(nodes)} mainnet nodes here"]
+    i, addr = nodes[0], ("127.0.0.1", port)
+    if option(i["rest"], "rpc-restricted-bind-port"):
+        try:
+            rpc(addr, "get_info")
+            return []
+        except Exception as e:
+            return [f"the Cairnport seed's port {port} does not answer: {e}"]
+    before = (node_info(i) or {}).get("height", 0)
+    others = active_services()
+    p = f"{ETC}/{i['unit']}.d/zzzzz-cairnport-seed-port.conf"
+    say(f"The Cairnport seed needs port {port} on the VEY node; adding it (server only) and restarting the node")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if "login" in i["rest"] else 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write("# Added by vey-node-upgrade.py: restricted port for the Cairnport seed\n[Service]\nTimeoutStopSec=180\n"
+                f"ExecStart=\nExecStart={i['prefix']}{i['path']} {i['rest']} "
+                f"--rpc-restricted-bind-ip=127.0.0.1 --rpc-restricted-bind-port={port}\n")
+    run("systemctl", "daemon-reload")
+    run("systemctl", "restart", i["unit"])
+    end = time.time() + WAIT
+    while time.time() < end:
+        try:
+            if rpc(addr, "get_info")["height"] >= before:
+                start_missing(others)
+                say(f"  port {port} answers")
+                return []
+        except Exception:
+            pass
+        time.sleep(3)
+    os.remove(p)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "restart", i["unit"])
+    start_missing(others)
+    return [f"port {port} could not be added; the node's own settings were put back"]
 
 
 def switch_back(units):
