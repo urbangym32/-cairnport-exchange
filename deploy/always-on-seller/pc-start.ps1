@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $b | Out-Null
 Copy-Item $k, "$k.pub" $b
 $pub = (Get-Content "$k.pub" -Raw).Trim()
 Write-Host 'STEP 1 of 2: type the server password if it asks (nothing shows while you type).'
-ssh -t -o StrictHostKeyChecking=accept-new "administrator@$ip" "umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; grep -qF '$pub' ~/.ssh/authorized_keys || echo '$pub' >> ~/.ssh/authorized_keys; echo key installed"
+ssh -t -i $k -o StrictHostKeyChecking=accept-new "administrator@$ip" "umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; grep -qF '$pub' ~/.ssh/authorized_keys || echo '$pub' >> ~/.ssh/authorized_keys; echo key installed"
 if ($LASTEXITCODE -ne 0) { Write-Host 'STOPPED: could not log in. Nothing was changed on the server.'; return }
 Write-Host 'STEP 2 of 2: setting up (10 to 20 minutes). Type the server password once more if it asks.'
 $c = '@COMMIT@'; $h = '@HASH@'
