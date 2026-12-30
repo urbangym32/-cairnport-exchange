@@ -14,6 +14,7 @@ VER = "0.20.0.0"
 NAME = f"veylorah-v{VER}-linux-x86_64"
 URL = f"https://github.com/Veylorahlab/veylorah/releases/download/v{VER}/{NAME}.tar.gz"
 SHA = "498a2c20927c47cda43bdca6da2fa2f3f450465dfc27d1566085d9344e9a1449"
+SUMS_SHA = "624be51d5052ed46c69bc3346e4c5061c894c790ca5c64fe66bcc1b9029015d9"  # SHA256SUMS inside it
 FORK = 32410
 DEST = os.environ.get("VEY_DEST", f"/opt/veylorah-v{VER}")
 ETC = os.environ.get("VEY_ETC", "/etc/systemd/system")
@@ -244,9 +245,26 @@ def boot_report():
 
 
 # ---------- install ----------
+def genuine(d):
+    try:
+        with open(d + "/SHA256SUMS", "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != SUMS_SHA:
+                return False
+    except OSError:
+        return False
+    return subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=d,
+                          capture_output=True).returncode == 0
+
+
 def install():
     if os.path.exists(DEST + "/.checked"):
         say(f"v{VER} is already in {DEST}")
+        return
+    if os.path.exists(DEST):
+        # Put there by hand: other services may run from it, so it is checked and never replaced.
+        if not genuine(DEST):
+            raise Stop(f"{DEST} exists but is not the official release; nothing was changed")
+        say(f"v{VER} is already in {DEST}, and every file matches the official release")
         return
     if os.uname().machine != "x86_64":
         raise Stop("this is not an x86_64 server")
@@ -279,7 +297,6 @@ def install():
                          capture_output=True, text=True, timeout=600)
     if out.returncode or "RESULT: PASS" not in out.stdout:
         raise Stop("the release's own check failed:\n" + "\n".join(l for l in out.stdout.splitlines() if "FAIL" in l))
-    shutil.rmtree(DEST, ignore_errors=True)
     os.rename(src, DEST)
     shutil.rmtree(tmp, ignore_errors=True)
     if not os.environ.get("VEY_TGZ"):

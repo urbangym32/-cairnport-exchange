@@ -1,7 +1,8 @@
 #!/bin/bash
 # Real systemd test of vey-node-upgrade.py. For a throwaway CI machine only: it creates services.
 # Nodes run with --offline, so nothing connects to the VEY network.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "FAIL at line $LINENO: $BASH_COMMAND"' ERR
 cd "$(dirname "$0")"
 T=$PWD/vey-node-upgrade.py
 export VEY_WAIT=90 VEY_SETTLE=8
@@ -15,7 +16,8 @@ for u in veynode veywallet veypool; do useradd -r -M -s /usr/sbin/nologin $u; do
 install -d -o veynode -g veynode /var/lib/veylorah-node /var/lib/vey-test
 install -d -o veywallet -g veywallet /var/lib/veylorah-wallet /var/log/veylorah-wallet
 install -d /etc/veylorah-pool /opt/veylorah-pool/bin && echo -n pw > /etc/veylorah-pool/wallet.pass && chmod 600 /etc/veylorah-pool/wallet.pass
-/opt/old/bin/veylorah-wallet-cli --offline --generate-new-wallet /var/lib/veylorah-wallet/pool --password pw --mnemonic-language English --command exit >/dev/null
+/opt/old/bin/veylorah-wallet-cli --offline --generate-new-wallet /var/lib/veylorah-wallet/pool --password pw --mnemonic-language English --command exit </dev/null >/tmp/cli.out 2>&1 || true
+[ -s /var/lib/veylorah-wallet/pool.keys ] || { tail -3 /tmp/cli.out; bad "test wallet not made"; }
 chown -R veywallet:veywallet /var/lib/veylorah-wallet
 cd /etc/systemd/system
 cat > veylorah-node.service <<'E'
@@ -121,6 +123,10 @@ cat /tmp/broken.out; grep -q "The previous version is running again" /tmp/broken
 up; all_active; [ "$(exe veylorah-node)" = /opt/old/libexec/veylorahd ] && ok "automatic undo"
 
 echo "=== upgrade"
+if [ "${PREINSTALLED:-0}" = 1 ]; then   # the release was already unpacked by hand
+  curl -fsSL -o /tmp/new.tgz https://github.com/Veylorahlab/veylorah/releases/download/v0.20.0.0/veylorah-v0.20.0.0-linux-x86_64.tar.gz
+  mkdir /opt/veylorah-v0.20.0.0 && tar xzf /tmp/new.tgz -C /opt/veylorah-v0.20.0.0 --strip-components=1
+fi
 python3 -I "$T" upgrade | tee /tmp/up.out
 grep -q "== FINISHED OK" /tmp/up.out || bad "not finished"
 all_active
