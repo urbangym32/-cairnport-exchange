@@ -6,7 +6,7 @@ D=/var/lib/cpnodes
 cli() { curl -fsS -m 60 -u "cairnport:$(cat /etc/cairnport/btc-rpc-password)" -H 'content-type: application/json' -d "{\"method\":\"$2\",\"params\":[]}" "http://127.0.0.1:$1/"; }
 
 if [ ! -e $D/.btc-ready ]; then
-    if [ ! -e $D/btc1/.synced ] && cli 8332 getblockchaininfo 2>/dev/null | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["result"]; sys.exit(not(not r["initialblockdownload"] and r["blocks"]==r["headers"] and r["blocks"]>0))'; then touch $D/btc1/.synced; fi
+    if [ ! -e $D/btc1/.synced ] && cli 8332 getblockchaininfo 2>/dev/null | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["result"]; sys.exit(not(not r["initialblockdownload"] and r["blocks"]==r["headers"] and r["blocks"]>0))' 2>/dev/null; then touch $D/btc1/.synced; fi
     if [ -e $D/btc1/.synced ]; then
         echo "Bitcoin node 1 is synced: copying its chain to node 2"
         systemctl stop cp-btc1 cp-btc2

@@ -258,7 +258,7 @@ ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xmx1800m -XX:-UseBASE64In
 ExecStartPost=+$PY open
 Restart=always
 RestartSec=30
-TimeoutStartSec=2400
+TimeoutStartSec=8000
 TimeoutStopSec=180
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -304,9 +304,10 @@ start_nodes() {
 
 start_all() {
     start_nodes
-    systemctl enable -q cairnport-seller cairnport-seller-offers
     say "Waiting for the VEY node to catch up (this can take an hour on a new server)"
     $PY wait-vey
+    # only now: the 5-minute check starts an enabled app, and a wallet made while the node is still behind scans for hours
+    systemctl enable -q cairnport-seller cairnport-seller-offers
     say "Starting Cairnport (the first start creates its wallet, up to 10 minutes)"
     systemctl restart cairnport-seller || { journalctl -u cairnport-seller -n 20 --no-pager | cut -c1-240; die "Cairnport did not start"; }
     systemctl restart cairnport-seller-offers

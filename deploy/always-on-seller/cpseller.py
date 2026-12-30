@@ -199,7 +199,7 @@ def cmd_open():
     pw = d.s(read(NODE + "/account-password"))
     if not d("Account", "IsAccountOpen").v:
         d("Account", "OpenAccount" if d("Account", "AccountExists").v else "CreateAccount", pw, 900)
-    end = time.time() + 1500
+    end = time.time() + 6600  # a wallet that has much to catch up must not be cut off, it would start over
     while not d("Account", "IsAppInitialized").v:
         if time.time() > end:
             sys.exit("the app did not finish starting (see " + DATA + "/haveno.log)")
