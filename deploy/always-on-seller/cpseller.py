@@ -487,7 +487,7 @@ def cmd_status():
         print("Address to fund:", d("Wallets", "GetXmrPrimaryAddress").v)
         print(f"VEY: {b.available / VEY:g} free, {b.pending / VEY:g} waiting for confirmations, {b.offers / VEY:g} in offers, {b.trades / VEY:g} in sales")
         c = conf()
-        print("Selling:", f"on, {c['open']} offers of {c['size']:g} VEY, {c['total']:g} in total" if c["enabled"] else "off")
+        print("Selling:", f"on, {c['open']} offers of about {c['size']:g} VEY, {c['total']:g} in total" if c["enabled"] else "off")
         for o in offers:
             print(f"  offer {o.id[:8]}: {o.amount / VEY:g} VEY for {o.volume} BTC, {o.state}")
         st = {t.trade_id: t.text or t.code for t in d("CairnportUser", "GetPaymentStatus", d.s("")).trades}

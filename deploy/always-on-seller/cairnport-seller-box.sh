@@ -344,8 +344,25 @@ cmd_backup() {
     umask 077
     $PY seed > /var/lib/cpseller/.seed.tmp; mv /var/lib/cpseller/.seed.tmp /var/lib/cpseller/VEY-wallet-words.txt
     tar -C / --warning=no-file-changed --exclude='*.log' --exclude='*.log.*' -cf /root/cairnport-seller-backup.tar var/lib/cpseller etc/cairnport || [ $? = 1 ]
+    # for the login that asked, so the PC can fetch it without root
+    local to=/root/cairnport-seller-backup.tar home
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+        install -m 600 -o "$SUDO_USER" /root/cairnport-seller-backup.tar "$home/cairnport-seller-backup.tar"; shred -u /root/cairnport-seller-backup.tar; to="$home/cairnport-seller-backup.tar"
+    fi
     rm -f /var/lib/cpseller/VEY-wallet-words.txt
-    say "Backup written to /root/cairnport-seller-backup.tar. It holds the wallet's words: never paste or send it."
+    say "Backup written to $to. It holds the wallet's words: never paste or send it."
+}
+
+cmd_start_selling() { # like sell, then waits for the first offer and makes a new backup: the first offer makes a key that open sales need
+    $PY sell "$@"
+    say "Waiting for the first offer (up to 15 minutes)"
+    local n
+    for n in $(seq 90); do
+        if [ -s "$DATA/cairnport/witness-key" ] && [[ "$($PY status)" == *"  offer "* ]]; then cmd_backup; cmd_status; echo "== SELLING. Your PC can be off."; return; fi
+        sleep 10
+    done
+    cmd_status; die "no offer is up yet; selling stays on and keeps trying. The last lines above say what it waits for"
 }
 
 cmd_status() {
@@ -385,7 +402,8 @@ case "${1:-}" in
     withdraw) shift; $PY withdraw "$@" ;;
     release) shift; $PY release "$@" ;;
     backup) cmd_backup ;;
+    start-selling) shift; cmd_start_selling "$@" ;;
     link-wallet) $PY link-wallet ;;
     lock-login) cmd_lock_login ;;
-    *) die "usage: cairnport-seller nodes | setup | status | sell SIZE OPEN TOTAL | stop | withdraw ADDRESS | release SALE | backup | link-wallet | lock-login" ;;
+    *) die "usage: cairnport-seller nodes | setup | status | sell SIZE OPEN TOTAL | start-selling SIZE OPEN TOTAL | stop | withdraw ADDRESS | release SALE | backup | link-wallet | lock-login" ;;
 esac

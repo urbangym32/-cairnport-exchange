@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""CI only: runs `cairnport-seller-box.sh setup` in a terminal and answers it the way the seller does, with a real
-Electrum wallet made for the test. Usage: test-setup.py ELECTRUM_SRC BOX_SCRIPT"""
+"""CI only: runs the PC paste that installs the app (pc-app.ps1) in PowerShell and answers it the way the seller does, with
+a real Electrum wallet made for the test. Usage: test-setup.py ELECTRUM_SRC PS1 PASSWORD"""
 import os, re, sys
 import pexpect
 
-src, box = sys.argv[1:3]
+src, ps1, password = sys.argv[1:4]
 sys.path.insert(0, src)
 from electrum import constants, util  # noqa: E402
 from electrum.commands import Commands  # noqa: E402
@@ -31,9 +31,11 @@ def console(w, line):
 
 os.makedirs("/tmp/el-home", exist_ok=True)
 good, other = wallet("good"), wallet("other")
-p = pexpect.spawn("bash", [box, "setup"], timeout=3000, encoding="utf-8", dimensions=(50, 4000))
+p = pexpect.spawn("pwsh", ["-NoProfile", "-File", ps1], timeout=3000, encoding="utf-8", dimensions=(50, 4000))
 p.logfile_read = sys.stdout
-p.expect("Is this true for you")
+while p.expect([r"(?i)password[^\n]*: ?$", "Is this true for you", "NOT FINISHED"]) != 1:
+    assert p.after != "NOT FINISHED"
+    p.sendline(password)
 p.sendline("yes")
 p.expect(r"(\(lambda a: .*get_receiving_addresses\(\)\))")
 line = p.match.group(1)
@@ -49,6 +51,7 @@ p.sendline(right)
 p.expect("Payout wallet linked. Its first address is ([a-zA-Z0-9]+)")
 print("\nTEST first address by the kit:", p.match.group(1))
 p.expect("== SETUP DONE")
+p.expect("ALL DONE")
 p.expect(pexpect.EOF)
 p.close()
 sys.stdout.flush()
