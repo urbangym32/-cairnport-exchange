@@ -6,7 +6,7 @@ import pexpect
 
 src, ps1, password = sys.argv[1:4]
 sys.path.insert(0, src)
-from electrum import constants, util  # noqa: E402
+from electrum import segwit_addr, util  # noqa: E402
 from electrum.commands import Commands  # noqa: E402
 from electrum.simple_config import SimpleConfig  # noqa: E402
 from electrum.wallet import create_new_wallet  # noqa: E402
@@ -41,6 +41,9 @@ p.expect(r"(\(lambda a: .*get_receiving_addresses\(\)\))")
 line = p.match.group(1)
 p.expect("Paste that line here: ")
 right = console(good, line)
+# the test's Bitcoin nodes run regtest, where the same address ends differently (its checksum covers the bc1/bcrt1 prefix)
+tail = right.split()[2]
+right = right.replace(tail, segwit_addr.encode_segwit_address("bcrt", *segwit_addr.decode_segwit_address("bc", good.get_receiving_addresses()[2]))[-8:])
 bad = [right.replace("zpub", "zpvt"), console(other, line).split()[0] + " " + " ".join(right.split()[1:]), right.replace("True", "False"),
        console(good, line.replace("payout wallet", "Payout wallet"))]
 for b in bad:
