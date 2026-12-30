@@ -21,7 +21,17 @@ declare a length of at most 1 MB, a connection idle for 10 s is closed, and at m
 Records are written readable by the witness's own user only (files 0600, directories 0700).
 Payout records are append-only (0035, AppSec L1): a write that drops a stored payout record (same allocation, kind,
 role, ruling date and time) is refused with 409.
+Open enrolment (mainnet, 1.0.4): with --open-enrolment FILE any node may join by itself. It sends
+POST /v2/enrol {"node": N, "key": K} once (over the witness's onion, which is encrypted and authenticated by its
+address). It is accepted only when N = "n" + the first 40 hex characters of sha256(K bytes), so a node's name is bound to
+its own key and no one can enrol, read or write under another node's name. Accepted keys are appended to FILE (fsync'd)
+and kept across restarts; a repeat of the same enrolment is accepted again. The answer carries
+X-Cairnport-Mac = HMAC-SHA256(K, "cairnport-witness-v2|enrol|N|nonce|status|sha256(body)") for the request's
+X-Cairnport-Nonce. Limits: --max-enrol-per-hour new nodes an hour in all, --max-nodes nodes, --max-records records per node,
+and no new record while the data disk has less than --min-free-mb free. Behind Tor every client is 127.0.0.1, so the
+per-address connection limit is the overall one in this mode.
 Usage: witness.py --dir DATA --bind 0.0.0.0 --port 48100 --node-tokens FILE
+       witness.py --dir DATA --bind 127.0.0.1 --port 48100 --open-enrolment FILE
 """
 import argparse
 import hashlib
@@ -45,6 +55,26 @@ MAX_BODY = 1_000_000
 MAX_CONNECTIONS = 64
 MAX_PER_CLIENT = 16  # review 9 N2: one address cannot take every slot
 CONNECTION_DEADLINE = 15  # seconds a connection may last in total
+ENROLLED = set()  # nodes that joined by open enrolment
+ENROL_TIMES = []  # times of new enrolments in the last hour
+OPEN_NAME = re.compile(r"^n[0-9a-f]{40}$")
+
+
+def open_name(key_hex):
+    return "n" + hashlib.sha256(bytes.fromhex(key_hex)).hexdigest()[:40]
+
+
+def records(node):
+    try:
+        return len([f for f in os.listdir(os.path.join(ARGS.dir, node)) if f.endswith(".json")])
+    except FileNotFoundError:
+        return 0
+
+
+def free_mb():
+    os.makedirs(ARGS.dir, mode=0o700, exist_ok=True)
+    st = os.statvfs(ARGS.dir)
+    return st.f_bavail * st.f_frsize // (1024 * 1024)
 
 
 def h(data):
@@ -188,6 +218,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": str(ex)})
         with LOCK:
             cur = load(*t)
+            if cur is None and ARGS.open_enrolment:
+                if records(t[0]) >= ARGS.max_records:
+                    return self.reply(507, {"error": "this node has too many records"})
+                if free_mb() < ARGS.min_free_mb:
+                    return self.reply(507, {"error": "witness disk full"})
             cur_seq = cur["seq"] if cur else 0
             if cur and cur_seq == seq and cur.get("digest") == digest:
                 return self.reply(200, cur)  # repeat of the stored state
@@ -199,6 +234,49 @@ class Handler(BaseHTTPRequestHandler):
             entry = {"seq": seq, "digest": digest, "payouts": body.get("payouts")}
             store(*t, entry)
         self.reply(200, entry)
+
+    def do_POST(self):
+        """Open enrolment: a node joins with its own key; its name must be bound to that key."""
+        if self.path != "/v2/enrol" or not ARGS.open_enrolment:
+            return self.reply(404, {"error": "not found"})
+        nonce = self.headers.get("X-Cairnport-Nonce", "")
+        length = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", nonce) or not re.fullmatch(r"[0-9]{1,4}", length) or int(length) > 1024:
+            return self.reply(400, {"error": "bad enrolment"})
+        raw = self.rfile.read(int(length))
+        try:
+            body = json.loads(raw)
+            node, key = str(body["node"]), str(body["key"]).lower()
+        except Exception:
+            return self.reply(400, {"error": "bad enrolment"})
+        if not re.fullmatch(r"[0-9a-f]{64}", key) or not OPEN_NAME.match(node) or node != open_name(key):
+            return self.reply(400, {"error": "the node name is not bound to this key"})
+        now = time.time()
+        with LOCK:
+            known = NODE_TOKENS.get(node)
+            if known is None:
+                ENROL_TIMES[:] = [t for t in ENROL_TIMES if t > now - 3600]
+                if len(ENROL_TIMES) >= ARGS.max_enrol_per_hour:
+                    return self.reply(429, {"error": "too many new nodes this hour; try again later"})
+                if len(NODE_TOKENS) >= ARGS.max_nodes or free_mb() < ARGS.min_free_mb:
+                    return self.reply(507, {"error": "witness full"})
+                with open(ARGS.open_enrolment, "a") as f:
+                    f.write(json.dumps({"node": node, "key": key}) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                NODE_TOKENS[node] = key
+                ENROLLED.add(node)
+                ENROL_TIMES.append(now)
+            elif not hmac.compare_digest(known, key):  # cannot happen for a bound name; refused all the same
+                return self.reply(409, {"error": "node already enrolled with another key"})
+        self.key, self.nonce = key, nonce
+        data = json.dumps({"node": node}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Cairnport-Mac", mac(key, "|".join(["cairnport-witness-v2", "enrol", node, nonce, "200", h(data)])))
+        self.end_headers()
+        self.wfile.write(data)
 
     def log_message(self, fmt, *a):
         print("witness", self.address_string(), fmt % a, flush=True)
@@ -267,13 +345,37 @@ def main():
     ap.add_argument("--dir", required=True)
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=48100)
-    ap.add_argument("--node-tokens", required=True)
+    ap.add_argument("--node-tokens")
+    ap.add_argument("--open-enrolment", help="file of nodes that joined by themselves (created if missing)")
+    ap.add_argument("--max-enrol-per-hour", type=int, default=120)
+    ap.add_argument("--max-nodes", type=int, default=20000)
+    ap.add_argument("--max-records", type=int, default=2000)
+    ap.add_argument("--min-free-mb", type=int, default=1024)
     ARGS = ap.parse_args()
-    with open(ARGS.node_tokens) as f:
-        NODE_TOKENS.update({str(k): str(v).lower() for k, v in json.load(f).items()})
-    if not NODE_TOKENS or not all(re.fullmatch(r"[0-9a-f]{64}", v) for v in NODE_TOKENS.values()):
-        raise SystemExit("--node-tokens must map each node to the sha256 (hex) of its token")
+    if not ARGS.node_tokens and not ARGS.open_enrolment:
+        raise SystemExit("give --node-tokens FILE, --open-enrolment FILE, or both")
     os.umask(0o077)  # records: files 0600, directories 0700
+    if ARGS.node_tokens:
+        with open(ARGS.node_tokens) as f:
+            NODE_TOKENS.update({str(k): str(v).lower() for k, v in json.load(f).items()})
+        if not NODE_TOKENS or not all(re.fullmatch(r"[0-9a-f]{64}", v) for v in NODE_TOKENS.values()):
+            raise SystemExit("--node-tokens must map each node to the sha256 (hex) of its token")
+    if ARGS.open_enrolment:
+        if os.path.exists(ARGS.open_enrolment):
+            with open(ARGS.open_enrolment) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue  # a line cut by a crash before its fsync was never acknowledged
+                    if re.fullmatch(r"[0-9a-f]{64}", e.get("key", "")) and e.get("node") == open_name(e["key"]):
+                        NODE_TOKENS.setdefault(e["node"], e["key"])
+                        ENROLLED.add(e["node"])
+        global MAX_PER_CLIENT
+        MAX_PER_CLIENT = MAX_CONNECTIONS  # behind Tor every client is 127.0.0.1
     Server((ARGS.bind, ARGS.port), Handler).serve_forever()
 
 

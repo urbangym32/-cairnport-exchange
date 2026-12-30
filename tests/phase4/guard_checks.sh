@@ -15,6 +15,13 @@ mkdir -p "$W/tok"; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$W/tok
 mktokens() { python3 -c "import hashlib,json,sys;print(json.dumps({'node':hashlib.sha256(open(sys.argv[1]).read().strip().encode()).hexdigest()}))" "$1"; }
 mktokens "$W/tok/node.token" > "$W/node-tokens.json"
 KOPT="-Dcairnport.witnessTokenFile=$W/tok/%n.token"
+# 1.0.4: OPEN_ENROL=1 runs the witness checks with open enrolment (each node makes its own key and joins by itself,
+# as on VEY mainnet) instead of a key file per node
+WAUTH() { echo --node-tokens "${1:-$W/node-tokens.json}"; }
+if [[ ${OPEN_ENROL:-0} == 1 ]]; then
+  KOPT="-Dcairnport.witnessOpenEnrolment=true"
+  WAUTH() { echo --open-enrolment "$W/enrolled-$WPORT.jsonl"; }
+fi
 run() { java $NOW -cp "$JAR:$W/cls" "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -vE "JAVA_TOOL_OPTIONS|SLF4J|^\s*$" | grep -E "CAIRNPORT-TEST-HALT|done|recoveryRequired=" ; }
 status=0
 for stage in anchor-tmp-partial anchor-tmp-written anchor-replaced mirror-tmp-partial mirror-tmp-written mirror-replaced; do
@@ -61,7 +68,7 @@ while read -r line; do echo "$line"; [[ $line == FAIL* ]] && status=1; done < <(
 # before a signed payout, and run a second copy from the same backup "on another host" (another directory).
 if [[ ${SKIP_WITNESS:-0} != 1 ]]; then
   WD="$W/witness-data"; WPORT=$((20000 + RANDOM % 20000))
-  python3 -I tools/witness/witness.py --dir "$WD" --port $WPORT --node-tokens "$W/node-tokens.json" > "$W/witness.log" 2>&1 & WPID=$!
+  python3 -I tools/witness/witness.py --dir "$WD" --port $WPORT $(WAUTH) > "$W/witness.log" 2>&1 & WPID=$!
   sleep 1
   WOPT="-Dcairnport.witnessUrl=http://127.0.0.1:$WPORT $KOPT"
   wrun() { java $WOPT -cp "$JAR:$W/cls" GuardChecks "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(wbase|wsign|wdcheck|wrecover|recoveryRequired=)" ; }
@@ -78,7 +85,7 @@ if [[ ${SKIP_WITNESS:-0} != 1 ]]; then
   check "after recovery the conflicting allocation is still refused" "$(wrun wsign "$d" 'buyer=A:2;seller=B:1')" "a_different_payout_(NORMAL_SIGNED,_buyer=A:1;seller=B:2)_is_still_live"
   check "copy of the same backup on another host signs a conflicting allocation" "$(wrun wsign "$W/wit-otherhost" 'buyer=A:2;seller=B:1')" "does_not_match_the_external_witness"
   kill $WPID; wait $WPID 2>/dev/null
-  d2="$W/wit2"; mkdir -p "$d2"; python3 -I tools/witness/witness.py --dir "$W/wd2" --port $WPORT --node-tokens "$W/node-tokens.json" > /dev/null 2>&1 & WPID=$!; sleep 1
+  d2="$W/wit2"; mkdir -p "$d2"; python3 -I tools/witness/witness.py --dir "$W/wd2" --port $WPORT $(WAUTH) > /dev/null 2>&1 & WPID=$!; sleep 1
   wrun wbase "$d2" >/dev/null; kill $WPID; wait $WPID 2>/dev/null
   check "witness unreachable: signing refused" "$(wrun wsign "$d2" 'buyer=A:1;seller=B:2')" "external_witness_unreachable"
 fi
@@ -88,7 +95,7 @@ fi
 # live copy has moved on.
 if [[ ${SKIP_WITNESS:-0} != 1 ]]; then
   WPORT=$((20000 + RANDOM % 20000)); WOPT="-Dcairnport.witnessUrl=http://127.0.0.1:$WPORT $KOPT"
-  wup() { python3 -I tools/witness/witness.py --dir "$1" --port $WPORT --node-tokens "${2:-$W/node-tokens.json}" > /dev/null 2>&1 & WPID=$!; sleep 1; }
+  wup() { python3 -I tools/witness/witness.py --dir "$1" --port $WPORT $(WAUTH "${2:-}") > /dev/null 2>&1 & WPID=$!; sleep 1; }
   wdown() { kill $WPID; wait $WPID 2>/dev/null; }
   wrun() { java $WOPT -cp "$JAR:$W/cls" GuardChecks "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(wbase|wsign|wdcheck|wrecover|recoveryRequired=|touch)" ; }
   nrun() { java -cp "$JAR:$W/cls" GuardChecks "$@" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(wsign|recoveryRequired=|touch)" ; }
@@ -250,9 +257,10 @@ PY
   # the right witness with another key for this node are all refused; the real one is accepted again afterwards
   wdown
   mkdir -p "$W/tok2"; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$W/tok2/node.token"; mktokens "$W/tok2/node.token" > "$W/node-tokens2.json"
+  if [[ ${OPEN_ENROL:-0} != 1 ]]; then # open enrolment: the witness is authenticated by its onion address instead
   wup "$WD" "$W/node-tokens2.json"
   c5 "a witness holding another key (fake witness, same data): refused, not authenticated" "$(wrun wsign "$d" "$A12")" "not_authenticated"
-  wdown; wup "$WD"
+  wdown; fi; wup "$WD"
   c5 "same witness reached under another URL: refused (trade bound to its witness)" \
      "$(jrun -Dcairnport.witnessUrl=http://localhost:$WPORT $KOPT -cp "$JAR:$W/cls" GuardChecks wsign "$d" "$A12")" "not_the_one_this_trade_is_bound_to"
   wdown; wup "$WD" "$W/node-tokens2.json"
@@ -261,7 +269,7 @@ PY
   wdown; wup "$WD"
   c5 "real witness and key: signs the agreed allocation again" "$(wrun wsign "$d" "$A12")" "-> signed recoveryRequired=false"
   # B3 (CR i1): the witness lost this trade's record (404) after it protected the trade: a mismatch, not a fresh start
-  wdown; rm -f "$WD/node/t1.json"; wup "$WD"
+  wdown; rm -f "$WD"/*/t1.json; wup "$WD"
   c5 "witness lost the trade's record: signing stopped, recovery required" "$(wrun wsign "$d" "$A12")" "recovery_required:_guard_state_does_not_match_the_external_witness"
   # 0036 (Code Reviewer R3): the branch itself: acknowledged seq 0 after the witness was used (state of a recovery that
   # adopted a lost record), witness answers 404. 0034c matched this (acked 0 == witness 0) and signed
@@ -274,7 +282,7 @@ s["witnessAcked"] = 0; s["witnessAckedDigest"] = None; s["witnessUsed"] = True; 
 t = json.dumps(s, indent=2)
 open(a, "w").write(t); open(m, "w").write(t)
 PY
-  wdown; rm -f "$WD/node/t1.json"; wup "$WD"
+  wdown; rm -f "$WD"/*/t1.json; wup "$WD"
   c5 "acknowledged 0 after use, witness lost the record (404): signing stopped, not a fresh start" "$(wrun wsign "$d" "$A21")" "recovery_required:_guard_state_does_not_match_the_external_witness"
   wdown
   # B1 / T7 (AppSec M2): node policy. A trade from before any witness use, restarted without the witness setting, is
