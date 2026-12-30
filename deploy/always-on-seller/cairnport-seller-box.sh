@@ -254,7 +254,7 @@ ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xmx1800m -XX:-UseBASE64In
   -cp $OPT/daemon/current/daemon.jar haveno.daemon.app.HavenoDaemonMain \\
   --baseCurrencyNetwork=VEY_MAINNET --appDataDir=$DATA --nodePort=9990 --apiPort=9980 \\
   --torControlPort=9051 --torControlCookieFile=/run/tor/control.authcookie --torControlUseSafeCookieAuth \\
-  --xmrNode=http://127.0.0.1:58089
+  --xmrNode=http://127.0.0.1:58081
 ExecStartPost=+$PY open
 Restart=always
 RestartSec=30
