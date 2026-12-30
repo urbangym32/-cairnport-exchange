@@ -15,7 +15,7 @@ set -Eeuo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 UNIT_FILE=/etc/systemd/system/cairnport-witness.service
-# The local port: the one the installed service uses, else 46190 (outside every VEY port range: the public VEY testnet node holds 48190 on .82). Install moves to the next free port (46191-46199)
+# The local port: the one the installed service uses, else 46190 (outside every VEY port range; a VEY testnet node can hold 48190). Install moves to the next free port (46191-46199)
 # if another program already holds it, and leaves that program alone.
 PORT=""
 [ -f "$UNIT_FILE" ] && PORT="$(sed -n 's/.* --port \([0-9][0-9]*\) .*/\1/p' "$UNIT_FILE" | head -1)" || true
