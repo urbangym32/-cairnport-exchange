@@ -31,10 +31,10 @@ def free_port():
     return p
 
 
-def work_for(node, key, bits):
+def work_for(node, key, challenge, bits):
     n = 0
     while True:
-        d = int.from_bytes(hashlib.sha256(f"cairnport-witness-enrol|{node}|{key}|{n}".encode()).digest(), "big")
+        d = int.from_bytes(hashlib.sha256(f"cairnport-witness-enrol|{node}|{key}|{challenge}|{n}".encode()).digest(), "big")
         if d >> (256 - bits) == 0:
             return str(n)
         n += 1
@@ -74,11 +74,17 @@ class W:
         c.close()
         return r.status, data, hdr
 
-    def enrol(self, node, key, work=True):
+    def challenge(self):
+        st, data, _ = self.call("GET", "/v2/challenge")
+        c = json.loads(data)
+        return c["challenge"], c["bits"]
+
+    def enrol(self, node, key, work=True, reuse=None):
         nonce = secrets.token_hex(16)
         b = {"node": node, "key": key}
         if work:
-            b["work"] = work_for(node, key, 8)
+            ch, bits = reuse or self.challenge()
+            b["challenge"], b["work"] = ch, work_for(node, key, ch, bits)
         body = json.dumps(b).encode()
         st, data, hdr = self.call("POST", "/v2/enrol", body, {"X-Cairnport-Nonce": nonce, "Content-Type": "application/json"})
         want = hmac.new(bytes.fromhex(key), "|".join(["cairnport-witness-v2", "enrol", node, nonce, str(st),
@@ -109,6 +115,11 @@ def main():
         st, ok = w.enrol(n1, k1)
         check("node enrols with its own key, answer authenticated", st == 200 and ok, st)
         check("known node re-enrols without new work", w.enrol(n1, k1, work=False)[0] == 200)
+        kx = hashlib.sha256(b"x").hexdigest()
+        ch = w.challenge()
+        first = w.enrol(name_of(kx), kx, reuse=ch)[0]
+        ky = hashlib.sha256(b"y").hexdigest()
+        check("a challenge is used once", first == 200 and w.enrol(name_of(ky), ky, reuse=ch)[0] == 403)
         st, ok = w.enrol(n1, k1)
         check("repeat enrolment accepted", st == 200 and ok, st)
         check("enrolled node writes", w.signed("PUT", n1, "t1", k1, put_body(0, 1, "a")) == 200)

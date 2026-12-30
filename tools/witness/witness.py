@@ -39,6 +39,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import threading
 import time
@@ -65,31 +66,52 @@ def open_name(key_hex):
 
 
 def records(node):
+    if node in RECORD_COUNT:
+        return RECORD_COUNT[node]
     try:
-        return len([f for f in os.listdir(os.path.join(ARGS.dir, node)) if f.endswith(".json")])
+        n = len([f for f in os.listdir(os.path.join(ARGS.dir, node)) if f.endswith(".json")])
     except FileNotFoundError:
-        return 0
+        n = 0
+    RECORD_COUNT[node] = n
+    return n
 
 
-def free_mb():
-    """Free space in MB, or 0 when free inodes run short (review H3: millions of small files run out of inodes first)."""
+def free_mb(new_file=True):
+    """Free space in MB. A new file also needs free inodes (review H3); an update of an existing record writes a
+    temporary file too, so it keeps a smaller inode reserve that new records cannot use (re-review N3)."""
     os.makedirs(ARGS.dir, mode=0o700, exist_ok=True)
     st = os.statvfs(ARGS.dir)
-    if st.f_files and st.f_favail < 100_000:
+    if st.f_files and st.f_favail < (100_000 if new_file else 1_000):
         return 0
     return st.f_bavail * st.f_frsize // (1024 * 1024)
+
+
+RECORD_COUNT = {}  # node -> records stored (re-review N4: kept in memory, not listed under the lock)
+FIRST_RECORDS = []  # times of first records of a node, last hour (re-review H3: global budgets)
+OTHER_NEW_RECORDS = []
+CHALLENGES = {}  # challenge -> (expiry, bits) (re-review H2: proof of work bound to a fresh server challenge)
+
+
+def enrol_bits(now):
+    """Base difficulty, one more bit for each doubling of recent enrolments over 60 an hour."""
+    recent = len([t for t in ENROL_TIMES if t > now - 3600])
+    extra = 0
+    while recent >= 60 * (2 ** extra) and extra < 8:
+        extra += 1
+    return ARGS.enrol_bits + extra
 
 
 NEW_RECORDS = {}  # node -> times of new records in the last hour (review H3/H4)
 LAST_PURGE = [0.0]
 
 
-def pow_ok(node, key, nonce, bits):
-    """Review H2: an enrolment carries a proof of work, sha256("cairnport-witness-enrol|node|key|nonce") with `bits`
-    leading zero bits (about 2^bits hashes, a second or two for a real app, costly in bulk)."""
+def pow_ok(node, key, challenge, nonce, bits):
+    """Review H2: an enrolment carries a proof of work over a fresh, single-use server challenge,
+    sha256("cairnport-witness-enrol|node|key|challenge|nonce") with `bits` leading zero bits, so it cannot be made
+    in advance and stockpiled; the difficulty rises with recent enrolments (enrol_bits)."""
     if not re.fullmatch(r"[0-9]{1,20}", nonce):
         return False
-    d = int.from_bytes(hashlib.sha256(f"cairnport-witness-enrol|{node}|{key}|{nonce}".encode()).digest(), "big")
+    d = int.from_bytes(hashlib.sha256(f"cairnport-witness-enrol|{node}|{key}|{challenge}|{nonce}".encode()).digest(), "big")
     return d >> (256 - bits) == 0
 
 
@@ -238,6 +260,17 @@ class Handler(BaseHTTPRequestHandler):
         return m.group(1), m.group(2)
 
     def do_GET(self):
+        if self.path == "/v2/challenge" and ARGS.open_enrolment:
+            now = time.time()
+            with LOCK:
+                if len(CHALLENGES) > 10000:
+                    for k in [k for k, v in CHALLENGES.items() if v[0] < now]:
+                        del CHALLENGES[k]
+                if len(CHALLENGES) > 10000:
+                    return self.reply(429, {"error": "busy; try again later"})
+                c, bits = secrets.token_hex(16), enrol_bits(now)
+                CHALLENGES[c] = (now + 600, bits)
+            return self.reply(200, {"challenge": c, "bits": bits, "expiresIn": 600})
         t = self.target()
         if t is None:
             return
@@ -270,15 +303,23 @@ class Handler(BaseHTTPRequestHandler):
             cur = load(*t)
             if ARGS.open_enrolment:
                 # review H3: every write checks the disk (an existing record may grow), new ones also the node's limits
-                if free_mb() < (ARGS.min_free_mb // 2 if cur is not None else ARGS.min_free_mb):
+                if free_mb(new_file=cur is None) < (ARGS.min_free_mb // 4 if cur is not None else ARGS.min_free_mb):
                     return self.reply(507, {"error": "witness disk full"})
                 if cur is None:
-                    if records(t[0]) >= ARGS.max_records:
+                    n_records = records(t[0])
+                    if n_records >= ARGS.max_records:
                         return self.reply(507, {"error": "this node has too many records"})
                     now = time.time()
                     times = [x for x in NEW_RECORDS.get(t[0], []) if x > now - 3600]
                     if len(times) >= ARGS.max_new_records_per_hour:
                         return self.reply(429, {"error": "too many new trades from this node this hour"})
+                    # re-review H3: global budgets an hour; a node's first record has its own, smaller budget, so nodes
+                    # that already trade keep theirs when new names flood in
+                    budget, cap = (FIRST_RECORDS, ARGS.max_first_records_per_hour) if n_records == 0 else (OTHER_NEW_RECORDS, ARGS.max_global_new_records_per_hour)
+                    budget[:] = [x for x in budget if x > now - 3600]
+                    if len(budget) >= cap:
+                        return self.reply(429, {"error": "the witness is busy; try again later"})
+                    budget.append(now)
                     times.append(now)
                     NEW_RECORDS[t[0]] = times
             cur_seq = cur["seq"] if cur else 0
@@ -291,6 +332,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(409, {"error": "payout records are append-only", "stored_seq": cur_seq})
             entry = {"seq": seq, "digest": digest, "payouts": body.get("payouts")}
             store(*t, entry)
+            if cur is None and t[0] in RECORD_COUNT:
+                RECORD_COUNT[t[0]] += 1
         self.reply(200, entry)
 
     def do_POST(self):
@@ -304,13 +347,17 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(length))
         try:
             body = json.loads(raw)
-            node, key, work = str(body["node"]), str(body["key"]).lower(), str(body.get("work", ""))
+            node, key = str(body["node"]), str(body["key"]).lower()
+            work, challenge = str(body.get("work", "")), str(body.get("challenge", ""))
         except Exception:
             return self.reply(400, {"error": "bad enrolment"})
         if not re.fullmatch(r"[0-9a-f]{64}", key) or not OPEN_NAME.match(node) or node != open_name(key):
             return self.reply(400, {"error": "the node name is not bound to this key"})
-        if node not in NODE_TOKENS and not pow_ok(node, key, work, ARGS.enrol_bits):
-            return self.reply(403, {"error": "enrolment proof of work missing or too weak", "bits": ARGS.enrol_bits})
+        if node not in NODE_TOKENS:
+            with LOCK:
+                ch = CHALLENGES.pop(challenge, None) if re.fullmatch(r"[0-9a-f]{32}", challenge) else None
+            if ch is None or ch[0] < time.time() or not pow_ok(node, key, challenge, work, ch[1]):
+                return self.reply(403, {"error": "enrolment proof of work missing, too weak or for an old challenge"})
         now = time.time()
         with LOCK:
             known = NODE_TOKENS.get(node)
@@ -406,9 +453,9 @@ class Server(ThreadingHTTPServer):
                 pass
         deadline = threading.Timer(CONNECTION_DEADLINE, cut)
         deadline.daemon = True
-        deadline.start()
         who = None
         try:
+            deadline.start()  # re-review N1: inside the try, so a failed thread start still gives the slot back
             # review (H1): behind Tor every client is 127.0.0.1; with HiddenServiceExportCircuitID haproxy Tor names
             # the circuit in a PROXY line first, so the per-client limit applies per Tor circuit
             who = read_proxy_circuit(request) if ARGS.proxy_protocol else client_address[0]
@@ -441,7 +488,9 @@ def main():
     ap.add_argument("--max-new-records-per-hour", type=int, default=120, help="new trade records per node an hour")
     ap.add_argument("--min-free-mb", type=int, default=1024)
     ap.add_argument("--enrol-bits", type=int, default=22, help="proof-of-work bits an enrolment must carry")
-    ap.add_argument("--max-body", type=int, default=32768, help="largest record body in open-enrolment mode")
+    ap.add_argument("--max-body", type=int, default=524288, help="largest record body in open-enrolment mode")
+    ap.add_argument("--max-first-records-per-hour", type=int, default=600)
+    ap.add_argument("--max-global-new-records-per-hour", type=int, default=6000)
     ap.add_argument("--unused-days", type=int, default=7, help="forget enrolled nodes that stored nothing for this long")
     ap.add_argument("--proxy-protocol", action="store_true", help="Tor sends a PROXY line per connection (HiddenServiceExportCircuitID haproxy)")
     ap.add_argument("--max-connections", type=int, default=None)

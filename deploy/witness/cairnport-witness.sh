@@ -58,7 +58,7 @@ IPAddressDeny=any
 IPAddressAllow=localhost
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=512M
-TasksMax=200
+TasksMax=1024
 
 [Install]
 WantedBy=multi-user.target
