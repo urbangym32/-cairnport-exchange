@@ -11,13 +11,14 @@
 # /var/lib/cairnport-witness. VEY's Tor (tor@default), other Tor instances and other services are not touched.
 # The witness listens on 127.0.0.1 only, makes no outgoing connection (systemd IPAddressDeny), and is reached
 # only through its onion. If its onion key is lost, the address built into the app is dead: back it up.
-set -euo pipefail
+set -Eeuo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 UNIT_FILE=/etc/systemd/system/cairnport-witness.service
 # The local port: the one the installed service uses, else 46190 (outside every VEY port range: the public VEY testnet node holds 48190 on .82). Install moves to the next free port (46191-46199)
 # if another program already holds it, and leaves that program alone.
-PORT="$(sed -n 's/.* --port \([0-9][0-9]*\) .*/\1/p' "$UNIT_FILE" 2>/dev/null | head -1)"
+PORT=""
+[ -f "$UNIT_FILE" ] && PORT="$(sed -n 's/.* --port \([0-9][0-9]*\) .*/\1/p' "$UNIT_FILE" | head -1)" || true
 PORT="${PORT:-46190}"
 DATA=/var/lib/cairnport-witness
 OPT=/opt/cairnport-witness
@@ -25,6 +26,9 @@ HS=/var/lib/tor-instances/cpwitness/witness
 
 say() { printf '\n[witness] %s\n' "$*"; }
 die() { printf '\n[witness] ERROR: %s\n' "$*" >&2; exit 1; }
+# any command that fails unexpectedly says where, instead of a silent exit
+trap 'rc=$?; printf "\n[witness] ERROR: step failed (line %s, exit %s): %s\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
+listening() { [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null || true)" ]; }
 [ "$(id -u)" = 0 ] || die "run this with sudo"
 
 cmd_install() {
@@ -39,11 +43,13 @@ cmd_install() {
     sleep 1
     local p free=""
     for p in "$PORT" $(seq 46190 46199); do
-        ss -ltnH "sport = :$p" | grep -q . || { free=$p; break; }
+        listening "$p" || { free=$p; break; }
     done
     [ -n "$free" ] || die "ports 46190-46199 are all in use by other programs; nothing was changed"
     if [ "$free" != "$PORT" ]; then
-        say "Port $PORT is used by another program ($(ss -ltnpH "sport = :$PORT" | grep -o 'users:(("[^"]*"' | head -1 | cut -d'"' -f2)); it is left alone and the witness uses $free"
+        local holder
+        holder="$(ss -ltnpH "sport = :$PORT" 2>/dev/null | grep -o 'users:(("[^"]*"' | head -1 | cut -d'"' -f2 || true)"
+        say "Port $PORT is used by another program (${holder:-unknown}); it is left alone and the witness uses $free"
     fi
     PORT=$free
     id cpwitness >/dev/null 2>&1 || useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin cpwitness
@@ -116,7 +122,7 @@ TORRC
 }
 
 local_check() { # an unknown enrolment path answers 404 from the witness itself (sent with a PROXY line, as Tor does)
-    python3 -I - "$PORT" <<'PY'
+    python3 -I - "$PORT" 2>/dev/null <<'PY'
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
 s.sendall(b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 80\r\nPOST /v2/none HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
@@ -132,7 +138,7 @@ cmd_status() {
     echo "records: $(find "$DATA/records" -name '*.json' 2>/dev/null | wc -l)"
     echo "disk free: $(df -h --output=avail "$DATA" | tail -1 | tr -d ' ')"
     local_check && echo "local answer: ok" || echo "local answer: FAILED"
-    if [ -s "$HS/hostname" ] && ss -ltnH "sport = :9050" | grep -q .; then
+    if [ -s "$HS/hostname" ] && listening 9050; then
         echo "over its onion: $(curl -s -o /dev/null -w '%{http_code}' -m 90 --socks5-hostname 127.0.0.1:9050 -X POST "http://$(cat "$HS/hostname")/v2/none" || true) (404 = ok; a new onion can take a few minutes)"
     fi
 }
@@ -142,7 +148,10 @@ cmd_backup_keys() {
     # back, which is the very thing it exists to catch (review M1). Lost records make the affected trades ask for recovery.
     local out
     out="/root/cairnport-witness-key-$(date +%Y%m%d-%H%M%S).tar"
-    (umask 077; tar -C / -cf "$out" "${HS#/}" "${DATA#/}/enrolled.jsonl")
+    [ -d "$HS" ] || die "no witness onion key here yet; run install first"
+    local parts=("${HS#/}")
+    [ -f "$DATA/enrolled.jsonl" ] && parts+=("${DATA#/}/enrolled.jsonl")   # absent until the first app joins
+    (umask 077; tar -C / -cf "$out" "${parts[@]}")
     say "Backup written: $out (onion key + enrolment list, no trade records). Copy it off this server, then delete it here."
 }
 
