@@ -23,6 +23,8 @@ OWN_GRACE = 1200            # a service younger than this may still be starting 
 GRACE = 600                 # a Tor younger than this is still warming up; onions took minutes on arb1
 MAX_GAP = 1800              # bad rounds further apart than this do not add up
 BACKOFF_FIRST, BACKOFF_MAX = 3600, 12 * 3600   # least time between two restarts: 1 h, 2 h, 4 h, 8 h, 12 h
+# The price node's Tor carries only the price node. Without prices there is nothing to interrupt, so it never waits longer.
+BACKOFF_CAP = {"cpprice": 3600}
 BACKOFF_RESET = 24 * 3600   # a day without a restart starts the back-off again
 WAIT_HEALTHY, WAIT_STEP = 600, 30
 STALE_MARGIN = 10           # seconds; a service started together with Tor (boot) registers after Tor is up
@@ -280,15 +282,19 @@ def check_own_onions(name, st):
         sh("systemctl", "try-restart", "--no-block", unit)
 
 
-def bad_round(st, key, what, now):
+def bad_round(st, key, what, now, name, needed=OWN_FAILS_NEEDED):
     """Counts bad rounds in a row for one test in st[key]. True when it is time to restart what the test is about."""
     o = st.setdefault(key, {})
     if o.get("restarts") and now - o.get("last_restart", 0) > BACKOFF_RESET:
         o["restarts"] = 0
     o["fails"] = (o.get("fails", 0) if now - o.get("last_fail", 0) < MAX_GAP else 0) + 1
     o["last_fail"] = now
-    log(f"{what} (round {o['fails']} of {OWN_FAILS_NEEDED})")
-    if o["fails"] < OWN_FAILS_NEEDED or backoff_left(o, now):
+    log(f"{what} (round {o['fails']} of {needed})")
+    if o["fails"] < needed:
+        return False
+    left = backoff_left(o, now, name)
+    if left:
+        log(f"restarted {o['restarts']} time(s) lately; next restart in {int(left // 60) + 1} minutes at the earliest")
         return False
     if not o.get("last_ok"):
         log("this test has never worked on this server, so the test may be wrong; not restarting")
@@ -338,6 +344,15 @@ def onion_answers(name, onion, timeout=90):
     return False if any(tor_works(n) for n in via) else None
 
 
+def report_and_restart(name):
+    try:
+        log(f"report: {save_report(name)}")
+    except OSError as e:
+        log(f"no report: {e}")
+    log(f"restarting tor@{name} and what belongs to it")
+    restart_tor(name)
+
+
 def check_served(name, tor, st):
     """Tor works, and its settings hold an onion: do the program behind it and the onion itself answer?"""
     conf = torrc_onion(name)
@@ -358,9 +373,10 @@ def check_served(name, tor, st):
     if not program_answers(name, local):
         if name != "cpprice":       # only said: systemd restarts the seed node and the website when they end
             log(f"{unit} runs, but does not answer on this server")
-        elif bad_round(st, "program", f"{unit} runs, but has no prices", now):
-            log(f"restarting {unit}")
-            sh("systemctl", "try-restart", "--no-block", unit)
+        elif bad_round(st, "program", f"{unit} runs, but has no prices", now, name, FAILS_NEEDED):
+            # No prices at all means that no exchange with an XMR market was reached, so its Tor is the suspect, also
+            # when that Tor still looks names up. Both restarts so far that brought prices back were of this Tor.
+            report_and_restart(name)
         return
     good_round(st, "program", now)
     if mono - tor["started"] < OWN_GRACE:
@@ -368,13 +384,8 @@ def check_served(name, tor, st):
     ok = onion_answers(name, onion)
     if ok:
         good_round(st, "onion", now)
-    elif ok is False and bad_round(st, "onion", f"tor@{name}: {unit} works, but its onion does not answer", now):
-        try:
-            log(f"report: {save_report(name)}")
-        except OSError as e:
-            log(f"no report: {e}")
-        log(f"restarting tor@{name}")
-        restart_tor(name)
+    elif ok is False and bad_round(st, "onion", f"tor@{name}: {unit} works, but its onion does not answer", now, name):
+        report_and_restart(name)
 
 
 # --- circuit history --------------------------------------------------------------------------------------------------
@@ -501,12 +512,12 @@ def save_state(state):
     os.replace(tmp, os.path.join(STATE_DIR, "state.json"))
 
 
-def backoff_left(st, now):
+def backoff_left(st, now, name=None):
     n = st.get("restarts", 0)
     if not n:
         return 0
     age = max(0, now - st.get("last_restart", 0))
-    return max(0, min(BACKOFF_FIRST * 2 ** (n - 1), BACKOFF_MAX) - age)
+    return max(0, min(BACKOFF_FIRST * 2 ** (n - 1), BACKOFF_CAP.get(name, BACKOFF_MAX)) - age)
 
 
 def round_for(name, d, state):
@@ -540,7 +551,7 @@ def round_for(name, d, state):
     if not st.get("last_ok") and not failed_unit:
         log(f"tor@{name}: this test has never worked on this server, so the test may be wrong; not restarting")
         return
-    left = backoff_left(st, now)
+    left = backoff_left(st, now, name)
     if left:
         log(f"tor@{name} was restarted {st['restarts']} time(s) lately; next restart in {int(left // 60) + 1} minutes at the earliest")
         return
@@ -577,6 +588,13 @@ def cmd_run():
             save_state(state)
 
 
+def prices_missing(tor):
+    """The price node and its Tor both had GRACE to fetch prices, and there are none."""
+    d, now = show(SERVED["cpprice"]), time.monotonic()
+    return (d.get("ActiveState") == "active" and now - d["started"] > GRACE and now - tor["started"] > GRACE
+            and not program_answers("cpprice", None))
+
+
 def cmd_repair():
     """For a person who does not want to wait for the timer's rounds and back-off."""
     state = load_state()
@@ -585,6 +603,7 @@ def cmd_repair():
         why = ("systemd could not keep it running" if d["ActiveState"] == "failed"
                else "its circuit history is spoiled" if spoiled(name)
                else "nothing answers through it" if not tor_works(name)
+               else "the price node has no prices" if name == "cpprice" and prices_missing(d)
                else "its onion does not answer" if conf and time.monotonic() - d["started"] > GRACE
                and program_answers(name, conf[1]) and onion_answers(name, conf[0]) is False else None)
         log(f"tor@{name}: circuit history {f'{h[0]} of {h[1]} given up' if h else 'not found'}; "

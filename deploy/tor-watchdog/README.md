@@ -51,7 +51,10 @@ run for 20 minutes) is restarted, with the same growing waits. `status` lists ea
 A price node can be down while its Tor looks healthy: on 23 December 2026 one price node's onion did not answer, and
 fixed-price offers need both. So while a Tor works, the watchdog also checks what is behind it:
 
-- **The price node has prices** on this server. If not in 4 rounds in a row, the price node is restarted.
+- **The price node has prices** on this server. If not in 3 rounds in a row (about
+  15 to 20 minutes), its Tor and the price node are restarted together: no prices at all means that no exchange with an
+  XMR market was reached, which can happen while Tor still looks names up. For this Tor the wait between restarts
+  stays at 1 hour, because a price node without prices has nothing to interrupt.
 - **The onion answers** (price, seed, website), tested through another Cairnport Tor on the same server where there is
   one. If the program works but its onion does not answer in 4 rounds in a row, that Tor is restarted.
 - **A program stopped together with its Tor is started again.** systemd stops the price and seed node when their Tor is

@@ -248,13 +248,31 @@ class Decisions(unittest.TestCase):
     def test_price_node_without_prices(self):
         self.price_server()
         self.prices = False
-        self.rounds(3)
+        self.rounds(2)
         self.assertEqual(self.calls, [])
-        self.rounds(1)
-        self.assertEqual(self.calls, [("try-restart", "--no-block", "cairnport-price.service")])
-        self.rounds(284)            # a day: backs off, never touches Tor
-        self.assertLessEqual(len(self.calls), 6)
-        self.assertEqual({c[-1] for c in self.calls}, {"cairnport-price.service"})
+        self.rounds(1)              # its Tor looks names up, but no exchange answers: that Tor is restarted
+        self.assertEqual(self.calls, [("restart", "tor@cpprice")])
+        self.assertIn("next restart in", self.rounds(284))      # a day
+        self.assertEqual({c[-1] for c in self.calls}, {"tor@cpprice"})
+        self.assertGreaterEqual(len(self.calls), 12)            # keeps trying, about once an hour
+        self.assertLessEqual(len(self.calls), 24)
+
+    def test_repair_price_node_without_prices(self):
+        self.price_server()
+
+        def repair():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.wd.cmd_repair()
+            return out.getvalue()
+        repair()
+        self.assertEqual(self.calls, [])
+        self.prices = False
+        self.units["cairnport-price.service"][1] = self.wd.time.monotonic()    # still fetching its first prices
+        repair()
+        self.assertEqual(self.calls, [])
+        self.units["cairnport-price.service"][1] = 50.0
+        self.assertIn("because the price node has no prices", repair())
+        self.assertEqual(self.calls, [("restart", "tor@cpprice")])
 
     def test_price_onion_dead_while_its_tor_looks_names_up(self):
         self.price_server()
@@ -265,7 +283,7 @@ class Decisions(unittest.TestCase):
         self.rounds(4)
         self.assertEqual(self.calls, [("restart", "tor@cpprice")])
         self.rounds(284)
-        self.assertLessEqual(len(self.calls), 6)
+        self.assertLessEqual(len(self.calls), 24)
 
     def test_price_node_stopped_with_its_tor_is_started(self):
         self.price_server()
