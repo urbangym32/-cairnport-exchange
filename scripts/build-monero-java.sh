@@ -30,4 +30,4 @@ python3 -I "$HERE/scripts/normalize-jar.py" --maven "$d/target/monero-java-0.8.6
 mvn -B -q install:install-file -Dfile="$WORK/monero-java-normalized.jar" -DpomFile="$d/pom.xml" \
    -DlocalRepositoryPath="$OUT" -Dmaven.repo.local="$WORK/m2"
 sha256sum "$OUT/io/github/woodser/monero-java/0.8.65-vey9/monero-java-0.8.65-vey9.jar"
-echo "expected (verification-metadata.xml, Haveno Tor patch): @VEY9_HASH@ (vey9, normalized; patches/haveno 0243)"
+echo "expected (verification-metadata.xml, Haveno Tor patch): 06427d4eb9cff5afd9e684f7af7b6fd05817ab93c62ff72571561105098554c7 (vey9, normalized; patches/haveno 0243)"
