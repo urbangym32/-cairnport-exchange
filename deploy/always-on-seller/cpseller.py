@@ -312,6 +312,8 @@ def cmd_link_wallet():
             break
         except SystemExit as e:
             print("Not accepted:", e)
+    if chain != "main":  # only this kit's own test: the app takes real Bitcoin addresses only
+        address = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
     acct = next((a.id for a in d("PaymentAccounts", "GetPaymentAccounts").payment_accounts if a.account_name == ACCOUNT), None) or \
         d("PaymentAccounts", "CreateCryptoCurrencyPaymentAccount", d.pb.NewCrypto(account_name=ACCOUNT, currency_code="BTC", address=address)).payment_account.id
     write(watch_file(), json.dumps({acct: desc}), like=DATA)
