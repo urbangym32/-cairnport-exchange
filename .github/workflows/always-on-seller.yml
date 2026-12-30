@@ -1,0 +1,91 @@
+# The always-on seller kit run for real on a systemd machine: mainnet VEY node, two Bitcoin nodes (regtest), the daemon,
+# the payout-wallet link with a real Electrum wallet, crash and Tor restarts, backup, login lock.
+name: Always-on seller
+on:
+  workflow_dispatch:
+  push:
+    paths: ["deploy/always-on-seller/**", ".github/workflows/always-on-seller.yml"]
+permissions:
+  contents: read
+  actions: read
+env:
+  JARS_RUN: "52769272803"   # Haveno jars run of the 1.0.4 pull request head
+  SELLER_BTC_CHAIN: regtest
+  SELLER_MIN_DISK_GB: "20"
+  SELLER_TEST_JAR: /tmp/jars/daemon.jar
+jobs:
+  kit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Daemon of the 1.0.4 build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          gh run download "$JARS_RUN" -R "$GITHUB_REPOSITORY" -n haveno-jars-matching -D /tmp/jars
+          find /tmp/jars -name daemon.jar | head -1 | xargs -I{} sh -c '[ {} = /tmp/jars/daemon.jar ] || mv {} /tmp/jars/daemon.jar'
+          sha256sum /tmp/jars/daemon.jar; df -h / | tail -1; free -m
+      - name: Electrum for the test
+        run: |
+          sudo apt-get update -q; sudo apt-get install -y -q python3-venv libsecp256k1-dev automake libtool pkg-config >/dev/null
+          git clone -q --depth 1 https://github.com/spesmilo/electrum.git /tmp/electrum
+          sudo python3 -m venv /tmp/venv; sudo /tmp/venv/bin/pip -q install -r /tmp/electrum/contrib/requirements/requirements.txt cryptography pexpect
+      - name: Setup, answered like the seller
+        run: |
+          sudo -E env HOME=/root /tmp/venv/bin/python deploy/always-on-seller/test-setup.py /tmp/electrum deploy/always-on-seller/cairnport-seller-box.sh
+      - name: Bitcoin first sync ends, second node gets the chain
+        run: |
+          set -x
+          sudo cairnport-seller status | tee /tmp/s1; grep -q 'Ready to sell: Bitcoin node 1 is syncing' /tmp/s1
+          sudo /opt/bitcoin-31.3/bin/bitcoin-cli -regtest -rpcport=8332 -rpcuser=cairnport -rpcpassword="$(sudo cat /etc/cairnport/btc-rpc-password)" generatetodescriptor 20 "raw(51)" >/dev/null
+          sudo systemctl start cairnport-seller-watch.service; sleep 15
+          systemctl is-active cp-btc1 cp-btc2; sudo test -e /var/lib/cpnodes/.btc-ready
+          sudo cairnport-seller sell 100 2 500
+          sudo cairnport-seller status | tee /tmp/s2
+          grep -q 'both in sync and agree' /tmp/s2; grep -q 'Ready to sell: the payout wallet is used 2[34]' /tmp/s2; grep -q 'Selling: on, 2 offers of 100 VEY, 500 in total' /tmp/s2
+      - name: After the 24-hour wait it wants VEY, not sooner
+        run: |
+          echo $(( $(date +%s) - 90000 )) | sudo tee /etc/cairnport/seller-linked-at; sudo systemctl restart cairnport-seller-offers; sleep 60
+          sudo journalctl -u cairnport-seller-offers --no-pager | tail -5 | tee /tmp/o; grep -q 'one more offer needs 11[5-9]' /tmp/o
+      - name: Crash, Tor restart, Tor stop
+        run: |
+          set -x
+          up() { for _ in $(seq 60); do sleep 10; [ "$(systemctl is-active cairnport-seller)" = active ] && sudo cairnport-seller status | grep -q 'Selling: on' && return; done; sudo journalctl -u cairnport-seller -n 40 --no-pager; return 1; }
+          for u in cp-vey cp-btc1 cp-btc2; do sudo systemctl kill -s KILL $u; done; sudo systemctl kill -s KILL cairnport-seller; sleep 45
+          systemctl is-active cp-vey cp-btc1 cp-btc2; up
+          a=$(systemctl show -p MainPID --value cairnport-seller); sudo systemctl restart tor@default; up; [ "$a" != "$(systemctl show -p MainPID --value cairnport-seller)" ]
+          sudo systemctl stop tor@default; sleep 5; sudo systemctl start cairnport-seller-watch.service; up
+      - name: Own onion answers over Tor
+        run: |
+          h=$(sudo find /var/lib/cpseller/app -path '*externalTorHiddenService*' -name hostname | head -1); [ -n "$h" ]
+          for _ in $(seq 20); do sudo python3 -I /usr/local/lib/cairnport/cpseller.py onion-check "$(sudo head -n1 "$h")" 9990 && { echo reachable; exit 0; }; sleep 30; done; exit 1
+      - name: Stop, setup again, backup, login lock
+        run: |
+          set -x
+          sudo cairnport-seller stop; sudo cairnport-seller status | grep 'Selling: off'
+          addr=$(sudo cairnport-seller status | grep 'Address to fund')
+          sudo -E cairnport-seller setup </dev/null | tail -30
+          [ "$addr" = "$(sudo cairnport-seller status | grep 'Address to fund')" ]
+          sudo tar -tf /root/cairnport-seller-backup.tar | grep -E 'VEY-wallet-words|witness-key|seller/account-password'
+          [ "$(sudo stat -c %a /root/cairnport-seller-backup.tar)" = 600 ]
+          sudo env SSH_CONNECTION="1.2.3.4 5555 1.1.1.1 22" cairnport-seller lock-login && exit 1
+          sudo mkdir -p /root/.ssh; ssh-keygen -q -t ed25519 -N '' -f ~/k; sudo tee -a /root/.ssh/authorized_keys < ~/k.pub >/dev/null; sudo chmod 700 /root/.ssh; sudo chmod 600 /root/.ssh/authorized_keys
+          sudo systemctl start ssh; ssh -o StrictHostKeyChecking=accept-new -i ~/k root@127.0.0.1 cairnport-seller lock-login
+          ssh -i ~/k root@127.0.0.1 true
+      - name: What starts at boot, what listens
+        run: |
+          for u in tor cp-vey cp-btc1 cp-btc2 cairnport-seller cairnport-seller-offers cairnport-seller-watch.timer; do echo "$u $(systemctl is-enabled $u)"; systemctl is-enabled -q $u; done
+          sudo ufw status; sudo ss -ltnp | grep -vE '127\.0\.0\.|\[::1\]' ; free -m; df -h /
+      - name: Logs
+        if: failure()
+        run: |
+          for u in cairnport-seller cp-vey cp-btc1 cp-btc2 tor@default cairnport-seller-watch cairnport-seller-offers; do echo "--- $u"; sudo journalctl -u $u -n 40 --no-pager | cut -c1-300; done
+          sudo tail -60 /var/lib/cpseller/app/haveno.log | cut -c1-300; sudo tail -20 /var/lib/cpnodes/vey/node.log

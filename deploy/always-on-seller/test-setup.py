@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""CI only: runs `cairnport-seller-box.sh setup` in a terminal and answers it the way the seller does, with a real
+Electrum wallet made for the test. Usage: test-setup.py ELECTRUM_SRC BOX_SCRIPT"""
+import os, re, sys
+import pexpect
+
+src, box = sys.argv[1:3]
+sys.path.insert(0, src)
+from electrum import constants, util  # noqa: E402
+from electrum.commands import Commands  # noqa: E402
+from electrum.simple_config import SimpleConfig  # noqa: E402
+from electrum.wallet import create_new_wallet  # noqa: E402
+
+loop, stop, thread = util.create_and_start_event_loop()
+config = SimpleConfig({"electrum_path": "/tmp/el-home"})
+
+
+def wallet(name):
+    return create_new_wallet(path="/tmp/el-home/" + name, config=config, gap_limit=20)["wallet"]
+
+
+def console(w, line):
+    import asyncio
+    cmds = Commands(config=config)
+    run = lambda c: asyncio.run_coroutine_threadsafe(c, loop).result(60)
+    ns = {"wallet": w, "getmpk": lambda: run(cmds.getmpk(wallet=w)), "signmessage": lambda a, m: run(cmds.signmessage(a, m, wallet=w))}
+    return repr(eval(line, ns, ns))
+
+
+os.makedirs("/tmp/el-home", exist_ok=True)
+good, other = wallet("good"), wallet("other")
+p = pexpect.spawn("bash", [box, "setup"], timeout=5400, encoding="utf-8", dimensions=(50, 4000))
+p.logfile_read = sys.stdout
+p.expect("Is this true for you")
+p.sendline("yes")
+p.expect(r"(\(lambda a: .*get_receiving_addresses\(\)\))")
+line = p.match.group(1)
+p.expect("Paste that line here: ")
+right = console(good, line)
+bad = [right.replace("zpub", "zpvt"), console(other, line).split()[0] + " " + " ".join(right.split()[1:]), right.replace("True", "False"),
+       console(good, line.replace("payout wallet", "Payout wallet"))]
+for b in bad:
+    p.sendline(b)
+    assert p.expect(["Not accepted: ", "Payout wallet linked"]) == 0, "a wrong line was accepted"
+    p.expect("Paste that line here: ")
+p.sendline(right)
+p.expect("Payout wallet linked. Its first address is ([a-zA-Z0-9]+)")
+print("\nTEST first address by the kit:", p.match.group(1))
+p.expect("== SETUP DONE")
+p.expect(pexpect.EOF)
+p.close()
+sys.exit(p.exitstatus)
