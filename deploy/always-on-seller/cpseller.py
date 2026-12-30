@@ -381,7 +381,7 @@ def cmd_offers_loop():
         try:
             now = step(d, log)
         except Exception as e:
-            now = "trying again: " + why(e)[:300]
+            now = "trying again: " + why(e)[:300].replace("Must provide fixed price", "no VEY price yet, at least two price nodes must answer")
         if re.sub(r"[\d.]+", "", now) != re.sub(r"[\d.]+", "", last or ""):
             log(now)
         last = now
