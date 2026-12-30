@@ -360,8 +360,11 @@ def step(d, log):
     p = not_ready(d)
     if p:
         return "waiting: " + p
-    offers, _, used = committed(d)
-    size = int(round(c["size"] * VEY))
+    offers, trades, used = committed(d)
+    # the app takes only one open sale per exact Bitcoin amount (it could not tell two equal payments apart), so offers
+    # up at the same time differ a little: 100, 99, 98...
+    taken = {o.amount for o in offers} | {t.amount for t in trades if not t.is_completed}
+    size = next(z for z in (int(round(c["size"] * (100 - k) / 100 * 10 ** 4)) * 10 ** 8 for k in range(60)) if z not in taken)
     if len(offers) >= c["open"]:
         return f"{len(offers)} offers up"
     if used + size > int(round(c["total"] * VEY)):
@@ -372,7 +375,7 @@ def step(d, log):
         return f"waiting: {free / VEY:g} VEY free, one more offer needs {(size * 115 // 100 + fee) / VEY:.2f}"
     o = d("Offers", "PostOffer", d.pb.PostOfferRequest(currency_code="BTC", direction="SELL", use_market_based_price=True, amount=size, min_amount=size,
           security_deposit_pct=0.15, reserve_exact_amount=True, payment_account_id=next(iter(linked())), approved_max_deposit_fee=fee), 900).offer
-    log(f"offer {o.id[:8]} placed: {c['size']:g} VEY for {o.volume} BTC")
+    log(f"offer {o.id[:8]} placed: {size / VEY:g} VEY for {o.volume} BTC")
     return f"{len(offers) + 1} offers up"
 
 
@@ -395,7 +398,7 @@ def cmd_sell(size, count, total):
     if not (size > 0 and 1 <= count <= 20 and size * count <= total):
         sys.exit("give SIZE OPEN TOTAL, for example: sell 100 2 500")
     write(CONF, json.dumps({"enabled": True, "size": size, "open": count, "total": total}))
-    print(f"Selling is on: {count} offers of {size:g} VEY at a time, {total:g} VEY in total, at Cairnport's fixed price, paid in Bitcoin")
+    print(f"Selling is on: {count} offers of about {size:g} VEY at a time, {total:g} VEY in total, at Cairnport's fixed price, paid in Bitcoin")
 
 
 def cmd_stop():
