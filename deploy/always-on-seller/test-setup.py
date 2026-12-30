@@ -31,7 +31,7 @@ def console(w, line):
 
 os.makedirs("/tmp/el-home", exist_ok=True)
 good, other = wallet("good"), wallet("other")
-p = pexpect.spawn("pwsh", ["-NoProfile", "-File", ps1], timeout=3000, encoding="utf-8", dimensions=(50, 4000))
+p = pexpect.spawn("pwsh", ["-NoProfile", "-File", ps1], timeout=1500, encoding="utf-8", dimensions=(50, 4000))
 p.logfile_read = sys.stdout
 while p.expect([r"(?i)password[^\n]*: ?$", "Is this true for you", "NOT FINISHED"]) != 1:
     assert p.after != "NOT FINISHED"
