@@ -1,7 +1,8 @@
 & {
 $ip = '@IP@'
 $k = "$HOME/.ssh/cpseller"
-$b = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ssh-backup'
+$b = "$HOME/cairnport-backup"   # not Documents: OneDrive often copies that to the cloud
+New-Item -ItemType Directory -Force $b | Out-Null
 $o = '-i', $k, '-o', 'IdentitiesOnly=yes', '-o', 'ServerAliveInterval=30'
 Write-Host 'Type the server password if it asks (nothing shows while you type).'
 ssh -t @o "administrator@$ip" 'sudo cairnport-seller start-selling @SELL@'

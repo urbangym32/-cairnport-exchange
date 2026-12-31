@@ -5,7 +5,7 @@ $e = if ($PSVersionTable.PSVersion.Major -lt 7) { '""' } else { '' }
 New-Item -ItemType Directory -Force "$HOME/.ssh" | Out-Null
 if (-not (Test-Path $k)) { ssh-keygen -q -t ed25519 -C cpseller -N $e -f $k }
 if (-not (Test-Path "$k.pub")) { Write-Host 'STOPPED: the key was not made. Nothing was changed.'; return }
-$b = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ssh-backup'
+$b = "$HOME/cairnport-backup"   # not Documents: OneDrive often copies that to the cloud
 New-Item -ItemType Directory -Force $b | Out-Null
 Copy-Item $k, "$k.pub" $b
 $pub = (Get-Content "$k.pub" -Raw).Trim()
