@@ -25,12 +25,12 @@ fi
 # a stopped Tor stops the app with it; bring both back
 if systemctl is-enabled -q cairnport-seller && [ "$(systemctl is-active cairnport-seller)" = inactive ]; then systemctl start tor@default cairnport-seller; fi
 
-H=$(find /var/lib/cpseller/app -path '*externalTorHiddenService*' -name hostname -type f 2>/dev/null | head -n1)
+H=$(grep -oE '[a-z2-7]{56}\.onion' /var/lib/cpseller/app/cairnport-arbitrator-identity-VEY_MAINNET.txt 2>/dev/null | head -n1 || true)   # the app writes its own address there
 [ -n "$H" ] && systemctl is-active -q cairnport-seller || exit 0
 started=$(date -d "$(systemctl show -p ActiveEnterTimestamp --value cairnport-seller)" +%s)
 [ $(( $(date +%s) - started )) -gt 900 ] || exit 0
 S=/run/cairnport-seller-onion-fails
-if python3 -I /usr/local/lib/cairnport/cpseller.py onion-check "$(head -n1 "$H" | tr -d '[:space:]')" 9990; then rm -f $S; exit 0; fi
+if python3 -I /usr/local/lib/cairnport/cpseller.py onion-check "$H" 9990; then rm -f $S; exit 0; fi
 n=$(( $(cat $S 2>/dev/null || echo 0) + 1 )); echo $n > $S
 last=$(stat -c %Y /run/cairnport-seller-onion-restart 2>/dev/null || echo 0)
 if [ $n -ge 4 ] && [ $(( $(date +%s) - last )) -gt 3600 ]; then

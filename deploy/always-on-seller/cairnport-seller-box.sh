@@ -3,6 +3,7 @@
 # while the seller's own computer is off. Run as root:
 #   ./cairnport-seller-box.sh nodes         first step: updates, firewall, key-only login, the VEY and Bitcoin nodes; no wallet, no app
 #   ./cairnport-seller-box.sh setup         install everything, start it, link the Bitcoin payout wallet (safe to run again)
+#   ./cairnport-seller-box.sh repair        new settings and scripts on a server already set up, then a restart of its services
 #   ./cairnport-seller-box.sh status        what runs, how far the nodes are, balance, offers, open sales
 #   ./cairnport-seller-box.sh sell SIZE OPEN TOTAL   keep OPEN offers of SIZE VEY each up until TOTAL VEY is sold or on offer
 #   ./cairnport-seller-box.sh stop          take the offers down and place no more (open sales still finish)
@@ -120,6 +121,10 @@ Group=cpnodes
 ExecStart=/opt/veylorah-v0.20.0.0/bin/veylorahd --non-interactive --data-dir /var/lib/cpnodes/vey --log-file /var/lib/cpnodes/vey/node.log --max-log-files 3 --no-zmq \
   --rpc-bind-ip 127.0.0.1 --rpc-bind-port 58081 --rpc-restricted-bind-ip 127.0.0.1 --rpc-restricted-bind-port 58089 \
   --rpc-max-connections-per-private-ip=200 --rpc-max-connections=400
+# the Bitcoin sync must not starve this node: it goes first for processor and disk, and last when memory runs out
+CPUWeight=500
+IOWeight=500
+OOMScoreAdjust=-400
 Restart=always
 RestartSec=15
 TimeoutStopSec=180
@@ -168,6 +173,10 @@ User=cpnodes
 Group=cpnodes
 EnvironmentFile=/var/lib/cpnodes/btc$n.env
 ExecStart=/opt/bitcoin-$BTC_VERSION/bin/bitcoind -datadir=/var/lib/cpnodes/btc$n -printtoconsole=0 \$EXTRA
+Nice=10
+CPUWeight=20
+IOWeight=20
+OOMScoreAdjust=500
 Restart=always
 RestartSec=20
 TimeoutStopSec=600
@@ -182,9 +191,9 @@ UMask=0077
 WantedBy=multi-user.target
 U
     done
-    # First sync: node 1 alone with a big cache. When it is done its chain is copied to node 2 (no second 800 GB download).
+    # First sync: node 1 alone with a bigger cache, small enough for the VEY node and the app beside it. When it is done its chain is copied to node 2 (no second 800 GB download).
     if [ ! -e /var/lib/cpnodes/.btc-ready ]; then
-        [ -e /var/lib/cpnodes/btc1/.synced ] || echo "EXTRA=-dbcache=$(awk '/MemTotal/{m=int($2/1024*0.4); print (m>6000)?6000:m}' /proc/meminfo)" > /var/lib/cpnodes/btc1.env
+        [ -e /var/lib/cpnodes/btc1/.synced ] || echo "EXTRA=-dbcache=$(awk '/MemTotal/{m=int($2/1024*0.2); print (m>6000)?6000:m}' /proc/meminfo)" > /var/lib/cpnodes/btc1.env
     fi
 }
 
@@ -256,6 +265,9 @@ ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xmx1800m -XX:-UseBASE64In
   --torControlPort=9051 --torControlCookieFile=/run/tor/control.authcookie --torControlUseSafeCookieAuth \\
   --xmrNode=http://127.0.0.1:58081
 ExecStartPost=+$PY open
+CPUWeight=300
+IOWeight=300
+OOMScoreAdjust=-300
 Restart=always
 RestartSec=30
 TimeoutStartSec=8000
@@ -340,6 +352,21 @@ cmd_setup() {
     echo "== SETUP DONE. Bitcoin is still doing its first sync; nothing is on sale yet."
 }
 
+cmd_repair() { # new settings and scripts for a server that is already set up; wallet, chains and links stay as they are
+    [ -e $ETC/seller-installed ] || die "this server is not set up yet"
+    vey_node; bitcoin_nodes; kit_files
+    say "Restarting the Bitcoin node (it first writes what it has in memory, up to 10 minutes) and the VEY node"
+    start_nodes
+    if [ -e $OPT/daemon/current/daemon.jar ]; then
+        timeout 1800 $PY wait-vey || { journalctl -u cp-vey -n 10 --no-pager | cut -c1-240; tail -n 20 /var/lib/cpnodes/vey/node.log | cut -c1-240; cmd_status; die "the VEY node is not in sync after 30 minutes"; }
+        systemctl restart cairnport-seller || { journalctl -u cairnport-seller -n 20 --no-pager | cut -c1-240; die "Cairnport did not start"; }
+        systemctl restart cairnport-seller-offers
+    fi
+    cmd_status
+    free -m
+    echo "== REPAIR DONE"
+}
+
 cmd_backup() {
     # keys and app data only; onion key included, so the backup must never run while this server does
     umask 077
@@ -398,6 +425,7 @@ case "${1:-}" in
     nodes) cmd_nodes ;;
     setup) cmd_setup ;;
     status) cmd_status ;;
+    repair) cmd_repair ;;
     sell) shift; $PY sell "$@" ;;
     stop) $PY stop ;;
     withdraw) shift; $PY withdraw "$@" ;;
@@ -406,5 +434,5 @@ case "${1:-}" in
     start-selling) shift; cmd_start_selling "$@" ;;
     link-wallet) $PY link-wallet ;;
     lock-login) cmd_lock_login ;;
-    *) die "usage: cairnport-seller nodes | setup | status | sell SIZE OPEN TOTAL | start-selling SIZE OPEN TOTAL | stop | withdraw ADDRESS | release SALE | backup | link-wallet | lock-login" ;;
+    *) die "usage: cairnport-seller nodes | setup | repair | status | sell SIZE OPEN TOTAL | start-selling SIZE OPEN TOTAL | stop | withdraw ADDRESS | release SALE | backup | link-wallet | lock-login" ;;
 esac

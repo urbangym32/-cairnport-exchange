@@ -148,7 +148,7 @@ def btc(port, method, *params, timeout=60):
 
 
 def vey_info():
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:58089/get_info", timeout=20) as r:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:58081/get_info", timeout=20) as r:
         return json.loads(r.read())
 
 
@@ -475,8 +475,8 @@ def cmd_nodes():
     try:
         i = vey_info()
         print(f"VEY node: block {i['height']} of {max(i.get('target_height') or 0, i['height'])}, in sync: {'yes' if i.get('synchronized') else 'not yet'}")
-    except (OSError, ValueError):
-        print("VEY node: starting")
+    except (OSError, ValueError) as e:
+        print(f"VEY node: does not answer yet ({e})")
     print("Bitcoin nodes:", btc_problem() or "both in sync and agree")
 
 
